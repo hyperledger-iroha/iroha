@@ -203,7 +203,7 @@ async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
             .clone()
             .expect("must preserve the unexamined carrier");
         let limits = collection_limits();
-        let next = query.cursor(cursor);
+        let next = query.clone().cursor(cursor);
         let prepared = collections::prepare(target.spec(), target.scope(), &next, &limits).unwrap();
         match target {
             CollectionTarget::AccountHistory(_) => {
@@ -214,18 +214,20 @@ async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
         store.kura().reset_canonical_query_reads_for_test();
         let tail = page(store.state(), &target, next).await.unwrap();
         assert_eq!(store.kura().canonical_query_reads_for_test().0, 1);
-        let expected = page(store.state(), &target, query.clone()).await.unwrap();
+        let expected = page(store.state(), &target, query).await.unwrap();
         assert!(tail.next_cursor.is_none());
         assert_eq!(heights(&tail.items), [5]);
         assert_eq!([first.items.clone(), tail.items].concat(), expected.items);
         row_page_response_owned(first, limits.bytes, &request).unwrap();
 
         let starved = Owner::for_test();
-        let source = starved
-            .source_allocation_context(starved.allocation_limit_for_test() - 1)
+        // Exhaust the admitted query, not the fixture that constructs telemetry.
+        let burn = starved.allocation_limit_for_test() - HISTORY_CONTINUATION_RESERVE - 1;
+        starved
+            .scope(|| norito::core::reserve_decode_allocation(burn))
             .unwrap();
         assert!(
-            source.with(|| read(&starved, ListQuery::new())).is_err(),
+            read(&starved, ListQuery::new()).is_err(),
             "no cursor and no apparent success when even the first read failed"
         );
     }
