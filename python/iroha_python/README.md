@@ -3169,7 +3169,8 @@ The `validator_staking` module exposes immutable `StakingMonetaryPlanV1`,
 compact layout uses the existing Norito codec and mandatory native identity
 validation. Monetary preconditions are typed; `fee_claim` binds one mandatory
 automatic entitlement, its custody, beneficiary revision, and replay sequence.
-Amounts use `KotodamaQuantity`. These
+Amounts use `KotodamaQuantity`. Monetary plans require a positive activation
+height and a slash amount no greater than the declared exposure. These
 codecs do not authenticate preparation observations, the network's pinned XOR,
 custody, signatures or finality; those remain execution/evidence checks.
 

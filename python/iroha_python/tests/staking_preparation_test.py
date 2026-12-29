@@ -223,11 +223,8 @@ def test_preparation_binding_rejects_changed_request_network_xor_effects_and_bal
     reject(replace(prepared, balances=prepared.balances[:1]))
     reject(replace(prepared, plan=replace(prepared.plan, amount=KotodamaQuantity("999"))))
     reject(replace(prepared, plan=replace(prepared.plan, valid_until_height=211)))
-    reject(
-        replace(
-            prepared, plan=replace(prepared.plan, precondition=StakingMonetaryRegistrationV1(0))
-        )
-    )
+    with pytest.raises(ValueError, match="invalid staking monetary plan"):
+        replace(prepared.plan, precondition=StakingMonetaryRegistrationV1(0))
     scope = StakingAssetScopeV1(7)
     with pytest.raises(ValueError, match="invalid staking monetary plan"):
         replace(

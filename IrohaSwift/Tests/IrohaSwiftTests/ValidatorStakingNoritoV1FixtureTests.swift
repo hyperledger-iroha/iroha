@@ -234,6 +234,36 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         }
     }
 
+    func testRebindAndBeaconRecordsRejectMalformedIdentitiesAndSignatures() throws {
+        let rows = try fixtureRows()
+        let rebind = try fields(rows["rebind_peer"]!)
+        let badSignatures = [uint(0), uint(UInt64.max), rebind[3] + Data([0]),
+                             vector(Array(repeating: Data([0]), count: 64)),
+                             uint(1) + record([Data([1, 2])])]
+        for signature in badSignatures {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.RebindPeer(
+                noritoPayload: replacing(rebind, index: 3, value: signature)))
+        }
+        for index in [1, 2] {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.RebindPeer(
+                noritoPayload: replacing(rebind, index: index, value: rebind[index] + Data([0]))))
+        }
+        let transcript = try fields(rows["dkg_transcript"]!)
+        for index in 3...6 {
+            var records = try vectorFields(transcript[index])
+            let signed = try fields(records[0])
+            // The rebind fixture contains a valid Ed25519 envelope. DKG requires BLS-normal.
+            for signature in [rebind[3], vector(Array(repeating: Data([0]), count: 96))] {
+                records[0] = replacing(signed, index: signed.count - 1, value: signature)
+                XCTAssertThrowsError(try ValidatorStakingNoritoV1.DkgTranscript(
+                    noritoPayload: replacing(transcript, index: index, value: vector(records))))
+            }
+        }
+        let recipient = try fields(vectorFields(transcript[4])[0])
+        XCTAssertThrowsError(try ValidatorStakingNoritoV1.DkgRecipientKey(
+            noritoPayload: replacing(recipient, index: 1, value: rebind[2])))
+    }
+
     func testMonetaryBindingsRejectMalformedPeerHashAndExposure() throws {
         let rows = try fixtureRows()
         func assertRejected(_ kind: String, _ tag: UInt64, _ body: [Data], file: StaticString = #filePath, line: UInt = #line) throws {
@@ -278,12 +308,43 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPrecondition(noritoPayload: nonminimal))
     }
 
+    func testMonetaryPlanRequiresActiveTenureAndSufficientSlashableExposure() throws {
+        let rows = try fixtureRows()
+        for kind in ["monetary_plan", "monetary_bond_plan", "monetary_unbond_plan", "monetary_slash_plan"] {
+            let plan = try fields(rows[kind]!)
+            let binding = try fields(fields(plan[5].dropFirst(4))[0])
+            let zero = plan[5].prefix(4) + record([replacing(binding, index: 0, value: uint(0))])
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
+                noritoPayload: replacing(plan, index: 5, value: zero)))
+        }
+
+        let slash = try fields(rows["monetary_slash_plan"]!)
+        func payload(_ amount: Data, _ exposure: Data) -> Data {
+            var plan = slash
+            plan[4] = amount
+            plan[5] = uint(3, bytes: 4) + record([record([uint(201), exposure])])
+            return record(plan)
+        }
+        let one = quantity([1], scale: 0)
+        let justOver = quantity([101], scale: 2)
+        let wide = quantity(Array(repeating: 0, count: 50) + [1], scale: 0)
+        let wider = quantity([1] + Array(repeating: 0, count: 49) + [1], scale: 0)
+        for bytes in [payload(justOver, justOver), payload(justOver, quantity([2], scale: 0)),
+                      payload(one, justOver), payload(wide, wide)] {
+            XCTAssertEqual(try ValidatorStakingNoritoV1.MonetaryPlan(noritoPayload: bytes).noritoPayload, bytes)
+        }
+        for bytes in [payload(one, quantity([], scale: 0)), payload(one, quantity([99], scale: 2)),
+                      payload(justOver, one), payload(wider, wide)] {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(noritoPayload: bytes))
+        }
+    }
+
     func testMonetaryBindingsPreserveUnsignedHeightAndOwnedValues() throws {
         let rows = try fixtureRows()
         for (kind, tag) in [("monetary_bond_plan", UInt64(1)), ("monetary_unbond_plan", 2), ("monetary_slash_plan", 3)] {
             var plan = try fields(rows[kind]!)
             var binding = try fields(fields(plan[5].dropFirst(4))[0])
-            for height in [UInt64(0), UInt64.max] {
+            for height in [UInt64(1), UInt64.max] {
                 binding[0] = uint(height)
                 plan[5] = uint(tag, bytes: 4) + record([record(binding)])
                 var bytes = record(plan)
@@ -532,6 +593,8 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
             replacing(claim, index: 0, value: Data(repeating: 0x77, count: 31)),
             replacing(claim, index: 0, value: Data(repeating: 0x77, count: 33)),
             replacing(claim, index: 0, value: record(Array(repeating: Data([0x77]), count: 32))),
+            replacing(claim, index: 1, value: Data([1])),
+            replacing(claim, index: 1, value: claim[1] + Data([0])),
             replacing(claim, index: 5, value: quantity([], scale: 0)),
             replacing(claim, index: 3, value: scopedSource),
             replacing(claim, index: 4, value: replacing(destination, index: 1,

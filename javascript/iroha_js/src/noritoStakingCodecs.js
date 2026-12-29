@@ -89,9 +89,19 @@ export function createNoritoStakingCodecs(h) {
     if (["PrepareRegistration", "PrepareBond"].includes(name) && !positiveXorAmount(value.amount)) {
       throw new TypeError("preparation amount must be positive XOR with at most nine decimal places");
     }
-    if (name === "MonetaryPlan" && (BigInt(value.valid_until_height) === 0n
-        || !positiveXorAmount(value.amount) || !sameGlobalAsset(value.source_asset, value.destination_asset))) {
-      throw new TypeError("invalid staking monetary plan");
+    if (name === "MonetaryPlan") {
+      const binding = value.precondition.value;
+      if (BigInt(value.valid_until_height) === 0n || BigInt(binding.activation_height) === 0n
+          || !positiveXorAmount(value.amount) || !sameGlobalAsset(value.source_asset, value.destination_asset)) {
+        throw new TypeError("invalid staking monetary plan");
+      }
+      if (value.precondition.kind === "slash") {
+        const exposure = h.parseNumericLiteral(binding.slashable_exposure, "slashable_exposure");
+        const amount = h.parseNumericLiteral(value.amount, "amount");
+        if (exposure.mantissa * 10n ** BigInt(amount.scale) < amount.mantissa * 10n ** BigInt(exposure.scale)) {
+          throw new TypeError("slash exceeds retained exposure");
+        }
+      }
     }
     if (name === "FeeRewardClaim" && (!Buffer.from(value.lifecycle_seal).some((byte) => byte !== 0)
         || !positiveXorAmount(value.amount) || !sameGlobalAsset(value.source_asset, value.destination_asset))) {
@@ -202,7 +212,7 @@ export function createNoritoStakingCodecs(h) {
       const matches = request.operation.kind === "registration" && plan.precondition.kind === "registration" && equal("account", plan.source_asset.account, intent.validator) && equal("quantity", plan.amount, intent.amount)
         || request.operation.kind === "bond" && plan.precondition.kind === "bond" && equal("account", plan.source_asset.account, intent.staker) && equal("quantity", plan.amount, intent.amount)
         || request.operation.kind === "finalize_unbond" && plan.precondition.kind === "unbond" && equal("account", plan.destination_asset.account, intent.staker);
-      if (!matches || BigInt(plan.precondition.value.activation_height) === 0n) fail("monetary_intent");
+      if (!matches) fail("monetary_intent");
       assets.push(plan.source_asset, plan.destination_asset);
     } else {
       if (request.operation.kind !== "claim_rewards") fail("reward_intent");

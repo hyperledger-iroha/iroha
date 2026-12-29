@@ -83,6 +83,35 @@ test("staking canonical Rust fixtures retain all monetary bindings and generatio
   assert.deepEqual(plan("monetary_unbond_plan").source_asset, plan().destination_asset);
 });
 
+test("staking plans require active tenure and sufficient slashable exposure", () => {
+  for (const row of ["monetary_plan", "monetary_bond_plan", "monetary_unbond_plan", "monetary_slash_plan"]) {
+    const value = plan(row);
+    const binding = { ...value.precondition.value, activation_height: 0n };
+    assert.throws(() => encode("MonetaryPlan", {
+      ...value, precondition: { ...value.precondition, value: binding },
+    }), /invalid staking monetary plan/);
+    const bytes = Buffer.from(rows.get(row));
+    const height = u64ToLittleEndianBuffer(value.precondition.value.activation_height);
+    const index = bytes.lastIndexOf(height);
+    assert.ok(index >= 0);
+    bytes.fill(0, index, index + height.length);
+    assert.throws(() => decode("MonetaryPlan", bytes), /invalid staking monetary plan/);
+  }
+  const slash = plan("monetary_slash_plan");
+  const wire = (amount, exposure) => encode("MonetaryPlan", {
+    ...slash, amount, precondition: {
+      kind: "slash", value: { ...slash.precondition.value, slashable_exposure: exposure },
+    },
+  });
+  const wide = "1" + "0".repeat(120);
+  for (const [amount, exposure] of [["1.01", "1.01"], ["1.01", "2"], ["1", "1.01"], [wide, wide]]) {
+    assert.equal(decode("MonetaryPlan", wire(amount, exposure)).amount, amount);
+  }
+  for (const [amount, exposure] of [["1", "0"], ["1", "0.99"], ["1.01", "1"], [wide + ".000000001", wide]]) {
+    assert.throws(() => wire(amount, exposure), /slash exceeds retained exposure/);
+  }
+});
+
 test("staking transfers and fee claims require whole XOR minor units", () => {
   const minor = "0.000000001";
   const subMinor = "1.0000000001";

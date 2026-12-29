@@ -114,7 +114,7 @@ test("preparation response cannot change intent, network, XOR, scope, expiry or 
   const p = f.response.plan.value;
   reject({ ...f.response, plan: { kind: "monetary", value: { ...p, amount: "999" } } }, /intent/);
   reject({ ...f.response, plan: { kind: "monetary", value: { ...p, valid_until_height: 211n } } }, /expiry/);
-  reject({ ...f.response, plan: { kind: "monetary", value: { ...p, precondition: { kind: "registration", value: { activation_height: 0n } } } } }, /intent/);
+  reject({ ...f.response, plan: { kind: "monetary", value: { ...p, precondition: { kind: "registration", value: { activation_height: 0n } } } } }, /invalid staking monetary plan/);
   const scoped = { ...p.source_asset, scope: { kind: "dataspace", value: 7n } };
   const badScope = { ...f.response, plan: { kind: "monetary", value: { ...p, source_asset: scoped, destination_asset: { ...p.destination_asset, scope: scoped.scope } } },
     balances: f.response.balances.map((row) => ({ ...row, asset: { ...row.asset, scope: scoped.scope } })) };

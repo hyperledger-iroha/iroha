@@ -6534,7 +6534,8 @@ Canonical staking values are available through `encodeValidatorStakingValueV1`
 and `decodeValidatorStakingValueV1` on the root and `norito` exports. The typed
 monetary preconditions, automatic reward entitlements (with mandatory exact
 `fee_claim`), signing generations and epoch authorizations use the Rust shared
-fixtures. Amounts remain exact decimal strings and unsigned heights accept
+fixtures. Monetary plans require a positive activation height and a slash amount
+no greater than the declared exposure. Amounts remain exact decimal strings and unsigned heights accept
 `bigint`; native identity validation is mandatory. These are bare value codecs,
 not preparation observations or evidence of authority. The executing network
 still verifies its pinned XOR, custody, signer and finality obligations.
