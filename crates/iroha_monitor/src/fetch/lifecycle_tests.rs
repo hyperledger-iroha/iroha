@@ -240,6 +240,77 @@ async fn optional_metrics_restrictions_are_distinct_from_service_failures() {
 }
 
 #[tokio::test]
+async fn status_retries_only_one_explicitly_busy_snapshot() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const BUSY: &str = "status_state_busy";
+    let client = PollingClient::new().unwrap();
+    for (codes, backoff, succeeds, expected) in [
+        (vec![BUSY], vec![], true, 2),
+        (vec![BUSY], vec![], false, 2),
+        (vec![BUSY], vec!["1"], true, 2),
+        (vec![BUSY], vec!["10"], false, 1),
+        (vec![BUSY], vec!["invalid"], false, 1),
+        (vec![BUSY], vec!["0", "1"], false, 1),
+        (vec![BUSY, BUSY], vec![], false, 1),
+        (vec!["status_journal_mismatch"], vec![], false, 1),
+        (vec![], vec![], false, 1),
+    ] {
+        let classified = codes == [BUSY];
+        let torii_backoff = backoff == ["1"];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/status", listener.local_addr().unwrap());
+        let route = axum::routing::get(move || {
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            let codes = codes.clone();
+            let backoff = backoff.clone();
+            async move {
+                use axum::response::IntoResponse as _;
+                if succeeds && attempt == 1 {
+                    return support::status_body().into_response();
+                }
+                let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+                for code in codes {
+                    response
+                        .headers_mut()
+                        .append("x-iroha-reject-code", code.parse().unwrap());
+                }
+                for delay in backoff {
+                    response
+                        .headers_mut()
+                        .append("retry-after", delay.parse().unwrap());
+                }
+                response
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().route("/status", route))
+                .await
+                .unwrap();
+        });
+        let start = tokio::time::Instant::now();
+        let result = fetch_status(&client, &url).await;
+        if torii_backoff {
+            assert!(start.elapsed() >= Duration::from_secs(1));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
+        if succeeds {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            let notice = result.unwrap_err();
+            assert_eq!(notice.kind, NoticeKind::StatusUnavailable);
+            assert_eq!(notice.message.contains(BUSY), classified);
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn empty_partial_or_scalar_uptime_status_is_invalid_not_offline() {
     let mut scalar: json::Value = json::from_json(support::status_body()).unwrap();
     scalar

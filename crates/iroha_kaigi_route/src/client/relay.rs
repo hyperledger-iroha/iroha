@@ -10,7 +10,8 @@ use iroha_crypto::{
         directory::AuthenticatedGuardDirectoryRelayV2,
         handshake::{
             DEFAULT_CLIENT_CAPABILITIES, RelayAuthenticationVerifierV1, RuntimeParams,
-            read_relay_capabilities, update_suite_list, validate_runtime_configuration,
+            read_relay_capabilities, require_strict_constant_rate, update_suite_list,
+            validate_runtime_configuration,
         },
         pow::derive_admission_transcript,
         puzzle::{self, ChallengeBinding, mint_ticket_while},
@@ -83,6 +84,7 @@ pub struct RelayTarget {
     pub(super) identity: RelayAuthenticationVerifierV1,
     client_capabilities: Vec<u8>,
     relay_capabilities: Vec<u8>,
+    pub(super) strict: bool,
     admission: RelayAdmission,
 }
 
@@ -134,6 +136,7 @@ impl RelayTarget {
             certificate,
             endpoint,
             address: None,
+            strict: false,
             identity,
             admission,
         };
@@ -148,6 +151,25 @@ impl RelayTarget {
     pub const fn with_address(mut self, address: SocketAddr) -> Self {
         self.address = Some(address);
         self
+    }
+
+    /// Require the strict core profile on this circuit. The client will send no unscheduled exit
+    /// stream and refuses a relay that only offers best-effort cover. While transport
+    /// qualification is open, strict connections are restricted to an explicit loopback address.
+    ///
+    /// # Errors
+    /// Returns a relay error for an invalid capability vector or a repeated profile.
+    pub fn with_strict_constant_rate(mut self) -> Result<Self, RouteError> {
+        let invalid = |error: iroha_crypto::soranet::handshake::HarnessError| {
+            RouteError::Relay(error.to_string())
+        };
+        self.client_capabilities =
+            require_strict_constant_rate(&self.client_capabilities).map_err(invalid)?;
+        self.relay_capabilities =
+            require_strict_constant_rate(&self.relay_capabilities).map_err(invalid)?;
+        validate_runtime_configuration(&self.handshake()).map_err(invalid)?;
+        self.strict = true;
+        Ok(self)
     }
 
     /// The relay identity that tickets name.
@@ -197,6 +219,15 @@ impl RelayTarget {
 
     /// The one address to dial.
     pub(super) async fn resolve(&self) -> Result<SocketAddr, RouteError> {
+        if self.strict
+            && !self
+                .address
+                .is_some_and(|address| address.ip().is_loopback())
+        {
+            return Err(RouteError::Relay(
+                "strict Kaigi transport is limited to loopback qualification".to_owned(),
+            ));
+        }
         if let Some(address) = self.address {
             return Ok(address);
         }

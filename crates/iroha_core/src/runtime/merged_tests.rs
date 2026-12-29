@@ -283,16 +283,40 @@ fn supported_pairs_source() -> String {
     }
     selections.extend(replay);
     selections.extend(staged_spartan);
-    // Reproduce the installed Taira predecessor at its original restriction heights.
-    // Only definitions actually published along this path enter the upgrade draft.
-    let (network, selected, mut published) = ironwood::parliament_with_signing_keys();
-    let applied = next(false, network, 4000, &selected, &published)
-        .apply(&selected, &published)
-        .unwrap();
-    published.extend(applied.published);
-    applied.selection.check_closure(&published).unwrap();
-    assert!(owners(&applied.selection).unwrap().signing_key.is_some());
-    selections.push(applied.selection);
+    // Preserve the installed Taira root, then reproduce each separately
+    // governed combination using only definitions published along that path.
+    let (network, selected, published) = ironwood::parliament_with_signing_keys();
+    let reads = catalog::additions::RESTRICTED_DATASPACE_READ.module;
+    let referenda = catalog::additions::CITIZEN_REFERENDA_KEYLESS.module;
+    for modules in [&[][..], &[reads], &[referenda], &[reads, referenda]] {
+        let mut previous = selected.clone();
+        let mut known = published.clone();
+        for (height, &module) in (19_000_u64..).zip(modules) {
+            let applied = catalog
+                .activation(module, &previous, &known, network, height, [0x73; 32])
+                .unwrap()
+                .apply(&previous, &known)
+                .unwrap();
+            known.extend(applied.published);
+            previous = applied.selection;
+        }
+        let applied = next(false, network, 20_100, &previous, &known)
+            .apply(&previous, &known)
+            .unwrap();
+        known.extend(applied.published);
+        applied.selection.check_closure(&known).unwrap();
+        let selected_owners = owners(&applied.selection).unwrap();
+        assert!(selected_owners.signing_key.is_some());
+        assert_eq!(
+            selected_owners.restricted_read.is_some(),
+            modules.contains(&reads)
+        );
+        assert_eq!(
+            selected_owners.citizen_referenda.is_some(),
+            modules.contains(&referenda)
+        );
+        selections.push(applied.selection);
+    }
     let mut source = String::from(
         "// Generated from the release catalog by regenerate_merged_lifecycle_supported_pairs.\n\
          // Services, native lifecycle implementation and Norito hash of all ordered bindings.\n\

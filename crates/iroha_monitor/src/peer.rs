@@ -6,7 +6,7 @@ use super::{
     fetch::{NoticeKind, NoticeLevel, PeerSnapshot},
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -97,6 +97,7 @@ pub(super) struct PeerSlot {
     pub last_height: Option<u64>,
     pub outage: Option<Instant>,
     lag_since: Option<Instant>,
+    starting_lanes: BTreeMap<[u8; 32], Instant>,
     reported: PeerHealth,
     reported_since: Option<Instant>,
 }
@@ -123,6 +124,7 @@ impl PeerSlot {
             last_height: None,
             outage: None,
             lag_since: None,
+            starting_lanes: BTreeMap::new(),
             reported: PeerHealth::Pending,
             reported_since: None,
         }
@@ -163,12 +165,32 @@ impl PeerSlot {
 
     pub fn update(
         &mut self,
-        sample: PeerSnapshot,
+        mut sample: PeerSnapshot,
         now: Instant,
         utc: u64,
         events: &mut VecDeque<EventEntry>,
         show_gas: bool,
     ) {
+        // The two signed GETs and the runner's asynchronous startup can straddle
+        // activation. Give each newly activated incarnation time to publish a
+        // round. Never let a later height restart the timer on a missing driver.
+        if let (Some(global), Some(lanes)) = (&sample.details.global, &mut sample.details.lanes) {
+            // An incomplete poll cannot establish that an incarnation disappeared.
+            let previous = std::mem::take(&mut self.starting_lanes);
+            for lane in lanes {
+                if lane.instance.is_some() || global.applied_height < lane.active_from {
+                    continue;
+                }
+                let since = previous
+                    .get(&lane.incarnation)
+                    .copied()
+                    .or_else(|| (global.applied_height == lane.active_from).then_some(now));
+                if let Some(since) = since {
+                    self.starting_lanes.insert(lane.incarnation, since);
+                    lane.starting = now.saturating_duration_since(since) < Duration::from_secs(5);
+                }
+            }
+        }
         let recovering = self.outage.is_some() && sample.status.is_some();
         if let Some(status) = &sample.status {
             self.history.record(status, now);
@@ -264,7 +286,7 @@ impl PeerSlot {
         if self.assessment.saturated
             || self.assessment.sealed_lanes > 0
             || self.round().is_some_and(|r| r.unanchored || r.awaiting)
-            || sample.details.lanes().iter().any(|lane| lane.halted)
+            || sample.details.lane_issue().is_some()
             || sample.details.signed_read_failed()
         {
             return PeerHealth::Degraded;
@@ -359,12 +381,10 @@ impl PeerSlot {
                 return "Sealed lanes · check governance manifests".into();
             }
             PeerHealth::Degraded
-                if self
-                    .latest
-                    .as_ref()
-                    .is_some_and(|s| s.details.lanes().iter().any(|lane| lane.halted)) =>
+                if let Some((lane, issue)) =
+                    self.latest.as_ref().and_then(|s| s.details.lane_issue()) =>
             {
-                return "Lane halted · inspect data spaces".into();
+                return format!("Lane {} {issue} · inspect Data spaces", lane.lane);
             }
             PeerHealth::Degraded
                 if self

@@ -238,17 +238,39 @@ async fn fetch_status(
     client: &PollingClient,
     url: &str,
 ) -> std::result::Result<(StatusPayload, Duration), PeerNotice> {
-    let response = client
+    let deadline = tokio::time::Instant::now() + STATUS_HTTP_TIMEOUT;
+    let first = client
         .get(url, STATUS_BODY_LIMIT, STATUS_HTTP_TIMEOUT)
-        .await
-        .map_err(|err| {
-            let message = format!("GET {url} failed: {err}");
-            if err.http_status().is_some() {
-                PeerNotice::warning(NoticeKind::StatusUnavailable, message)
-            } else {
-                PeerNotice::critical(NoticeKind::StatusFetchFailed, message)
-            }
-        })?;
+        .await;
+    // A State publication can briefly prevent a classified snapshot. Retry
+    // only this public read once, sharing its original deadline. Even if the
+    // retry times out, the first HTTP response established reachability.
+    let response = if let Err(busy) = &first
+        && let Some(delay) = busy.busy_retry_delay()
+        && delay < deadline.saturating_duration_since(tokio::time::Instant::now())
+    {
+        let retry = async {
+            tokio::time::sleep(delay).await;
+            client
+                .get(url, STATUS_BODY_LIMIT, STATUS_HTTP_TIMEOUT)
+                .await
+        };
+        match tokio::time::timeout_at(deadline, retry).await {
+            Ok(Err(error)) if error.http_status().is_none() => first,
+            Ok(result) => result,
+            Err(_) => first,
+        }
+    } else {
+        first
+    }
+    .map_err(|err| {
+        let message = format!("GET {url} failed: {err}");
+        if err.http_status().is_some() {
+            PeerNotice::warning(NoticeKind::StatusUnavailable, message)
+        } else {
+            PeerNotice::critical(NoticeKind::StatusFetchFailed, message)
+        }
+    })?;
     if response.truncated {
         return Err(PeerNotice::warning(
             NoticeKind::StatusPayloadTooLarge,

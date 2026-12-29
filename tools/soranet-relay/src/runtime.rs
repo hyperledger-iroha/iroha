@@ -95,8 +95,8 @@ use crate::{
 use cover::Cover;
 use iroha_data_model::soranet::{
     RelayId,
-    kaigi_route::KaigiRoutePathV1,
     incentives::{RelayBandwidthProofV1, RelayComplianceStatusV1, RelayEpochMetricsV1},
+    kaigi_route::KaigiRoutePathV1,
     privacy_metrics::{SoranetPowFailureReasonV1, SoranetPrivacyModeV1},
     vpn::VPN_RELAY_MLDSA65_PUBLIC_KEY_BYTES_V1,
     vpn_session::VpnSessionOpenV1,
@@ -436,6 +436,8 @@ struct HandshakeOutcome {
     vpn: Option<VpnCircuit>,
 }
 struct RelayClientHelloPreflight {
+    #[cfg(any(test, all(feature = "loopback-testing", feature = "dev-tools")))]
+    strict_requested: bool,
     metadata: ClientHelloMetadata,
     negotiated: NegotiatedCapabilities,
 }
@@ -504,6 +506,8 @@ pub struct RelayRuntime {
 }
 #[derive(Clone)]
 struct CircuitContext {
+    #[cfg(any(test, all(feature = "loopback-testing", feature = "dev-tools")))]
+    strict_kaigi_loopback: bool,
     metrics: Arc<Metrics>,
     privacy: Arc<PrivacyAggregator>,
     privacy_events: Arc<PrivacyEventBuffer>,
@@ -1188,6 +1192,8 @@ impl RelayRuntime {
     }
     fn circuit_context(&self) -> CircuitContext {
         CircuitContext {
+            #[cfg(any(test, all(feature = "loopback-testing", feature = "dev-tools")))]
+            strict_kaigi_loopback: false,
             metrics: Arc::clone(&self.metrics),
             privacy: Arc::clone(&self.privacy),
             privacy_events: Arc::clone(&self.privacy_events),
@@ -1441,7 +1447,8 @@ impl RelayRuntime {
         let RelayClientHelloPreflight {
             metadata: client_hello,
             mut negotiated,
-        } = preflight_client_hello(&client_frame, context.server_caps.as_ref())?;
+            ..
+        } = context.preflight(&client_frame)?;
         let transcript_binding = pow::derive_admission_transcript(&client_frame);
         let mut response_caps = negotiated.clone();
         response_caps.grease.extend(context.grease.iter().cloned());
@@ -2244,7 +2251,37 @@ fn role_bits(mode: RelayMode) -> u8 {
         RelayMode::Exit => 0x04,
     }
 }
+impl CircuitContext {
+    fn preflight(&self, client_frame: &[u8]) -> Result<RelayClientHelloPreflight, HandshakeError> {
+        #[cfg(any(test, all(feature = "loopback-testing", feature = "dev-tools")))]
+        if self.strict_kaigi_loopback {
+            let hello = negotiate_client_hello(client_frame, &self.server_caps)?;
+            if !hello
+                .negotiated
+                .constant_rate
+                .is_some_and(|cap| cap.mode == ConstantRateMode::Strict)
+                || !hello.strict_requested
+            {
+                return Err(HandshakeError::InvalidClient(
+                    "strict Core Kaigi circuit required",
+                ));
+            }
+            return Ok(hello);
+        }
+        preflight_client_hello(client_frame, &self.server_caps)
+    }
+}
+
 fn preflight_client_hello(
+    client_frame: &[u8],
+    server_caps: &ServerCapabilities,
+) -> Result<RelayClientHelloPreflight, HandshakeError> {
+    let hello = negotiate_client_hello(client_frame, server_caps)?;
+    ensure_constant_rate_runtime_available(&hello.negotiated)?;
+    Ok(hello)
+}
+
+fn negotiate_client_hello(
     client_frame: &[u8],
     server_caps: &ServerCapabilities,
 ) -> Result<RelayClientHelloPreflight, HandshakeError> {
@@ -2257,8 +2294,11 @@ fn preflight_client_hello(
     let negotiated =
         negotiate_capabilities(&client_caps, server_caps).map_err(HandshakeError::Capability)?;
     validate_client_selection(&negotiated, metadata.kem_id(), metadata.sig_id())?;
-    ensure_constant_rate_runtime_available(&negotiated)?;
     Ok(RelayClientHelloPreflight {
+        #[cfg(any(test, all(feature = "loopback-testing", feature = "dev-tools")))]
+        strict_requested: client_caps
+            .constant_rate
+            .is_some_and(|cap| cap.mode == ConstantRateMode::Strict),
         metadata,
         negotiated,
     })

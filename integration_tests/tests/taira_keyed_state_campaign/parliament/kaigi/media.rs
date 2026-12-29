@@ -7,16 +7,18 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use eyre::{Result, WrapErr as _, bail, ensure, eyre};
 use futures::future::select_all;
 use iroha::kaigi::{
-    KaigiMediaIdentity,
-    certified::KaigiMembership,
+    KaigiMediaError, KaigiMediaIdentity,
+    certified::{CertifiedRosterError, KaigiMembership},
     live::{KaigiChannel as _, KaigiChannelEvent as Event},
     room::{KaigiHeard, KaigiRoom},
+    route::KaigiTicketRequest,
     soranet::{KaigiRelayChannel, KaigiRouteDesk, RouteError, SessionError, TicketError},
 };
 use iroha_data_model::{
     account::AccountId,
     soranet::kaigi_route::{
         KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteRecordKindV1 as Kind,
+        route_public_key,
     },
 };
 use tokio::time::{MissedTickBehavior, timeout};
@@ -24,7 +26,7 @@ use tokio::time::{MissedTickBehavior, timeout};
 use super::Member;
 pub(super) use disclosure::validators;
 use processes::Processes;
-pub(super) use processes::Programs;
+pub(super) use processes::{Profile, Programs};
 
 // The process campaign and the in-process tests use the same authority, TLS tap,
 // issuer and ticket parameters. Only the short control uses the fixture ledger and node.
@@ -62,6 +64,7 @@ struct Party {
     room: KaigiRoom,
     channel: KaigiRelayChannel,
     label: Option<u32>,
+    peers: BTreeSet<u32>,
     heard: Vec<KaigiHeard>,
 }
 
@@ -80,7 +83,7 @@ impl Party {
         seat: Seat,
         index: usize,
     ) -> Result<Self> {
-        let relays = services.relays(index == 2);
+        let relays = services.relays(index == 2)?;
         let config = ledger::session_config(&services.fixture, &relays);
         let channel = if index == HOST {
             KaigiRelayChannel::host(config, Arc::clone(desk))?
@@ -97,6 +100,7 @@ impl Party {
             channel,
             seat,
             label: None,
+            peers: BTreeSet::new(),
             heard: Vec::new(),
         })
     }
@@ -110,9 +114,11 @@ impl Party {
         self.seat.membership.with(|view| {
             let listeners = self.room.listeners(view)?;
             Ok(self.label.is_some()
+                && self.peers.len() == parties.len() - 1
                 && parties.iter().all(|other| {
                     other.owner() == owner
-                        || (self.room.present().any(|peer| peer == other.owner())
+                        || (other.label.is_some_and(|label| self.peers.contains(&label))
+                            && self.room.present().any(|peer| peer == other.owner())
                             && listeners.contains(other.owner())
                             && self
                                 .room
@@ -123,20 +129,42 @@ impl Party {
     }
 
     /// Handle a real transport event with this member's own view.
-    fn event(&mut self, event: Event<SessionError>) -> Result<()> {
+    fn event(&mut self, event: Event<SessionError>, wire: &[Sent]) -> Result<()> {
         self.seat.membership.with(|view| -> Result<()> {
             match event {
                 Event::Joined { label, peers } => {
                     self.room.joined(view, label, &peers)?;
                     self.label = Some(label);
+                    self.peers = peers.into_iter().collect();
                 }
-                Event::PeerJoined(label) => self.room.peer_joined(view, label)?,
-                Event::PeerLeft(label) => self.room.peer_left(label),
+                Event::PeerJoined(label) => {
+                    self.room.peer_joined(view, label)?;
+                    self.peers.insert(label);
+                }
+                Event::PeerLeft(label) => {
+                    self.room.peer_left(label);
+                    self.peers.remove(&label);
+                }
                 Event::Payload { from, payload } => {
-                    self.heard.extend(self.room.receive(view, from, &payload)?);
+                    match self.room.receive(view, from, &payload) {
+                        // A slow or interrupted certified read may have ended our old keys.
+                        // Another member can still have a key package for that link in flight.
+                        // Discard only that SDK control. A media rejection always fails the test.
+                        Err(KaigiMediaError::Rekey)
+                            if wire.iter().any(|sent| {
+                                sent.from == from
+                                    && sent.listeners.is_none()
+                                    && sent.payload == payload
+                            }) =>
+                        {
+                            eprintln!("KAIGI_MEDIA stale_control_rejected=1");
+                        }
+                        result => self.heard.extend(result?),
+                    }
                 }
                 Event::Interrupted(error) => {
                     self.label = None;
+                    self.peers.clear();
                     eprintln!("KAIGI_TRANSPORT interrupted={error}");
                 }
                 Event::Ended(error) => bail!("a certified seat lost its session: {error}"),
@@ -248,7 +276,7 @@ impl Media {
                 tokio::select! {
                     (index, event) = next => {
                         let party = &mut self.parties[index];
-                        party.event(event.ok_or_else(|| eyre!("media channel ended"))?)?;
+                        party.event(event.ok_or_else(|| eyre!("media channel ended"))?, &self.wire)?;
                         party.flush(listeners, &mut self.wire).await?;
                     }
                     _ = tick.tick() => {
@@ -335,19 +363,51 @@ impl Media {
         let start = self.wire.len();
         self.parties[HOST].channel.roster_read().await;
         outside.revoked(true).await?;
+        // TicketError::Unavailable alone could also mean the desk was unreachable.
+        // Ask with a valid signature from the guest's old seat and require a membership denial.
+        let relay = *self.services.relays(true)?[0].relay_id();
+        let holder = route_public_key(ledger::random_key().private_key())?;
+        let request = outside.seat.membership.with(|old| {
+            KaigiTicketRequest::new(
+                old,
+                &outside.seat.identity,
+                relay,
+                holder,
+                None,
+                network::now_ms(),
+            )
+        })??;
+        ensure!(
+            matches!(
+                self.desk.answer(request.wire()),
+                Err(CertifiedRosterError::Media(KaigiMediaError::Membership))
+            ),
+            "the host did not reject a ticket for the departed seat"
+        );
         self.exchange(2).await?;
         let mut frames = 0;
         outside.seat.membership.with(|old| -> Result<()> {
-            ensure!(old.members().len() == 3, "no pre-eviction view");
+            ensure!(
+                old.members().len() == 3 && outside.room.speakers(old).count() == 2,
+                "the evicted member must retain both pre-eviction speaker links"
+            );
             for sent in &self.wire[start..] {
-                frames += usize::from(sent.listeners.is_some());
-                ensure!(
-                    !matches!(
-                        outside.room.receive(old, sent.from, &sent.payload),
-                        Ok(Some(_))
-                    ),
-                    "the stale guest decrypted a post-removal frame"
-                );
+                let result = outside.room.receive(old, sent.from, &sent.payload);
+                if sent.listeners.is_some() {
+                    frames += 1;
+                    ensure!(
+                        matches!(
+                            result,
+                            Err(KaigiMediaError::Authentication | KaigiMediaError::Rekey)
+                        ),
+                        "the new frame did not fail under the former guest's keys"
+                    );
+                } else {
+                    ensure!(
+                        !matches!(result, Ok(Some(_))),
+                        "an unexpected media delivery"
+                    );
+                }
             }
             Ok(())
         })??;
@@ -414,7 +474,7 @@ impl Media {
                 })
                 .collect()
         };
-        let relays = self.services.relays(false);
+        let relays = self.services.relays(false)?;
         let prior = openings(&self.services.fixture, 0)?;
         for relay in &relays {
             ensure!(
@@ -460,11 +520,19 @@ impl Media {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the isolated Kaigi operator hub and relay binaries"]
 async fn encrypted_process_control() -> Result<()> {
-    use iroha::kaigi::{
-        KaigiMediaError,
-        certified::{CertifiedKaigiMediaRoster, CertifiedRosterError},
-    };
-    let programs = Programs::resolve()?;
+    process_control(Profile::Stream).await
+}
+
+/// Run the identical call, including recovery, through constant-rate circuits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the isolated Kaigi operator hub and strict relay binaries"]
+async fn strict_encrypted_process_control() -> Result<()> {
+    process_control(Profile::Strict).await
+}
+
+async fn process_control(profile: Profile) -> Result<()> {
+    use iroha::kaigi::certified::CertifiedKaigiMediaRoster;
+    let programs = Programs::resolve(profile)?;
     let mut node = node::Node::start("kaigi-process-control");
     let owners = std::array::from_fn::<_, 3, _>(|_| ledger::random_key());
     let mut identities = owners.each_ref().map(|owner| {
@@ -492,10 +560,25 @@ async fn encrypted_process_control() -> Result<()> {
     )
     .await?;
     ledger.remove(identities[2].owner());
+    let prior = block;
     let block = node.certify(&ledger);
     for reader in &mut readers[..2] {
         reader.refresh(&block.block, &block.schema).await?;
     }
+    // Reproduce the loss of one reader's continuity without a timed sleep. The SDK must
+    // reject the older cut, withdraw its view, then establish fresh links on the live channel.
+    let host = &mut readers[HOST];
+    ensure!(
+        matches!(
+            host.refresh(&prior.block, &prior.schema).await,
+            Err(CertifiedRosterError::Stale)
+        ) && matches!(
+            host.membership().with(|_| ()),
+            Err(CertifiedRosterError::Unavailable)
+        ),
+        "an earlier certified cut survived a failed refresh"
+    );
+    host.refresh(&block.block, &block.schema).await?;
     media.remove_guest().await?;
     identities[2] = KaigiMediaIdentity::generate(identities[2].owner().clone())?;
     ledger.join(&identities[2]);

@@ -101,6 +101,16 @@ bundle; see `ironwood_activation_runbook.md`. Qualification must compare the com
 current and scheduled selection with the proposed predecessor. Unknown compositions,
 restrictions and obligations must not be silently discarded.
 
+For [Taira 2536](ironwood_activation_runbook.md#public-taira-2536),
+the [constructor](../crates/iroha_core/src/runtime/ironwood/parliament.rs)
+reconstructs the Parliament and signing-key anchor, applies the selected
+additions in memory and compares the result with the entire predecessor.
+Read delegation and keyless citizen referenda can each be absent or present.
+The constructor carries forward exactly those selected groups under the new
+event grammar. It publishes only missing definitions and the required migration
+descriptor. The intermediate selections used to derive the target never execute.
+Both timed-OVN interfaces closed at 2,291 remain closed through replacement at H.
+
 Read-only preflight: export the operator-selected network's `/v1/runtime/upgrades`
 response to a local file, then run (from this clone, with its selected toolchain):
 
@@ -133,10 +143,24 @@ No Taira observation or preflight was performed during milestones 3 or 4.
 Replacing twelve storage owners changes the complete World schema commitment even
 for unchanged reserve accounts, stream-token custody, provider records and aliases.
 `State::native_world_schema_hash_v1()` remains the frozen installation anchor. It
-must not pin the interpretation of all future proof heights. The compiled native
-schema family qualifies both the baseline and the original Ironwood storage set;
-installation metadata retains its existing wire shape. A foreign independently
-qualified installation anchor remains a singleton.
+must not pin the interpretation of all future proof heights. Core derives 27
+distinct World schemas from explicit catalog paths. The portable verifier pins
+the same sorted set in `native_world_schema_family_v1()`. Installation metadata
+retains its wire shape. A foreign installation anchor remains a singleton.
+
+For Taira, `B` denotes baseline storage, `P` anonymous Parliament, `K` the two
+account signing-key tables and `R` the two citizen referendum tables. Time and
+read delegation add no storage. The four permitted combinations of optional
+bindings therefore use two pairs of storage schemas.
+
+| Keyless citizen referenda | Before cutover | After cutover |
+| --- | --- | --- |
+| Absent | `B+P+K` | `Ironwood+P+K` |
+| Selected | `B+P+K+R` | `Ironwood+P+K+R` |
+
+Both referendum implementations install the same tables. Verify the selected
+implementation and its three bindings separately to establish keyless custody.
+A partial signing-key or referendum table set fails schema qualification.
 
 Typed client reads choose only a candidate in their independently qualified schema
 policy, then run the unchanged complete-snapshot and typed-preimage verification
@@ -200,9 +224,12 @@ C10 identity `f06b6d0e…` with the DA proof scheme's corrected label (tag 0 `So
 formerly `MerkleSha256`) and the exact BLAKE3 commitment `chunk_root`; the stored pin-intent
 types keep the frozen baseline layout. The new closure includes
 the tag-7 C10 result with its original rejection, receipts, emissions and source. The current build computes
-`af4e7138ecb2fae3ea25f107a67546dc589db8ef5273a7c3db56f75241c22073`
+`dd227d5fd1106761a72b48bb3b88c4bb5bdbfb10f4ca2d974b7348a41445cda3`
 with the single IVM ABI, the certified result's projected validator rosters
-and the `PqV1` beacon binding. The signed block covers the pre- and
+and the `PqV1` beacon binding. The consensus schema includes the optional
+`Proposal.exclusion` timeout certificate between `justify` and `parent_qc`
+in both proposal messages and signed evidence (§7.4 of `sumeragi.md`).
+The signed block covers the pre- and
 post-State roots in `AxtFinalizedSpendAnchorV1`. Both use `KeyedStateRoot`
 to retain all 256 bits. A decoder expecting a marked `Hash` can reject a
 valid 32-byte root with a clear marker bit. The schema also covers the
@@ -274,18 +301,15 @@ Actual selection transitions still check the exact published migration certifica
 that World-dependent check is never cached across different registries. Ordinary blocks
 with an unchanged selection reuse the compiled validation for all three accumulator passes.
 
-Current-selection composition remains a structural stand-in, not Time integration.
-`activation_change_set_for_selection` preserves qualified additive native services.
-`service_change_set_for_selection` now takes the complete reference selection and
-refuses non-service effects explicitly. `register_service_compositions` accepts
-only an explicit qualified reference list (empty in this release); unsupported
-references are skipped, never inferred from arbitrary native bundles.
-The stand-in tests model committed Time `3be9b7af7b`, apply realistic publication
-lists and pin both orders and the compiled-profile/closure predicate. They do not
-execute Time. The two sibling combined constructors are incompatible; the merged
-job must choose one content-addressed construction and qualify it through real
-capture, output-capacity, support attestation and SDK continuation tests on all
-five swapped trigger-related owners. The exact gate is in the activation runbook.
+The merged constructor uses `ReleaseCatalog::lifecycle_successor` to derive
+the Time service on the Ironwood storage owners. The Taira proposal then
+reconstructs the precise Parliament, signing-key and optional bindings on this
+bundle. The service-only helper `service_change_set_for_selection` refuses
+changes beyond the reference service. Its test helper
+`register_service_compositions` skips unsupported references.
+Qualify capture, output capacity, support attestations and SDK
+continuation across all five affected trigger-related owners as described in
+the [activation runbook](ironwood_activation_runbook.md).
 Baseline-derived proposals cannot be reused after another successor commits;
 preflight includes all scheduled predecessors. New physical owner layouts or
 non-additive services require a reviewed migration, not inferred composition.

@@ -480,18 +480,13 @@ impl Fixture {
         self.tap.messages.lock().expect("messages").clone()
     }
 
-    /// The payloads among them, in both directions.
-    pub(crate) fn payloads(&self) -> Vec<Vec<u8>> {
+    /// Complete inner frames in both directions, preserving the class and session label.
+    pub(crate) fn frames(&self) -> Vec<Frame> {
         self.messages()
             .iter()
             .filter_map(|message| message.split_first())
             .filter(|(kind, _)| **kind == FRAME)
-            .filter_map(
-                |(_, body)| match Frame::decode_wire(body).expect("hub frame") {
-                    Frame::Send { payload, .. } | Frame::Deliver { payload, .. } => Some(payload),
-                    _ => None,
-                },
-            )
+            .map(|(_, body)| Frame::decode_wire(body).expect("hub frame"))
             .collect()
     }
 

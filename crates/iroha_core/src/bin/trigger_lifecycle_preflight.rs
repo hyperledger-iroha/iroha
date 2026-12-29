@@ -1,6 +1,10 @@
 //! Read-only lifecycle sizing from committed Torii parameter and trigger JSON exports.
 
-use iroha_data_model::{account::AccountId, parameter::Parameters, trigger::Trigger};
+use iroha_data_model::{
+    account::{AccountId, address::ChainDiscriminantGuard},
+    parameter::Parameters,
+    trigger::Trigger,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -9,13 +13,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn inspect(args: &[String]) -> Result<String, Box<dyn std::error::Error>> {
-    if args.len() != 4 && (args.len() != 6 || args[4] != "--rekey-to") {
-        return Err("usage: trigger_lifecycle_preflight PARAMETERS.json TRIGGERS.json CUTS ORDINARY_WRITES_PER_BLOCK [--rekey-to CANONICAL_ACCOUNT_ID]".into());
+    const USAGE: &str = "usage: trigger_lifecycle_preflight PARAMETERS.json TRIGGERS.json CUTS ORDINARY_WRITES_PER_BLOCK [--chain-discriminant U16] [--rekey-to CANONICAL_ACCOUNT_ID]";
+    let mut chain = None;
+    let mut rekey = None;
+    for pair in args.get(4..).ok_or(USAGE)?.chunks(2) {
+        match pair {
+            [flag, value] if flag == "--chain-discriminant" && chain.is_none() => {
+                chain = Some(value.parse::<u16>()?);
+            }
+            [flag, value] if flag == "--rekey-to" && rekey.is_none() => {
+                rekey = Some(value.as_str());
+            }
+            _ => return Err(USAGE.into()),
+        }
     }
-    let destination = args
-        .get(5)
-        .map(|literal| AccountId::parse_encoded(literal))
-        .transpose()?;
+    // Keep both decoding and report rendering on the operator-selected network.
+    let _chain = chain.map(ChainDiscriminantGuard::enter);
+    let destination = rekey.map(AccountId::parse_encoded).transpose()?;
     // The caller authenticates one common committed cut. No URL, credentials,
     // signing key or mutation endpoint is accepted by this program.
     let parameters: Parameters = norito::json::from_slice(&std::fs::read(&args[0])?)?;
@@ -105,6 +119,21 @@ mod tests {
             Some(destination.as_str())
         );
         assert_eq!(targeted["all_sources"]["triggers"].as_u64(), Some(0));
+        let taira = AccountId::new(key.public_key().clone())
+            .to_i105_for_discriminant(369)
+            .unwrap();
+        let mut scoped = args.clone();
+        scoped.extend(["--rekey-to".into(), taira.clone()]);
+        assert!(inspect(&scoped).is_err());
+        scoped.extend(["--chain-discriminant".into(), "369".into()]);
+        let result: norito::json::Value =
+            norito::json::from_json(&inspect(&scoped).unwrap()).unwrap();
+        assert_eq!(result["rekey_destination"].as_str(), Some(taira.as_str()));
+        assert!(inspect(&scoped[..6]).is_err());
+        scoped[5] = destination;
+        assert!(inspect(&scoped).is_err());
+        scoped.extend(["--chain-discriminant".into(), "753".into()]);
+        assert!(inspect(&scoped).is_err());
         with_target[5] = "not-a-canonical-account".into();
         assert!(inspect(&with_target).is_err());
         with_target[4] = "--wrong-option".into();

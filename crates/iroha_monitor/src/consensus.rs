@@ -28,15 +28,64 @@ impl Details {
     pub fn lanes(&self) -> &[Lane] {
         self.lanes.as_deref().unwrap_or_default()
     }
+
+    pub fn lane_issue(&self) -> Option<(&Lane, &'static str)> {
+        self.lanes()
+            .iter()
+            .find_map(|lane| lane.issue(self.global.as_ref()).map(|issue| (lane, issue)))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Lane {
     pub lane: u32,
     pub dataspace: u64,
+    pub incarnation: [u8; 32],
+    pub committee_size: usize,
+    pub active_from: u64,
+    pub closing: Option<u64>,
     pub merged: u64,
-    pub committed_height: Option<u64>,
-    pub halted: bool,
+    pub merged_at: u64,
+    pub rescued: u64,
+    pub instance: Option<Round>,
+    /// Local observation while the lane driver starts after activation.
+    pub starting: bool,
+}
+
+impl Lane {
+    pub fn incarnation_prefix(&self) -> String {
+        let [a, b, c, d, e, f, ..] = self.incarnation;
+        format!("{a:02x}{b:02x}{c:02x}{d:02x}{e:02x}{f:02x}…")
+    }
+
+    /// The runner starts a member or observer at the global *applied* height.
+    /// A peer may return a lane record before it can run that instance.
+    pub fn issue(&self, global: Option<&Round>) -> Option<&'static str> {
+        match &self.instance {
+            Some(round) if round.halted.is_some() => Some("HALTED"),
+            Some(round) if round.unanchored => Some("Unanchored key"),
+            Some(round) if round.awaiting => Some("Awaiting configuration"),
+            None if !self.starting
+                && global.is_some_and(|r| r.applied_height >= self.active_from) =>
+            {
+                Some("No local instance")
+            }
+            _ => None,
+        }
+    }
+
+    pub fn state(&self, global: Option<&Round>) -> &'static str {
+        if let Some(issue) = self.issue(global) {
+            return issue;
+        }
+        match (&self.instance, global) {
+            (Some(_), _) if self.closing.is_some() => "Closing",
+            (Some(_), _) => "Running",
+            (None, Some(_)) if self.starting => "Waiting for instance",
+            (None, Some(_)) => "Pending activation",
+            (None, None) => "Activation unknown",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -86,17 +135,29 @@ impl From<SumeragiLaneStatus> for Lane {
         Self {
             lane: s.record.lane.as_u32(),
             dataspace: s.record.dataspace.as_u64(),
+            incarnation: s.record.incarnation,
+            committee_size: s.record.committee.len(),
+            active_from: s.record.active_from,
+            closing: s.record.closing,
             merged: s.record.merged.height,
-            committed_height: s.instance.as_ref().map(|round| round.committed_height),
-            halted: s.instance.as_ref().is_some_and(SumeragiStatus::is_halted),
+            merged_at: s.record.merged_at,
+            rescued: s.record.rescued,
+            instance: s.instance.map(Round::from),
+            starting: false,
         }
     }
 }
+
+// Torii serves every committed record and local round in a single list. The
+// running-lane fixture grows from ~3 KiB at four members to ~10 KiB at 31.
+// Allow 16 KiB per possible record in aggregate, including wider counters.
+const LANES_BODY_LIMIT: usize = 16 * 1024 * iroha_data_model::nexus::MAX_ACTIVE_EXECUTION_LANES;
 
 async fn observe<T: norito::json::JsonDeserialize>(
     client: &PollingClient,
     endpoint: &str,
     route: &str,
+    body_limit: usize,
     operator: Option<&crate::operator::Operator>,
     responded: &mut bool,
 ) -> Result<T, String> {
@@ -112,7 +173,7 @@ async fn observe<T: norito::json::JsonDeserialize>(
         }
     };
     let response = client
-        .get_json(&url, STATUS_BODY_LIMIT, STATUS_HTTP_TIMEOUT, headers)
+        .get_json(&url, body_limit, STATUS_HTTP_TIMEOUT, headers)
         .await;
     *responded = response
         .as_ref()
@@ -127,7 +188,7 @@ async fn observe<T: norito::json::JsonDeserialize>(
         None => err.to_string(),
     })?;
     if response.truncated {
-        return Err(format!("body exceeds {STATUS_BODY_LIMIT} bytes"));
+        return Err(format!("body exceeds {body_limit} bytes"));
     }
     // Diagnostics also appear in single-line output. Keep response text out of it.
     norito::json::from_slice(&response.body).map_err(|_| format!("invalid {route} response"))
@@ -140,8 +201,22 @@ pub(crate) async fn poll(
 ) -> Details {
     let (mut global_http, mut lanes_http) = (false, false);
     let (global, lanes) = tokio::join!(
-        observe::<SumeragiStatus>(client, endpoint, "status", operator, &mut global_http),
-        observe::<Vec<SumeragiLaneStatus>>(client, endpoint, "lanes", operator, &mut lanes_http),
+        observe::<SumeragiStatus>(
+            client,
+            endpoint,
+            "status",
+            STATUS_BODY_LIMIT,
+            operator,
+            &mut global_http
+        ),
+        observe::<Vec<SumeragiLaneStatus>>(
+            client,
+            endpoint,
+            "lanes",
+            LANES_BODY_LIMIT,
+            operator,
+            &mut lanes_http
+        ),
     );
     let global = global.and_then(|s| {
         validate_version(&s)?;
@@ -193,8 +268,17 @@ pub(crate) fn demo(index: usize, count: usize, status: &StatusPayload) -> Detail
             lane: 1,
             dataspace: 1,
             merged: blocks / 2,
-            committed_height: Some(blocks / 2),
-            halted: false,
+            merged_at: blocks / 2 * 2,
+            committee_size: count,
+            instance: Some(Round {
+                instance: "demo-lane".into(),
+                height: blocks / 2 + 1,
+                committed_height: blocks / 2,
+                applied_height: blocks / 2,
+                signer: Some(format!("peer-{index}")),
+                ..Round::default()
+            }),
+            ..Lane::default()
         }]),
         ..Details::default()
     }
@@ -293,6 +377,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_lane_list_has_its_own_bounded_response_budget() {
+        use axum::{Router, body::Bytes, routing::get};
+        use iroha_model_base::topology::LaneId;
+
+        let status = fixture(
+            include_str!("../../../fixtures/sumeragi/native_status_v1.tsv"),
+            "validator",
+        );
+        let fixture_rows = fixture(
+            include_str!("../../../fixtures/sumeragi/native_lanes_v1.tsv"),
+            "running_lane",
+        );
+        let template = norito::json::from_json::<Vec<SumeragiLaneStatus>>(fixture_rows)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let rows: Vec<_> = (1..=64_u32)
+            .map(|id| {
+                let mut row = template.clone();
+                row.record.lane = LaneId::new(id);
+                row.record.incarnation[..4].copy_from_slice(&id.to_be_bytes());
+                row.instance.as_mut().unwrap().instance[..4].copy_from_slice(&id.to_be_bytes());
+                row
+            })
+            .collect();
+        let mut body = norito::json::to_json(&rows).unwrap().into_bytes();
+        assert!(body.len() > STATUS_BODY_LIMIT && body.len() < LANES_BODY_LIMIT);
+        // JSON whitespace changes the wire length without changing the list.
+        body.resize(LANES_BODY_LIMIT + 1, b' ');
+        let over = Bytes::from(body);
+        let exact = over.slice(..LANES_BODY_LIMIT);
+        let mut large_status = status.as_bytes().to_vec();
+        large_status.resize(STATUS_BODY_LIMIT + 1, b' ');
+        let stub = Router::new()
+            .route(
+                "/v1/sumeragi/status",
+                get(move || async move { large_status }),
+            )
+            .route("/v1/sumeragi/lanes", get(move || async move { exact }))
+            .route(
+                "/over/v1/sumeragi/status",
+                get(move || async move { status }),
+            )
+            .route("/over/v1/sumeragi/lanes", get(move || async move { over }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+        let client = PollingClient::new().unwrap();
+        let valid = poll(&client, &endpoint, None).await;
+        assert_eq!(valid.lanes_error, None);
+        assert_eq!(valid.lanes().len(), rows.len());
+        assert_eq!(valid.lanes().last().unwrap().lane, 64);
+        assert_eq!(
+            valid.global_error,
+            Some(format!("body exceeds {STATUS_BODY_LIMIT} bytes"))
+        );
+        let oversized = poll(&client, &format!("{endpoint}/over"), None).await;
+        assert!(oversized.global.is_some());
+        assert!(oversized.lanes.is_none());
+        assert_eq!(
+            oversized.lanes_error,
+            Some(format!("body exceeds {LANES_BODY_LIMIT} bytes"))
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn native_round_and_lane_fixtures_reject_other_protocols() {
         let status = fixture(
             include_str!("../../../fixtures/sumeragi/native_status_v1.tsv"),
@@ -334,7 +485,16 @@ mod tests {
         assert_eq!(round.view, u64::MAX);
         assert_eq!((round.committed_height, round.applied_height), (14, 13));
         assert!(round.signer.is_some());
-        assert_eq!(details.lanes()[0].lane, 1);
+        let lane = &details.lanes()[0];
+        assert_eq!((lane.dataspace, lane.lane, lane.committee_size), (0, 1, 4));
+        assert_eq!((lane.active_from, lane.merged, lane.merged_at), (42, 7, 57));
+        assert_eq!(lane.incarnation_prefix(), "111111111111…");
+        let instance = lane.instance.as_ref().unwrap();
+        assert_eq!(
+            (instance.height, instance.view, instance.applied_height),
+            (8, 1, 7)
+        );
+        assert_eq!(lane.state(Some(round)), "Running");
         let mismatch = poll(&client, &format!("{endpoint}/wrong"), None).await;
         for error in [mismatch.global_error, mismatch.lanes_error] {
             assert_eq!(error.as_deref(), Some("unsupported Sumeragi version 2"));

@@ -253,6 +253,133 @@ fn signed_reads_report_empty_lane_lists_and_compare_fresh_rounds() {
 }
 
 #[test]
+fn lane_activation_uses_global_application_and_retains_observers() {
+    let mut app = live(1);
+    app.page = Page::DataSpaces;
+    let mut snapshot = sample(62, 1);
+    snapshot.status.as_mut().unwrap().dataspace_catalog.push(
+        iroha_torii_shared::status::NexusDataspaceCatalogStatus {
+            lane_alias: "default".into(),
+            ..Default::default()
+        },
+    );
+    snapshot.details.lanes = Some(vec![consensus::Lane {
+        lane: 2,
+        active_from: 62,
+        merged_at: 62,
+        committee_size: 4,
+        ..Default::default()
+    }]);
+    let start = app.started;
+    let mut observe = |snapshot: &PeerSnapshot, elapsed| {
+        let mut snapshot = snapshot.clone();
+        snapshot.status.as_mut().unwrap().observed_at_ms += elapsed;
+        app.record(
+            PeerUpdate { index: 0, snapshot },
+            start + Duration::from_millis(elapsed),
+        );
+        (
+            app.peers[0].health,
+            format_headless_line(&app),
+            screen(&app, 110, 28).0,
+        )
+    };
+    let (health, line, page) = observe(&snapshot, 0);
+    assert_eq!(health, PeerHealth::Healthy);
+    assert!(page.contains("Activation unknown") && line.contains("Activation unknown"));
+    snapshot.details.global = Some(consensus::Round {
+        committed_height: 62,
+        applied_height: 61,
+        ..Default::default()
+    });
+    let (health, line, page) = observe(&snapshot, 800);
+    assert_eq!(health, PeerHealth::Healthy);
+    assert!(line.contains("data space 0 lane 2 Pending activation from global 62"));
+    assert!(page.contains("Active from global 62"));
+    assert!(page.contains("Last merge at global —"));
+    assert!(!line.contains("merged 0 at global"));
+    snapshot.details.global.as_mut().unwrap().applied_height = 62;
+    let (health, line, page) = observe(&snapshot, 1600);
+    assert_eq!(health, PeerHealth::Healthy);
+    assert!(line.contains("Waiting for instance") && !line.contains("WARN"));
+    assert!(page.contains("0 local instances") && page.contains("Lane 0  default  Global route"));
+    let mut interrupted = snapshot.clone();
+    interrupted.details.global = None;
+    interrupted.details.global_error = Some("request deadline elapsed".into());
+    assert!(observe(&interrupted, 2400).1.contains("Activation unknown"));
+    snapshot.details.global.as_mut().unwrap().applied_height = 63;
+    assert_eq!(observe(&snapshot, 6599).0, PeerHealth::Healthy);
+    let (health, line, page) = observe(&snapshot, 6600);
+    assert_eq!(health, PeerHealth::Degraded);
+    assert!(page.contains("Lane 2  No local instance"));
+    assert!(line.contains("Lane 2 No local instance · inspect Data spaces"));
+    snapshot.details.lanes.as_mut().unwrap()[0].instance = Some(consensus::Round {
+        height: 1,
+        abstaining: true,
+        ..Default::default()
+    });
+    let (health, line, page) = observe(&snapshot, 7400);
+    assert_eq!(health, PeerHealth::Healthy);
+    assert!(page.contains("1 local instance"));
+    assert!(page.contains("Role Observer"));
+    assert!(line.contains("lane 2 Running") && line.contains("certified 0 applied 0 merged 0"));
+    // A later disappearance at an already active height is a real issue.
+    snapshot.details.lanes.as_mut().unwrap()[0].instance = None;
+    assert_eq!(observe(&snapshot, 8200).0, PeerHealth::Degraded);
+}
+
+#[test]
+fn lane_progress_distinguishes_local_tip_and_merge_carrier() {
+    let mut app = live(1);
+    app.page = Page::DataSpaces;
+    let mut snapshot = sample(90, 1);
+    snapshot.details.lanes = Some(vec![consensus::Lane {
+        lane: 1,
+        dataspace: 5,
+        active_from: 42,
+        merged: 7,
+        merged_at: 73,
+        closing: Some(88),
+        rescued: u64::MAX,
+        committee_size: 4,
+        instance: Some(consensus::Round {
+            committed_height: 9,
+            applied_height: 8,
+            height: 10,
+            view: 3,
+            signer: Some("validator".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }]);
+    app.update_peer(PeerUpdate {
+        index: 0,
+        snapshot: snapshot.clone(),
+    });
+    let line = format_headless_line(&app);
+    assert!(line.contains("data space 5 lane 1 Closing"));
+    assert!(line.contains("round 10 view 3 certified 9 applied 8 merged 7 at global 73"));
+    let page = screen(&app, 120, 28).0;
+    for item in [
+        "Lane 1  Closing",
+        "Active from global 42",
+        "Last merge at global 73",
+        "Closing at global 88",
+        "Rescued 18446744073709551615",
+        "Role Validator",
+    ] {
+        assert!(page.contains(item), "{item} missing in {page}");
+    }
+    let lane = &mut snapshot.details.lanes.as_mut().unwrap()[0];
+    lane.merged = u64::MAX;
+    lane.instance.as_mut().unwrap().halted = Some("Driver anomaly".into());
+    app.update_peer(PeerUpdate { index: 0, snapshot });
+    assert_eq!(app.peers[0].health, PeerHealth::Degraded);
+    assert!(format_headless_line(&app).contains("merged 18446744073709551615 at global 73"));
+    assert!(screen(&app, 80, 28).0.contains("Halted · Driver anomaly"));
+}
+
+#[test]
 fn headless_signer_comparison_is_independent_of_peer_order() {
     for awaiting in [0, 3] {
         let mut app = live(4);

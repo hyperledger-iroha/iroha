@@ -16,8 +16,9 @@ per frame. The first frame waits for initial polls within a bounded deadline.
 Headless output stops after 240 frames by default. Use `--headless-max-frames 1`
 for a single observation or `--headless-max-frames 0` for continuous output.
 For a single consensus instance, the headless summary compares signers at
-the highest fresh reported round and view. Each peer lists its own round
-and Sumeragi lane count or the reason either read failed.
+the highest fresh reported round and view. Each peer lists its own round,
+the Sumeragi lane count and the progress of each lane. A failed read shows
+the reason and leaves other observations intact.
 
 ## Reading the dashboard
 
@@ -45,8 +46,22 @@ and Sumeragi lane count or the reason either read failed.
   commit times by observed height.
 - **4 Data spaces** groups each peer's reported routes by data space, then
   lane. It pairs backlog and scheduler usage with the corresponding lane's
-  certified and merged heights. A catalog entry alone establishes neither
-  an independent data space root nor local lane participation.
+  local round, certified tip and applied height. **Merged** counts lane
+  blocks included by the global chain. **Last merge at global** identifies
+  the global block that advanced that frontier. It stays blank (—) until the
+  first merge. **Rescued** counts transactions the global chain executed
+  directly for that lane since the last advance. A catalog entry alone
+  establishes neither an independent data space root nor local participation.
+
+Lane 0 is the global route. The local instance count covers only reported
+Sumeragi lane instances. A fixed lane starts after the peer applies the
+global block at `active_from`. Earlier records are pending. At activation
+the monitor allows five seconds for the instance to publish its first round
+before flagging continued absence. An instance already missing when first
+observed beyond its activation height needs attention immediately.
+When the global round is unavailable the monitor leaves activation unknown.
+An observer can run a healthy instance without signing. Closing records
+remain visible until retirement. See [the lane lifecycle](sumeragi_lanes.md).
 
 Press Tab to cycle views. Arrow keys or `n` and `p` select peers. Use `s` to
 cycle sorts, `f` for issues only, `/` to search and Enter to apply. Use `x` to
@@ -67,8 +82,14 @@ queue reduction.
 a reachable service without usable status. `DOWN` indicates a transport
 failure. Optional `/metrics` access restrictions leave ledger health intact.
 A dash means unavailable. Fees use the reported decimal scale or display
-raw units when scale is unknown. Requests have a two-second deadline, a
-128 KiB cap per status or lane response and a 512 KiB metrics cap.
+raw units when scale is unknown. Requests have a two-second deadline.
+If public `/status` returns HTTP 503 with a single `status_state_busy`
+reject code, the monitor retries once if Torii's `Retry-After` delay in
+seconds fits within that deadline. An absent header means a 50 ms delay.
+An ambiguous or unsupported delay skips the retry. Other reads wait for
+the next scheduled poll.
+Each status response is capped at 128 KiB, metrics at 512 KiB and the
+unpaginated list of Sumeragi lane records and local rounds at 16 MiB.
 
 Direct Torii access to `/v1/sumeragi/status` and `/v1/sumeragi/lanes` requires
 operator authorization. For an authorized operator on the attached network,

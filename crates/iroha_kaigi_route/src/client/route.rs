@@ -9,15 +9,15 @@ use iroha_crypto::PrivateKey;
 use iroha_data_model::soranet::{
     Digest32, RelayId,
     kaigi_route::{
-        KAIGI_ROUTE_RECORD_HEADER_BYTES_V1, KaigiCircuitBindingV1, KaigiHubCloseV1, KaigiHubFrameV1 as Frame,
-        KaigiRouteClassV1 as Class, KaigiRouteCloseV1 as Close, KaigiRouteError, KaigiRouteGrantV1,
-        KaigiRouteOpenV1, KaigiRouteRecordKindV1 as Kind, KaigiRouteRevocationV1,
-        KaigiRouteTicketBodyV1, KaigiRouteTicketV1, route_public_key,
+        KAIGI_ROUTE_RECORD_HEADER_BYTES_V1, KaigiCircuitBindingV1, KaigiHubCloseV1,
+        KaigiHubFrameV1 as Frame, KaigiRouteClassV1 as Class, KaigiRouteCloseV1 as Close,
+        KaigiRouteError, KaigiRouteGrantV1, KaigiRouteOpenV1, KaigiRouteRecordKindV1 as Kind,
+        KaigiRouteRevocationV1, KaigiRouteTicketBodyV1, KaigiRouteTicketV1, route_public_key,
     },
 };
 use std::{fmt, sync::OnceLock, time::Duration};
 use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    io::AsyncReadExt as _,
     sync::{Mutex, mpsc},
     task::JoinHandle,
     time::{Instant, timeout, timeout_at},
@@ -162,17 +162,14 @@ fn record(kind: Kind, body: &[u8]) -> Result<Vec<u8>, KaigiRouteError> {
 /// machine has all of it.
 async fn write(mut stream: Writer, mut records: mpsc::Receiver<Vec<u8>>) {
     while let Some(record) = records.recv().await {
-        if write_now(&mut stream, &record).await.is_err() {
+        if stream.write_now(&record).await.is_err() {
             return;
         }
         if record[0] == Kind::Close as u8 {
             break;
         }
     }
-    if stream.shutdown().await.is_ok() {
-        // An error means that the connection is gone, which ends the wait as well.
-        let _ = stream.get_ref().stopped().await;
-    }
+    let _ = stream.finish().await;
 }
 
 /// An authenticated circuit to one relay that carries no session yet.
@@ -322,7 +319,9 @@ impl KaigiRoute {
         holder: PrivateKey,
     ) -> Result<Self, RouteError> {
         let RelayCircuit {
-            circuit, limits, ..
+            mut circuit,
+            limits,
+            ..
         } = circuit;
         let (binding, joined) = timeout(limits.open, async {
             let Exit {
@@ -468,7 +467,11 @@ impl KaigiRoute {
             return Err((*ending).into());
         }
         let Ok(place) = self.records.reserve().await else {
-            let ending = self.ended.get().copied().unwrap_or(Ending::Local(Close::Unavailable));
+            let ending = self
+                .ended
+                .get()
+                .copied()
+                .unwrap_or(Ending::Local(Close::Unavailable));
             return Err(ending.into());
         };
         let mut lease = self.lease.lock();
@@ -543,7 +546,9 @@ impl KaigiRoute {
             Kind::Close => Err(closed(body)),
             Kind::HubClose => {
                 let code = KaigiHubCloseV1::decode_wire(body)
-                    .and_then(|proof| proof.verify(&self.hub_public_key, &self.opening, &self.challenge))
+                    .and_then(|proof| {
+                        proof.verify(&self.hub_public_key, &self.opening, &self.challenge)
+                    })
                     .map_err(|_| RouteError::Protocol("an unauthenticated hub close"))?;
                 Err(RouteError::HubClosed(code))
             }
@@ -572,7 +577,10 @@ impl KaigiRoute {
         // before that, the relay could drop what it still holds.
         let answer = async {
             let mut reader = self.reader.lock().await;
-            while !matches!(reader.next().await, Ok((Kind::Close | Kind::HubClose, _)) | Err(_)) {}
+            while !matches!(
+                reader.next().await,
+                Ok((Kind::Close | Kind::HubClose, _)) | Err(_)
+            ) {}
         };
         let _ = timeout(self.limits.close, async { tokio::join!(write, answer) }).await;
         self.circuit.close();
@@ -641,7 +649,7 @@ impl Opening<'_> {
         let mut reader = Records::new(reader);
         // A relay that refuses the first message may stop reading. Its close code says more than
         // the failed write.
-        let _ = write_now(&mut writer, &first).await;
+        let _ = writer.write_now(&first).await;
         if reader.expect(Kind::Accepted).await? != self.ticket.body.session_id {
             return Err(RouteError::Protocol("another session was accepted"));
         }
@@ -649,10 +657,15 @@ impl Opening<'_> {
         let answer = hello
             .answer(self.ticket, self.hub_public_key, self.holder)
             .map_err(|_| RouteError::Hub)?;
-        let Frame::Hello { nonce: challenge, .. } = hello else {
+        let Frame::Hello {
+            nonce: challenge, ..
+        } = hello
+        else {
             return Err(RouteError::Hub);
         };
-        let _ = write_now(&mut writer, &record(Kind::Frame, &answer.encode_wire()?)?).await;
+        let _ = writer
+            .write_now(&record(Kind::Frame, &answer.encode_wire()?)?)
+            .await;
         let Frame::Joined { label, peers } = reader.expect_frame().await? else {
             return Err(RouteError::Protocol("a hub frame is out of order"));
         };
@@ -664,9 +677,4 @@ impl Opening<'_> {
             peers,
         })
     }
-}
-
-async fn write_now(writer: &mut Writer, bytes: &[u8]) -> std::io::Result<()> {
-    writer.write_all(bytes).await?;
-    writer.flush().await
 }

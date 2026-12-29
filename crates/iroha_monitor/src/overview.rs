@@ -74,6 +74,40 @@ fn summary(app: &AppState) -> String {
     )
 }
 
+fn append_lanes(
+    output: &mut String,
+    lanes: &[super::consensus::Lane],
+    global: Option<&super::consensus::Round>,
+) {
+    use std::fmt::Write as _;
+    let _ = write!(output, " Sumeragi lanes {}", lanes.len());
+    for lane in lanes {
+        let _ = write!(
+            output,
+            " [data space {} lane {} {} from global {}",
+            lane.dataspace,
+            lane.lane,
+            lane.state(global),
+            lane.active_from
+        );
+        if let Some(height) = lane.closing {
+            let _ = write!(output, " closing at global {height}");
+        }
+        if let Some(round) = &lane.instance {
+            let _ = write!(
+                output,
+                " round {} view {} certified {} applied {}",
+                round.height, round.view, round.committed_height, round.applied_height
+            );
+        }
+        let _ = write!(output, " merged {}", lane.merged);
+        if lane.merged > 0 {
+            let _ = write!(output, " at global {}", lane.merged_at);
+        }
+        let _ = write!(output, " rescued {}]", lane.rescued);
+    }
+}
+
 pub(super) fn format_headless_line(app: &AppState) -> String {
     use std::fmt::Write as _;
     let mut output = format!(
@@ -151,7 +185,7 @@ pub(super) fn format_headless_line(app: &AppState) -> String {
                         if let Some(reason) = lanes {
                             let _ = write!(output, " lanes unavailable ({reason})");
                         } else if let Some(lanes) = &details.lanes {
-                            let _ = write!(output, " Sumeragi lanes {}", lanes.len());
+                            append_lanes(&mut output, lanes, details.global.as_ref());
                         }
                     }
                 }

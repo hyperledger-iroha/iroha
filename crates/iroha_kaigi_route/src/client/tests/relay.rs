@@ -2,8 +2,9 @@
 use crate::{
     client::{
         RelayAdmission, RelayTarget,
-        circuit::{Reader, Writer},
+        circuit::{Exit, Writer},
         route::Records,
+        strict,
     },
     tests::hub::{Link, TestHub},
 };
@@ -19,21 +20,22 @@ use iroha_crypto::{
         handshake::{
             HandshakeSuite, RelayAuthenticationSignerV1, RuntimeParams, SORANET_QUIC_ALPN,
             SessionSecrets, inspect_client_hello, process_client_hello, read_relay_capabilities,
+            require_strict_constant_rate,
         },
         pow::{Ticket, derive_admission_transcript},
         puzzle::{self, ChallengeBinding},
-        record::{RecordEndpoint, RecordLayer, RecordStreamContext, RecordStreamKind},
+        record::{RecordEndpoint, RecordLayer},
     },
 };
 use iroha_data_model::soranet::{
     Digest32, RelayId,
     kaigi_route::{
-        KaigiCircuitBindingV1, KaigiRoutePathV1, KaigiHubFrameV1 as Frame, KaigiRouteCloseV1 as Close,
-        KaigiRouteOpenV1, KaigiRouteRecordKindV1 as Kind,
+        KaigiCircuitBindingV1, KaigiHubFrameV1 as Frame, KaigiRouteCloseV1 as Close,
+        KaigiRouteOpenV1, KaigiRoutePathV1, KaigiRouteRecordKindV1 as Kind,
     },
 };
 use quinn::{
-    Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig, VarInt,
+    Connection, Endpoint, RecvStream, ServerConfig, TransportConfig, VarInt,
     crypto::rustls::QuicServerConfig,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -46,10 +48,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
-    sync::Notify,
-};
+use tokio::{io::AsyncReadExt as _, sync::Notify};
 
 const TLS_NAME: &str = "relay.test";
 
@@ -71,6 +70,14 @@ pub(crate) fn puzzle_parameters() -> puzzle::Parameters {
 pub(crate) enum Behaviour {
     /// Verify the credential and connect the member to the hub.
     Bridge(Arc<TestHub>),
+    /// A strict Core circuit instead of a stream.
+    Strict(Arc<TestHub>),
+    /// Answer a strict offer with the signed best-effort profile.
+    Downgrade,
+    /// Send a malformed padding DATAGRAM on a stream circuit.
+    InvalidPadding,
+    /// Deliver a terminal record with a corrupted signature.
+    CorruptClose(Arc<TestHub>),
     /// As `Bridge`, but read nothing from the joined member until notified.
     BridgeLater(Arc<TestHub>, Arc<Notify>),
     /// Refuse every credential with this code.
@@ -180,6 +187,9 @@ impl TestRelay {
         transport
             .max_concurrent_bidi_streams(VarInt::from_u32(1))
             .stream_receive_window(VarInt::from_u32(256 * 1_024));
+        if matches!(&behaviour, Behaviour::Strict(_)) {
+            strict::configure(&mut transport);
+        }
         config.transport_config(Arc::new(transport));
         let endpoint = Endpoint::server(config, "127.0.0.1:0".parse().expect("address"))
             .expect("QUIC endpoint");
@@ -220,7 +230,11 @@ impl TestRelay {
     }
 
     /// The circuit handshake. Nothing means that the member did not earn or finish it.
-    async fn handshake(&self, connection: &Connection) -> Option<SessionSecrets> {
+    async fn handshake(
+        &self,
+        connection: &Connection,
+        behaviour: &Behaviour,
+    ) -> Option<SessionSecrets> {
         let (mut send, mut receive) = connection.accept_bi().await.ok()?;
         let ticket = read_frame(&mut receive).await?;
         let hello = read_frame(&mut receive).await?;
@@ -248,6 +262,23 @@ impl TestRelay {
             &certificate.handshake_suites,
         )
         .expect("capabilities");
+        let capabilities = match behaviour {
+            Behaviour::Strict(_) => {
+                require_strict_constant_rate(&capabilities).expect("strict profile")
+            }
+            Behaviour::Downgrade => {
+                let mut bytes =
+                    require_strict_constant_rate(&capabilities).expect("strict profile");
+                // TLV 0x0203, four bytes: version, mode, and little-endian cell size.
+                let index = bytes
+                    .windows(8)
+                    .position(|tlv| tlv == [2, 3, 0, 4, 1, 1, 0, 4])
+                    .unwrap();
+                bytes[index + 5] = 0;
+                bytes
+            }
+            _ => capabilities,
+        };
         let parameters = RuntimeParams {
             descriptor_commit: &certificate.descriptor_commit,
             client_capabilities: client.client_capabilities(),
@@ -266,26 +297,24 @@ impl TestRelay {
     }
 
     async fn circuit(&self, connection: &Connection, behaviour: Behaviour) -> Option<()> {
-        let session = self.handshake(connection).await?;
-        let (send, receive) = connection.accept_bi().await.ok()?;
-        let binding = KaigiCircuitBindingV1 {
-            transcript_hash: session.transcript_hash,
-            path: KaigiRoutePathV1::Stream(VarInt::from(send.id()).into_inner()),
+        let strict = matches!(&behaviour, Behaviour::Strict(_));
+        let session = self.handshake(connection, &behaviour).await?;
+        let layer = RecordLayer::new(session.session_key, RecordEndpoint::Relay).ok()?;
+        assert_eq!(strict, session.strict_constant_rate);
+        let Exit {
+            binding,
+            mut reader,
+            writer,
+        } = if strict {
+            let (io, _task) = strict::start(connection.clone(), &layer).ok()?;
+            Exit::strict(session.transcript_hash, io)
+        } else {
+            let (send, receive) = connection.accept_bi().await.ok()?;
+            let exit = Exit::stream(session.transcript_hash, &layer, send, receive).ok()?;
+            assert_eq!(exit.binding.path, KaigiRoutePathV1::Stream(4));
+            exit
         };
-        assert_eq!(binding.path, KaigiRoutePathV1::Stream(4), "the first exit stream");
-        let protection = RecordLayer::new(session.session_key, RecordEndpoint::Relay)
-            .and_then(|layer| {
-                layer.stream(RecordStreamContext::new(
-                    RecordEndpoint::Client,
-                    RecordStreamKind::Bidirectional,
-                    send.id().index(),
-                ))
-            })
-            .expect("record layer");
-        let mut reader = Reader::new(receive, protection.opener);
-        let mut member = MemberStream {
-            writer: Writer::new(send, protection.sealer),
-        };
+        let mut member = MemberStream { writer };
         let mut route = [0; 34];
         reader.read_exact(&mut route).await.ok()?;
         assert_eq!(route[..2], [2, 0]);
@@ -295,13 +324,14 @@ impl TestRelay {
         };
         let open = KaigiRouteOpenV1::decode_wire(&body).expect("open");
         assert_eq!(route[2..], open.grant.body.channel_id);
+        let corrupt_close = matches!(&behaviour, Behaviour::CorruptClose(_));
         match behaviour {
-            Behaviour::Bridge(hub) => {
-                self.bridge(&hub, &open, &binding, records, member, None)
+            Behaviour::Bridge(hub) | Behaviour::Strict(hub) | Behaviour::CorruptClose(hub) => {
+                self.bridge(&hub, &open, &binding, records, member, None, corrupt_close)
                     .await
             }
             Behaviour::BridgeLater(hub, resume) => {
-                self.bridge(&hub, &open, &binding, records, member, Some(resume))
+                self.bridge(&hub, &open, &binding, records, member, Some(resume), false)
                     .await
             }
             Behaviour::Refuse(code) => member.close(code).await,
@@ -314,6 +344,11 @@ impl TestRelay {
                 member.record(Kind::Frame, &hello).await?;
                 records.next().await.ok().map(drop)
             }
+            Behaviour::InvalidPadding => {
+                connection.send_datagram(vec![0x5a; 1024].into()).ok()?;
+                records.next().await.ok().map(drop)
+            }
+            Behaviour::Downgrade => panic!("a strict circuit opened an ordinary exit stream"),
             Behaviour::Stall => records.next().await.ok().map(drop),
         }
     }
@@ -326,6 +361,7 @@ impl TestRelay {
         mut records: Records,
         mut member: MemberStream,
         mut resume: Option<Arc<Notify>>,
+        corrupt_close: bool,
     ) -> Option<()> {
         let verify = |open: &KaigiRouteOpenV1, renews: Option<&Digest32>| {
             let now_ms = *hub.time.borrow();
@@ -377,6 +413,13 @@ impl TestRelay {
                         link.nonce = body.try_into().expect("nonce");
                     }
                     Some((Kind::Revocation, _)) => {}
+                    Some((Kind::HubClose, mut body)) => {
+                        if corrupt_close {
+                            *body.last_mut()? ^= 1;
+                        }
+                        member.record(Kind::HubClose, &body).await?;
+                        return member.writer.finish().await.ok();
+                    }
                     Some((Kind::Close, body)) => {
                         return member.close(Close::from_u8(body[0]).expect("code")).await;
                     }
@@ -408,16 +451,15 @@ struct MemberStream {
 impl MemberStream {
     async fn record(&mut self, kind: Kind, body: &[u8]) -> Option<()> {
         let header = kind.header(body.len()).expect("body length");
-        self.writer.write_all(&header).await.ok()?;
-        self.writer.write_all(body).await.ok()?;
-        self.writer.flush().await.ok()
+        self.writer
+            .write_now(&[header.as_slice(), body].concat())
+            .await
+            .ok()
     }
 
     async fn close(&mut self, code: Close) -> Option<()> {
         self.record(Kind::Close, &[code as u8]).await?;
-        self.writer.shutdown().await.ok()?;
-        let stream: &SendStream = self.writer.get_ref();
-        stream.stopped().await.ok().map(drop)
+        self.writer.finish().await.ok()
     }
 }
 

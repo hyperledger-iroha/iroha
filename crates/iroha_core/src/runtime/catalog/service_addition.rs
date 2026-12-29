@@ -340,9 +340,11 @@ impl ReleaseCatalog {
             let replacements: BTreeMap<_, _> =
                 owners.into_iter().zip(ids.iter().copied()).collect();
             // Keep each permission bundle paired with its exact restricted-read
-            // successor through either service order. Delegation still requires
-            // a separate governed rebind of all four permission and role wires.
+            // successor through either service order. Parliament projects both
+            // owners even when the root has not selected delegation. Delegation
+            // still requires a governed rebind of all four permission and role wires.
             if module == additions::NATIVE_AMX_CAPTURE.module
+                || module == additions::PARLIAMENT_ANONYMOUS.module
                 || module == iroha_data_model::runtime::axt_source_receipts::MODULE
             {
                 // Look up only the owners of this profile. Both maps sort by the

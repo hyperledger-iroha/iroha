@@ -119,12 +119,25 @@ fn strict_tickets_bind_only_one_exit_lane_and_never_a_quic_stream() {
     for other in [StrictExit(5), Stream(4), Stream(8)] {
         assert_eq!(verify(other), Err(KaigiRouteError::Signature));
     }
-    for invalid in [StrictExit(0), Stream(0), Stream(1), Stream(2), Stream(1 << 62)] {
+    for invalid in [
+        StrictExit(0),
+        Stream(0),
+        Stream(1),
+        Stream(2),
+        Stream(1 << 62),
+    ] {
         assert_eq!(prove(invalid), Err(KaigiRouteError::Binding));
     }
-    assert_eq!(prove(Stream(4)).unwrap().verify(
-        &public(HUB), &public(RELAY), &path(StrictExit(4)), None, NOW
-    ), Err(KaigiRouteError::Signature));
+    assert_eq!(
+        prove(Stream(4)).unwrap().verify(
+            &public(HUB),
+            &public(RELAY),
+            &path(StrictExit(4)),
+            None,
+            NOW
+        ),
+        Err(KaigiRouteError::Signature)
+    );
 }
 
 #[test]
@@ -395,12 +408,21 @@ fn hub_frame_padding_has_one_length_and_only_zero_fill() {
     let mut changed = bytes.clone();
     *changed.last_mut().expect("padding") = 1;
     let mut overlong = bytes.clone();
-    overlong.resize(bytes.len()*2,0);
+    overlong.resize(bytes.len() * 2, 0);
     let mut overflow = bytes.clone();
     overflow[..4].copy_from_slice(&u32::MAX.to_be_bytes());
-    for malformed in [&changed[..], &overlong, &overflow, &bytes[..bytes.len()-1],
-        &bytes[..3], &canonical(&frame).unwrap()] {
-        assert_eq!(KaigiHubFrameV1::decode_wire(malformed), Err(KaigiRouteError::Encoding));
+    for malformed in [
+        &changed[..],
+        &overlong,
+        &overflow,
+        &bytes[..bytes.len() - 1],
+        &bytes[..3],
+        &canonical(&frame).unwrap(),
+    ] {
+        assert_eq!(
+            KaigiHubFrameV1::decode_wire(malformed),
+            Err(KaigiRouteError::Encoding)
+        );
     }
 }
 
