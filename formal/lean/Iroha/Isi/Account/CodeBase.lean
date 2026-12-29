@@ -31,11 +31,14 @@ structure Manifest where
   provenance : Option (Nat × Nat)
   deriving BEq, DecidableEq, Inhabited
 
-/-- The selectable contract profiles in the ABI V1 descriptor order. The generic
-carrier belongs to descriptor execution and the Oracle candidate is dormant. -/
+/-- The named host policies of `SyscallPolicy`. -/
 inductive Profile where
-  | abiV1 | lifecycle | axtPair
-  deriving BEq, DecidableEq, Inhabited
+  | abiV1 | lifecycle | genericCarrier | oracle | axtPair
+  deriving DecidableEq, Inhabited
+
+/-- `IvmProfileId::IMPLEMENTED`, in descriptor order. The oracle policy has a compiled
+identity but is not a selectable host. -/
+def Profile.implemented : List Profile := [.abiV1, .lifecycle, .genericCarrier, .axtPair]
 
 structure Host where
   version : Nat
@@ -49,10 +52,14 @@ structure Runtime where
   selection : Registry.DeferredCapture.Selection
   /-- Implementations mapped to the native IVM_C10 module by the release catalog. -/
   c10Implementations : List Nat
+  /-- Published host-profile definitions. Any other definition has no row. -/
   hosts : Nat → Option Host
+  /-- Compiled definition identities. The all-zero identity names no definition. -/
   hostId : Profile → Nat
   abiHash : Profile → Nat
+  /-- Compiled schedules. The paired host binds its own schedule. -/
   metering : Profile → Nat
+  /-- Published definitions read by the receipt-service rule. -/
   published : Registry.DeferredCapture.Published
   axt : Registry.DeferredCapture.AxtRequirements
 
@@ -76,12 +83,49 @@ def Runtime.newC10Registration (r : Runtime) (wire : String) (height : UInt64) :
 
 def Runtime.c10HostId (r : Runtime) := r.hostId .abiV1
 
+/-- `axt_source_receipts::selected` returned `Ok(true)`. A disabled service and an invalid
+selection both leave the receipts inactive. -/
+def Runtime.receipts (r : Runtime) : Bool :=
+  Registry.DeferredCapture.receiptSelection r.selection r.published r.axt == some true
+
+/-- The paired host also needs active source receipts. Selecting its definition alone grants
+no authority to share one proof between two spends. -/
 def Runtime.activates (r : Runtime) (p : Profile) (id : Nat) : Bool :=
-  id != 0 && id == r.hostId p &&
-    (p != .axtPair ||
-      Registry.DeferredCapture.receiptSelection r.selection r.published r.axt == some true) &&
-    (r.hosts id).any (fun h =>
-      h.version == 1 && h.abiHash == r.abiHash p && h.metering == r.metering p)
+  id != 0 && id == r.hostId p && (p != .axtPair || r.receipts) && (r.hosts id).any (fun h =>
+    h.version == 1 && h.abiHash == r.abiHash p && h.metering == r.metering p)
+
+/-- `is_selected`: the ordinary host is implicit. The descriptor-owned generic carrier is never
+selected for a contract, whatever the root activates. -/
+def Runtime.selects (r : Runtime) (p : Profile) : Bool :=
+  Profile.implemented.contains p && p != .genericCarrier &&
+    (p == .abiV1 || r.selection.active.any (r.activates p))
+
+/-- `IvmProfileId::of_abi_hash`: the first implemented host with the advertised hash. -/
+def Runtime.declared (r : Runtime) (hash : Nat) : Option Profile :=
+  Profile.implemented.find? (fun p => r.abiHash p == hash)
+
+/-- Implemented hosts have distinct ABI descriptors. This is a premise on the compiled hashes,
+which the Rust test `every_named_policy_has_a_distinct_abi_hash` checks. -/
+def Runtime.DistinctHosts (r : Runtime) : Prop :=
+  ∀ p ∈ Profile.implemented, ∀ q ∈ Profile.implemented, r.abiHash p = r.abiHash q → p = q
+
+theorem Runtime.selects_abiV1 (r : Runtime) : r.selects .abiV1 = true := rfl
+
+theorem Runtime.never_selects_carrier (r : Runtime) : r.selects .genericCarrier = false := rfl
+
+theorem Runtime.never_selects_oracle (r : Runtime) : r.selects .oracle = false := rfl
+
+/-- A selected paired host has active receipts and its exact published definition. -/
+theorem Runtime.selects_axtPair {r : Runtime} (h : r.selects .axtPair = true) :
+    r.receipts = true ∧ r.hostId .axtPair ∈ r.selection.active ∧
+    r.hosts (r.hostId .axtPair) = some ⟨1, r.abiHash .axtPair, r.metering .axtPair⟩ := by
+  simp only [selects, Bool.and_eq_true, Bool.or_eq_true, List.any_eq_true] at h
+  obtain ⟨_, h | ⟨id, active, h⟩⟩ := h
+  · exact absurd h (by decide)
+  simp only [activates, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_self_eq_false,
+    Bool.false_eq_true, false_or, Option.any_eq_true] at h
+  obtain ⟨⟨⟨_, rfl⟩, receipts⟩, ⟨version, hash, metering⟩, row, ⟨rfl, rfl⟩, rfl⟩ := h
+  exact ⟨receipts, active, row⟩
 
 structure Verified where
   cycles : Nat
@@ -123,16 +167,43 @@ structure State where
 
 def cap (s : State) := s.capParameter.getD (16 * 1024 * 1024)
 
-/-- Resolve the first matching ABI hash before checking the selected root.
-The ordinary parser authenticates the header even when a named host is unavailable. -/
+/-- `resolve_artifact`: a header that names a selected host resolves to it. All other headers
+reach the ordinary ABI V1 verifier, which still authenticates the hash. -/
 def profile (s : State) (b : Bytes) : Profile :=
-  let hash := s.verify.advertisedHash b
-  let declared := [Profile.abiV1, .lifecycle, .axtPair].find?
-    (fun p => hash == some (s.runtime.abiHash p))
-  match declared with
-  | some p => if p == .abiV1 || s.runtime.selection.active.any (s.runtime.activates p)
-              then p else .abiV1
-  | none => .abiV1
+  (((s.verify.advertisedHash b).bind s.runtime.declared).filter s.runtime.selects).getD .abiV1
+
+/-- Artifact bytes only ever resolve to a host that the root selects. -/
+theorem profile_selected (s : State) (b : Bytes) : s.runtime.selects (profile s b) = true := by
+  unfold profile
+  cases h : ((s.verify.advertisedHash b).bind s.runtime.declared).filter s.runtime.selects with
+  | none => exact s.runtime.selects_abiV1
+  | some p => exact (Option.filter_eq_some_iff.mp h).2
+
+/-- The paired host is never used on a root without active source receipts. -/
+theorem profile_axtPair_receipts (s : State) (b : Bytes) (h : profile s b = .axtPair) :
+    s.runtime.receipts = true :=
+  (Runtime.selects_axtPair (h ▸ profile_selected s b)).1
+
+theorem profile_ne_carrier (s : State) (b : Bytes) : profile s b ≠ .genericCarrier := fun h =>
+  absurd (h ▸ profile_selected s b) (by simp [Runtime.never_selects_carrier])
+
+theorem profile_ne_oracle (s : State) (b : Bytes) : profile s b ≠ .oracle := fun h =>
+  absurd (h ▸ profile_selected s b) (by simp [Runtime.never_selects_oracle])
+
+/-- Every selected host is reachable: its exact header resolves to it. -/
+theorem profile_of_selects {s : State} {b : Bytes} {p : Profile} (distinct : s.runtime.DistinctHosts)
+    (named : s.verify.advertisedHash b = some (s.runtime.abiHash p))
+    (selected : s.runtime.selects p = true) : profile s b = p := by
+  have member : p ∈ Profile.implemented := by
+    simp only [Runtime.selects, Bool.and_eq_true, List.contains_iff_mem] at selected
+    exact selected.1.1
+  have found : s.runtime.declared (s.runtime.abiHash p) = some p := by
+    cases h : s.runtime.declared (s.runtime.abiHash p) with
+    | none => exact absurd (List.find?_eq_none.mp h p member) (by simp)
+    | some q =>
+      have same := List.find?_some h
+      exact congrArg some (distinct q (List.mem_of_find?_eq_some h) p member (by simpa using same))
+  simp [profile, named, found, Option.filter, selected]
 
 /-- The common header binds the selected host policy. Only a ZK trace declares a
 positive bound. Upgrades authenticate both current-format artifacts. A retained
@@ -142,6 +213,40 @@ def State.admit (s : State) (p : Profile) (b : Bytes) : Option Verified := do
   let v ← s.verify.artifact p s.budget b
   guard (v.zk == decide (0 < v.cycles))
   return v
+
+/-- An admitted artifact names a host that the root selects. An unselected named host falls back
+to the ordinary verifier, which refuses its header. -/
+theorem State.admit_selects {s : State} {b : Bytes} {p : Profile} (distinct : s.runtime.DistinctHosts)
+    (admitted : (s.admit (profile s b) b).isSome) (member : p ∈ Profile.implemented)
+    (named : s.verify.advertisedHash b = some (s.runtime.abiHash p)) :
+    s.runtime.selects p = true := by
+  have selected := profile_selected s b
+  have resolved : profile s b ∈ Profile.implemented := by
+    simp only [Runtime.selects, Bool.and_eq_true, List.contains_iff_mem] at selected
+    exact selected.1.1
+  have hash : s.verify.advertisedHash b = some (s.runtime.abiHash (profile s b)) := by
+    by_cases h : s.verify.advertisedHash b = some (s.runtime.abiHash (profile s b))
+    · exact h
+    · simp [State.admit, h, guard, failure] at admitted
+  rw [named, Option.some.injEq] at hash
+  exact distinct p member _ resolved hash ▸ selected
+
+/-- An artifact for the paired host is admitted only while the root's source receipts are active. -/
+theorem State.admit_paired_receipts {s : State} {b : Bytes} (distinct : s.runtime.DistinctHosts)
+    (admitted : (s.admit (profile s b) b).isSome)
+    (named : s.verify.advertisedHash b = some (s.runtime.abiHash .axtPair)) :
+    s.runtime.receipts = true :=
+  (Runtime.selects_axtPair (State.admit_selects distinct admitted (by decide) named)).1
+
+/-- No deployed contract is admitted under the descriptor-owned carrier. -/
+theorem State.never_admits_carrier {s : State} {b : Bytes} (distinct : s.runtime.DistinctHosts)
+    (named : s.verify.advertisedHash b = some (s.runtime.abiHash .genericCarrier)) :
+    s.admit (profile s b) b = none := by
+  cases h : s.admit (profile s b) b with
+  | none => rfl
+  | some v =>
+    exact absurd (State.admit_selects distinct (by simp [h]) (by decide) named)
+      (by simp [Runtime.never_selects_carrier])
 
 /-- Upload, manifest registration and activation each use the current committed ceiling. -/
 def State.allowsTrace (s : State) (v : Verified) : Bool :=

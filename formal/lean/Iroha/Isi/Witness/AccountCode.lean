@@ -78,28 +78,46 @@ theorem lifecycle_hash_requires_exact_metering :
       {codeWorld with fam := named n}
     accepts 5 = true ∧ accepts 6 = false := by decide +kernel
 
-/-- Selecting the paired host alone cannot admit a joint spend. Check the receipt
-owner on the same root, the published profile and the paired metering schedule. -/
-theorem paired_host_requires_receipts_and_exact_metering :
-    let service := fun (hash : Nat) => [("iroha.runtime.axt.source_receipts.v1", hash)]
-    let accepts := fun (active : List Nat) (commitment : Nat)
-        (entries : List (String × Nat)) (meter : Nat) =>
-      let runtime := {codeRuntime with
-        selection := {codeRuntime.selection with active, commitment}
-        hosts := fun id => if id = 7 then some ⟨1, 3, meter⟩ else none
-        published := [(1, .services entries)]}
-      let verify := {codeVerify with advertisedHash := fun _ => some 3}
-      (RegisterBytes.exec alice art codeBytes).succeeds
-        {codeWorld with fam := {codeState with runtime, verify}}
-    accepts [7] 9 (service 8) 6 = true ∧ accepts [7] 14 (service 8) 6 = true ∧
-      accepts [] 9 (service 8) 6 = false ∧ accepts [7] 9 [] 6 = false ∧
-      accepts [7] 9 (service 10) 6 = false ∧ accepts [7] 10 (service 8) 6 = false ∧
-      accepts [7] 9 (service 8) 5 = false := by decide +kernel
+/-- The fixture satisfies the premise of the admission theorems. -/
+theorem hosts_distinct : codeRuntime.DistinctHosts := by
+  unfold Runtime.DistinctHosts
+  decide +kernel
 
-/-- A zero id never selects a host, even if supplied by the abstract catalog. -/
-theorem zero_host_id_is_refused :
-    let r := {codeRuntime with hostId := fun _ => 0, hosts := fun _ => some ⟨1, 2, 5⟩}
-    r.activates .lifecycle 0 = false := by decide +kernel
+/-- A root that activates the paired host. Its header advertises that host's ABI hash. -/
+def pairedState (active : List Nat) (commitment metering : Nat) (services : List (String × Nat)) :
+    Iroha.Isi.Account.Code.State :=
+  {codeState with
+    verify := {codeVerify with advertisedHash := fun _ => some 5},
+    runtime := {codeRuntime with
+      selection := {codeRuntime.selection with active, commitment}
+      hosts := fun _ => some ⟨1, 5, metering⟩
+      published := [(1, .services services)]}}
+
+/-- The paired host admits a contract with its own definition, its own schedule and active source
+receipts. A missing service, an unknown closure or a commitment that is not keyed refuses it. -/
+theorem paired_host_requires_active_receipts :
+    let service := "iroha.runtime.axt.source_receipts.v1"
+    let accepts := fun s => (RegisterBytes.exec alice art codeBytes).succeeds
+      {codeWorld with fam := s}
+    let ready := pairedState [8] 0 6 [(service, 9)]
+    profile ready codeBytes = .axtPair ∧ accepts ready = true ∧
+      accepts (pairedState [8] 20 6 [(service, 9)]) = true ∧
+      accepts (pairedState [8] 0 6 []) = false ∧
+      accepts (pairedState [8] 0 6 [(service, 10)]) = false ∧
+      accepts (pairedState [8] 30 6 [(service, 9)]) = false ∧
+      accepts (pairedState [8] 0 5 [(service, 9)]) = false ∧
+      accepts (pairedState [] 0 6 [(service, 9)]) = false := by decide +kernel
+
+/-- An active carrier definition with a matching header still admits no contract. -/
+theorem active_carrier_admits_no_contract :
+    let s := {codeState with
+      verify := {codeVerify with advertisedHash := fun _ => some 3},
+      runtime := {codeRuntime with
+        selection := {codeRuntime.selection with active := [6]}
+        hosts := fun _ => some ⟨1, 3, 5⟩}}
+    s.runtime.activates .genericCarrier 6 = true ∧ profile s codeBytes = .abiV1 ∧
+      (RegisterBytes.exec alice art codeBytes).succeeds {codeWorld with fam := s} = false := by
+  decide +kernel
 
 /-- The ZK bound must be positive and may reach the exact registration ceiling. -/
 theorem trace_bound_matches_header_mode :
@@ -117,5 +135,10 @@ witness "iroha.instruction.v1::smart_contract_code::FinalizeSmartContractCodeUpl
 witness "iroha.instruction.v1::smart_contract_code::CancelSmartContractCodeUpload" := cancel_upload_succeeds
 witness "iroha.instruction.v1::smart_contract_code::RegisterSmartContractCode" := register_manifest_succeeds
 witness "iroha.smart_contract.code.c10.register.v1" := register_c10_succeeds
+
+/-- A zero id never selects a host, even if supplied by the abstract catalog. -/
+theorem zero_host_id_is_refused :
+    let r := {codeRuntime with hostId := fun _ => 0, hosts := fun _ => some ⟨1, 2, 5⟩}
+    r.activates .lifecycle 0 = false := by decide +kernel
 
 end Iroha.Isi.Witness.Account
