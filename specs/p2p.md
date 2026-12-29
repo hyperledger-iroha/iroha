@@ -164,9 +164,10 @@ The hint does not estimate available bandwidth. No extra probe is sent.
 The receiver checks the entire negotiated range independently.
 
 The sender samples four 1 KiB regions of the canonical frame. A 256-slot
-zero-initialized table counts repeats of 32-bit words. At least 32 matches
-trigger a compression attempt at the selected level. A failed estimate or insufficient
-savings leaves the original bytes intact. The estimate only saves CPU.
+zero-initialized table counts repeats of 32-bit words in order. The sender
+checks the count every eight words. Since the count only increases, the
+threshold stays at 32 matches for a compression attempt. A failed estimate
+or insufficient savings leaves the original bytes intact.
 Every receiver checks the actual bound independently.
 
 The Request, Grant, charged-byte window, Topic cap and all retention leases

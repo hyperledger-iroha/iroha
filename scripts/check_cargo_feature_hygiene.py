@@ -581,6 +581,9 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("iroha_core", "iroha-core-tests", "iroha_core_privacy/test-utils"),
     ("iroha_core", "iroha-core-tests", "iroha_core_timed_ovn/test-utils"),
     ("iroha_core", "iroha-core-tests", "iroha_core_zk/test-utils"),
+    # Core's opted-in adopted-store fixture calls the model's committee fixture
+    # even when Core is a library dependency and its dev-dependencies are absent.
+    ("iroha_core", "iroha-core-tests", "iroha_data_model/test-fixtures"),
     ("iroha_core", "kagemusha-simulator", "iroha_core_zk/kagemusha-simulator"),
     ("iroha_core", "privacy-release-evidence", "iroha_core_privacy/privacy-release-evidence"),
     ("iroha_core", "sm-ffi-openssl", "iroha_config/sm-ffi-openssl"),
@@ -633,6 +636,8 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
 EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("integration_tests", "atomic-private-settlement-release", "iroha/test-network-private-settlement-evidence"),
     ("integration_tests", "fault_injection", "iroha_data_model/fault_injection"),
+    # Only the opt-in integration campaign runs the typed Kaigi relay clients.
+    ("integration_tests", "privacy-release-evidence", "iroha/kaigi-soranet"),
     # Only the unpublished offline cut tool selects this source. Remove with the import.
     ("iroha_adoption_import", "cut-run", "iroha_core/taira-cut"),
     ("iroha_musubi_service", "tls-native", "iroha/tls-native"),

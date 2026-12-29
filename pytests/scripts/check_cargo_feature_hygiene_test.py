@@ -59,9 +59,17 @@ def _guarded_document(package: str) -> dict:
     return FEATURE_HYGIENE._load_toml(_manifest_path(package))
 
 
-def test_core_model_fixtures_stay_on_the_dev_edge_and_adoption_cut_is_opt_in() -> None:
+def test_core_model_fixtures_and_adoption_cut_require_distinct_opt_ins() -> None:
     core = _guarded_document("iroha_core")
-    assert "iroha_data_model/test-fixtures" not in core["features"]["iroha-core-tests"]
+    assert "iroha_data_model/test-fixtures" in core["features"]["iroha-core-tests"]
+    closure = FEATURE_HYGIENE.local_default_feature_closure(
+        FEATURE_HYGIENE.cargo_visible_features(core)
+    )
+    assert not closure.intersection({"iroha-core-tests", "taira-cut"})
+    assert [
+        feature for feature, members in core["features"].items()
+        if "iroha_data_model/test-fixtures" in members
+    ] == ["iroha-core-tests"]
     assert "test-fixtures" not in core["dependencies"]["iroha_data_model"]["features"]
     assert "test-fixtures" in core["dev-dependencies"]["iroha_data_model"]["features"]
     assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
@@ -75,6 +83,15 @@ def test_core_model_fixtures_stay_on_the_dev_edge_and_adoption_cut_is_opt_in() -
         if target == "iroha_core/taira-cut"
     ] == [("iroha_adoption_import", "cut-run")]
     assert "cut-run" not in adoption["features"].get("default", [])
+
+
+def test_typed_kaigi_relay_clients_require_explicit_integration_campaign() -> None:
+    integration = FEATURE_HYGIENE._load_toml(ROOT / "integration_tests" / "Cargo.toml")
+    features = FEATURE_HYGIENE.cargo_visible_features(integration)
+    assert "privacy-release-evidence" not in FEATURE_HYGIENE.local_default_feature_closure(features)
+    assert [
+        feature for feature, members in features.items() if "iroha/kaigi-soranet" in members
+    ] == ["privacy-release-evidence"]
 
 
 def test_payment_workflow_fixtures_do_not_enable_model_certificate_fixtures() -> None:
