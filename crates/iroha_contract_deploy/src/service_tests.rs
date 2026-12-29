@@ -362,6 +362,14 @@ fn prepared_persistence_and_completion_require_authenticated_plan_and_receipt() 
     })?;
     let context = &record.preflight;
     let mut receipt = completed_receipt_fixture(&record, stages);
+    let mut contract = CompletedContract {
+        receipt: receipt.clone(),
+        artifact: hex::decode(&record.artifact_hex)?,
+    };
+    let manifest = contract.manifest()?;
+    assert_eq!(manifest.entrypoints.unwrap()[0].name, "points");
+    contract.receipt.code_hash = Hash::new(b"different-artifact");
+    assert!(contract.manifest().is_err());
     journal.put_exact(RECEIPT_FILE_NAME, &receipt)?;
     assert!(retained_receipt(&record, &journal)?.is_some());
     // Historical recovery requires only the exact immutable commit status. Its transport has no

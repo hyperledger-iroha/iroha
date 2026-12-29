@@ -187,6 +187,9 @@ impl DeploymentTransport for Transport {
 #[test]
 fn call_resume_never_resubmits_after_ambiguous_dispatch() -> Result<()> {
     let (config, prepared, step) = fixture()?;
+    assert_eq!(prepared.transaction_hashes(), (None, step.hash.as_str()));
+    assert!(prepared.arguments().is_none());
+    assert_eq!(prepared.authorization().signing_deadline_unix_ms, 60_000);
     validate_plan(&prepared, &config)?;
     validate_call_transaction(&prepared.plan, &step)?;
     let temporary = tempfile::tempdir()?;

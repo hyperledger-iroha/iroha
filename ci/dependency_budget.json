@@ -836,7 +836,7 @@
     "schema_version": 1
   },
   "baseline": {
-    "manifest_fingerprint": "sha256:2e70420ac38a6c2a821bcd4f76710ba89dbd398afb46a1f1f339c603bc2fce56",
+    "manifest_fingerprint": "sha256:a906c7cbc855013e3197c7623ded286a864903a1b63bdbd8d61710c9c005fa08",
     "refresh_command": "python3 scripts/check_dependency_budget.py --config ci/dependency_budget.json --write-baseline"
   },
   "denied_required_packages": [
@@ -963,15 +963,15 @@
     "workspace-all-targets": {
       "include_root_dev_dependencies": true,
       "limits": {
-        "declared_dependency_edges": 2424,
-        "declared_external_dependency_edges": 1246,
-        "declared_external_packages": 200,
+        "declared_dependency_edges": 2432,
+        "declared_external_dependency_edges": 1250,
+        "declared_external_packages": 201,
         "declared_local_packages": 153,
         "declared_path_packages": 5,
         "declared_workspace_packages": 148,
-        "required_dependency_edges": 2204,
-        "required_external_dependency_edges": 1085,
-        "required_external_packages": 161,
+        "required_dependency_edges": 2211,
+        "required_external_dependency_edges": 1088,
+        "required_external_packages": 162,
         "required_local_packages": 151,
         "required_path_packages": 3,
         "required_workspace_packages": 148

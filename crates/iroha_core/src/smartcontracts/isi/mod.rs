@@ -1168,6 +1168,14 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .collect(),
         ),
         (
+            crate::runtime::catalog::additions::CITIZEN_REFERENDA_KEYLESS.module,
+            crate::runtime::catalog::additions::CITIZEN_REFERENDA_KEYLESS
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, citizen_referenda))
+                .collect(),
+        ),
+        (
             crate::runtime::catalog::additions::SORAFS_RELIABILITY.module,
             crate::runtime::catalog::additions::SORAFS_RELIABILITY
                 .rebinds

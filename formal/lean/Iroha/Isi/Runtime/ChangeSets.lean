@@ -132,15 +132,6 @@ structure Certificate where
   runtimeProposer : AccountId
   deriving DecidableEq
 
-/-- Digests of the executing block and the sole signed schedule, as unsigned big-endian integers.
-The host supplies the entrypoint intent and the SHA-256 of the canonical instruction. -/
-structure SignedScheduleContext where
-  parent : Nat
-  block : Nat
-  intent : Nat
-  instruction : Nat
-  deriving DecidableEq
-
 structure State where
   network : Nat
   height : Nat
@@ -177,8 +168,6 @@ structure State where
   globalScope : Bool := false
   /-- Committed account lookup for the bootstrap proposer. -/
   registeredAccount : AccountId → Bool := fun _ => false
-  /-- Original transaction context. Missing parent or sole signed instruction gives no context. -/
-  signedSchedule : Option SignedScheduleContext := none
 
 structure Crypto where
   verify : Attestation → Bool

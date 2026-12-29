@@ -425,11 +425,12 @@ allowance across the page, with a separate bounded byte allowance for native
 originals. Malformed or inconsistent originals fail the page. These display
 rows do not replace consumers' verification of authenticated finality.
 
-- The cursor holds the block coordinates of the last visible row or, for a
-  completely scanned account-history carrier, its public block boundary. The
-  next page starts strictly before that position, so transactions committed
-  while paging never shift later pages. Both forms bind the original collection,
-  account and filter; each request checks current data space visibility again.
+- The cursor holds the block coordinates of the last visible row or the public
+  height of a fully examined block. Transaction and contract activity pages
+  use index zero at that height to resume strictly below the block. Movement
+  pages use a block boundary without a movement index. Both forms bind the
+  original collection, account and filter. Each request checks current data
+  space visibility again. New commits never shift later pages.
 - `sort`, `include_total` and `aggregate` are rejected: each would need a
   scan of the whole history.
 - Each page has a bounded history-scan budget of
@@ -438,22 +439,26 @@ rows do not replace consumers' verification of authenticated finality.
   fewer than `limit` items, even none, together with a `next_cursor`; keep
   following `next_cursor` until it is `null`.
 - Every block a page reads is authenticated by walking parent links down
-  from a verified identity. Nodes keep such identities as checkpoints (every
-  64 blocks, recorded at startup and as blocks commit, plus the blocks recent
-  pages verified), so a page starts at most 64 blocks above its position and
-  all of history is reachable. A page whose blocks alone exceed the budget
-  is rejected with `query_scan_limit_exceeded`. Transaction and account movement
-  visibility uses that same authenticated carrier, without rereading and verifying
-  the block for each visibility check. The captured canonical prefix is rechecked
-  before publishing the page. Account movement projection borrows the input and
-  result from that carrier, avoiding unused per-transaction Merkle proof DTOs,
-  encoding and clones. Its byte allowance charges the exact authenticated source
-  frames; collection limits separately bound retained display rows. Proof-bearing
-  transaction queries still charge their additional owned proof DTO bytes.
-- Bounds on `block_height` in the filter's top-level `and` bound the rows a
-  page examines: `block_height >= 1200` ends the walk below height 1200, and
-  `block_height <= 1500` starts the walk just above height 1500. `filter=block_height >= 1200 and result_ok = true`
-  examines only that range.
+  from a verified identity. Nodes retain checkpoints at intervals of 64 blocks
+  and recent verified heights. The last authenticated child also binds the
+  expected parent hashes for the next read. This short-lived checkpoint
+  avoids rereading the child on a new page. The reader still checks the
+  journal and validates the parent body and execution receipt. Eviction
+  can lengthen the walk.
+  If a page spends its work or decoder allowance after a complete block,
+  it can return the checked rows with a continuation before that block,
+  including when no rows matched. The next request must read the refused
+  block. An unreadable first block fails the request. Malformed history,
+  broken ancestry and permanent source refusals always fail the page.
+- Transactions, contract activity and account movements borrow inputs and
+  results from the same authenticated block used for visibility checks.
+  These collection rows need no additional per-transaction proof objects.
+  The reader rechecks the original chain anchor before returning the page.
+  Proof-bearing queries keep their own proof construction and accounting.
+- Top-level `and` bounds on `block_height` limit the scan.
+  For example, `block_height >= 1200 and block_height <= 1500` includes
+  both endpoints. The reader may authenticate newer blocks to reach 1500.
+  It stops after 1200 without reading block 1199.
 - On a network that changed its block encoding through a governed cut, history
   starts at the first block after the cut. A page that reaches it ends normally,
   and every history page carries that height in the header

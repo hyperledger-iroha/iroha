@@ -712,13 +712,15 @@ request. No row shows another account's ballot, seat or invitation.
   `query_validation_failed` for a refused signature or public key. The account is looked
   up before the signature is checked. An unregistered signer therefore gets the same
   answer from the docket, and with a bad query.
-- `creation.refusal` is `FEATURE_NOT_ACTIVE` until the network selects
-  `iroha.governance.referenda.v1` (`governance_pipeline.md`, "Citizen referenda").
-- `creation.available` does not check the voting asset. A referendum freezes the asset's
-  decimal scale, so on a network whose voting asset (`gov.voting_asset_id`) has no fixed
-  scale every `CreateCitizenReferendumV1` is refused with "the voting asset has no fixed
-  decimal scale", although `available` is `true`. This is a setup error of the network and
-  not a state of the caller.
+- `creation.refusal` is `FEATURE_NOT_ACTIVE` until the network selects the original
+  or keyless [citizen referendum implementation](governance_pipeline.md#citizen-referenda).
+- The signed capabilities response reports the asset and escrow for new citizen
+  ballots. The keyless module uses the citizenship bond asset with a separate
+  protocol escrow. Other selections retain the configured voting asset and escrow.
+  For an existing referendum read its frozen policy, including its slash receiver.
+- `creation.available` does not check the asset definition. Creation requires the
+  selected definition to exist and have a fixed decimal scale. An absent definition
+  or scale is a network setup error.
 - `ballot.minimum_duration_blocks` is the shortest lock that the next block accepts. A ballot
   in a citizen referendum has a longest lock too: the largest of one conviction step,
   `(max_conviction - 1) * conviction_step_blocks`, the blocks from `start_height` to

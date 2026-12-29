@@ -30,7 +30,7 @@ async fn polls_status_and_metrics_concurrently() {
         }
         for (mut stream, request) in connections {
             let body = if request.starts_with("GET /status ") {
-                "{\"blocks\":7}"
+                support::status_body()
             } else {
                 "block_gas_used 42\n"
             };
@@ -51,24 +51,43 @@ async fn polls_status_and_metrics_concurrently() {
         .await
         .unwrap();
     assert_eq!(update.index, 3);
-    assert_eq!(update.snapshot.status.unwrap().blocks, Some(7));
+    let status = update.snapshot.status.unwrap();
+    assert_eq!(status.blocks, 4);
+    assert_eq!(status.uptime.0, Duration::from_millis(123_456));
+    assert_eq!(status.sumeragi.unwrap().tx_queue_capacity, 19);
+    assert_eq!(status.dataspace_catalog[0].dataspace_id, 3);
     assert_eq!(update.snapshot.metrics.gas_used, Some(42));
-    assert!(update.snapshot.notices.is_empty());
+    assert_eq!(update.snapshot.notices.len(), 1);
+    assert_eq!(
+        update.snapshot.notices[0].kind,
+        NoticeKind::SmHelpersAdvertised
+    );
     server.await.unwrap();
 }
 
 #[tokio::test]
-async fn dropping_fetcher_cancels_both_stalled_requests() {
+async fn dropping_fetcher_cancels_status_metrics_and_consensus_requests() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (started_tx, started_rx) = oneshot::channel();
     let server = tokio::spawn(async move {
         let mut connections = Vec::new();
-        for _ in 0..2 {
+        let mut paths = std::collections::BTreeSet::new();
+        for _ in 0..4 {
             let (mut stream, _) = listener.accept().await.unwrap();
-            request_headers(&mut stream).await;
+            let request = request_headers(&mut stream).await;
+            paths.insert(request.split_whitespace().nth(1).unwrap().to_owned());
             connections.push(stream);
         }
+        assert_eq!(
+            paths.into_iter().collect::<Vec<_>>(),
+            [
+                "/metrics",
+                "/status",
+                "/v1/sumeragi/lanes",
+                "/v1/sumeragi/status"
+            ]
+        );
         started_tx.send(()).unwrap();
         for mut stream in connections {
             let mut byte = [0];
@@ -81,7 +100,7 @@ async fn dropping_fetcher_cancels_both_stalled_requests() {
             );
         }
     });
-    let fetcher = PeerFetcher::new(vec![endpoint], Duration::from_secs(60)).unwrap();
+    let fetcher = PeerFetcher::new(vec![endpoint], Duration::from_secs(60), None).unwrap();
     tokio::time::timeout(Duration::from_secs(1), started_rx)
         .await
         .unwrap()
@@ -102,7 +121,7 @@ async fn http_failures_keep_endpoint_specific_notice_kinds() {
         (
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
-            NoticeKind::StatusFetchFailed,
+            NoticeKind::StatusUnavailable,
             NoticeKind::MetricsFetchFailed,
         ),
         (
@@ -136,8 +155,179 @@ async fn http_failures_keep_endpoint_specific_notice_kinds() {
                 .collect::<Vec<_>>(),
             [expected_status, expected_metrics]
         );
+        assert_eq!(
+            result.snapshot.primary_notice().unwrap().kind,
+            expected_status
+        );
+        assert_eq!(
+            result.snapshot.primary_notice().unwrap().level,
+            NoticeLevel::Warning
+        );
         assert!(result.snapshot.status.is_none());
         assert_eq!(result.snapshot.metrics, MetricsSnapshot::default());
         server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn optional_metrics_restrictions_are_distinct_from_service_failures() {
+    use iroha_torii_shared::ErrorEnvelope;
+    let restricted = json::to_json(&ErrorEnvelope::new(
+        "telemetry_profile_restricted",
+        "telemetry endpoint `metrics` disabled by profile `Operator`",
+    ))
+    .unwrap();
+    let unavailable =
+        json::to_json(&ErrorEnvelope::new("service_unavailable", "try later")).unwrap();
+    for (code, body, kind, level) in [
+        (
+            StatusCode::FORBIDDEN,
+            String::new(),
+            NoticeKind::MetricsUnavailable,
+            NoticeLevel::Info,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            restricted,
+            NoticeKind::MetricsUnavailable,
+            NoticeLevel::Info,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            unavailable,
+            NoticeKind::MetricsFetchFailed,
+            NoticeLevel::Warning,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            " ".repeat(4097),
+            NoticeKind::MetricsFetchFailed,
+            NoticeLevel::Warning,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/status",
+                    axum::routing::get(|| async { support::status_body() }),
+                )
+                .route(
+                    "/metrics",
+                    axum::routing::get(move || {
+                        let body = body.clone();
+                        async move {
+                            (
+                                code,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                body,
+                            )
+                        }
+                    }),
+                );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let update = fetch_once(&PollingClient::new().unwrap(), 0, &endpoint).await;
+        let snapshot = update.snapshot;
+        assert!(snapshot.status.is_some());
+        assert_eq!(snapshot.metrics, MetricsSnapshot::default());
+        let notice = snapshot.primary_notice().unwrap();
+        assert_eq!(notice.kind, kind);
+        assert_eq!(notice.level, level);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn empty_partial_or_scalar_uptime_status_is_invalid_not_offline() {
+    let mut scalar: json::Value = json::from_json(support::status_body()).unwrap();
+    scalar
+        .as_object_mut()
+        .unwrap()
+        .insert("uptime".into(), json::Value::from(123_u64));
+    let scalar = json::to_json(&scalar).unwrap();
+    let client = PollingClient::new().unwrap();
+    for body in ["", "{}", r#"{"blocks":7}"#, scalar.as_str()] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/status", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            request_headers(&mut stream).await;
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let notice = fetch_status(&client, &url).await.unwrap_err();
+        assert_eq!(notice.kind, NoticeKind::StatusParseFailed);
+        assert_eq!(notice.level, NoticeLevel::Warning);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn transport_failure_is_distinct_from_an_http_error_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/status", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        request_headers(&mut stream).await;
+        // End the stream without sending an HTTP response.
+    });
+    let notice = fetch_status(&PollingClient::new().unwrap(), &url)
+        .await
+        .unwrap_err();
+    assert_eq!(notice.kind, NoticeKind::StatusFetchFailed);
+    assert_eq!(notice.level, NoticeLevel::Critical);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn operator_headers_are_limited_to_direct_consensus_reads() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut signed = 0;
+        let mut nonces = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = request_headers(&mut stream).await;
+            let route = request.split_whitespace().nth(1).unwrap();
+            let operator = route.starts_with("/v1/sumeragi/");
+            if route != "/metrics" {
+                assert!(request.contains("accept: application/json"));
+            }
+            let response = if operator {
+                signed += 1;
+                assert!(request.contains("x-iroha-operator-signature: "));
+                let nonce = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("x-iroha-operator-nonce: "))
+                    .unwrap();
+                assert!(nonces.insert(nonce.to_owned()));
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /unexpected\r\nContent-Length: 0\r\n\r\n"
+            } else {
+                assert!(matches!(route, "/metrics" | "/status"));
+                assert!(!request.contains("x-iroha-operator-"));
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        assert_eq!(signed, 2);
+    });
+    let op = crate::operator::tests::fixture();
+    let mut fetcher = PeerFetcher::new(vec![endpoint], Duration::from_secs(60), Some(op)).unwrap();
+    let update = tokio::time::timeout(Duration::from_secs(5), fetcher.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+    for error in [
+        update.snapshot.details.global_error,
+        update.snapshot.details.lanes_error,
+    ] {
+        assert!(error.unwrap().starts_with("307"));
     }
 }

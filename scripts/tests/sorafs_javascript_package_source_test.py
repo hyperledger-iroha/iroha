@@ -57,7 +57,7 @@ def test_actual_candidate_sources_have_the_complete_reviewed_projection(captured
     rows = {row.name: row for row in projected.members}
     for name in ("anonymous-ballot.d.ts", "kagemusha-wallet-read.d.ts", "sccp-read.d.ts",
                  "src/anonymousBallot.js", "src/kagemushaWalletRead.js", "src/sccpRead.js",
-                 "src/governanceReadsV1.js", "src/stakingDelegation.js",
+                 "src/connectQueueSession.js", "src/governanceReadsV1.js", "src/stakingDelegation.js",
                  "src/kotodamaCompiler/embeddedStateSchema.js",
                  "src/offchainSigning.js", "src/toriiErrorEnvelope.js", "stock-settlement.d.ts",
                  "src/accountControllerRead.js", "src/authorityWitness.js", "src/multisigSpecResponse.js",
@@ -103,6 +103,15 @@ def test_connect_browser_export_selects_the_public_transport_and_journal_facade(
         b'"./dist/public/connect.browser.js"', b'"./dist/connect.browser.js"')
     with pytest.raises(package.ArchiveError, match="recipe differs"):
         project(changed, lock)
+
+
+def test_connect_session_helper_cannot_be_omitted_from_both_source_and_archive(captured):
+    sources, lock, _ = captured
+    changed = dict(sources)
+    changed.pop("src/connectQueueSession.js")
+    raw = archive_bytes(expected_files(changed))
+    with pytest.raises(package.ArchiveError, match="omits a required build output or consumer entrypoint"):
+        verify(raw, changed, lock)
 
 
 def test_original_tar_bytes_and_every_member_join_to_frozen_source(captured):
@@ -167,7 +176,8 @@ def test_duplicate_alias_or_ancestor_tar_cannot_hide_in_equal_file_map(captured,
                                    "scripts/node-engine-contract.mjs", "package-lock.json", "index.d.ts",
                                    "recipes/README.md", "src/index.js", "src/toriiTestHooks.js", "src/public/sorafs.js",
                                    "src/public/connect.browser.js", "src/connect.browser.js",
-                                   "src/connectQueueJournal.js", "src/connectJournalRecord.js"))
+                                   "src/connectQueueJournal.js", "src/connectQueueSession.js",
+                                   "src/connectJournalRecord.js"))
 def test_missing_fixed_source_input_rejects(captured, name):
     sources, lock, _ = captured
     changed = dict(sources); changed.pop(name)

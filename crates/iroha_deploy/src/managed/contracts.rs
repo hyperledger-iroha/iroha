@@ -147,6 +147,24 @@ fn journal_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Read the address slot under its call lock, using the same gate for inspection and creation.
+fn pending_journal(
+    directory: &PrivateDirectory,
+    service: &ContractCallService,
+) -> Result<Option<PathBuf>> {
+    let Some(bytes) = directory.read_optional("active-journal", 64)? else {
+        return Ok(None);
+    };
+    let id = std::str::from_utf8(&bytes).map_err(invalid)?;
+    journal_id(id)?;
+    let journal = directory.path().join(id);
+    Ok(matches!(
+        service.inspect(&journal).map_err(invalid)?,
+        ContractCallDisposition::Pending
+    )
+    .then_some(journal))
+}
+
 fn check_deployment(selected: &ManagedContext, contract: &CompletedContract) -> Result<()> {
     let receipt = contract.receipt();
     let _profile = ChainDiscriminantGuard::enter(receipt.chain_discriminant);
@@ -229,6 +247,48 @@ fn validate_view_response(
 }
 
 impl ManagedStore {
+    /// Locate the original operation that would block another call to this exact address.
+    /// Nothing is signed or submitted. An unused address slot is never created by a read.
+    ///
+    /// # Errors
+    /// Refuses a changed generation, unauthenticated journal, or concurrent call.
+    pub fn pending_contract_call(
+        &self,
+        selected: &ManagedContext,
+        address: &ContractAddress,
+    ) -> Result<Option<PathBuf>> {
+        let target = self.capture_deployment(selected)?;
+        let config = selected.load_client_config()?;
+        let _profile = ChainDiscriminantGuard::enter(config.account_chain_discriminant);
+        let slot = call_slot(self.root(), selected, address);
+        let directory = match PrivateDirectory::open(&slot) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                target.revalidate_generation(self)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let lock = directory.open_read("call.lock")?;
+        lock.try_lock()
+            .map_err(|_| Error::Busy(selected.name.clone()))?;
+        let service = ContractCallService::new(config).map_err(invalid)?;
+        let pending = pending_journal(&directory, &service)?;
+        if let Some(journal) = &pending {
+            let prepared = service.retained_call(journal).map_err(invalid)?;
+            if prepared.contract_address() != address
+                || *journal != slot.join(prepared.operation_id().map_err(invalid)?)
+            {
+                return Err(invalid(
+                    "call journal differs from its managed address slot",
+                ));
+            }
+        }
+        directory.revalidate()?;
+        target.revalidate_generation(self)?;
+        Ok(pending)
+    }
+
     /// Query an exact view using the native current-completed deployment's retained artifact.
     ///
     /// # Errors
@@ -290,20 +350,11 @@ impl ManagedStore {
         let lock = directory.open_lock("call.lock")?;
         lock.try_lock()
             .map_err(|_| Error::Busy(selected.name.clone()))?;
-        if let Some(bytes) = directory.read_optional("active-journal", 64)? {
-            let id = std::str::from_utf8(&bytes).map_err(invalid)?;
-            journal_id(id)?;
-            if matches!(
-                service
-                    .inspect(&directory.path().join(id))
-                    .map_err(invalid)?,
-                ContractCallDisposition::Pending
-            ) {
-                return Err(invalid(format!(
-                    "an original call is unresolved; resume its exact journal: {}",
-                    directory.path().join(id).display()
-                )));
-            }
+        if let Some(journal) = pending_journal(&directory, &service)? {
+            return Err(invalid(format!(
+                "an original call is unresolved; resume its exact journal: {}",
+                journal.display()
+            )));
         }
         let (intent, payload) = trusted_contract_intent(
             contract.artifact(),

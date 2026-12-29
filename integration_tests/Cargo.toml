@@ -108,6 +108,7 @@ stark-network-tests = [
 privacy-release-evidence = [
   "iroha_core/privacy-release-evidence",
   # The typed Kaigi campaign runs two real relays and the operator's hub.
+  "iroha/kaigi-soranet",
   "dep:iroha_kaigi_route",
   "dep:ed25519-dalek",
   "dep:futures",
@@ -183,8 +184,6 @@ tokio-tungstenite = { workspace = true, optional = true }
 zk_ace_prover = { path = "../crates/zk_ace_prover", optional = true }
 
 [dev-dependencies]
-# Only the test harness consumes the SDK's Kaigi relay channel.
-iroha = { workspace = true, features = ["kaigi-soranet"] }
 sorafs_car = { workspace = true, features = ["da-ipa"] }
 iroha_wallet = { workspace = true }
 iroha_private_settlement = { workspace = true }

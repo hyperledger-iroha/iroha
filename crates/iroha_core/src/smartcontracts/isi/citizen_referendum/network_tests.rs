@@ -436,6 +436,70 @@ fn a_change_of_direction_is_slashed_and_an_update_only_raises() {
     );
 }
 
+/// The real block path persists a direction-change slash even though the transaction fails.
+#[test]
+fn keyless_custody_is_activated_before_a_ballot_and_retained_for_slash_and_release() {
+    use crate::runtime::{
+        catalog::additions::CITIZEN_REFERENDA_KEYLESS, citizen_referenda_keyless_custody,
+    };
+
+    let mut founding = config(None, |_| ());
+    let gov = founding.governance.as_mut().expect("governance");
+    gov.voting_asset_id = Governance::default().voting_asset_id;
+    let citizen_asset = gov.citizenship_asset_id.clone();
+    assert_ne!(gov.voting_asset_id, citizen_asset);
+    let mut chain = CertifiedTestChain::start(founding).expect("signed genesis");
+    for citizen in [ann(), ben()] {
+        assert_eq!(send(&mut chain, &citizen, register(&citizen)), None);
+    }
+    let time = next_time(&chain);
+    chain.schedule_catalog_service_for_test(CITIZEN_REFERENDA_KEYLESS.module, time);
+    chain.commit_at(time, Vec::new());
+    assert!(!enabled(&chain));
+    chain.commit_at(time + 1_000, Vec::new());
+    assert!(enabled(&chain));
+    let (escrow, receiver) =
+        citizen_referenda_keyless_custody(chain.state().view().world().runtime_selection())
+            .expect("complete selection")
+            .expect("protocol custody");
+
+    let draft = create(&chain);
+    assert_eq!(send(&mut chain, &ann(), draft.clone()), None);
+    let created = referendum(chain.state());
+    let policy = created.plain_policy().unwrap();
+    assert_eq!(policy.asset_definition_id, citizen_asset);
+    assert_eq!(policy.asset_scale, 0);
+    assert_eq!(policy.bond_escrow_account, escrow);
+    assert_eq!(policy.slash_receiver_account, receiver);
+    let balance = |chain: &CertifiedTestChain, account: &AccountId| {
+        let id = AssetId::new(policy.asset_definition_id.clone(), account.clone());
+        chain
+            .state()
+            .view()
+            .world()
+            .assets()
+            .get(&id)
+            .map_or_else(Quantity::zero, |asset| asset.clone().into_inner())
+    };
+    let treasury = id(&key(43));
+    let voter = id(&ben());
+    pass_blocks_to(&mut chain, draft.start_height - 1);
+    assert_eq!(send(&mut chain, &ben(), vote(&ben(), 0)), None);
+    assert_eq!(balance(&chain, &escrow), Quantity::from(40_u64));
+    assert_eq!(balance(&chain, &receiver), Quantity::zero());
+    assert_eq!(balance(&chain, &treasury), Quantity::from(2 * BOND));
+    let refusal = send(&mut chain, &ben(), vote(&ben(), 1)).expect("direction change");
+    assert!(refusal.contains("cannot change direction"), "{refusal}");
+    assert_eq!(ballot(&chain, &ben()), (30, 10, 5, 0));
+    assert_eq!(balance(&chain, &escrow), Quantity::from(30_u64));
+    assert_eq!(balance(&chain, &receiver), Quantity::from(10_u64));
+    pass_blocks_to(&mut chain, draft.start_height + 6);
+    assert_eq!(balance(&chain, &voter), Quantity::from(1_000 - BOND - 10));
+    assert_eq!(balance(&chain, &escrow), Quantity::zero());
+    assert_eq!(balance(&chain, &receiver), Quantity::from(10_u64));
+    assert_eq!(balance(&chain, &treasury), Quantity::from(2 * BOND));
+}
+
 /// A root outside the qualified World schema family runs, proves its blocks and restarts. The
 /// family only tells a reader which typed meanings it can give to a complete World snapshot.
 #[test]

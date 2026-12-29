@@ -29746,6 +29746,16 @@
         }
       },
       {
+        "path": "crates/iroha_torii/src/routing/collection_sources.rs",
+        "reason": "Torii reserves the smaller of 64 KiB and the source frame budget when reading transaction history so a short page can carry a continuation cursor. The original request still pays the actual response and cursor costs. This local read budget has no effect on transaction, block or proof validity.",
+        "symbols": [
+          "HISTORY_CONTINUATION_RESERVE"
+        ],
+        "exprs": {
+          "HISTORY_CONTINUATION_RESERVE": "64 * 1024"
+        }
+      },
+      {
         "path": "crates/iroha_torii/src/routing/collection_sources/account_aliases.rs",
         "reason": "Conservative byte accounting for the optional account-alias collection join. ALIAS_TRANSIENT_BYTES reserves room under the original admitted scratch owner for temporary canonical literals, scope and permission selectors; MAX_SCOPE_BYTES bounds one scope string from two already bounded Names and its separator. Scratch exhaustion refuses the read, while alias visibility and SNS decoding keep their original authority. The canonical Name ceiling is separately listed; these derived local projection allowances are not independent transaction or block limits.",
         "symbols": [

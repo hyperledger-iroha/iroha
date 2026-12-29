@@ -119,37 +119,6 @@ theorem bootstrap_succeeds :
 
 witness "iroha.runtime.taira_parliament_bootstrap.schedule.v1" := bootstrap_succeeds
 
-/-- The original plan takes effect at 2,291. Other certificate checks remain abstract. -/
-def historicalCertificate : Certificate :=
-  { certificate with
-    authorization := committed2536Authority
-    plan := committed2536Plan
-    notice := ⟨1, 1800000, 0⟩
-    changeSet := { certificate.changeSet with effective := 2291 } }
-
-def historicalSchedule (height : Nat) (context : Option SignedScheduleContext)
-    (received : Certificate := historicalCertificate) : Bool :=
-  let s := { baseState with
-    identity := none
-    globalScope := true
-    height := height
-    registeredAccount := (· == certificate.runtimeProposer)
-    signedSchedule := context }
-  (scheduleBootstrap crypto [] ⟨1⟩ received).succeeds
-    ⟨emptyLedger, emptyAuthz, arm crypto .parliamentBootstrap received s⟩
-
-theorem historical_schedule_exact :
-    let ctx := committed2536Context
-    historicalSchedule 2282 (some ctx) = true ∧
-    historicalSchedule 2283 (some ctx) = false ∧
-    historicalSchedule 2282 none = false ∧
-    historicalSchedule 2282 (some { ctx with parent := 0 }) = false ∧
-    historicalSchedule 2282 (some { ctx with block := 0 }) = false ∧
-    historicalSchedule 2282 (some { ctx with intent := 0 }) = false ∧
-    historicalSchedule 2282 (some { ctx with instruction := 0 }) = false ∧
-    historicalSchedule 2282 (some ctx) { historicalCertificate with plan := 1 } = false := by
-  decide +kernel
-
 /-! ## Candidate admission with an original network receipt and a full support window -/
 
 def candidatePlan : Candidate.Plan :=

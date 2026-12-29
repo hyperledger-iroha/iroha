@@ -28,7 +28,6 @@ use sha2::{Digest, Sha256};
 
 use super::{ADDRESS_PREFIX, CutError, readable_name, refuse, text::field};
 
-/// The same pair before it is signed.
 pub mod draft;
 
 /// Longest accepted wire. One log entry of one account needs far less.
