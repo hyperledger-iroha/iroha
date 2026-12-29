@@ -33,6 +33,7 @@ structure Tc where
 structure RecordedProposal where
   view : UInt64
   justify : Option Tc
+  exclusion : Option Tc
   deriving DecidableEq, Repr
 
 structure RecordedTimeout where
@@ -52,6 +53,7 @@ structure Record (σ : Type) where
   timeout : Option RecordedTimeout
   lock : Option Qc
   highTc : Option Tc
+  alternateTc : Option Tc
   signing : σ
   deriving DecidableEq, Repr
 
@@ -107,6 +109,8 @@ structure CoreView (σ : Type) where
   verifyTc : Cfg → Tc → Bool
   prepareSigOk : Record σ → Bool
   proposalSigOk : Record σ → Bool
+  /-- The result of repeating `SafetyRecord::check_consistency` on this record. -/
+  consistent : Record σ → Bool
 
 /-- `u64::checked_add`. -/
 def checkedAdd (a b : UInt64) : Option UInt64 :=
@@ -148,10 +152,10 @@ def recommitCandidate {σ : Type} (records : List (Option (Record σ))) (t : UIn
   (match checkedAdd t 2 with | some v1 => (records.filterMap id).find? (fun rec2 => rec2.height == v1) | none => none)
 
 def hasRoundCertificates {σ : Type} (r : Record σ) : Bool :=
-  (if r.lock.isSome then true else (if r.highTc.isSome then true else (if ((match r.timeout with | none => false | some q1 => q1.highPqc.isSome) : Bool) then true else (match r.proposal with | none => false | some q2 => q2.justify.isSome))))
+  (if r.lock.isSome then true else (if r.highTc.isSome then true else (if r.alternateTc.isSome then true else (if ((match r.timeout with | none => false | some q1 => q1.highPqc.isSome) : Bool) then true else (match r.proposal with | none => false | some q2 => q2.justify.isSome)))))
 
 def roundVerify {σ : Type} (core : CoreView σ) (r : Record σ) : Bool :=
-  (if core.prepareSigOk r then (if core.proposalSigOk r then (if ((match core.config r.height with | none => !(hasRoundCertificates r) | some cfg1 => (if cfg1.epochId == r.epoch then cfg1.contains r.height else false)) : Bool) then (if (r.lock.toList ++ (r.timeout.toList.filterMap (fun x2 => x2.highPqc))).all (fun c4 => (match core.config c4.height with | none => false | some q5 => (if q5.contains c4.height then core.verifyQc q5 c4 else false))) then (r.highTc.toList ++ (r.proposal.toList.filterMap (fun x3 => x3.justify))).all (fun c6 => (match core.config c6.height with | none => false | some q7 => (if q7.contains c6.height then core.verifyTc q7 c6 else false))) else false) else false) else false) else false)
+  (if core.prepareSigOk r then (if core.proposalSigOk r then (if ((match core.config r.height with | none => !(hasRoundCertificates r) | some cfg1 => (if cfg1.epochId == r.epoch then cfg1.contains r.height else false)) : Bool) then (if !(core.consistent r) then false else (if (r.lock.toList ++ (r.timeout.toList.filterMap (fun x2 => x2.highPqc))).all (fun c4 => (match core.config c4.height with | none => false | some q5 => (if q5.contains c4.height then core.verifyQc q5 c4 else false))) then ((r.highTc.toList ++ r.alternateTc.toList) ++ (r.proposal.toList.flatMap (fun x3 => x3.justify.toList ++ x3.exclusion.toList))).all (fun c6 => (match core.config c6.height with | none => false | some q7 => (if q7.contains c6.height then core.verifyTc q7 c6 else false))) else false)) else false) else false) else false)
 
 def matchesTip {σ : Type} (core : CoreView σ) (r : Record σ) : Bool :=
   (if r.height != core.height then false else (if r.epoch != core.cfg.epochId then false else (if core.cfg.contains r.height then (if ((match r.parentCommitQc with | none => core.tipHeight == core.genesis | some q1 => (if core.tipHeight != core.genesis then (if q1.kind == .commit then (if q1.height == core.tipHeight then (if (q1.blockHash, q1.result) == (core.tipHash, core.tipResult) then (match core.config q1.height with | none => false | some q2 => (if q2.contains q1.height then core.verifyQc q2 q1 else false)) else false) else false) else false) else false)) : Bool) then (if core.proposalSigOk r then (if core.prepareSigOk r then roundVerify core r else false) else false) else false) else false)))

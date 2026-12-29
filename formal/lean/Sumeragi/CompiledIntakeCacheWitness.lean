@@ -189,6 +189,7 @@ def core : CompiledRestore.CoreView Unit where
   verifyTc := fun _ _ => true
   prepareSigOk := fun _ => true
   proposalSigOk := fun _ => true
+  consistent := fun _ => true
 
 /-- The record of height 2 that carries the CommitQC of height 1. -/
 def record : CompiledRestore.Record Unit where
@@ -201,6 +202,7 @@ def record : CompiledRestore.Record Unit where
   timeout := none
   lock := none
   highTc := none
+  alternateTc := none
   signing := ()
 
 def records : List (Option (CompiledRestore.Record Unit)) := [some record]

@@ -474,6 +474,7 @@ mod tests {
         record.proposal = Some(RecordedProposal {
             view: 1,
             block_hash: Hash32([0xb1; 32]),
+            exclusion: None,
             justify: None,
         });
         record.prepare = Some(RecordedVote {

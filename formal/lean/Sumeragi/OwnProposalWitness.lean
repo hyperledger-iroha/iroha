@@ -147,8 +147,7 @@ theorem pi1_prepares : CompiledSigningProgram.preparePrefix pi1 = some (0, ⟨1,
 re-proposal is justified: an `HonestTimeoutCert` at view 0 binds `(7, 8)`. -/
 theorem leader_justified :
     ∃ tc : HonestTimeoutCert H1 0, ∀ u y, tc.high = some (u, y) → (⟨7, 8⟩ : Value) = y :=
-  justified_event (D := D1) (Q := Q1) (T := T1) (.own s1_sent s1_accepts) (w := 0) rfl pi1_prepares
-    (lock := none) rfl rfl rfl (p := 1) (t := 2) rfl
+  own_justified s1_sent s1_accepts (w := 0) rfl pi1_prepares (lock := none) rfl rfl
 
 /-- The same through the own-proposal theorem directly. -/
 theorem leader_own_justified :
@@ -170,7 +169,7 @@ theorem authored_sent :
     Sent (fun tc => tc = tcNoLock) ⟨40, some tcNoLock, fun x => x, none, some 9, 1, none⟩ :=
   .authored ⟨some me, 1, some tcNoLock⟩ (some tcNoLock) rfl
     ⟨false, some me, true, false, false, some 3, 3, some (some tcNoLock), false, 5, 5, 1, 1,
-      false, false, false, true, false, 0, 40⟩ rfl rfl
+      false, false, false, true, false, 0, 40, none⟩ rfl rfl
     ⟨some me, 40, some tcNoLock, fun x => x, 1, true⟩
     ⟨me, 40, some tcNoLock, some ⟨1, 40, some tcNoLock⟩⟩ rfl rfl rfl rfl rfl
     (fun tc h _ => by cases h; rfl) (fun tc h => by cases h; rfl)

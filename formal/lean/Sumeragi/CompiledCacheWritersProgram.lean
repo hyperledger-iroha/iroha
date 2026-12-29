@@ -103,6 +103,7 @@ def calls : List (Caller × Writer) := [
   (.onTimeout, .verifyQcCached),
   (.timeoutInsert, .tryFormTc),
   (.onTc, .verifyTcCached),
+  (.onTc, .verifyTcCached),
   (.poolInsert, .tryFormQc),
   (.tryFormQc, .cacheCertQc),
   (.retryCertificates, .tryFormQc),

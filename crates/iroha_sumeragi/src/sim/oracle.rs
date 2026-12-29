@@ -1473,7 +1473,7 @@ impl World {
                 }
             }
         }
-        if let Some(tc) = &p.justify {
+        for tc in p.justify.iter().chain(p.exclusion.as_deref()) {
             self.own_in_tc(r, tc, out);
         }
         if let Some(q) = &p.parent_qc {

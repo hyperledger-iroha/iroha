@@ -550,6 +550,92 @@ fn release_follows_the_admitted_authority() {
 }
 
 #[test]
+fn portable_resume_attests_the_first_native_frame_and_scrubs_the_sealed_prefix() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            use crate::sumeragi::node::{PrepareInputs, prepare};
+            use iroha_data_model::parameter::system::ConsensusMode;
+
+            for height in [3_u64, 4] {
+                let mut fixture = crate::snapshot::tests::transferred_checkpoint_fixture();
+                if height == 4 {
+                    fixture.source.commit(Vec::new());
+                    fixture
+                        .kura
+                        .store_block(fixture.source.committed(4).block().clone())
+                        .unwrap();
+                }
+                let _prepared = prepare(PrepareInputs {
+                    state: Arc::clone(&fixture.restored),
+                    events: tokio::sync::broadcast::channel(64).0,
+                    genesis: None,
+                    genesis_account: fixture.source.genesis_account().clone(),
+                    consensus_mode: ConsensusMode::Permissioned,
+                })
+                .unwrap();
+                let read = || {
+                    attest(
+                        &fixture.restored.view(),
+                        status_at(&fixture.source, height),
+                        height,
+                        [92; 32],
+                    )
+                };
+                let original = attest_tip(&fixture.source, [92; 32]).unwrap();
+                same_body_except_fresh_clock(&read().unwrap(), &original);
+                let mut producer =
+                    RetainedAttestationProducer::attach(Arc::clone(&fixture.restored)).unwrap();
+                producer.step();
+                let holder = fixture.kura.retained_attestation();
+                same_body_except_fresh_clock(&read().unwrap(), &original);
+                if height == 3 {
+                    assert!(
+                        holder.current().is_none(),
+                        "the first native frame has no full parent"
+                    );
+                    continue;
+                }
+                let generation = holder
+                    .current()
+                    .expect("the native suffix established authority");
+                let mut foreign = generation.genesis;
+                foreign.result.0[0] ^= 1;
+                let view = fixture.restored.view();
+                let chain = CertifiedChain::new(&view).unwrap();
+                assert!(matches!(
+                    super::super::complete_attestation_proof(&view, &chain, height, foreign),
+                    Err(ProofError::Chain(
+                        crate::sumeragi::certified_chain::ChainReadError::ForeignGenesis
+                    ))
+                ));
+                drop(chain);
+                drop(view);
+                expire_coverage(holder);
+                producer.next_scrub = Instant::now();
+                producer.step();
+                same_body_except_fresh_clock(&read().unwrap(), &original);
+                // Removing old proof data invalidates coverage on the next scrub, even
+                // when the original native target and its parent are both still held.
+                let directory = fixture
+                    .directory
+                    .path()
+                    .join("transfer/kura/checkpoint_prefix");
+                std::fs::remove_file(directory.join(format!("{:020}.norito", 2))).unwrap();
+                producer.next_scrub = Instant::now();
+                producer.next_scrub_chunk = Instant::now();
+                producer.step();
+                producer.step();
+                assert!(holder.poisoned.load(Ordering::Acquire));
+                assert!(read().is_err());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
 fn an_adopted_store_mints_scrubs_and_serves_from_the_archived_decision() {
     // A complete scrub pass reaches A+1 and joins it to the archived decision. Before the floor
     // it read the archive as current frames, and the refusal poisoned every later attestation.
@@ -558,6 +644,12 @@ fn an_adopted_store_mints_scrubs_and_serves_from_the_archived_decision() {
     let attest_adopted = |challenge| {
         let view = store.state().view();
         let status = SumeragiStatus {
+            config_fingerprint: store
+                .kura()
+                .taira_origin()
+                .unwrap()
+                .config_fingerprint()
+                .unwrap(),
             instance: crate::sumeragi::certified_chain::CertifiedChain::new(&view)
                 .unwrap()
                 .instance()

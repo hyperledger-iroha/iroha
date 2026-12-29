@@ -76,11 +76,11 @@ def conflictBase : RecordInput :=
 
 /-- The compiled restore for the acknowledged record: R4 at tip 2. -/
 def rec : CompiledRestore.Record RecordImage :=
-  ⟨1, 2, 5, 3, none, none, none, none, none, R⟩
+  ⟨1, 2, 5, 3, none, none, none, none, none, none, R⟩
 
 def core : CompiledRestore.CoreView RecordImage :=
   ⟨(), 1, 0, 3, ⟨2, fun _ => true⟩, 2, 0, 0, fun _ => some ⟨2, fun _ => true⟩,
-   fun _ _ => true, fun _ _ => true, fun _ => true, fun _ => true⟩
+   fun _ _ => true, fun _ _ => true, fun _ => true, fun _ => true, fun _ => true⟩
 
 def decode : Nat → Except CompiledRestore.RecordError (CompiledRestore.Record RecordImage)
   | 0 => .ok rec

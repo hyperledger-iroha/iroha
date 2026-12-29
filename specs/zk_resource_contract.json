@@ -35029,6 +35029,17 @@
           ]
         },
         {
+          "reason": "Each snapshot Merkle leaf needs 64 hexadecimal characters for its SHA-256 digest. This minimum encoded width rejects impossible sidecars before decoding. The payload and chunk size determine the separate maximum sidecar size.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/snapshot/transfer/transport.rs",
+              "sites": {
+                "leaves > original.artifact.length / 64": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "Each already checked leaf contributes four fixed width digests to the optional archive. This lower bound avoids counting an impossible transport record. It cannot admit a record, change verification or raise the transport limit.",
           "files": [
             {

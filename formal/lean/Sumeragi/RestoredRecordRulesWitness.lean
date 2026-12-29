@@ -41,13 +41,14 @@ def record4 : SafetyRecord where
   key := 0
   height := 5
   parentCommitQc := some parent4
-  proposal := some ⟨2, block32, some tc4⟩
+  proposal := some ⟨2, block32, some tc4, none⟩
   proposalSignature := some 11
   prepare := none
   prepareSignature := none
   timeout := some ⟨2, some lock4⟩
   lock := some lock4
   highTc := some tc4
+  alternateTc := none
   firstPrepare := none
 
 /-- **The four-validator record is consistent** under any checks that accept its key and its
@@ -57,7 +58,7 @@ theorem record4_ok (chk : Checks) (key : chk.keyWellFormed 0 = true) (lock : chk
     checkConsistency chk record4 = .ok () := by
   have here : PrepareHere chk record4 lock4 := ⟨rfl, rfl, rfl, rfl, rfl, lock⟩
   have tcHere : TcHere chk record4 tc4 := ⟨rfl, rfl, rfl, rfl, tc⟩
-  refine (checkConsistency_ok_iff chk).mpr ⟨?_, ?_, key, ?_, ?_, ?_, ?_, ?_⟩
+  refine (checkConsistency_ok_iff chk).mpr ⟨?_, ?_, key, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · exact Or.inl rfl
   · exact Or.inr rfl
   · intro qc h
@@ -69,6 +70,7 @@ theorem record4_ok (chk : Checks) (key : chk.keyWellFormed 0 = true) (lock : chk
   · intro t h
     cases h
     exact tcHere
+  · intro _ h; cases h
   · intro t h qc hq
     cases h
     cases hq
@@ -85,6 +87,40 @@ def chkAll : Checks := ⟨fun _ => true, fun _ => true, fun _ => true⟩
 
 theorem record4_ok_all : checkConsistency chkAll record4 = .ok () :=
   record4_ok chkAll rfl rfl rfl rfl
+
+/-- Two quorums can agree on the reports of their common signers 0 and 1
+while only the first sees signer 2's prepare. -/
+def mixed4 : CompiledTcVerifierProgram.TimeoutCert :=
+  { tc4 with entries := [⟨0, none⟩, ⟨1, none⟩, ⟨2, some 1⟩] }
+
+def empty4 : CompiledTcVerifierProgram.TimeoutCert :=
+  { tc4 with entries := [⟨0, none⟩, ⟨1, none⟩, ⟨3, none⟩], highPqc := none }
+
+/-- The structural checker accepts a fresh proposal with a covering exclusion.
+The round verifier must still validate both certificates. -/
+def excluded4 : SafetyRecord :=
+  { record4 with
+    highTc := some mixed4
+    alternateTc := some empty4
+    proposal := some ⟨2, zero32, some mixed4, some empty4⟩ }
+
+theorem excluded4_ok : checkConsistency chkAll excluded4 = .ok () := by rfl
+
+theorem excluded4_independent :
+    checkConsistency chkAll { excluded4 with alternateTc := none } = .ok () := by rfl
+
+theorem sameHigh_rejected :
+    checkConsistency chkAll { excluded4 with alternateTc := some mixed4 } = .error .inconsistent := by rfl
+
+/-- A retained alternate may be older than the high QC. Using it as the proposal's
+exclusion in that case is rejected even though its record slot is legal. -/
+theorem oldExclusion_rejected :
+    let old := { empty4 with view := 0 }
+    checkConsistency chkAll { record4 with alternateTc := some old } = .ok () ∧
+    checkConsistency chkAll { excluded4 with
+      alternateTc := some old
+      proposal := some ⟨2, zero32, some mixed4, some old⟩ } = .error .inconsistent := by
+  exact ⟨rfl, rfl⟩
 
 /-- The compiled `decode` returns the record when its frame reads it and both signatures
 verify. -/
@@ -110,6 +146,7 @@ def finding2 : SafetyRecord where
   timeout := some ⟨2, some q3⟩
   lock := some q3
   highTc := none
+  alternateTc := none
   firstPrepare := none
 
 /-- **Finding 2's record is `Inconsistent`** under every `Checks`: `check_consistency`

@@ -133,11 +133,11 @@ def test_added_overflow_assert_fails_check(gate, discovered, sumeragi_reducer_mi
     items, sources = discovered
     mir = change_item(
         sumeragi_reducer_mir, ENTER,
-        "        _19 = core::num::<impl u64>::saturating_add(move _20, const 2_u64) -> [return: bb11, unwind: bb90];\n",
+        "        _19 = core::num::<impl u64>::saturating_add(move _20, const 2_u64) -> [return: bb11, unwind: bb92];\n",
         "        _200 = AddWithOverflow(copy _20, const 2_u64);\n"
         "        assert(!move (_200.1: bool), \"attempt to compute `{} + {}`, which would overflow\", "
-        "copy _20, const 2_u64) -> [success: bb11, unwind: bb90];\n    }\n\n    bb200: {\n"
-        "        _19 = core::num::<impl u64>::saturating_add(move _20, const 2_u64) -> [return: bb11, unwind: bb90];\n")
+        "copy _20, const 2_u64) -> [success: bb11, unwind: bb92];\n    }\n\n    bb200: {\n"
+        "        _19 = core::num::<impl u64>::saturating_add(move _20, const 2_u64) -> [return: bb11, unwind: bb92];\n")
     table = gate.build_table(rebuild(gate, items, mir), sources)
     problems = gate.check(table, pinned(), {"reducer"})
     assert any(p.startswith("new site:") and "enter_height" in p and " add " in p for p in problems), problems
@@ -227,7 +227,7 @@ def item_of(gate, mir, header):
 
 
 DERIVED = r"^fn api::<impl at crates/iroha_sumeragi/src/api\.rs:18:61: 18:75>::deserialize\(_1: &Archived<ApplicationControlContext>\)"
-GENERATED = r"^fn message::<impl at crates/iroha_sumeragi/src/message\.rs:631:1: 631:17>::availability_frames\("
+GENERATED = r"^fn message::<impl at crates/iroha_sumeragi/src/message\.rs:673:1: 673:17>::availability_frames\("
 
 
 def test_sourceless_panic_must_be_decided_by_a_match(gate, sumeragi_reducer_mir):
@@ -517,7 +517,7 @@ BLANK = r"^fn restart::<impl at crates/iroha_sumeragi/src/machine/restart\.rs:[^
 
 
 def test_capacity_premise_follows_the_mir(gate, discovered, sumeragi_reducer_mir):
-    """`recent_headers_capacity` covers restart.rs:176 only while `skip` is a saturating_sub of the
+    """`recent_headers_capacity` covers restart.rs:182 only while `skip` is a saturating_sub of the
     same vector's length; a different callee there fails `--check`."""
     items, sources = discovered
     mir = change_item(sumeragi_reducer_mir, BLANK, "core::num::<impl usize>::saturating_sub(move _31",
@@ -552,7 +552,7 @@ def test_replay_footprint_premise_pins_both_counts(gate, sumeragi_reducer_mir):
     assert premise(item, {"block": "bb3"})
     for before, after in (
         ("Pools::len(move _4)", "Pools::capacity(move _4)"),
-        (".70: machine::prepare_replay", ".71: machine::prepare_replay"),
+        (".71: machine::prepare_replay", ".70: machine::prepare_replay"),
         ("Vec::<Vote>::len(move _6)", "Vec::<Vote>::capacity(move _6)"),
         ("AddWithOverflow(copy _3, copy _5)", "AddWithOverflow(copy _3, copy _3)"),
         ("assert(!move (_7.1: bool)", "assert(move (_7.1: bool)"),

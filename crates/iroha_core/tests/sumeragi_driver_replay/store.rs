@@ -83,13 +83,14 @@ fn sign_and_execute(
     let verifier = Verifier::new(&crypto, &h.instance, &h.epoch, committee);
     let block_hash = body.hash(&crypto);
     // The first view above genesis carries neither a timeout nor a parent QC.
-    let digest = att_digest(&crypto, None, None);
+    let digest = att_digest(&crypto, None, None, None);
     let request = proposal_signing_request(body, block_hash, h.origin_view, digest, false);
     let proposal = Proposal {
         instance: h.instance,
         height: h.height,
         view: h.origin_view,
         header: h.clone(),
+        exclusion: None,
         justify: None,
         parent_qc: None,
         sig: signer.sign_proposal(&request, admission).unwrap(),

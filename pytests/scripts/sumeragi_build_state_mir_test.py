@@ -41,6 +41,7 @@ BUILT = "::on_payload_built(_1: &mut Core, _2: u64, _3: std::option::Option<Buil
 WITNESS = "::on_control_witness_built(_1: &mut Core, _2: u64,"
 READY = "::on_payload_ready(_1: &mut Core, _2: u64) -> ()"
 RESET = "::reset_view(_1: &mut Core) -> ()"
+RETRY = "::retry_excluded_high(_1: &mut Core, _2: Hash32)"
 RESTORE = "::restore_round(_1: &mut Core, _2: SafetyRecord) -> ()"
 ENTER = "::enter_height(_1: &mut Core, _2: u64, _3: bool) -> ()"
 ADVANCE = "::advance_to(_1: &mut Core, _2: u64, _3: bool) -> ()"
@@ -61,6 +62,12 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
 
 
 @pytest.mark.parametrize(("header", "old", "new", "lean"), [
+    # A retry at the exact deadline is eligible only with the right checked witness and body.
+    (RETRY, "_7 = Ge(move _8, move _9)", "_7 = Gt(move _8, move _9)", "i.now.toNat > min"),
+    ("::retry_excluded_high::{closure#0}(_1:", ">::eq(move _4, move _7)", ">::ne(move _4, move _7)",
+     "tc.view.toNat + 1 != s.view.toNat"),
+    ("::retry_excluded_high::{closure#0}::{closure#0}(_1:", ">::eq(move _3, copy _4)", ">::ne(move _3, copy _4)",
+     "q.fields.value.blockHash != i.hash"),
     # A Scheduled build would wait one tick past its due time.
     (TICK, "_5 = Ge(move _6, move _7)", "_5 = Gt(move _6, move _7)", "decide (i.now > due)"),
     # Only an infinite deadline would expire.
@@ -78,7 +85,7 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
     # on_payload_ready would not mark the build ready.
     (READY, "(*_12) = const true;", "(*_12) = const false;", ".requested r deadline false } else s"),
     # A record resuming at the current view would write it.
-    (RESTORE, "_41 = Gt(copy _31, move _42)", "_41 = Ge(copy _31, move _42)", "decide (r.resume ≥ s.view)"),
+    (RESTORE, "_44 = Gt(copy _31, move _45)", "_44 = Ge(copy _31, move _45)", "decide (r.resume ≥ s.view)"),
 ])
 def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, lean):
     # The unmutated program is the committed output (`test_regenerates`).
@@ -88,6 +95,13 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
 
 
 @pytest.mark.parametrize(("header", "old", "new"), [
+    # Retry must compare with Idle, use the actual local fetch delay and call the TC verifier.
+    ("::retry_excluded_high::promoted[0]: &Build", "_1 = Build::Idle;", "_1 = Build::Scheduled(const 0_u64);"),
+    (RETRY, "api::LocalParams).7: u64", "api::LocalParams).6: u64"),
+    (RETRY, "let mut _18: &types::Hash32;", "let mut _18: &u64;"),
+    (RETRY, "switchInt(move _12) -> [0: bb9, otherwise: bb8]", "switchInt(move _12) -> [0: bb8, otherwise: bb8]"),
+    ("::retry_excluded_high::{closure#0}::{closure#1}(_1:", "permits_fresh_with(copy _3, copy _2)",
+     "permits_fresh_with(copy _3, copy _3)"),
     # request_build requests a build although the leader is not eligible.
     (REQUEST, "switchInt(move _2) -> [0: bb3, otherwise: bb4];", "switchInt(move _2) -> [0: bb4, otherwise: bb4];"),
     # wait_for_work requests a build for an oversized payload.
@@ -104,7 +118,9 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     # on_body would store a body under a hash it did not compute.
     (WANTED, "_0 = std::option::Option::<Hash32>::Some(copy _3);", "_0 = std::option::Option::<Hash32>::Some(copy _4);"),
     # enter_height changes the view without reset_view.
-    (ENTER, "_46 = round::<impl Core>::reset_view(copy _1) -> [return: bb23, unwind: bb88];", "goto -> bb23;"),
+    (ENTER, "_46 = round::<impl Core>::reset_view(copy _1) -> [return: bb23, unwind: bb90];", "goto -> bb23;"),
+    # The cleared proposal must belong to this machine.
+    (ENTER, "Option::<machine::Held>::None", "Option::<predecessor::Held>::None"),
     # advance_to changes the view without reset_view (the reused view-invariant check).
     (ADVANCE, "_7 = round::<impl Core>::reset_view(copy _1) -> [return: bb3, unwind continue];", "goto -> bb3;"),
 ])
@@ -122,7 +138,7 @@ def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header,
     # A new writer of Core.fresh_build.
     "_98 = &mut ((*_1).43: std::option::Option<machine::FreshBuild>);",
     # A new writer of Core.blocks.
-    "_98 = &mut ((*_1).60: std::collections::BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>);",
+    "_98 = &mut ((*_1).61: std::collections::BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>);",
     # A new writer of Core.crypto (the hash function would change).
     "_98 = &mut ((*_1).1: std::boxed::Box<dyn crypto::Crypto>);",
     # A new writer of Core.view.
@@ -182,7 +198,7 @@ def test_restore_region_rejects_an_unreviewed_callee(gate, reducer_mir):
 
 def test_enter_height_dominance(gate, reducer_mir):
     # A path from enter_height's entry to its propose call that skips the resets.
-    mutated = replace_in_item(reducer_mir, ENTER, "((*_1).19: bool) = const true;\n        goto -> bb76;",
-                              "((*_1).19: bool) = const true;\n        goto -> bb69;")
+    mutated = replace_in_item(reducer_mir, ENTER, "((*_1).19: bool) = const true;\n        goto -> bb78;",
+                              "((*_1).19: bool) = const true;\n        goto -> bb71;")
     with pytest.raises(gate.Unsupported, match="around"):
         gate.calls(mutated)

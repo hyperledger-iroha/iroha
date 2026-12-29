@@ -73,6 +73,8 @@ pub fn approx_size(msg: &WireMessage) -> u64 {
                 + header_size(&p.proposal.header)
                 + 1
                 + p.proposal.justify.as_ref().map_or(0, tc_size)
+                + 1
+                + p.proposal.exclusion.as_deref().map_or(0, tc_size)
                 + opt_qc_size(p.proposal.parent_qc.as_ref())
                 + 1
                 + 8

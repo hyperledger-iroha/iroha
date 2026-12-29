@@ -3,12 +3,13 @@ import Sumeragi.AvailabilityBroadcast
 /-!
 # The lock-superseded release (§7.4 body durability)
 
-The node driver keeps every stored body of an unapplied height, with one exception. When a
+This module models the lock branch of early release. When a
 safety record of height `h` that carries the lock `L` is durable, the driver releases a stored
 body `b` of height `h` if `b` is not `L`'s block, not the block of the record's TC high
 PrepareQC, not a body the core still names or holds, and this node signed `b` (as proposer or
 Prepare voter, with any of its keys) at no view `≥ L.view`. A body known to be unsigned can
-be released even without a lock. The Rust predicate is `driver::custody::releasable`.
+be released even without a lock. `TimeoutExclusion.Record.canDrop` adds the
+TC filter that `driver::custody::BodyLedger::durable` applies before `releasable`.
 
 `Decision` describes one decision at an unapplied height. `LockChecked` requires a verified
 durable PrepareQC. `Tracked` requires the signer's view bound for this block to cover its

@@ -210,6 +210,7 @@ fn proposal(byte: u8) -> iroha_sumeragi::message::Proposal {
             skipped_leaders: Vec::new(),
             control_witness: ControlWitness::empty(),
         },
+        exclusion: None,
         justify: None,
         parent_qc: None,
         sig: vote.sig,

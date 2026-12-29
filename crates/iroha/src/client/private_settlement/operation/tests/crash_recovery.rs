@@ -2673,6 +2673,7 @@ fn audit_wait_options() -> PrivateSettlementRunOptions {
 /// for before the approval.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_waits_for_an_audit_approved_after_promotion_and_settles_in_one_call() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.audit_at(scripted.clone(), scripted.now_unix_ms() + 650);
@@ -2730,6 +2731,7 @@ async fn private_settlement_waits_for_an_audit_approved_after_promotion_and_sett
 /// round's `RoundPending` with the journal's Prepare round still waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_prepare_audit_wait_polls_at_its_own_interval_or_the_workflow_one() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     for (own, slept) in [
         (None, vec![250; 4]),
         (Some(Duration::from_millis(100)), vec![100; 10]),
@@ -2783,6 +2785,7 @@ async fn private_settlement_prepare_audit_wait_polls_at_its_own_interval_or_the_
 /// and the Prepare round stays waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_prepare_audit_wait_ends_on_terminal_custody_without_a_vote() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.audit_at(scripted.clone(), u64::MAX);
@@ -2973,6 +2976,7 @@ fn per_leg(sidecars: &Sidecars, requests: &std::ops::Range<usize>, stage: &str) 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_never_counts_a_member_that_refused_a_promotion_that_fell_short()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.audit_at(scripted.clone(), u64::MAX);
@@ -3021,6 +3025,7 @@ async fn private_settlement_audit_wait_never_counts_a_member_that_refused_a_prom
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_never_counts_a_member_that_refused_beside_a_sibling_that_fell_short()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.audit_at(scripted.clone(), u64::MAX);
@@ -3068,6 +3073,7 @@ async fn private_settlement_audit_wait_never_counts_a_member_that_refused_beside
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_ends_on_one_leg_s_terminal_rows_before_uploading_for_a_short_sibling()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.audit_at(scripted.clone(), u64::MAX);
@@ -3101,6 +3107,7 @@ async fn private_settlement_audit_wait_ends_on_one_leg_s_terminal_rows_before_up
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_first_start_returns_terminal_acknowledgements_over_a_sibling_s_promotion_error()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars
@@ -3178,6 +3185,7 @@ async fn a_missing_member_beside_a_conflicted_one_is_promoted_and_the_call_settl
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_promotes_a_missing_member_beside_a_conflicted_one_in_a_new_process()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     a_missing_member_beside_a_conflicted_one_is_promoted_and_the_call_settles(true).await;
 }
 
@@ -3185,6 +3193,7 @@ async fn private_settlement_audit_wait_promotes_a_missing_member_beside_a_confli
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_promotes_a_missing_member_beside_a_conflicted_one_after_a_failed_call()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     a_missing_member_beside_a_conflicted_one_is_promoted_and_the_call_settles(false).await;
 }
 
@@ -3196,6 +3205,7 @@ async fn private_settlement_audit_wait_promotes_a_missing_member_beside_a_confli
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_bounds_whole_promotions_while_fewer_than_three_members_answer_status()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.audit_at(scripted.clone(), u64::MAX);
@@ -3255,6 +3265,7 @@ async fn private_settlement_audit_wait_bounds_whole_promotions_while_fewer_than_
 /// more upload), and asks for no vote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_bounds_uploads_to_an_unbound_member_whose_uploads_fail() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.audit_at(scripted.clone(), u64::MAX);
@@ -3336,6 +3347,7 @@ async fn a_normal_audit_delay_sees_uploads_only_in_the_first_pass(continuing: bo
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_uploads_nothing_after_a_first_start_during_a_normal_audit_delay()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     a_normal_audit_delay_sees_uploads_only_in_the_first_pass(false).await;
 }
 
@@ -3343,6 +3355,7 @@ async fn private_settlement_audit_wait_uploads_nothing_after_a_first_start_durin
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_uploads_nothing_after_a_new_process_s_first_pass_during_a_normal_audit_delay()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     a_normal_audit_delay_sees_uploads_only_in_the_first_pass(true).await;
 }
 
@@ -3352,6 +3365,7 @@ async fn private_settlement_audit_wait_uploads_nothing_after_a_new_process_s_fir
 /// approve the call settles. Leg 1 keeps its bound members and is not promoted again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_restores_members_that_lost_their_records_within_the_call() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     let now = scripted.now_unix_ms();
@@ -3388,6 +3402,7 @@ async fn private_settlement_audit_wait_restores_members_that_lost_their_records_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_first_start_at_the_threshold_votes_in_its_first_pass_without_sleeping()
 {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     let (settled, _) = audit_call(&open(), &sidecars, &audit_wait_options()).await;
@@ -3514,6 +3529,7 @@ async fn a_member_that_recovered_from_a_conflict_is_challenged_and_signs(provisi
 /// B3-R, control 1, a member that holds this journal's record again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_challenges_a_member_that_recovered_from_a_conflict() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     a_member_that_recovered_from_a_conflict_is_challenged_and_signs(false).await;
 }
 
@@ -3521,6 +3537,7 @@ async fn private_settlement_audit_wait_challenges_a_member_that_recovered_from_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_challenges_a_recovered_member_holding_only_provisional_material()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     a_member_that_recovered_from_a_conflict_is_challenged_and_signs(true).await;
 }
 
@@ -3532,6 +3549,7 @@ async fn private_settlement_audit_wait_challenges_a_recovered_member_holding_onl
 /// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_challenges_a_persistently_conflicted_member_once_per_call() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.audit_at(scripted.clone(), u64::MAX);
@@ -3577,6 +3595,7 @@ async fn private_settlement_audit_wait_challenges_a_persistently_conflicted_memb
 /// leg 0's Prepare QC carries its signature. At 8457c43397 it is sent nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_challenges_a_bound_member_that_reports_no_row() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.audit_at(scripted.clone(), u64::MAX);
@@ -3641,6 +3660,7 @@ async fn private_settlement_audit_wait_challenges_a_bound_member_that_reports_no
 /// signature. At 8457c43397 it is sent nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_rehydrates_a_challenged_member_that_lost_its_material() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.audit_at(scripted.clone(), u64::MAX);
@@ -3745,6 +3765,7 @@ async fn a_failing_challenge_stays_within_its_allowance(
 /// no second promotion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_bounds_a_challenged_member_whose_uploads_keep_failing() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     a_failing_challenge_stays_within_its_allowance(
         |sidecars| {
             sidecars
@@ -3768,6 +3789,7 @@ async fn private_settlement_audit_wait_bounds_a_challenged_member_whose_uploads_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_audit_wait_never_rehydrates_a_challenge_refused_by_conflict_or_admission()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     a_failing_challenge_stays_within_its_allowance(
         |sidecars| {
             hold_under_another_certificate(sidecars, 3);

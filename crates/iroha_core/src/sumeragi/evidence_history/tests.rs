@@ -382,6 +382,7 @@ fn original_history_refuses_false_parent_qc_reports_and_preserves_signed_safety_
                 skipped_leaders: topology.skipped_leader_keys(&config.committee, 0),
                 control_witness: ControlWitness::empty(),
             },
+            exclusion: None,
             justify: None,
             parent_qc: Some(qc),
             sig: Signature([0; SIGNATURE_LEN]),

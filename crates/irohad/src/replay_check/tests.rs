@@ -250,6 +250,25 @@ fn check_replay_authenticates_signed_genesis_before_replay_and_never_writes() {
 }
 
 #[test]
+fn checkpoint_receive_rejects_copied_tip_drift() {
+    let root = tempfile::tempdir().unwrap();
+    let config = store_config(root.path());
+    populate_store(&config, 2);
+    let copy = open_store_read_only(&config).unwrap();
+    let second = NonZeroUsize::new(2).unwrap();
+    let expected = copy.get_durable_block_hash(second).unwrap();
+    require_copied_tip(&copy, second, expected).unwrap();
+    let foreign = copy.get_durable_block_hash(NonZeroUsize::MIN).unwrap();
+    assert!(require_copied_tip(&copy, second, foreign).is_err());
+    for expected_height in [1, 3] {
+        assert!(
+            require_copied_tip(&copy, NonZeroUsize::new(expected_height).unwrap(), expected)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn replay_history_conflict_requires_the_specific_refusal_and_durable_identities() {
     let root = tempfile::tempdir().unwrap();
     let config = store_config(root.path());
