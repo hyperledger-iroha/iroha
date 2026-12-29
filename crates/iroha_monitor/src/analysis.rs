@@ -19,8 +19,10 @@ pub(crate) enum Progress {
     /// No fresh observation.
     #[default]
     Unknown,
-    /// No work awaits inclusion.
+    /// No queued, in-flight or unmerged work observed.
     Idle,
+    /// A local lane has applied a frame beyond its global merge frontier.
+    Unmerged,
     /// Work is queued and no progress has been seen yet.
     Pending,
     /// Height advanced or the queue shrank on the latest observation.
@@ -35,6 +37,7 @@ impl Progress {
         match self {
             Self::Unknown => "unknown",
             Self::Idle => "idle",
+            Self::Unmerged => "unmerged",
             Self::Pending => "pending",
             Self::Advancing => "advancing",
             Self::Stalled => "stalled",

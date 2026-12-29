@@ -233,7 +233,12 @@ impl PeerSlot {
         }
         let before = self.latest.as_ref().and_then(PeerSnapshot::primary_notice);
         let after = sample.primary_notice();
-        if before != after {
+        // A crash can break a pooled connection before new connections are
+        // refused. Keep the latest diagnostic without opening a second incident.
+        let still_offline = self.health == PeerHealth::Offline
+            && after.is_some_and(|notice| notice.kind == NoticeKind::StatusFetchFailed)
+            && !sample.received_response();
+        if before != after && !still_offline {
             // Keep routine capability announcements out of the recovery burst.
             if let Some(alert) =
                 after.filter(|notice| !recovering || notice.level != NoticeLevel::Info)
@@ -260,6 +265,24 @@ impl PeerSlot {
             }
         }
         self.latest = Some(sample);
+    }
+
+    /// Combine the public status window with the latest lane read. A restarted
+    /// peer may have an empty queue while durable frames await a global merge.
+    pub fn assess(&self, now: Instant, refresh: Duration, tip: Option<u64>) -> Assessment {
+        let mut assessment = self.history.assess(now, refresh, tip);
+        if assessment.progress == Progress::Idle
+            && let Some(sample) = &self.latest
+            && sample.details.lanes().iter().any(|lane| {
+                lane.instance
+                    .as_ref()
+                    .is_some_and(|round| round.applied_height > lane.merged)
+            })
+        {
+            // The gap alone says nothing about how long work has been queued.
+            assessment.progress = Progress::Unmerged;
+        }
+        assessment
     }
 
     fn classify(&self) -> PeerHealth {

@@ -464,6 +464,67 @@ fn full_outage_hides_current_quorum_and_restores_only_fresh_signers() {
 }
 
 #[test]
+fn restored_lane_work_stays_visible_with_an_empty_transaction_queue() {
+    let mut app = live(4);
+    let start = app.started;
+    for index in 0..4 {
+        let mut update = signed_sample(index, 9, 1);
+        let status = update.snapshot.status.as_mut().unwrap();
+        status.queue_size = 3;
+        status.queue_queued = 2;
+        status.queue_inflight = 1;
+        app.record(update, start);
+    }
+    assert_eq!(
+        format_headless_line(&app)
+            .matches("queued 2 in-flight 1")
+            .count(),
+        4
+    );
+    for index in 0..4 {
+        app.record(signed_outage(index), start + Duration::from_secs(1));
+    }
+    let offline = format_headless_line(&app);
+    assert_eq!(
+        offline.matches("tx —/— queued — in-flight — TPS —").count(),
+        4
+    );
+    assert!(!offline.contains("Sumeragi lanes"));
+
+    // The lane store recovered a frame that the global ledger has yet to merge.
+    for index in 0..4 {
+        let mut update = signed_sample(index, 9, 9000);
+        let lane = &mut update.snapshot.details.lanes.as_mut().unwrap()[0];
+        lane.merged = 3;
+        lane.merged_at = 7;
+        app.record(update, start + Duration::from_secs(9));
+        let peer = &app.peers[index];
+        assert_eq!(peer.health, PeerHealth::Healthy);
+        assert_eq!(peer.assessment.tps, None);
+        assert_eq!(peer.assessment.queue_delta, None);
+        assert_eq!(peer.note(), "unmerged");
+    }
+    app.page = Page::Consensus;
+    assert!(screen(&app, 126, 32).0.contains("unmerged"));
+    let restored = format_headless_line(&app);
+    assert_eq!(restored.matches("applied 4 merged 3").count(), 4);
+    assert_eq!(restored.matches("unmerged").count(), 4);
+
+    for index in 0..4 {
+        app.record(
+            signed_sample(index, 10, 10000),
+            start + Duration::from_secs(10),
+        );
+        assert_eq!(app.peers[index].note(), "advancing");
+        app.record(
+            signed_sample(index, 10, 11000),
+            start + Duration::from_secs(11),
+        );
+        assert_eq!(app.peers[index].note(), "idle");
+    }
+}
+
+#[test]
 fn cold_start_requires_transport_failures_on_every_peer_to_report_an_outage() {
     let mut cold = live(4);
     for index in 0..3 {
@@ -808,6 +869,72 @@ fn replicated_observations_do_not_multiply_ledger_counters() {
 }
 
 #[test]
+fn outage_and_recovery_use_the_utc_boundary_even_between_subsecond_polls() {
+    let mut app = live(1);
+    app.start_utc = Duration::from_millis(86_399_900);
+    let start = app.started;
+    app.record(signed_sample(0, 7, 1), start);
+    assert!(format_headless_line(&app).contains("23:59:59 UTC"));
+    write_headless_frame(&mut app, io::sink()).unwrap();
+
+    app.record(signed_outage(0), start + Duration::from_millis(200));
+    let outage = format_headless_line(&app);
+    assert!(outage.contains("00:00:00 UTC") && outage.contains("All peers down"));
+    assert_eq!(app.events.back().unwrap().utc, 86_400);
+
+    app.record(
+        signed_sample(0, 7, 1_300),
+        start + Duration::from_millis(1_300),
+    );
+    let recovery = format_headless_line(&app);
+    assert!(recovery.contains("00:00:01 UTC"));
+    assert!(recovery.contains("00:00:01 OK 127.0.0.1:8080: telemetry restored after 1s"));
+}
+
+#[test]
+fn a_dropped_connection_then_refused_polls_are_one_offline_incident() {
+    let mut app = live(1);
+    let start = app.started;
+    app.record(signed_sample(0, 7, 1), start);
+    let mut dropped = signed_outage(0);
+    dropped.snapshot.notices[0].message = "error sending request".into();
+    app.record(dropped, start + Duration::from_secs(1));
+    let mut first = Vec::new();
+    write_headless_frame(&mut app, &mut first).unwrap();
+    assert!(
+        String::from_utf8(first)
+            .unwrap()
+            .contains("CRIT 127.0.0.1:8080: error sending request")
+    );
+
+    app.record(signed_outage(0), start + Duration::from_secs(2));
+    let line = format_headless_line(&app);
+    assert!(line.contains("All peers down") && line.contains("connection failed"));
+    assert!(app.events.is_empty(), "{line}");
+
+    // A responding service with a status error is a distinct observation.
+    let mut busy = signed_outage(0);
+    busy.snapshot.notices[0] = PeerNotice {
+        kind: NoticeKind::StatusUnavailable,
+        level: NoticeLevel::Warning,
+        message: "503 Service Unavailable".into(),
+    };
+    app.record(busy, start + Duration::from_secs(3));
+    assert_eq!(app.peers[0].health, PeerHealth::Unavailable);
+    assert!(app.events.back().unwrap().message.contains("503"));
+    app.record(signed_sample(0, 7, 4_000), start + Duration::from_secs(4));
+    assert!(
+        app.events
+            .back()
+            .unwrap()
+            .message
+            .contains("restored after 3s")
+    );
+    app.record(signed_outage(0), start + Duration::from_secs(5));
+    assert_eq!(app.events.back().unwrap().severity, EventSeverity::Critical);
+}
+
+#[test]
 fn simultaneous_restarts_emit_all_pending_events_once_after_a_successful_write() {
     let mut app = live(4);
     let start = app.started;
@@ -955,7 +1082,7 @@ fn incident_details_and_recovery_survive_filtering_and_failed_samples() {
     assert_eq!(
         app.events
             .iter()
-            .filter(|event| event.utc == app.start_utc + 5
+            .filter(|event| event.utc == app.start_utc.as_secs() + 5
                 && event.severity == EventSeverity::Recovery
                 && event.message == "127.0.0.1:8081: telemetry restored after 4s")
             .count(),

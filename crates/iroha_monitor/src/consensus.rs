@@ -5,7 +5,10 @@ use iroha_data_model::{
     sumeragi_lanes::SumeragiLaneStatus,
 };
 use iroha_model_base::topology::is_valid_committee_size;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Details {
@@ -54,8 +57,13 @@ pub(crate) struct Lane {
 
 impl Lane {
     pub fn incarnation_prefix(&self) -> String {
-        let [a, b, c, d, e, f, ..] = self.incarnation;
-        format!("{a:02x}{b:02x}{c:02x}{d:02x}{e:02x}{f:02x}…")
+        let prefix = &self.incarnation[..6];
+        let mut label = String::with_capacity(prefix.len() * 2 + '…'.len_utf8());
+        for byte in prefix {
+            write!(label, "{byte:02x}").expect("write to String");
+        }
+        label.push('…');
+        label
     }
 
     /// The runner starts a member or observer at the global *applied* height.
@@ -107,7 +115,6 @@ pub(crate) struct Round {
 
 impl From<SumeragiStatus> for Round {
     fn from(s: SumeragiStatus) -> Self {
-        use std::fmt::Write as _;
         let mut instance = format!("{}:", s.config_fingerprint);
         for byte in s.instance {
             write!(&mut instance, "{byte:02x}").expect("write to String");
@@ -393,6 +400,14 @@ impl<'a> LaneRounds<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incarnation_prefix_formats_only_the_first_six_bytes() {
+        let mut lane = Lane::default();
+        lane.incarnation[..7].copy_from_slice(&[0, 1, 10, 16, 171, 255, 42]);
+        assert_eq!(lane.incarnation_prefix(), "00010a10abff…");
+    }
+
     #[test]
     fn counts_distinct_eligible_signers_in_the_same_round() {
         assert_eq!(committee_size("4"), Ok(4));

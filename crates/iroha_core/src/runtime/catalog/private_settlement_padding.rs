@@ -30,72 +30,33 @@ impl ReleaseCatalog {
         else {
             return Err(failure("missing pool policy successor"));
         };
-        let code = template.code.clone();
+        let mut projection = single_rebind::BundleProjection::new(&base, &template.code);
         let owners: Vec<_> = self
-            .definitions
-            .keys()
-            .copied()
-            .filter(|id| {
-                !self.padding_compositions.contains_key(id)
-                    && matches!(
-                        self.native_module(id),
-                        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
-                    )
-            })
+            .native_bundles()
+            .filter(|id| !self.padding_compositions.contains_key(id))
             .collect();
-        'owners: for id in owners {
-            let DefinitionDescriptorV1::Implementation(mut successor) =
-                self.definitions[&id].clone()
-            else {
-                continue;
-            };
-            let EntrypointV1::Instructions(interfaces) = &successor.entrypoint else {
-                continue;
-            };
-            let mut addition = base.clone();
-            for (wire, binding) in &mut addition.rebinds {
-                let Some(predecessor) = interfaces.iter().copied().find(|interface| {
-                    matches!(
-                        self.definitions.get(interface),
-                        Some(DefinitionDescriptorV1::Interface(value)) if value.wire_id == *wire
-                    )
-                }) else {
-                    continue 'owners;
-                };
-                *binding = predecessor;
+        for id in owners {
+            let addition = projection.publish(self, id, |catalog, interfaces, events| {
+                let mut addition = base.clone();
+                if single_rebind::bind_first(&catalog.definitions, interfaces, &mut addition)
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                for interface in addition.interfaces.values_mut() {
+                    let Some(DefinitionDescriptorV1::Interface(mut descriptor)) =
+                        catalog.definitions.get(interface).cloned()
+                    else {
+                        return Err(failure("missing public capsule class interface"));
+                    };
+                    descriptor.events.clone_from(events);
+                    *interface = catalog.publish(DefinitionDescriptorV1::Interface(descriptor))?;
+                }
+                Ok(Some(addition))
+            })?;
+            if let Some(addition) = addition {
+                self.padding_compositions.insert(id, addition);
             }
-            for interface in addition.interfaces.values_mut() {
-                let Some(DefinitionDescriptorV1::Interface(mut descriptor)) =
-                    self.definitions.get(interface).cloned()
-                else {
-                    return Err(failure("missing public capsule class interface"));
-                };
-                descriptor.events.clone_from(&successor.events);
-                *interface = self.publish(DefinitionDescriptorV1::Interface(descriptor))?;
-            }
-            successor.code = code.clone();
-            successor.entrypoint = EntrypointV1::Instructions(sorted(
-                addition
-                    .interfaces
-                    .values()
-                    .chain(addition.rebinds.values())
-                    .copied()
-                    .collect(),
-            ));
-            declare(
-                &mut successor.invokes,
-                addition.interfaces.values().copied(),
-            );
-            for access in [
-                &mut successor.reads,
-                &mut successor.writes,
-                &mut successor.scans,
-            ] {
-                declare(access, addition.storage.values().copied());
-            }
-            addition.implementation =
-                self.publish(DefinitionDescriptorV1::Implementation(successor))?;
-            self.padding_compositions.insert(id, addition);
         }
         Ok(())
     }
@@ -226,6 +187,79 @@ mod tests {
 
     fn network() -> NetworkId {
         NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x37; 32])))
+    }
+
+    #[test]
+    fn padding_shares_repeated_lists_without_copying_another_owners_access() {
+        let mut catalog = ReleaseCatalog::build_from(&[ADDITION]).unwrap();
+        let base = catalog.additions[0].clone();
+        let DefinitionDescriptorV1::Implementation(mut owner) =
+            catalog.definitions[&catalog.baseline.bindings[0].implementation].clone()
+        else {
+            panic!("native bundle");
+        };
+        // Without the build memo, only the projection itself can share the widened lists.
+        assert!(catalog.memo.is_none());
+        let mut predecessors = Vec::new();
+        for profile in [
+            catalog.baseline.services_profile,
+            catalog.lifecycle.services_profile,
+        ] {
+            owner.services_profile = profile;
+            owner.limits.max_effects -= 1;
+            owner.entrypoint =
+                EntrypointV1::Instructions(sorted(base.rebinds.values().copied().collect()));
+            owner.scans.remove(0);
+            let id = catalog
+                .publish(DefinitionDescriptorV1::Implementation(owner.clone()))
+                .unwrap();
+            predecessors.push((id, owner.clone()));
+        }
+        catalog.compile_private_settlement_padding().unwrap();
+        let mut successors = Vec::new();
+        for (id, mut expected) in predecessors {
+            let addition = &catalog.padding_compositions[&id];
+            assert_eq!(addition.rebinds, base.rebinds);
+            let DefinitionDescriptorV1::Implementation(template) =
+                &catalog.definitions[&base.implementation]
+            else {
+                panic!("declared addition");
+            };
+            expected.code.clone_from(&template.code);
+            expected.entrypoint = EntrypointV1::Instructions(sorted(
+                base.rebinds
+                    .values()
+                    .chain(base.interfaces.values())
+                    .copied()
+                    .collect(),
+            ));
+            declare(&mut expected.invokes, base.interfaces.values().copied());
+            for access in [
+                &mut expected.reads,
+                &mut expected.writes,
+                &mut expected.scans,
+            ] {
+                declare(access, base.storage.values().copied());
+            }
+            let DefinitionDescriptorV1::Implementation(actual) =
+                &catalog.definitions[&addition.implementation]
+            else {
+                panic!("composed addition");
+            };
+            assert_eq!(actual, &expected);
+            successors.push(actual);
+        }
+        assert!(
+            successors[0]
+                .reads
+                .shares_storage_with(&successors[1].reads)
+        );
+        assert!(
+            successors[0]
+                .invokes
+                .shares_storage_with(&successors[1].invokes)
+        );
+        assert_ne!(successors[0].scans, successors[1].scans);
     }
 
     #[test]

@@ -119,7 +119,7 @@ fn term_bounds_disjoint_officers_and_receipts() {
         appeal_blocks: 8,
         investigation_cost: 200,
         procedure: [17; 32],
-        experiment: Some(terms.clone()),
+        experiment: Some(terms),
     };
     assert_eq!(policy.validate(), Ok(()));
     roundtrip(policy.clone());

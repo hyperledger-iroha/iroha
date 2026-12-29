@@ -8990,7 +8990,14 @@ fn run_main_with_config_guard(
                     .attach("signed genesis belongs to another network"));
             }
         } else {
-            validate_available_genesis_inputs(&config, local_genesis)?;
+            admit_with_managed_privacy_warmup(
+                args.startup.managed_listeners.is_some(),
+                || {
+                    let _ =
+                        iroha_core_privacy::privacy_profiles::compiled_privacy_profile_catalog_v1();
+                },
+                || validate_available_genesis_inputs(&config, local_genesis),
+            )?;
         }
     }
     // Pure projection still fails before opening storage or resolving executable providers.
@@ -9324,6 +9331,25 @@ fn resolve_node_secrets_runtime_deps(
     _config: &Config,
 ) -> ReportResult<IrohaRuntimeDeps, MainError> {
     Err(Report::new(MainError::Config).attach("data_dir node secrets require the daemon feature"))
+}
+/// Overlap the fixed privacy catalog with managed validators' signed-input checks.
+/// The scope joins the helper even on refusal. If it cannot start, preparation
+/// computes the catalog as usual and always owns validation and its diagnostics.
+fn admit_with_managed_privacy_warmup<T>(
+    managed: bool,
+    warm: impl FnOnce() + Send,
+    admit: impl FnOnce() -> T,
+) -> T {
+    if !managed {
+        return admit();
+    }
+    std::thread::scope(|scope| {
+        let _warmup = std::thread::Builder::new()
+            .name("privacy-catalog".into())
+            .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
+            .spawn_scoped(scope, warm);
+        admit()
+    })
 }
 struct GenesisStaticInputs {
     authority: AccountId,

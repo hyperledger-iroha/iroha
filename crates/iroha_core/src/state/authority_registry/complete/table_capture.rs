@@ -303,7 +303,11 @@ capture_world_table_once!(
     citizen_referendum_proposers,
     "world.citizen_referendum_proposers"
 );
-capture_world_table_once!(capture_economic_records_once, economic_records, "world.economic_records");
+capture_world_table_once!(
+    capture_economic_records_once,
+    economic_records,
+    "world.economic_records"
+);
 capture_world_table_once!(capture_sccp_risk_once, sccp_risk, "world.sccp_risk");
 capture_world_table_once!(
     capture_sccp_release_at_once,

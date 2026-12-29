@@ -220,6 +220,7 @@ pub(super) fn format_headless_line(app: &AppState) -> String {
             }
         }
         if peer.health != PeerHealth::Healthy
+            || peer.assessment.progress == super::analysis::Progress::Unmerged
             || peer
                 .latest
                 .as_ref()
@@ -729,7 +730,7 @@ pub(super) fn demo_snapshot(
         args.show_gas_trend,
     );
     app.page = page;
-    app.start_utc = 1_700_000_000;
+    app.start_utc = Duration::from_secs(1_700_000_000);
     // Include a full observation window at the default refresh interval.
     for tick in 0..=75 {
         let elapsed = app.refresh * tick;

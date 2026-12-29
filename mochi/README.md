@@ -257,8 +257,9 @@ On a fresh global Quickstart, the daemon builds its release catalog while Kagami
 prepares genesis. The daemon waits for Kagami to publish and validate the
 generation before reading its configuration. The check must report Ready before
 the four validators start in parallel. Each of these six processes constructs
-its own catalog. A stopped network already has its signed genesis, so restarting
-it measures a different path.
+its own catalog. They reuse compiled IDs only for identical native descriptors,
+including on a first launch with an empty workspace. A stopped network already
+has its signed genesis, so restarting it measures a different path.
 
 ```sh
 cargo build --locked --release -p mochi-ui --features mochi-ui/gui --bin mochi \

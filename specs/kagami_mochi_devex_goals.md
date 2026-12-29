@@ -182,9 +182,20 @@ deadline. An abandoned preparation closes the pipe and reaps the child. The
 ordinary successful JSON Ready check still precedes validator launch.
 The genesis generator, daemon preflight and each validator build and check
 their own release catalog. Service and Stock projections reuse immutable access
-lists within one build. A private pool of at most eight workers validates and
-hashes independent descriptors. Publication and error selection follow the original owner order,
-including when workers are unavailable and the same checks run serially.
+lists within one build. The compiled native ID dictionary seeds the memo only.
+Each hit requires equality of the entire reconstructed, validated descriptor.
+The compiler still chooses every definition and its publication order. New or
+changed descriptors take the ordinary canonical path, and unused rows publish
+nothing. A private pool of at most eight workers handles independent misses.
+Serial and parallel validation report the same first error.
+
+The dictionary in `crates/iroha_core/src/runtime/catalog/build_memo/` is a
+Zstandard-compressed canonical Norito frame pinned by SHA-256 in `compiled.rs`.
+It is compiled into the executable. No local cache is read or written at startup.
+The parity test recomputes each stored ID and compares the full release against
+a build starting with an empty memo. To refresh coverage after catalog changes,
+run `cargo test -p iroha_core --lib --features iroha-core-tests regenerate_native_ids -- --ignored --nocapture`,
+copy the printed digest to `SHA256` and run the `build_memo::compiled::tests` suite.
 
 Foreground status and attachment control exchanges share their original caller deadline,
 with at most two seconds per observation including native connection admission and fragmented

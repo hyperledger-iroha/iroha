@@ -156,16 +156,18 @@ fn a_node_start_on_a_state_at_a_is_refused() {
 #[test]
 fn a_node_never_replays_the_adopted_network_from_genesis() {
     let archive = ArchiveFixture::new();
+    // Admission requires both the first current block and its certifying successor.
+    // Reach the node's replay guard with an admissible archive.
     let blocks = SuffixAuthor::after(
         archive.anchor(),
         crate::sumeragi::test_chain::fixture_keys(),
         1_000,
     )
-    .extend(1);
+    .extend(2);
     let pins = archive.pins(blocks[0].block.hash(), blocks[0].result.0);
     let hashes = (1..=A)
         .map(|height| archive.proof(height).block_header.hash())
-        .chain([blocks[0].block.hash()])
+        .chain(blocks.iter().map(|block| block.block.hash()))
         .collect::<Vec<_>>();
     let start = |startup, expected| {
         let commissioned = archive.open(&pins).unwrap();
@@ -226,19 +228,28 @@ fn no_reader_of_a_node_takes_a_as_its_tip() {
 fn no_node_package_enables_the_source_at_a() {
     const SOURCE: &str = "taira-cut";
     const RUN: &str = "cut-run";
-    // Manifest lines without comments and without the program that has the source in its name.
+    // Manifest lines without comments.
     fn lines(manifest: &str) -> impl Iterator<Item = &str> {
         manifest
             .lines()
             .map(|line| line.split_once('#').map_or(line, |(code, _)| code))
-            .filter(|line| !line.contains("taira-cut-run"))
     }
     fn naming(manifest: &str, feature: &str) -> usize {
+        // A slash separates a dependency from its feature. A hyphen is part of
+        // the name, including in the two taira-cut-* binary names and paths.
         lines(manifest)
-            .filter(|line| line.contains(feature))
+            .flat_map(|line| {
+                line.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+            })
+            .filter(|token| *token == feature)
             .count()
     }
 
+    assert_eq!(naming(r#"name = "taira-cut-transactions""#, SOURCE), 0);
+    assert_eq!(
+        naming(r#"taira-cut-run = ["iroha_core/taira-cut"]"#, SOURCE),
+        1
+    );
     let node = include_str!("../../../../irohad/Cargo.toml");
     assert!(node.contains("iroha_core = {"));
     let core = include_str!("../../../Cargo.toml");

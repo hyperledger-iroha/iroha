@@ -18,11 +18,15 @@ pub(super) struct Backing {
 }
 
 impl CivicStateV1 {
-    /// Refresh from the same verified pulse history used by anonymous
-    /// Parliament. No transaction supplies a pulse, chooses a slot, or
-    /// bypasses a still-live Parliament reference on withdrawal.
-    pub(crate) fn sync_pulse(&mut self, state: &StateTransaction<'_, '_>) -> Result<()> {
-        let Some(terms) = self.policy.experiment.clone() else {
+    /// Refresh the campaign draw and withdrawal holds from the containing transaction
+    /// before calling [`Self::apply`]. Only the scheduled, verified Parliament pulse
+    /// can trigger a draw. A policy without a campaign needs no refresh.
+    ///
+    /// # Errors
+    /// Refuses a slot inconsistent with the committed cadence, invalid pulse
+    /// evidence, or a draw that cannot be computed.
+    pub fn sync_pulse(&mut self, state: &StateTransaction<'_, '_>) -> Result<()> {
+        let Some(terms) = self.policy.experiment else {
             return Ok(());
         };
         let now = state.block_height();

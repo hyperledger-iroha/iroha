@@ -16,8 +16,7 @@ pub(super) enum Use {
     BlockContent,
     /// Identifier, content hash, statement or signing preimage of one record or message.
     Record,
-    /// Expected-value hash of State values, named by a transaction or a State record or fixed in
-    /// the source.
+    /// Expected-value hash of one State value named by a transaction or a State record.
     Precondition,
     /// Sampling seed or derived identifier.
     Seed,
@@ -508,6 +507,14 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
+        reason: "The Parliament economic service module and its instruction wire ID select the implementation and payload layout (specs/sora_parliament_economics.md).",
+        literals: &[
+            r"iroha.governance.economics.execute.v1",
+            r"iroha.governance.economics.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "The two citizen referendum modules and their shared creation instruction (specs/governance_pipeline.md) identify native implementations and an instruction layout. None computes a digest or grants authority",
         literals: &[
             r"iroha.governance.citizen_referendum.create.v1",
@@ -525,8 +532,9 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Signing preimages and identifiers of the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md): the hub's grant, the host's ticket and revocation, the holder's opening and renewal proofs, the hub's challenge answers, the route identifier and the replay-record key. Relays and hubs check them; no transaction carries them and none commits State content",
+        reason: "Off-ledger Kaigi media route signatures and identifiers cover the grant, ticket, revocation, opening and renewal proofs with transport profiles, hub challenges and close messages, route identifier and replay key (specs/soranet/kaigi_over_soranet.md). Relays and hubs check these records independently of State.",
         literals: &[
+            r"iroha.soranet.kaigi.hub.close.v1",
             r"iroha.soranet.kaigi.hub.hello.v1",
             r"iroha.soranet.kaigi.hub.holder.v1",
             r"iroha.soranet.kaigi.hub.relay.v1",
@@ -537,6 +545,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.soranet.kaigi.route.replay.v1",
             r"iroha.soranet.kaigi.route.revocation.v1",
             r"iroha.soranet.kaigi.route.ticket.v1",
+            r"quic.stream.v1",
+            r"strict.core.exit.bulk.v1",
         ],
     },
     OtherDomains {
@@ -844,30 +854,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.taira.stopped-state.v1\0",
         ],
     },
-    // In `snapshot/taira_genesis.rs`.
-    OtherDomains {
-        usage: Use::Record,
-        reason: "Consent message for keeping a direct deployment across a Taira opening. It frames the digest of one authenticated stopped source and the later genesis time; the four incumbent signers and the proven deployer sign it before the genesis review. It names that evidence and commits no State content.",
-        literals: &[r"iroha.taira.subject-consent.v1\0"],
-    },
-    // In `state/sccp_snapshot_state/transfers/taira.rs`.
-    OtherDomains {
-        usage: Use::Record,
-        reason: "Identity of one outbound SCCP message in a Taira opening: it covers the network, the anchor and that message's own height, index, leaf, payload and sender, so that no other row can name its reviewed owner.",
-        literals: &[r"iroha:taira:outbound-owner:v1\0"],
-    },
-    // In `runtime/taira_migration.rs`.
-    OtherDomains {
-        usage: Use::Record,
-        reason: "Signing prefix of the one reviewed Taira runtime migration: the four validators approve its predecessor cut, successor runtime, committee and release. The statement carries the source snapshot digest and computes no digest of State content.",
-        literals: &[r"iroha:taira:runtime-migration-authorization:v1\0"],
-    },
-    // In `smartcontracts/isi/multisig/reservations.rs`.
-    OtherDomains {
-        usage: Use::Precondition,
-        reason: "Expected digest over the pairs of proposal identities that the Taira handover reserves and the hashes of their instructions. The four validators sign it with the choices for the cut and the restoration compares it with the reservation rows. These rows are ordinary contract state under the keyed State root; no proof opens against this digest.",
-        literals: &[r"iroha:taira:multisig-reservations:v1\0"],
-    },
     OtherDomains {
         usage: Use::Record,
         reason: "Consent message for keeping a direct deployment across a Taira opening. It frames the digest of one authenticated stopped source and the later genesis time; the four incumbent signers and the proven deployer sign it before the genesis review. It names that evidence and commits no State content.",
@@ -1100,6 +1086,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Seed,
         reason: "Derived key-less bond vault account: a non-signing Ed25519 point derived from the bond identifier. It names protocol custody of funded payment assets; it commits no State content and grants no signing authority",
         literals: &[r"iroha:bond:vault:v1"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "A producer finance facility derives its keyless custody account from the network root and facility identity. The account stays fixed across mandate revisions.",
+        literals: &[r"iroha:parliament:producer-finance:v1"],
     },
     OtherDomains {
         usage: Use::Seed,
@@ -1748,6 +1739,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[
             r"iroha.governance.attempt.id.v1",
             r"iroha.governance.certificate.id.v1",
+            r"iroha.governance.economics.electorate.v1",
             r"iroha.governance.effect_preimage.v1",
             r"iroha.governance.parliament.anonymous.attempt.id.v1",
             r"iroha.governance.parliament.anonymous.body_instance.id.v1",
@@ -1778,6 +1770,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.governance.proposal.contract_emergency_hold.v1",
             r"iroha.governance.proposal.contract_lifecycle.v1",
             r"iroha.governance.proposal.deploy_contract.v1",
+            r"iroha.governance.proposal.economic_mandate.v1",
             r"iroha.governance.proposal.global_data_trigger_permission.v1",
             r"iroha.governance.proposal.musubi_registry_governance.v1",
             r"iroha.governance.proposal.runtime_upgrade.v1",
