@@ -194,30 +194,6 @@ RULES = {
                 @scope_body@
             }
 
-            $(#[doc = $_receipt_doc:literal])*
-            #[must_use]
-            pub fn is_committed_2536(&self) -> bool {
-                self.authorization_digest == TAIRA_2536_COMMITTED_AUTHORIZATION
-            }
-
-            $(#[doc = $_bound_doc:literal])*
-            fn matches_committed_2536(
-                &self,
-                proposer_sha256: [u8; 32],
-            ) -> Result<bool, TairaParliamentBootstrapErrorV1> {
-                if !self.is_committed_2536()
-                    || !is_taira_2536_parliament_deployment(&self.chain_id, self.network_id)
-                    || self.change_set.predecessor.0 != TAIRA_2536_PREDECESSOR
-                    || proposer_sha256 != TAIRA_2536_PROPOSER_SHA256
-                {
-                    return Ok(false);
-                }
-                check_size(self)?;
-                let bytes = codec(|| norito::encode_canonical(self))?;
-                let id = Hash::new_from_chunks(&[TAIRA_PARLIAMENT_BOOTSTRAP_ID_DOMAIN_V1, &bytes]);
-                Ok(id.as_ref() == &TAIRA_2536_COMMITTED_PLAN)
-            }
-
             $(#[doc = $_doc3:literal])*
             pub fn validate(&self) -> Result<(), TairaParliamentBootstrapErrorV1> {
                 use TairaParliamentBootstrapErrorV1::Shape;
@@ -226,8 +202,8 @@ RULES = {
                 }
                 if self.network_id.as_bytes() == &TAIRA_2536_NETWORK {
                     use sha2::{Digest, Sha256};
-                    let proposer: [u8; 32] = Sha256::digest(self.runtime_proposer.id_bytes().as_bytes()).into();
-                    if !self.matches_2536_decision(proposer) && !self.matches_committed_2536(proposer)? {
+                    let proposer = Sha256::digest(self.runtime_proposer.id_bytes().as_bytes());
+                    if !self.matches_2536_decision(proposer.into()) {
                         return Err(Shape($_scope_message:literal));
                     }
                 } else if self.authorization_digest != TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 {
@@ -344,11 +320,20 @@ RULES = {
 
 def check_decision_2536(code):
     """The signed plan must check the commitments retained in the owner decision."""
-    record = (ROOT / "specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json").read_bytes()
+    record = (ROOT / "specs/runtime/owner-authorization-parliament-bootstrap-2536-20261228.json").read_bytes()
     decision = json.loads(record)
     digest = hashlib.sha256(record).hexdigest()
-    if digest != "faabe5d361e065695f1f0592bbae86fe9969ebdfbe7bacdaab61528c1073aa36":
+    if digest != "1905168a84688aab19aabdc64edc9bb965674cfbf9e5c3e3cec20e30636b8840":
         raise ValueError("review the Taira 2536 owner decision before changing its scope")
+    superseded = (ROOT / "specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json").read_bytes()
+    if hashlib.sha256(superseded).hexdigest() != decision["supersedes_unspent_sha256"]:
+        raise ValueError("the replaced Taira 2536 decision must remain intact")
+    prior = json.loads(superseded)
+    if any(decision[key] != value for key, value in prior.items()
+           if key not in ("date_utc", "owner_confirmation", "notice")):
+        raise ValueError("the 2536 replacement can change only the notice")
+    if decision["notice"] != {"blocks": 1, "ms": 1_800_000, "approval_cushion_ms": 0}:
+        raise ValueError("the Taira 2536 owner decision must bind the exact notice")
     for src, name, expected in [
         (_source_code((ROOT / PURPOSE).read_text()), "TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1", digest),
         (code, "TAIRA_2536_NETWORK", decision["genesis"].split(":")[1].split("#")[0]),
@@ -358,15 +343,8 @@ def check_decision_2536(code):
         declaration = "pub " if "AUTHORIZATION" in name else ""
         values = ", ".join(f"0x{v:02x}" for v in bytes.fromhex(expected))
         _declaration(src, f"{declaration}const {name}: [u8; 32] = [{values},];", None, name)
-    purpose = _source_code((ROOT / PURPOSE).read_text())
-    for name, expected in [
-        ("TAIRA_2536_COMMITTED_AUTHORIZATION", "1905168a84688aab19aabdc64edc9bb965674cfbf9e5c3e3cec20e30636b8840"),
-        ("TAIRA_2536_COMMITTED_PLAN", "4b517b5da45f210ceaef63cba0b16e0f97bdc9740957714bf65c9f253392d25b"),
-    ]:
-        values = ", ".join(f"0x{v:02x}" for v in bytes.fromhex(expected))
-        _declaration(purpose, f"pub(crate) const {name}: [u8; 32] = [{values},];", None, name)
     _declaration(code, """const TAIRA_2536_NOTICE: RuntimeNoticeV1 = RuntimeNoticeV1 {
-        blocks: 100, ms: 86_400_000, approval_cushion_ms: 3_600_000,
+        blocks: 1, ms: 1_800_000, approval_cushion_ms: 0,
     };""", None, DATA)
 
 
@@ -425,10 +403,9 @@ inductive Fault | invalid | unavailable deriving DecidableEq
 abbrev Read := Except Fault
 
 /-- `input` is the entry at the fixed bootstrap certificate State path. The deployment
-identifiers and ownerAuthorization parameterize one deployment and its exact retained decision.
-On 2536, successful signed-plan encoding checks the predecessor and proposer, and either the
-published authorization and notice or the committed authorization with the exact plan identity
-from block 2,282. The latter commits to every plan field including the notice. Encoded identities
+identifiers and ownerAuthorization parameterize one of the two approved deployments.
+Successful signed-plan encoding includes validation of that deployment's digest. On
+2536 it also checks the fixed predecessor, proposer commitment and notice. Encoded identities
 on successful reads are represented by the identity fields of the argument itself. -/
 structure Host where
   input : Option Nat

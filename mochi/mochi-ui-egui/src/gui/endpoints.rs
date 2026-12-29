@@ -4,7 +4,7 @@
 //! and owner-private configuration paths are never rendered.
 
 use super::{
-    Desktop,
+    Desktop, Message, View,
     widgets::{self, icon},
 };
 use eframe::egui::{self, RichText, Ui};
@@ -77,23 +77,28 @@ pub(crate) fn shell_arg(value: &str) -> String {
 
 /// Copyable terminal commands for the exact environment, sharing Kagami's workspace store.
 ///
-/// A workspace path that is not valid Unicode is omitted rather than rewritten lossily; the
-/// commands then rely on Kagami's default of the current directory.
+/// A non-Unicode path cannot be copied losslessly into a shell. Omitting the workspace
+/// flag could select a different project through Kagami's workspace discovery.
 pub(crate) fn terminal_snippets(
     name: &str,
     workspace: Option<&str>,
     torii: &str,
     peer: usize,
+    public_status: bool,
 ) -> Vec<(&'static str, String)> {
+    let mut snippets = Vec::new();
+    if public_status {
+        snippets.push((
+            "Probe this validator",
+            format!("curl -fsS {}", shell_arg(&route_url(torii, "status"))),
+        ));
+    }
+    let Some(path) = workspace else {
+        return snippets;
+    };
     let name = shell_arg(name);
-    let workspace = workspace
-        .map(|path| format!(" --workspace {}", shell_arg(path)))
-        .unwrap_or_default();
-    vec![
-        (
-            "Probe the observed validator",
-            format!("curl -s {}", shell_arg(&route_url(torii, "status"))),
-        ),
+    let workspace = format!(" --workspace {}", shell_arg(path));
+    snippets.extend([
         (
             "Show this environment",
             format!("kagami localnet status {name}{workspace}"),
@@ -110,10 +115,46 @@ pub(crate) fn terminal_snippets(
             "Stop the validators (state is kept)",
             format!("kagami localnet down {name}{workspace}"),
         ),
-    ]
+        (
+            "Locate your managed SDK context locally",
+            format!("kagami context show {name}{workspace} --json"),
+        ),
+    ]);
+    snippets
 }
 
 impl Desktop {
+    /// Read Torii status using only the generated observer for this exact network.
+    pub(super) fn check_connection(&mut self, peer: usize) {
+        let (Some(selected), Some(runtime)) = (&self.selected, &self.runtime) else {
+            return;
+        };
+        if self.busy || !self.ready() || peer >= selected.network.prepared().peers.len() {
+            return;
+        }
+        let network = selected.network.clone();
+        let handle = runtime.handle().clone();
+        self.connection = None;
+        self.spawn(move || {
+            let result = (|| {
+                let client = network.observer(peer).map_err(|error| error.to_string())?;
+                let status = handle
+                    .block_on(async {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            client.fetch_status(),
+                        )
+                        .await
+                    })
+                    .map_err(|_| "Torii did not respond within five seconds.".to_owned())?
+                    .map_err(|error| error.to_string())?;
+                network.validate().map_err(|error| error.to_string())?;
+                Ok(status.blocks)
+            })();
+            Message::Connection { peer, result }
+        });
+    }
+
     pub(super) fn endpoints(&mut self, ui: &mut Ui) {
         widgets::page_title(
             ui,
@@ -134,16 +175,75 @@ impl Desktop {
         let palette = widgets::palette(ui);
         let prepared = selected.network.prepared();
         let context = &prepared.context;
-        let private = matches!(selected.attachment, Ok(Some(_)));
+        let private = !matches!(selected.attachment, Ok(None));
+        let peers = prepared.peers.len();
+        let mut chosen = self.endpoint_peer.min(peers.saturating_sub(1));
+        let mut check = false;
+        let mut logs = false;
+        let mut inspect = false;
+        widgets::accent_card(ui, Some(palette.sakura), |ui| {
+            widgets::card_title(ui, icon::ENDPOINTS, "Connect your app");
+            widgets::hint(
+                ui,
+                "Choose a validator and use its Torii URL as your SDK base URL. Match the network ID below before signing.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                for index in 0..peers {
+                    ui.selectable_value(&mut chosen, index, format!("Validator {}", index + 1));
+                }
+            });
+            if let Some(peer) = prepared.peers.get(chosen) {
+                widgets::copy_field(ui, "Torii URL", &peer.torii_url);
+            }
+            check = ui
+                .add_enabled(
+                    self.ready() && !self.busy,
+                    widgets::primary_button(palette, "Test connection"),
+                )
+                .clicked();
+            if !self.ready() {
+                widgets::hint(ui, "Start this environment to check Torii.");
+            } else if let Some((_, result)) =
+                self.connection.as_ref().filter(|(peer, _)| *peer == chosen)
+            {
+                match result {
+                    Ok(height) => {
+                        ui.colored_label(
+                            palette.matcha,
+                            format!("Last check · Torii answered at block #{height}"),
+                        );
+                        widgets::hint(
+                            ui,
+                            "Compare with /status in your app. A status read checks connectivity only.",
+                        );
+                    }
+                    Err(error) => {
+                        widgets::banner(
+                            ui,
+                            widgets::Tone::Error,
+                            &super::bounded_text(error),
+                            false,
+                        );
+                        widgets::hint(
+                            ui,
+                            "Check this validator’s logs and retry once it is ready.",
+                        );
+                        logs = ui.button("Open validator logs").clicked();
+                    }
+                }
+            }
+        });
+        ui.add_space(12.0);
         widgets::card(ui, |ui| {
             widgets::card_title(ui, icon::KEY, "Network identity");
             ui.add_space(4.0);
             widgets::copy_field(ui, "Chain ID", &context.chain_id);
             widgets::copy_field(ui, "Network ID", &context.network_id);
             widgets::copy_field(ui, "Developer account", &context.account_id);
+            inspect = ui.link("Inspect account and history").clicked();
             widgets::copy_field(
                 ui,
-                "Dataspace",
+                "Data space",
                 &format!("{} (#{})", context.dataspace_alias, context.dataspace_id),
             );
             widgets::hint(
@@ -152,21 +252,8 @@ impl Desktop {
             );
         });
         ui.add_space(12.0);
-        let peers = prepared.peers.len();
-        let mut chosen = self.endpoint_peer.min(peers.saturating_sub(1));
         widgets::card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                widgets::card_title(ui, icon::ENDPOINTS, "Validator routes");
-                ui.add_space(8.0);
-                let options = (0..peers)
-                    .map(|index| (index, format!("Validator {}", index + 1)))
-                    .collect::<Vec<_>>();
-                let labels = options
-                    .iter()
-                    .map(|(index, label)| (*index, label.as_str()))
-                    .collect::<Vec<_>>();
-                widgets::segmented(ui, &mut chosen, &labels);
-            });
+            widgets::card_title(ui, icon::ENDPOINTS, "Validator routes");
             ui.add_space(4.0);
             if let Some(peer) = prepared.peers.get(chosen) {
                 egui::Grid::new("validator-routes")
@@ -193,7 +280,7 @@ impl Desktop {
                 widgets::banner(
                     ui,
                     widgets::Tone::Info,
-                    "Private dataspace validators require the generated API token on every route. Mochi keeps that token private; use Kagami or Mochi actions instead of raw requests.",
+                    "Private data spaces require the generated API token. Use the managed client context for authenticated requests. Mochi keeps the token private.",
                     false,
                 );
             }
@@ -204,12 +291,11 @@ impl Desktop {
             .peers
             .get(chosen)
             .map_or(context.torii_url.as_str(), |peer| peer.torii_url.as_str());
-        let snippets = terminal_snippets(
-            &context.name,
-            self.workspace_path.native.to_str(),
-            torii,
-            chosen,
-        );
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let path = workspace.project_path().to_str();
+        let snippets = terminal_snippets(&context.name, path, torii, chosen, !private);
         widgets::card(ui, |ui| {
             widgets::card_title(ui, icon::LOGS, "From your terminal");
             widgets::hint(
@@ -222,13 +308,24 @@ impl Desktop {
                 widgets::code_block(ui, command, "command");
                 ui.add_space(4.0);
             }
-            if self.workspace_path.native.to_str().is_none() {
+            if path.is_none() {
                 widgets::hint(
                     ui,
-                    "Run these from the workspace directory: its path is not valid Unicode, so Mochi does not spell it out.",
+                    "Kagami commands are hidden because this workspace path cannot be copied exactly as text.",
                 );
             }
         });
+        if inspect {
+            let id = context.account_id.clone();
+            self.inspect_account(&id);
+        }
+        if check {
+            self.check_connection(chosen);
+        }
+        if logs {
+            self.logs_source = Some(chosen);
+            self.view = View::Logs;
+        }
     }
 }
 
@@ -270,12 +367,13 @@ mod tests {
             Some("/tmp/my project"),
             "http://127.0.0.1:8081/",
             1,
+            true,
         );
         let commands = snippets
             .iter()
             .map(|(_, command)| command.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(commands[0], "curl -s http://127.0.0.1:8081/status");
+        assert_eq!(commands[0], "curl -fsS http://127.0.0.1:8081/status");
         assert!(
             commands[1..]
                 .iter()
@@ -283,11 +381,45 @@ mod tests {
         );
         assert!(commands[2].ends_with("--peer 1"));
         assert!(commands[3].contains("--context local-2"));
-        let without_workspace = terminal_snippets("local", None, "http://127.0.0.1:8080/", 0);
+        let without_workspace = terminal_snippets("local", None, "http://127.0.0.1:8080/", 0, true);
+        assert_eq!(without_workspace.len(), 1);
+        assert!(without_workspace[0].1.starts_with("curl "));
+        assert!(terminal_snippets("local", None, "http://127.0.0.1:8080/", 0, false).is_empty());
         assert!(
-            without_workspace
-                .iter()
-                .all(|(_, command)| !command.contains("--workspace"))
+            terminal_snippets(
+                "local",
+                Some("/tmp/project"),
+                "http://127.0.0.1:8080/",
+                0,
+                false
+            )
+            .iter()
+            .all(|(_, command)| command.starts_with("kagami "))
+        );
+    }
+
+    #[test]
+    fn checking_a_stopped_environment_never_contacts_the_validator() {
+        let (_temp, workspace, runtime) = super::super::attachment_tests::workspace();
+        super::super::attachment_tests::prepare_selected(&workspace, &runtime);
+        let mut desktop = Desktop::model(workspace.project_path().into());
+        desktop.replace_workspace(super::super::inspect_workspace(workspace).unwrap());
+        desktop.check_connection(0);
+        assert!(!desktop.busy && desktop.connection.is_none());
+        desktop
+            .sender
+            .send((
+                desktop.epoch,
+                Message::Connection {
+                    peer: 0,
+                    result: Ok(31),
+                },
+            ))
+            .unwrap();
+        desktop.poll();
+        assert!(
+            desktop.connection.is_none(),
+            "a stopped validator cannot gain a fresh status"
         );
     }
 }

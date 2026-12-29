@@ -1,0 +1,373 @@
+//! Stable peer identity, observed health transitions and incident timing.
+use super::{
+    Color, EventSeverity, MONITOR_THEME as THEME,
+    analysis::{Assessment, History, Progress},
+    consensus::Round,
+    fetch::{NoticeKind, NoticeLevel, PeerSnapshot},
+};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug)]
+pub(super) struct EventEntry {
+    pub utc: u64,
+    pub severity: EventSeverity,
+    pub message: String,
+}
+
+pub(super) fn timestamp(seconds: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+fn push_event(
+    events: &mut VecDeque<EventEntry>,
+    utc: u64,
+    severity: EventSeverity,
+    message: String,
+) {
+    if events.len() >= 32 {
+        events.pop_front();
+    }
+    events.push_back(EventEntry {
+        utc,
+        severity,
+        message,
+    });
+}
+
+// Descending severity is also the default sort order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum PeerHealth {
+    Healthy,
+    Pending,
+    Metrics,
+    Degraded,
+    Behind,
+    Stale,
+    Stalled,
+    Invalid,
+    Unavailable,
+    Offline,
+    Halted,
+}
+
+impl PeerHealth {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Healthy => "OK",
+            Self::Pending => "INIT",
+            Self::Metrics => "METRICS",
+            Self::Degraded => "WARN",
+            Self::Behind => "BEHIND",
+            Self::Stale => "STALE",
+            Self::Stalled => "STALLED",
+            Self::Invalid => "INVALID",
+            Self::Unavailable => "NO DATA",
+            Self::Offline => "DOWN",
+            Self::Halted => "HALTED",
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            Self::Healthy => THEME.healthy,
+            Self::Pending => THEME.pending,
+            Self::Offline | Self::Halted => THEME.danger,
+            _ => THEME.warning,
+        }
+    }
+}
+
+pub(super) struct PeerSlot {
+    pub endpoint: String,
+    name: String,
+    ordinal: usize,
+    pub latest: Option<PeerSnapshot>,
+    pub history: History,
+    pub assessment: Assessment,
+    pub health: PeerHealth,
+    pub gas: VecDeque<Option<u64>>,
+    pub last_height: Option<u64>,
+    pub outage: Option<Instant>,
+    lag_since: Option<Instant>,
+    reported: PeerHealth,
+    reported_since: Option<Instant>,
+}
+
+impl PeerSlot {
+    pub fn new(index: usize, endpoint: String) -> Self {
+        let name = if endpoint.starts_with("stub://") {
+            format!("peer-{}", index + 1)
+        } else {
+            endpoint
+                .split_once("://")
+                .map_or(endpoint.as_str(), |(_, host)| host)
+                .to_owned()
+        };
+        Self {
+            endpoint,
+            name,
+            ordinal: index + 1,
+            latest: None,
+            history: History::default(),
+            assessment: Assessment::default(),
+            health: PeerHealth::Pending,
+            gas: VecDeque::new(),
+            last_height: None,
+            outage: None,
+            lag_since: None,
+            reported: PeerHealth::Pending,
+            reported_since: None,
+        }
+    }
+    pub fn display_name(&self) -> &str {
+        &self.name
+    }
+
+    // Clipped URLs keep an invariant identifier and the distinguishable suffix/port.
+    pub fn short_name(&self, width: usize) -> String {
+        if self.name.len() <= width {
+            return self.name.clone();
+        }
+        let prefix = format!("#{}…", self.ordinal);
+        let n = width.saturating_sub(prefix.chars().count());
+        let suffix = self
+            .name
+            .chars()
+            .skip(self.name.chars().count().saturating_sub(n));
+        prefix + &suffix.collect::<String>()
+    }
+
+    pub fn latest_height(&self) -> u64 {
+        self.latest
+            .as_ref()
+            .and_then(|s| s.status.as_ref())
+            .map_or(0, |s| s.blocks)
+    }
+    pub fn latency_millis(&self) -> u128 {
+        self.latest
+            .as_ref()
+            .and_then(|s| s.latency)
+            .map_or(u128::MAX, |d| d.as_millis())
+    }
+    pub fn round(&self) -> Option<&Round> {
+        self.latest.as_ref()?.details.global.as_ref()
+    }
+
+    pub fn update(
+        &mut self,
+        sample: PeerSnapshot,
+        now: Instant,
+        utc: u64,
+        events: &mut VecDeque<EventEntry>,
+        show_gas: bool,
+    ) {
+        if let Some(status) = &sample.status {
+            self.history.record(status, now);
+            self.last_height = Some(status.blocks);
+            if let Some(start) = self.outage.take() {
+                push_event(
+                    events,
+                    utc,
+                    EventSeverity::Recovery,
+                    format!(
+                        "{}: telemetry restored after {}s",
+                        self.name,
+                        now.saturating_duration_since(start).as_secs()
+                    ),
+                );
+            } else if self.latest.is_none() {
+                push_event(
+                    events,
+                    utc,
+                    EventSeverity::Recovery,
+                    format!("{}: telemetry online", self.name),
+                );
+            }
+        } else {
+            self.history.interrupted();
+            self.outage.get_or_insert(now);
+        }
+        if show_gas {
+            if self.gas.len() == 180 {
+                self.gas.pop_front();
+            }
+            self.gas.push_back(sample.metrics.gas_used);
+        }
+        let before = self.latest.as_ref().and_then(PeerSnapshot::primary_notice);
+        let after = sample.primary_notice();
+        if before != after {
+            if let Some(alert) = after {
+                push_event(
+                    events,
+                    utc,
+                    alert.level.into(),
+                    format!(
+                        "{}: {}",
+                        self.name,
+                        alert.message.replace(&self.endpoint, "")
+                    ),
+                );
+            } else if self.latest.as_ref().is_some_and(|s| s.status.is_some())
+                && sample.status.is_some()
+            {
+                push_event(
+                    events,
+                    utc,
+                    EventSeverity::Recovery,
+                    format!("{}: telemetry notice cleared", self.name),
+                );
+            }
+        }
+        self.latest = Some(sample);
+    }
+
+    fn classify(&self) -> PeerHealth {
+        let Some(sample) = &self.latest else {
+            return PeerHealth::Pending;
+        };
+        if self.round().is_some_and(|r| r.halted.is_some()) {
+            return PeerHealth::Halted;
+        }
+        if sample.status.is_none() {
+            return match sample.primary_notice().map(|n| n.kind) {
+                Some(NoticeKind::StatusFetchFailed) if !sample.received_response() => {
+                    PeerHealth::Offline
+                }
+                Some(NoticeKind::StatusParseFailed | NoticeKind::StatusPayloadTooLarge) => {
+                    PeerHealth::Invalid
+                }
+                _ => PeerHealth::Unavailable,
+            };
+        }
+        if self.assessment.stale {
+            return PeerHealth::Stale;
+        }
+        if self.assessment.progress == Progress::Stalled {
+            return PeerHealth::Stalled;
+        }
+        if self.assessment.lag.is_some_and(|n| n > 0) {
+            return PeerHealth::Behind;
+        }
+        if self.assessment.saturated
+            || self.assessment.sealed_lanes > 0
+            || self.round().is_some_and(|r| r.unanchored || r.awaiting)
+            || sample.details.lanes.iter().any(|lane| lane.halted)
+        {
+            return PeerHealth::Degraded;
+        }
+        if sample
+            .primary_notice()
+            .is_some_and(|notice| notice.level != NoticeLevel::Info)
+        {
+            return PeerHealth::Metrics;
+        }
+        PeerHealth::Healthy
+    }
+
+    pub fn transition(&mut self, now: Instant, utc: u64, events: &mut VecDeque<EventEntry>) {
+        self.health = self.classify();
+        // Keep sub-poll discrepancies out of the incident log, even when a
+        // different alert remains active before and after the discrepancy.
+        let since = if self.health == PeerHealth::Behind {
+            let start = *self.lag_since.get_or_insert(now);
+            if now.saturating_duration_since(start) < Duration::from_secs(2) {
+                return;
+            }
+            start
+        } else {
+            self.lag_since = None;
+            now
+        };
+        if self.reported == self.health {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.reported, self.health);
+        let previous_since = self.reported_since.take();
+        let severity = match self.health {
+            PeerHealth::Healthy => {
+                if let Some(start) = previous_since {
+                    let elapsed = now.saturating_duration_since(start).as_secs();
+                    push_event(
+                        events,
+                        utc,
+                        EventSeverity::Recovery,
+                        format!(
+                            "{}: {} cleared after {elapsed}s",
+                            self.name,
+                            previous.label()
+                        ),
+                    );
+                }
+                return;
+            }
+            PeerHealth::Halted => EventSeverity::Critical,
+            PeerHealth::Stale | PeerHealth::Stalled | PeerHealth::Degraded | PeerHealth::Behind => {
+                EventSeverity::Warning
+            }
+            // HTTP notices and outage recovery already include the relevant cause.
+            _ => return,
+        };
+        self.reported_since = Some(since);
+        push_event(
+            events,
+            utc,
+            severity,
+            format!("{}: {} · {}", self.name, self.health.label(), self.note()),
+        );
+    }
+
+    pub fn note(&self) -> String {
+        match self.health {
+            PeerHealth::Pending => return "Waiting for first poll".into(),
+            PeerHealth::Stale => {
+                return "Observation stopped updating · check status source".into();
+            }
+            PeerHealth::Behind => {
+                let lag = self.assessment.lag.unwrap_or_default();
+                let unit = if lag == 1 { "block" } else { "blocks" };
+                return format!("{lag} {unit} behind observed tip · check sync");
+            }
+            PeerHealth::Stalled => {
+                return "Queued work without progress for 15s · inspect consensus".into();
+            }
+            PeerHealth::Halted => {
+                return format!(
+                    "Consensus halted · {}",
+                    self.round()
+                        .and_then(|r| r.halted.as_deref())
+                        .unwrap_or("check node logs")
+                );
+            }
+            PeerHealth::Degraded if self.assessment.saturated => {
+                return "Queue saturated · inspect pipeline".into();
+            }
+            PeerHealth::Degraded if self.assessment.sealed_lanes > 0 => {
+                return "Sealed lanes · check governance manifests".into();
+            }
+            PeerHealth::Degraded
+                if self
+                    .latest
+                    .as_ref()
+                    .is_some_and(|s| s.details.lanes.iter().any(|lane| lane.halted)) =>
+            {
+                return "Lane halted · inspect data spaces".into();
+            }
+            PeerHealth::Degraded => return "Check configuration and anchor in Consensus".into(),
+            _ => {}
+        }
+        if let Some(notice) = self.latest.as_ref().and_then(PeerSnapshot::primary_notice) {
+            if notice.level != NoticeLevel::Info || notice.kind == NoticeKind::MetricsUnavailable {
+                return notice.message.replace(&self.endpoint, "");
+            }
+        }
+        self.assessment.progress.label().to_owned()
+    }
+}

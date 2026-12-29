@@ -14,7 +14,20 @@ Reset removes the generation. Closing the desktop leaves the worker running.
 exact client/operator authorities. State queries, transaction composition and
 SDK block/event readers use the generated account. The operator key is separate
 and must match all four generated Torii configs. A reset invalidates captured
-observers/previews; no automatic switch to a replacement authority occurs.
+observers and previews. Editing the workspace path has no effect on the active
+project or its terminal commands until Open succeeds. Each signed quick action
+or Compose preview belongs to a single draft revision. Edits discard the
+pending signature and exclude outstanding quotes for previous revisions.
+Submitted transaction evidence remains available while editing.
+
+The account dashboard follows at most eight pages per collection and exposes
+continuations as partial results. Failed refreshes retain the last successful
+read with a stale indicator and a retry. Account, balance and asset definition
+inspectors query those identities directly. Signed history queries locate an
+input by block height, block hash when supplied, index and entrypoint hash.
+The desktop checks those coordinates against the canonical block before
+displaying the transaction. Its instruction effects, fees and live event
+links are distinct from a complete historical state diff.
 
 Desktop lifecycle, deployment and publication actions carry that captured generation.
 Start/Stop/Reset compare it under the shared native operation lock before effects;
@@ -31,12 +44,19 @@ signed transaction hashes before dispatch. Closing the review cancels; successfu
 receipts require original-hash Applied evidence and matching artifact/alias
 readback. Recovery reviews the retained plan without rebuilding it.
 
+The [proof view](mochi/proofs.md) tracks local source graphs separately from
+imported reports. Invocation forms use the verified manifest of a completed
+deployment. Mutations require a fee cap and a separate signing action. A
+pending call is read from the managed address slot and resumed through the
+original journal. The desktop's recent results are bounded in-memory excerpts
+and carry no authority for recovery.
+
 Native filesystem custody is owned by `iroha_fs`; process ownership and IPC by
 `iroha_deploy`. Runtime secrets never appear in project files or public desktop
 metadata. The installed matching binaries are required for lifecycle actions;
 startup performs no build or dependency download.
 
-The private-dataspace action selects an independently installed network profile
+The private data space action selects an independently installed network profile
 and delegates provisioning and outbound parent publication to the same managed
 worker as Kagami. Local readiness, pending parent work and independently verified
 historical parent receipts have separate display states. The desktop neither

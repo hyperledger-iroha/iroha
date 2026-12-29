@@ -15,12 +15,23 @@ network's protocol parameters unchanged.
 
 ## Desktop tour
 
-- **Home** offers Quickstart: one click creates and starts a four-validator
-  localnet under the first unused `local`, `local-2`, … name, with a funded
-  developer account and no storage-service provisioning; the header counts the
-  elapsed time while validators start. With an environment selected it shows each
-  validator's Torii URL, the chain pulse, the developer account's balances, the
-  latest blocks and quick actions; clicking a latest block opens it in **Blocks**.
+| Section | Views |
+| --- | --- |
+| Home | Quickstart, guided actions, balances, latest blocks and validator status |
+| Build | Contracts, Proofs, Packages |
+| Interact | Accounts, Compose |
+| Explore | Blocks, Transactions, Activity, State |
+| Network | Endpoints, Logs |
+
+- **Try MochiShop offline** on the welcome screen proves the sample locally.
+  No network, signing identity or project file is needed.
+- **Quickstart** creates and starts four validators under the first unused
+  `local`, `local-2`, … name, with a funded developer account. The header counts
+  elapsed startup time. A ready environment offers **Create a token**,
+  **Try a contract** and **Connect your app**. These open a token form, stage
+  and prove [MochiShop](../specs/mochi/proofs.md#from-source-to-deployment)
+  locally, or open the observed validator's connection details. Each write
+  needs a separate action.
   While the network is ready, each validator card
   also shows that validator's newest block height and hash, read every two seconds
   from its own Explorer. A card is flagged `N blocks behind` while its validator
@@ -28,17 +39,21 @@ network's protocol parameters unchanged.
   a different block at a height others share, and `no response` when it does not
   answer; the Validators heading reads `in sync` or `N out of sync`. A
   validator one block short while a commit spreads is not flagged. The chain
-  pulse rolls the block height and shows the mean time between blocks,
+  pulse shows the exact observed height, the mean time between blocks,
   transactions per second and rejected transactions over animated bars of the
-  newest blocks; hover a bar for its block.
+  newest blocks. Select a bar to inspect its block.
 - The header switches, creates and attaches environments and holds Start, Stop,
   Refresh and Reset. The status strip shows phase, running validators, block
-  height, chain, network, dataspace and the observed Torii URL; click a value to copy.
+  height, chain, network, data space and the observed Torii URL. The workspace
+  editor holds a draft. Only a successful Open changes the active directory.
+  After a failed Open, retry from the banner or discard the path edit in
+  the workspace menu. The existing project stays active.
+  Terminal commands always use the opened canonical path. If its bytes cannot
+  be represented as text, Mochi omits the Kagami commands.
 - **Accounts** lists registered accounts with their holdings. Quick actions mint,
   send, burn, create a token or create a funded account; tokens, balances and
-  recipients are picked by name. Only a definition's owner mints it, and genesis
-  owns XOR, so Mint lists the developer's own tokens first and says before review
-  when a mint would be rejected. New token leases `<label>.universal` from the name
+  recipients are picked by name. Genesis owns XOR. Mint lists developer-owned
+  tokens first and warns when a permission may be needed. New token leases `<label>.universal` from the name
   service for one year unless the developer already holds it, registers the token
   there and mints its first supply in one transaction; the review shows the exact
   lease price. A new account's key pair is generated in memory, revealed only on
@@ -48,10 +63,24 @@ network's protocol parameters unchanged.
   lists each fee component; if no quote is available, nothing is signed. The review
   card then shows how the network settled the transaction: applied with its block,
   or rejected or expired with the validators' reason. An unconfirmed outcome keeps
-  the original hash for lookup.
+  the original hash for lookup. Editing a pending draft invalidates its signature
+  and any outstanding quote. Only the form that requested a review can submit
+  it. Submitted evidence stays available during editing until another review
+  succeeds or you dismiss the result.
+- **Home** and **Accounts** read up to eight pages of 100 rows per collection.
+  Additional pages are marked as partial. Inspect an account or asset for
+  filtered balances, ownership, supply where available and paged transaction
+  history. Failed reads are visible with a retry control and retry after 15
+  seconds on an idle chain.
+- **Transactions** browses committed history or looks up an exact hash. The
+  inspector checks the block and transaction coordinates against the canonical
+  body. It shows execution results, fees, direct balance instructions, batch
+  outcomes and contract events when present. These cover the effects carried
+  by the block. Live event links reflect only the current validator's retained
+  stream window.
 - **Blocks** and **Activity** follow the observed validator's canonical streams;
   **Blocks** adds a wider chain pulse once blocks stream in. Idle chains create
-  no blocks, so balances refresh only after committed blocks or submissions.
+  no blocks. Commits and submissions trigger balance refreshes.
   Opening a block shows its header and commitments, validator signatures and
   commit certificate, every transaction with its instructions, metadata, fee
   intent and applied or rejected result, trigger runs, and the complete block as
@@ -62,34 +91,38 @@ network's protocol parameters unchanged.
   32 MiB; any other block is read again from the observed validator's canonical
   block stream.
 - **Endpoints** lists Torii, health, status, metrics, OpenAPI and MCP URLs for each
-  validator, the network identity and copyable `kagami` and `curl` commands. It
-  never shows generated keys, API tokens or private configuration paths.
-- **Contracts** accepts a `.ko`, `.to`, `Musubi.toml` or package directory dropped
-  anywhere on the window. After a deployment applies, the call card is filled in
-  with the contract alias, its declared initialization entrypoint and an argument
-  template naming each parameter. View reads without signing; Call signs one
-  bounded call under the fee cap shown beside it. Deploying the same input again
-  recovers its journal; the Resume card also lists the environment's saved
-  deployments, so a changed or missing input still resumes without typing a path.
-  **Transactions**, **State**, **Packages** and **Logs** cover the remaining
-  workflows.
+  validator, the network identity and copyable Kagami commands. **Test connection**
+  requests status from the chosen validator with a five-second timeout. It
+  reports the observed height or a diagnostic and link to logs. Raw `curl`
+  examples appear only for ordinary localnets. A status response alone cannot
+  establish that MCP or the developer's application is ready.
+- **Contracts** accepts a `.ko`, `.to`, `Musubi.toml` or package directory.
+  After deployment, inspect the verified interface from the receipt or choose
+  **Saved instances**. **Run view** reads state for free. **Review call** shows
+  the payer, address, named arguments and total fee cap in the environment's
+  native asset. **Sign and submit call** approves that invocation, including any
+  required self-grant under the same cap. The result links to each transaction
+  and shows settled charges when available. The invocation history keeps excerpts
+  of up to 16 results in memory until the environment changes.
+  **Resume a deployment** lists deployment journals even when the input has
+  changed or disappeared. **Resume original call** uses the separate call journal.
 - **Proofs** shows formal proofs as a garden: every obligation or theorem is one
   petal, every function or instruction one blossom. Proved petals are open,
   undecided ones closed buds, refuted ones torn and unsupported ones outlines.
   It starts with the bundled catalog of theorems about the Iroha Special
-  Instructions. Enter or drop a `.ko` to prove it, or a `*.proof.json` to read it
-  ([`iroha.proof_report.v1`](../specs/kotodama_verification.md)). Four cloths
-  numbered い ろ は に follow the work from writing to sealing, and the seal 証 is
-  stamped only when every obligation is proved and a checker is listed: white on
-  red when this build or this session checked it, red on paper when only a file
-  says so. Hover a
-  petal for its statement, checker and axioms; select one for its source clause,
+  Instructions. Drop a `.ko` anywhere to choose **Prove** or **Prepare
+  deployment** in Contracts. Changing the path clears the alias, package and
+  contract selectors and disables automatic approval. Drop a `*.proof.json`
+  to read it. Local results
+  follow the compiler's source graph. The [proof view](../specs/mochi/proofs.md)
+  distinguishes local verification from report claims and explains any missing
+  seal. Hover a petal for its statement, checker and axioms. Select one for its source clause,
   certificate, axioms or breaking values. Arrow keys move between petals, `N` and
   `P` between open obligations, `/` searches. Motion runs only after a change and
   stops when egui's animation time is zero.
 - The theme follows the operating system and can be toggled in the header. The
-  mascot's face follows the selected network's phase; poke it for a squish.
-  Sakura petals fall when a localnet starts or a deployment applies.
+  mascot's face follows the selected network's phase. Choose **Reduce motion**
+  from the workspace menu to suppress the bar, mascot, garden and petal animations.
   Brand assets and their provenance live in [assets](assets/README.md).
 
 ## Ownership
@@ -108,7 +141,7 @@ New localnet creates another named environment without resetting the current one
 the new environment is selected when ready. Both startup actions require a fresh
 Ready observation before changing selection. Failed startup retains the previous
 selection and exposes the prepared name for recovery from the environment menu.
-Its Private dataspace action selects a network from the installed profile artifact
+Its Private data space action selects a network from the installed profile artifact
 and delegates the operation, with a sixty-second foreground deadline, to the same
 managed worker as Kagami. The desktop performs no parent HTTP requests or
 wallet/journal writes.
@@ -135,8 +168,10 @@ approves dispatch; cancellation or closing Mochi leaves approval withheld. The o
 exception is opt-in: with automatic approval enabled on the Contracts card, a
 deployment whose quoted fees total at most the cap in one fee asset dispatches
 without the dialog, and Activity records the approval. Larger or mixed-asset fees
-still ask, and the setting lasts only until Mochi closes.
-Deployment results identify the original localnet or private dataspace on which
+still ask. Resuming a deployment always requires review. Stopping or changing
+the environment, changing the source path, opening the sample or closing Mochi
+clears automatic approval.
+Deployment results identify the original localnet or private data space on which
 the contract applied. Parent receipts appear separately as historical evidence;
 an unavailable parent observation does not undo a verified local deployment. A failed automatic
 workspace refresh keeps the completed deployment receipt visible, clears live context, streams,
@@ -146,9 +181,18 @@ retain their existing clearing behavior.
 Deployment results also show artifact-derived initialization guidance when the
 contract declares `hajimari`/`始まり`. It stays separate from the Applied receipt:
 the hook requires an explicit call, and recovered guidance does not assert its
-current state. The call card is filled in for that call. Arguments follow the
-verified entrypoint schema's JSON forms: integers, decimals and quantities are
-strings such as `"5"`, booleans are `true`/`false`.
+current state. The call card prefills the hook from the verified interface.
+The typed fields and optional JSON editor use the declared schema. Integers,
+decimals and quantities are strings such as `"5"`, while booleans use
+`true` or `false`. A new deployment, alias or environment clears prior arguments.
+Before invocation Mochi checks the current address, code hash and deployment
+transaction against the inspected instance.
+
+Inspecting a deployed instance checks for unresolved work at its address.
+**Recover a call by journal** also accepts an original call journal after an
+alias moves. Review the retained arguments, fee limits and signed hashes before
+resuming. The shared native service checks any attempted hash and can dispatch
+an unattempted signed stage without signing a replacement.
 
 The Packages view exposes explicit Publish, Resume publication and Recover package files
 actions through `DeveloperWorkspace::publish_package` and the shared Musubi engine.
@@ -206,6 +250,32 @@ cargo test -p mochi-ui --features gui --bin mochi
 ci/check_mochi.sh
 ```
 
+### Measuring Quickstart
+
+Use matching optimized binaries for the desktop, supervisor and validators.
+Fresh Quickstart stages genesis, runs a daemon configuration check, then starts
+four validators in parallel. Each of those six processes constructs the release
+catalog once. Unoptimized builds and concurrent compiler jobs can dominate this
+work. A stopped network already has its signed genesis, so restarting it measures
+a different path.
+
+```sh
+cargo build --locked --release -p mochi-ui --features mochi-ui/gui --bin mochi \
+    -p iroha_kagami --bin kagami -p irohad --bin iroha3d
+MOCHI_PREVIEW_RUNTIME="$PWD/target/release" cargo test --locked --release \
+    -p mochi-ui --features gui --bin mochi gui::preview_tests::time_fresh_desktop_quickstart \
+    -- --exact --ignored --nocapture
+```
+
+The test uses a new private project, the normal desktop deadline and the genuine
+Quickstart action. `MOCHI_DESKTOP` reports workspace opening separately, then
+elapsed time since the click for Ready, ledger observation and agreement on the
+post-genesis block. `MOCHI_STAGE` gives individual phase durations from the
+foreground and worker logs. The test checks funding, times a separate restart
+of that exact network, then verifies authenticated shutdown with zero validators.
+Use a separate test process for each cold sample. This
+diagnostic is independent of the [installed bundle latency campaign](../specs/mochi_bundle.md#diagnostic-latency-samples).
+
 The UI attachment regression uses a stopped generation to check selection and
 replacement. It does not launch validators or establish parent finality. To test
 attachment separately, run the installed-runtime regression with matching
@@ -234,11 +304,19 @@ IROHA_TEST_RUNTIME_DIRECTORY="$PWD/target/release" cargo test --release --locked
   -- --exact --ignored --nocapture
 ```
 
-In the window, choose **Private dataspace…**, name it `dpn`, select parent
+In the window, choose **Private data space…**, name it `dpn`, select parent
 `fixture`, and start it. Compare the displayed network, validator count and
 parent receipt with `ATTACHMENT_DESKTOP_VERIFIED` in the test output. Click
 **Stop**, wait for **Stopped**, then quit Mochi. The test verifies the signed
 parent record and checks that all 20 validator and ingress listeners close.
+
+For offline design review, render both themes against a stopped fixture with
+staged balances, activity and network status. This check also proves the sample.
+It launches no validators and provides no live ledger evidence.
+
+```sh
+MOCHI_PREVIEW_OUT=<dir> cargo test --locked -p mochi-ui --features gui --bin mochi offline_workspace_previews -- --ignored --nocapture
+```
 
 Design previews render every view headlessly to PPM images. The harness runs a
 genuine Quickstart with matching installed programs, then stages phases and

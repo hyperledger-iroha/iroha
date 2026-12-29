@@ -51,6 +51,8 @@ fn definition_info(entry: &StateEntry) -> DefinitionInfo {
 pub(crate) struct LedgerSnapshot {
     pub(crate) accounts: StatePage,
     balances: BTreeMap<String, Vec<Holding>>,
+    holdings_complete: bool,
+    definitions_complete: bool,
     /// Asset definitions in query order, by literal; presentation only.
     definitions: Vec<(String, DefinitionInfo)>,
 }
@@ -79,6 +81,8 @@ pub(crate) enum MintRight {
 
 impl LedgerSnapshot {
     pub(crate) fn new(accounts: StatePage, holdings: StatePage, definitions: &StatePage) -> Self {
+        let mut holdings_complete = holdings.complete();
+        let definitions_complete = definitions.complete();
         let definitions = definitions
             .entries
             .iter()
@@ -86,7 +90,11 @@ impl LedgerSnapshot {
             .collect();
         let mut balances = BTreeMap::<String, Vec<Holding>>::new();
         for entry in holdings.entries {
-            if let (Some(owner), Some(definition)) = (entry.owner, entry.asset_definition) {
+            if let (Some(owner), Some(definition)) = (entry.owner, entry.asset_definition)
+                && !owner.is_empty()
+                && !definition.is_empty()
+                && !entry.title.is_empty()
+            {
                 let mut value = entry.detail;
                 if value.starts_with("Value ") {
                     value.drain(.."Value ".len());
@@ -96,12 +104,32 @@ impl LedgerSnapshot {
                     definition,
                     value,
                 });
+            } else {
+                holdings_complete = false;
             }
         }
         Self {
             accounts,
             balances,
+            holdings_complete,
+            definitions_complete,
             definitions,
+        }
+    }
+
+    pub(super) fn accounts_complete(&self) -> bool {
+        self.accounts.complete()
+    }
+
+    pub(super) fn holdings_complete(&self) -> bool {
+        self.holdings_complete
+    }
+
+    fn empty_balance_label(&self) -> &'static str {
+        if self.holdings_complete() {
+            "No balances"
+        } else {
+            "Balance unknown"
         }
     }
 
@@ -330,6 +358,20 @@ impl Default for QuickActions {
 const MENU_BUTTON_ROOM: f32 = 56.0;
 
 impl QuickActions {
+    /// Only the active action's editable values affect review. Inactive pickers can
+    /// be seeded asynchronously. Generating a new account invalidates separately,
+    /// so this comparison never copies private keys.
+    fn review_fields(&self) -> (QuickKind, [&str; 3]) {
+        let fields: [&str; 3] = match self.kind {
+            QuickKind::Mint => [&self.definition, &self.recipient, &self.quantity],
+            QuickKind::Transfer => [&self.asset, &self.recipient, &self.quantity],
+            QuickKind::Burn => [&self.asset, &self.quantity, ""],
+            QuickKind::NewAccount => [&self.asset, &self.fund, ""],
+            QuickKind::NewToken => [&self.token.name, &self.token.label, &self.token.supply],
+        };
+        (self.kind, fields)
+    }
+
     /// Exact drafts for the selected action, signed by `developer`. Parsing belongs to the
     /// canonical composer; errors are worded for the form.
     pub(crate) fn drafts(
@@ -527,7 +569,7 @@ impl Desktop {
         widgets::page_header(
             ui,
             "Accounts",
-            "Every registered account and its balances. Create a token, mint it, send or create accounts in a couple of clicks.",
+            "Open an account or balance for its details and transaction history.",
             |ui| {
                 refresh = ui
                     .add_enabled(
@@ -556,10 +598,33 @@ impl Desktop {
             widgets::banner(
                 ui,
                 widgets::Tone::Warning,
-                &format!("Account observation failed: {error}"),
+                &format!(
+                    "Balance refresh failed. Displayed balances may be stale. Retrying automatically. {error}"
+                ),
                 false,
             );
             ui.add_space(8.0);
+        } else if self.ledger.is_some()
+            && (!self.ready()
+                || self.ledger_stale
+                || matches!(self.observation, Some((super::ObservationKind::Ledger, _))))
+        {
+            widgets::hint(
+                ui,
+                "Showing the last known balances until a fresh read succeeds.",
+            );
+        }
+        if let Some(snapshot) = &self.ledger
+            && (!snapshot.accounts_complete()
+                || !snapshot.holdings_complete()
+                || !snapshot.definitions_complete)
+        {
+            widgets::banner(
+                ui,
+                widgets::Tone::Warning,
+                "Partial ledger. Some accounts, balances or tokens may be missing. Open an account for a direct lookup or use State for more pages.",
+                false,
+            );
         }
         let wide = ui.available_width() > 980.0;
         // Borrow the snapshot out of the desktop for this frame instead of cloning it.
@@ -583,7 +648,7 @@ impl Desktop {
         ui.add_space(12.0);
         widgets::card(ui, |ui| {
             ui.horizontal(|ui| {
-                widgets::card_title(ui, icon::ACCOUNTS, "All accounts");
+                widgets::card_title(ui, icon::ACCOUNTS, "Registered accounts");
                 if let Some(ledger) = &ledger {
                     widgets::pill(
                         ui,
@@ -624,7 +689,13 @@ impl Desktop {
                             .monospace()
                             .color(palette.faint),
                     );
-                    widgets::short_mono(ui, account, 10);
+                    if ui
+                        .link(RichText::new(widgets::short_middle(account, 10)).monospace())
+                        .on_hover_text(format!("Inspect account {account}"))
+                        .clicked()
+                    {
+                        self.inspect_account(account);
+                    }
                     widgets::copy_button(ui, account, "account ID");
                     if account == developer {
                         widgets::pill(ui, "you · signer", palette.sakura, palette.sakura_soft);
@@ -650,10 +721,14 @@ impl Desktop {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(28.0);
                     if holdings.is_empty() {
-                        ui.label(RichText::new("No balances").small().color(palette.faint));
+                        ui.label(
+                            RichText::new(ledger.empty_balance_label())
+                                .small()
+                                .color(palette.faint),
+                        );
                     }
                     for holding in holdings {
-                        widgets::pill(
+                        if widgets::pill(
                             ui,
                             format!(
                                 "{} {}  {}",
@@ -664,7 +739,13 @@ impl Desktop {
                             palette.text,
                             palette.inset,
                         )
-                        .on_hover_text(&holding.asset);
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("Inspect balance {}", holding.asset))
+                        .clicked()
+                        {
+                            self.inspect_asset(&holding.asset);
+                        }
                     }
                 });
             }
@@ -676,7 +757,7 @@ impl Desktop {
                 } else {
                     account
                 };
-                self.preview = None;
+                self.invalidate_review();
                 self.quick.seed(Some(ledger), &developer);
             }
             if ledger.accounts.remaining > 0 {
@@ -705,6 +786,13 @@ impl Desktop {
                     palette.sakura,
                     palette.sakura_soft,
                 );
+                if ui
+                    .link("History")
+                    .on_hover_text("Inspect account and transaction history")
+                    .clicked()
+                {
+                    self.inspect_account(developer);
+                }
             });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -723,22 +811,33 @@ impl Desktop {
                 Some(ledger) => {
                     let holdings = ledger.holdings_of(developer);
                     if holdings.is_empty() {
-                        widgets::hint(ui, "No balances yet.");
+                        widgets::hint(ui, ledger.empty_balance_label());
                     }
                     for holding in holdings {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&holding.value)
-                                    .size(20.0)
-                                    .strong()
-                                    .color(palette.text),
-                            );
-                            ui.label(
-                                RichText::new(ledger.asset_label(&holding.definition))
-                                    .strong()
-                                    .color(palette.sakura),
-                            )
-                            .on_hover_text(&holding.asset);
+                            if ui
+                                .link(
+                                    RichText::new(&holding.value)
+                                        .size(20.0)
+                                        .strong()
+                                        .color(palette.text),
+                                )
+                                .on_hover_text("Inspect this balance")
+                                .clicked()
+                            {
+                                self.inspect_asset(&holding.asset);
+                            }
+                            if ui
+                                .link(
+                                    RichText::new(ledger.asset_label(&holding.definition))
+                                        .strong()
+                                        .color(palette.sakura),
+                                )
+                                .on_hover_text("Token supply and transaction history")
+                                .clicked()
+                            {
+                                self.inspect_definition(&holding.definition);
+                            }
                             if ledger.mint_right(&holding.definition, developer) == MintRight::Owner
                             {
                                 widgets::pill(ui, "yours", palette.matcha, palette.matcha_soft)
@@ -758,6 +857,10 @@ impl Desktop {
             .selected
             .as_ref()
             .map(|selected| selected.network.address_discriminant());
+        let before = (self.busy || self.preview.is_some()).then(|| {
+            let (kind, fields) = self.quick.review_fields();
+            (kind, fields.map(str::to_owned))
+        });
         let mut review = false;
         widgets::card(ui, |ui| {
             widgets::card_title(ui, icon::MINT, "Quick actions");
@@ -774,7 +877,7 @@ impl Desktop {
                 .map(|(kind, label)| (*kind, label.as_str()))
                 .collect::<Vec<_>>();
             if widgets::segmented(ui, &mut self.quick.kind, &tabs) {
-                self.preview = None;
+                self.invalidate_review();
             }
             ui.add_space(6.0);
             self.quick.seed(ledger, developer);
@@ -807,7 +910,7 @@ impl Desktop {
                     {
                         self.quick.generated = Some(GeneratedAccount::generate());
                         self.quick.reveal_key = false;
-                        self.preview = None;
+                        self.invalidate_review();
                     }
                     if let (Some(generated), Some(discriminant)) =
                         (&self.quick.generated, discriminant)
@@ -846,6 +949,11 @@ impl Desktop {
                 "You will see the exact signed transaction before anything is submitted.",
             );
         });
+        if let Some((kind, fields)) = before
+            && self.quick.review_fields() != (kind, fields.each_ref().map(String::as_str))
+        {
+            self.invalidate_review();
+        }
         if review {
             self.review_quick_action();
         }
@@ -909,7 +1017,7 @@ impl Desktop {
             });
         if create {
             self.quick.kind = QuickKind::NewToken;
-            self.preview = None;
+            self.invalidate_review();
             return false;
         }
         ui.label(widgets::eyebrow(palette, "To"));
@@ -1019,10 +1127,10 @@ impl Desktop {
                 if send && let Some(ledger) = ledger {
                     let definition = self.quick.definition.clone();
                     self.quick.send_instead(ledger, developer, &definition);
-                    self.preview = None;
+                    self.invalidate_review();
                 } else if create {
                     self.quick.kind = QuickKind::NewToken;
-                    self.preview = None;
+                    self.invalidate_review();
                 }
                 true
             }
@@ -1137,7 +1245,9 @@ impl Desktop {
             .map_or_else(
                 || {
                     if holdings.is_empty() {
-                        "No balances yet".to_owned()
+                        ledger
+                            .map_or("Balances unavailable", LedgerSnapshot::empty_balance_label)
+                            .to_owned()
                     } else {
                         "Pick a balance".to_owned()
                     }
@@ -1160,6 +1270,12 @@ impl Desktop {
                     }
                 });
         });
+        if ledger.is_some_and(|snapshot| !snapshot.holdings_complete()) {
+            widgets::hint(
+                ui,
+                "Only loaded balances are listed. Open Account history to page through all balances.",
+            );
+        }
     }
 
     /// Recipient field with a pick-from-list menu; an empty mint recipient means the developer.
@@ -1221,10 +1337,20 @@ impl Desktop {
             ("→ your developer account".to_owned(), palette.muted)
         } else if ledger.is_some_and(|ledger| ledger.account_ids().any(|id| id == recipient)) {
             ("→ a registered account".to_owned(), palette.muted)
-        } else if ledger.is_some() {
+        } else if ledger.is_some_and(LedgerSnapshot::accounts_complete)
+            && self.ledger_error.is_none()
+            && self.ready()
+            && !self.ledger_stale
+            && !matches!(self.observation, Some((super::ObservationKind::Ledger, _)))
+        {
             (
                 "→ not registered here yet: the network refuses it unless implicit account creation is allowed".to_owned(),
                 palette.kinako,
+            )
+        } else if ledger.is_some() {
+            (
+                "→ registration unknown in the loaded accounts".to_owned(),
+                palette.muted,
             )
         } else {
             (String::new(), palette.muted)
@@ -1314,6 +1440,35 @@ mod tests {
     use super::*;
     use iroha_data_model::account::address::ChainDiscriminantGuard;
 
+    #[test]
+    fn quick_edits_during_a_quote_advance_the_review_revision() {
+        use super::super::tests::{click_label, render_frame};
+        for (kind, original) in [
+            (QuickKind::Transfer, "recipient-before"),
+            (QuickKind::Transfer, "432"),
+            (QuickKind::NewToken, "MyToken"),
+            (QuickKind::NewToken, "1000"),
+            (QuickKind::NewAccount, "999"),
+        ] {
+            let mut desktop = Desktop::model("unused".into());
+            desktop.quick.kind = kind;
+            desktop.quick.recipient = "recipient-before".into();
+            desktop.quick.quantity = "432".into();
+            desktop.quick.fund = "999".into();
+            desktop.quick.token.name = "MyToken".into();
+            desktop.busy = true;
+            let context = egui::Context::default();
+            let before = desktop.draft_revision;
+            let mut draw = |ui: &mut Ui| {
+                egui::CentralPanel::default()
+                    .show(ui, |ui| desktop.quick_action_card(ui, "developer", None));
+            };
+            click_label(&context, original, &mut draw);
+            let _ = render_frame(&context, vec![egui::Event::Paste("1".into())], &mut draw);
+            assert_ne!(desktop.draft_revision, before, "{kind:?} {original}");
+        }
+    }
+
     const DISCRIMINANT: u16 = 0x02F1;
 
     fn entry(
@@ -1353,6 +1508,35 @@ mod tests {
             json: Some(json.into()),
             ..entry(title, owner, Some(title), "")
         }
+    }
+
+    #[test]
+    fn partial_pages_do_not_claim_an_account_or_balance_is_missing() {
+        use mochi_core::StateQueryKind::*;
+        let mut accounts = page(Accounts, vec![]);
+        let mut holdings = page(Assets, vec![]);
+        accounts.remaining = 1;
+        holdings.remaining = 2;
+        let partial = LedgerSnapshot::new(accounts, holdings, &page(AssetDefinitions, vec![]));
+        assert!(!partial.accounts_complete());
+        assert!(!partial.holdings_complete());
+        assert_eq!(partial.empty_balance_label(), "Balance unknown");
+        let complete = LedgerSnapshot::new(
+            page(Accounts, vec![]),
+            page(Assets, vec![]),
+            &page(AssetDefinitions, vec![]),
+        );
+        assert!(complete.accounts_complete() && complete.holdings_complete());
+        assert_eq!(complete.empty_balance_label(), "No balances");
+        let unassigned = LedgerSnapshot::new(
+            page(Accounts, vec![]),
+            page(
+                Assets,
+                vec![entry("rose#alice", Some(""), Some("rose"), "Value 2")],
+            ),
+            &page(AssetDefinitions, vec![]),
+        );
+        assert_eq!(unassigned.empty_balance_label(), "Balance unknown");
     }
 
     #[test]

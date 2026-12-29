@@ -27,7 +27,7 @@ use iroha_data_model::{
     smart_contract::{ContractAddress, ContractArtifactId, manifest::ContractManifest},
     transaction::{
         IvmBytecode, SignedTransaction,
-        error::{TransactionLimitError, TransactionRejectionReason},
+        error::TransactionRejectionReason,
         executable::{ContractInvocation, ExecutableBatchItem},
     },
 };
@@ -107,7 +107,7 @@ struct Observed {
     root: iroha_data_model::sumeragi_finality::KeyedStateRoot,
 }
 
-/// Network admission and overlay preparation project the header failure onto the
+/// Contract invocation and overlay preparation project the header failure onto the
 /// wire error. The 48-byte format reaches the ABI hash check.
 fn expected_admission(format: Format) -> IvmAdmissionError {
     match format {
@@ -360,7 +360,8 @@ fn execute_once(state: &State, source: &SignedBlock) -> Observed {
     block.reserve_ordinary_execution_outputs(source).unwrap();
     let keyed = crate::runtime::keyed_state::selected(block.world.runtime_selection.get());
     if keyed {
-        // A keyed execution root also commits the signed carrier's membership.
+        // The normal output seal stages the paid input set before projecting keyed State,
+        // including rejected entrypoints. This fixture stops before sealing the block.
         block
             .stage_prepaid_ordinary_carrier_membership(
                 source,
@@ -397,13 +398,14 @@ fn execute_once(state: &State, source: &SignedBlock) -> Observed {
             .sum(),
         gas: block.gas_used_in_block,
         applied,
+        // The snapshot chain commits keyed State, including rows outside World.
+        // The other fixtures seed baseline World rows directly before execution.
         root: if keyed {
             block.world_state_transition().unwrap().world_state_root
         } else {
-            // Unkeyed fixtures seed World directly, outside the change journal.
             WorldStateAccumulator::capture(&block.world)
                 .unwrap()
-                .root(block.world.runtime_selection.get())
+                .baseline_root()
                 .unwrap()
                 .into()
         },
@@ -492,15 +494,15 @@ fn every_dispatch_refuses_a_retained_original_and_leaves_its_state() {
                 Caller::Network => assert_eq!(
                     cold.rejection,
                     Some(TransactionRejectionReason::Validation(
-                        ValidationFail::IvmAdmission(expected_admission(format),)
+                        ValidationFail::IvmAdmission(expected_admission(format)),
                     )),
                     "{case}"
                 ),
-                // Explicit bytecode is parsed during the earlier transaction limit check.
+                // Inline bytecode must pass transaction metadata limits before dispatch.
                 Caller::ByValue => assert_eq!(
                     cold.rejection,
                     Some(TransactionRejectionReason::LimitCheck(
-                        TransactionLimitError {
+                        iroha_data_model::transaction::error::TransactionLimitError {
                             reason: format!("Failed to parse IVM metadata: {}", format.refusal()),
                         }
                     )),
@@ -566,6 +568,8 @@ fn views_overlays_and_access_planning_find_no_program_in_a_retained_original() {
 
 #[test]
 fn a_node_restored_from_a_snapshot_refuses_a_retained_original_alike() {
+    use std::mem::swap;
+
     use crate::sumeragi::test_chain::CertifiedTestChain;
 
     for format in Format::ALL {
@@ -580,14 +584,28 @@ fn a_node_restored_from_a_snapshot_refuses_a_retained_original_alike() {
             let account = original.world.accounts.view().get(&id).unwrap().clone();
             world.accounts.insert(id, account);
         }
-        world.contract_code = std::mem::take(&mut original.world.contract_code);
-        world.contract_manifests = std::mem::take(&mut original.world.contract_manifests);
-        world.contract_instances = std::mem::take(&mut original.world.contract_instances);
-        world.contract_subject_bindings =
-            std::mem::take(&mut original.world.contract_subject_bindings);
-        world.contract_subject_addresses =
-            std::mem::take(&mut original.world.contract_subject_addresses);
-        world.smart_contract_state = std::mem::take(&mut original.world.smart_contract_state);
+        let source = &mut original.world;
+        swap(&mut world.contract_code, &mut source.contract_code);
+        swap(
+            &mut world.contract_manifests,
+            &mut source.contract_manifests,
+        );
+        swap(
+            &mut world.contract_instances,
+            &mut source.contract_instances,
+        );
+        swap(
+            &mut world.contract_subject_bindings,
+            &mut source.contract_subject_bindings,
+        );
+        swap(
+            &mut world.contract_subject_addresses,
+            &mut source.contract_subject_addresses,
+        );
+        swap(
+            &mut world.smart_contract_state,
+            &mut source.smart_contract_state,
+        );
         let policy = *world.parameters.view().get().pipeline_policy();
         let mut chain =
             CertifiedTestChain::start(output_fixture_config(component, policy)).unwrap();
@@ -599,7 +617,7 @@ fn a_node_restored_from_a_snapshot_refuses_a_retained_original_alike() {
         assert_eq!(
             expected.rejection,
             Some(TransactionRejectionReason::Validation(
-                ValidationFail::IvmAdmission(expected_admission(format),)
+                ValidationFail::IvmAdmission(expected_admission(format)),
             ))
         );
         assert_eq!((expected.events, &expected.applied), (0, &rows));

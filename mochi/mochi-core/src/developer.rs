@@ -24,10 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Execution gas for desktop views and calls: Kagami's default budget.
-const CONTRACT_GAS_LIMIT: u64 = 1_500_000;
-/// How long a desktop call may sign new work: Kagami's default `--timeout`.
-const CALL_SIGNING_WINDOW_MS: u64 = 60_000;
+mod contracts;
+pub use contracts::{CallRecovery, ContractInstance, parse_contract_arguments};
 
 /// An immutable workspace choice for desktop background actions.
 ///
@@ -116,6 +114,12 @@ impl DeveloperWorkspace {
         self.localnet_startup_timeout
     }
 
+    /// Absolute canonical project for the currently opened workspace.
+    #[must_use]
+    pub fn project_path(&self) -> &Path {
+        &self.project
+    }
+
     /// Resolve desktop input against the immutable opened project, not the process directory.
     #[must_use]
     pub fn resolve_path(&self, path: &Path) -> PathBuf {
@@ -199,7 +203,13 @@ impl DeveloperWorkspace {
     /// Missing selection, invalid generated credentials or replaced generation.
     pub fn network(&self, name: Option<&str>) -> Result<ManagedNetwork> {
         let store = ManagedStore::open(&self.root)?;
-        let context = store.context(name)?;
+        // A named lookup already returns its validated context with the
+        // preparation. Reading context(Some(name)) first repeats that entire
+        // signed-genesis check. Keep the separate binding for an active selection.
+        if let Some(name) = name {
+            return self.load_prepared_network(store.prepared(name)?);
+        }
+        let context = store.context(None)?;
         let prepared = store.prepared(&context.name)?;
         self.network_from_prepared(&context, prepared)
     }
@@ -213,6 +223,10 @@ impl DeveloperWorkspace {
             prepared.context == *selected,
             "managed generation changed before loading network credentials"
         );
+        self.load_prepared_network(prepared)
+    }
+
+    fn load_prepared_network(&self, prepared: PreparedLocalnet) -> Result<ManagedNetwork> {
         let config = prepared.context.load_client_config()?;
         let operator = prepared.load_operator_key_pair()?;
         let network = ManagedNetwork {
@@ -471,97 +485,6 @@ impl DeveloperWorkspace {
     /// authority cannot authenticate.
     pub fn saved_deployments(&self, network: &ManagedNetwork) -> Result<Vec<SavedDeployment>> {
         self.deployment_runtime(network).saved_deployments()
-    }
-
-    /// Read a contract view in the captured network, through the same service as `kagami
-    /// contract view`. Views change nothing and pay no fee.
-    ///
-    /// # Errors
-    /// Invalid alias or request, no completed deployment under the alias, a replaced
-    /// generation, or a failed read.
-    pub fn view_contract(
-        &self,
-        network: &ManagedNetwork,
-        alias: &str,
-        entrypoint: &str,
-        arguments: &str,
-    ) -> Result<iroha_deploy::managed::ManagedContractView> {
-        self.validate_action_network(network)?;
-        let alias: ContractAlias = alias.trim().parse()?;
-        let request = iroha_deploy::managed::ManagedContractViewRequest::parse(
-            entrypoint.trim().to_owned(),
-            arguments,
-            CONTRACT_GAS_LIMIT,
-        )?;
-        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
-            network.address_discriminant(),
-        );
-        let deployed = self
-            .deployment_runtime(network)
-            .current_deployment(&alias)?;
-        let view = ManagedStore::open(&self.root)?.view_contract(
-            &network.prepared.context,
-            &deployed.contract,
-            request,
-        )?;
-        network.validate()?;
-        Ok(view)
-    }
-
-    /// Make one bounded mutable call in the captured network, through the same durable service
-    /// as `kagami contract call`; `max_fee` caps every charge in the generated fee asset.
-    ///
-    /// Run this blocking action on the desktop executor. The report names its recovery
-    /// journal; an uncertain outcome is resumed from that journal, never re-signed.
-    ///
-    /// # Errors
-    /// Invalid alias or request, a non-positive fee cap, pending earlier work on the same
-    /// contract, a replaced generation, or a native failure.
-    pub fn call_contract(
-        &self,
-        network: &ManagedNetwork,
-        alias: &str,
-        entrypoint: &str,
-        arguments: &str,
-        max_fee: &str,
-    ) -> Result<iroha_deploy::managed::ManagedContractCallReport> {
-        self.validate_action_network(network)?;
-        let alias: ContractAlias = alias.trim().parse()?;
-        let request = iroha_deploy::managed::ManagedContractViewRequest::parse(
-            entrypoint.trim().to_owned(),
-            arguments,
-            CONTRACT_GAS_LIMIT,
-        )?;
-        let max_fee: iroha_primitives::numeric::Quantity = max_fee
-            .trim()
-            .parse()
-            .map_err(|_| color_eyre::eyre::eyre!("maximum fee must be a positive number"))?;
-        ensure!(!max_fee.is_zero(), "maximum fee must be positive");
-        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
-            network.address_discriminant(),
-        );
-        let deployed = self
-            .deployment_runtime(network)
-            .current_deployment(&alias)?;
-        let now = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis(),
-        )?;
-        let report = ManagedStore::open(&self.root)?.call_contract(
-            &network.prepared.context,
-            &deployed.contract,
-            &request.entrypoint,
-            request.arguments,
-            iroha_deploy::managed::ManagedContractCallOptions {
-                max_fee,
-                signing_deadline_unix_ms: now.saturating_add(CALL_SIGNING_WINDOW_MS),
-                gas_limit: request.gas_limit,
-                prepare_only: false,
-                readback: None,
-            },
-        )?;
-        Ok(report)
     }
 
     fn validate_action_network(&self, network: &ManagedNetwork) -> Result<()> {
@@ -1273,6 +1196,10 @@ mod tests {
         );
     }
 
+    // Both handoff fixtures prepare four real validators. On a busy debug host
+    // this can take over two minutes before the fixture worker even starts.
+    const HANDOFF_FIXTURE_BUDGET: Duration = Duration::from_secs(240);
+
     #[test]
     fn desktop_restart_keeps_the_cli_prepared_private_root_and_owner() {
         use iroha_data_model::sns::{DATASPACE_ALIAS_SUFFIX_ID, NameSelectorV1};
@@ -1309,7 +1236,7 @@ mod tests {
         let store = ManagedStore::open(desktop.state_root()).unwrap();
         let request = desktop
             .runtime
-            .private_root_request("private", Duration::from_secs(120));
+            .private_root_request("private", HANDOFF_FIXTURE_BUDGET);
         let failure = store.up_private_root(&request, &spec).unwrap_err();
         let expected = format!(
             "listener handoff failed: owned child exited before listener adoption completed; startup cleanup is unconfirmed: {}",
@@ -1395,6 +1322,7 @@ mod tests {
             desktop.resolve_path(Path::new("contracts/app.ko")),
             workspace.canonicalize().unwrap().join("contracts/app.ko")
         );
+        assert_eq!(desktop.project_path(), workspace.canonicalize().unwrap());
         assert_eq!(desktop.resolve_path(&installation), installation);
         assert!(desktop.contexts().unwrap().is_empty());
         assert!(desktop.network_profiles().is_err());
@@ -1504,18 +1432,16 @@ mod tests {
             InstalledRuntime::from_directory(&bin).unwrap(),
         )
         .unwrap();
-        // Canonical preparation runs inside this budget; an unoptimized test build prepares
-        // the real generation much more slowly than the release desktop's budget assumes.
-        const BUDGET: Duration = Duration::from_secs(90);
+        // Exercise the owned worker handoff, including cleanup under the same deadline.
         let failure = desktop
             .clone()
-            .with_localnet_startup_timeout(BUDGET)
+            .with_localnet_startup_timeout(HANDOFF_FIXTURE_BUDGET)
             .unwrap()
             .create_localnet("fixture")
             .unwrap_err();
         let expected = format!(
             "listener handoff failed: owned child exited before listener adoption completed; startup cleanup is unconfirmed: {}",
-            iroha_deploy::managed::Error::Timeout(BUDGET)
+            iroha_deploy::managed::Error::Timeout(HANDOFF_FIXTURE_BUDGET)
         );
         assert!(
             matches!(
@@ -1702,7 +1628,33 @@ mod tests {
         let mut foreign = network.clone();
         foreign.root = temporary.path().join("another-workspace");
         let operation_id = "56".repeat(32).parse().unwrap();
+        let instance =
+            ContractInstance::test_interface(&std::fs::read_to_string(&source).unwrap()).unwrap();
+        let retained = CallRecovery {
+            journal: PathBuf::from("missing-call"),
+            alias: instance.alias.clone(),
+            address: instance.address.clone(),
+            entrypoint: "quote".into(),
+            arguments: r#"{"cups":"3"}"#.into(),
+            fee_limits: "1 test-asset".into(),
+            grant_hash: None,
+            hash: "original-call".into(),
+        };
         let failures = [
+            desktop
+                .inspect_contract(&foreign, &instance.alias)
+                .unwrap_err(),
+            desktop.pending_call(&foreign, &instance).unwrap_err(),
+            desktop
+                .inspect_call(&foreign, &retained.journal)
+                .unwrap_err(),
+            desktop.resume_call(&foreign, &retained).unwrap_err(),
+            desktop
+                .view_contract(&foreign, &instance, "quote", &retained.arguments)
+                .unwrap_err(),
+            desktop
+                .call_contract(&foreign, &instance, "quote", &retained.arguments, "1")
+                .unwrap_err(),
             desktop
                 .deploy(
                     &input,

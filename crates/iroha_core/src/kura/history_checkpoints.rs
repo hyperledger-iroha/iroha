@@ -9,8 +9,8 @@
 //!
 //! * *sparse* checkpoints keep selected [`HISTORY_CHECKPOINT_INTERVAL`]-th heights
 //!   in finite native backing; a retained neighboring checkpoint shortens a cold walk;
-//! * *recent* entries keep the last [`RECENT_CAPACITY`] heights that walks
-//!   verified, so a reader paging downward starts one block above its target.
+//! * *recent* entries keep up to [`RECENT_CAPACITY`] authenticated identities,
+//!   including the parent identity bound by the last child read on a page.
 //!
 //! An identity is recorded only after it was authenticated: by a verified
 //! descending walk, by the startup verification of the native prefix, or when
@@ -100,6 +100,14 @@ impl HistoryCheckpoints {
     pub fn record(&self, height: u64, checkpoint: HistoryCheckpoint) {
         if let Some(entries) = self.inner.write().as_mut() {
             entries.record(height, checkpoint, Self::is_checkpoint_height(height));
+        }
+    }
+
+    /// Keep a verified child's expectation of its parent in the recent cache only.
+    /// The next walk must still read and authenticate the parent's own frame.
+    pub(crate) fn record_parent(&self, height: u64, checkpoint: HistoryCheckpoint) {
+        if let Some(entries) = self.inner.write().as_mut() {
+            entries.record(height, checkpoint, false);
         }
     }
 
@@ -201,6 +209,17 @@ mod tests {
         checkpoints.record(2 * HISTORY_CHECKPOINT_INTERVAL, checkpoint(4));
         assert_eq!(checkpoints.sparse_len(), 2);
         assert_eq!(checkpoints.recent_len(), 1, "only walk records are recent");
+    }
+
+    #[test]
+    fn parent_expectation_never_seeds_the_sparse_cache() {
+        let cache = HistoryCheckpoints::default();
+        let height = HISTORY_CHECKPOINT_INTERVAL;
+        cache.record_parent(height, checkpoint(1));
+        assert_eq!(cache.sparse_len(), 0);
+        assert_eq!(cache.candidates(height, height)[0], (height, checkpoint(1)));
+        cache.clear();
+        assert!(cache.candidates(height, height).is_empty());
     }
 
     #[test]

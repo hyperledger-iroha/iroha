@@ -6,8 +6,11 @@ a complete bundle. Unsafe credential custody, an unreachable owner, generation
 replacement and uncertain transaction finality fail closed.
 
 Use the selected context's Kagami status/log commands to inspect the same network.
-For contract recovery, retain the original deployment journal; the desktop resumes
-that plan and reviews its fees before dispatch. A stopped-network Reset deliberately
+For deployment recovery, use **Resume a deployment** with the original deployment
+journal. For an unconfirmed call, inspect the saved instance under **Contracts** and
+use **Resume original call**. If the alias has moved, open **Recover a call by
+journal** with the original call journal in the same environment. Check the
+retained address, arguments and signed hashes before resuming. A stopped-network Reset deliberately
 removes local keys and ledger and cannot restore the previous identity.
 
 See [source ownership and regression checks](../../mochi/README.md) and

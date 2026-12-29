@@ -27,10 +27,7 @@ original layer order. A nested slice decoder gets its own payload frame. Its gua
 restores the prior flags and payload on success, refusal and unwind.
 Exposing the field-length check for bounded rereads leaves its limit
 comparison unchanged. The reservation path still charges storage after
-that comparison. The ballot module also re-exports the historical Taira
-authorization and plan identifiers within the crate. They bind a specific
-bootstrap receipt and do not change a vote or registration frame.
-These paths add no heap owner. See the
+that comparison. These paths add no heap owner. See the
 [slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
 
 The signed transaction and its payload each borrow one record decoder.
@@ -116,13 +113,15 @@ The separate context and diagnostic inventories include Norito's
 Prepaid validation still returns a fixed `InvalidValue` without calling
 that closure. The diagnostic allocation bounds are unchanged.
 
-The ballot module re-exports the authorization and plan identities for
-the Taira 2536 receipt committed at height 2,282. That decision requires
-the exact historical plan and signed transaction in its original block.
-The compact envelope and signed registration fields are unchanged.
-Equal-scale quantities now
-compare borrowed mantissas directly. The other scales use the existing
-inline product comparison. Neither branch adds a diagnostic owner.
+The ballot module exports the Taira 2536 bootstrap authorization. The
+[owner decision](../../../specs/runtime/owner-authorization-parliament-bootstrap-2536-20261228.json)
+binds the deployment and notice. Removing the separate historical plan
+and authorization constants leaves the compact envelope and signed
+registration fields unchanged.
+
+Equal-scale quantities now compare borrowed mantissas directly.
+The other scales use the existing inline product comparison. Neither
+branch adds a diagnostic owner.
 
 The envelope, registration and diagnostic reviews also bind the shared
 sortition validator. It accepts a nonzero, scale-zero citizenship bond

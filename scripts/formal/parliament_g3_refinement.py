@@ -16,9 +16,6 @@ import subprocess
 import sys
 import tempfile
 
-from parliament_certificate_header_refinement import (
-    COMMITTED_2536_AUTHORIZATION, COMMITTED_2536_DECLARATIONS, COMMITTED_2536_PLAN,
-)
 from sumeragi_rust_source import _declaration, _source_code, _token_pattern, read_body
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,7 +33,6 @@ STORAGE = "crates/mv/src/storage.rs"
 DEFERRED = "crates/mv/src/storage/deferred_transaction.rs"
 
 MODULES = {
-    PURPOSE: COMMITTED_2536_DECLARATIONS,
     "crates/iroha_core/src/governance/mod.rs": ("pub mod parliament_anonymous;",),
     ATTEMPT: ("pub(crate) mod world_pass;",),
     DISPATCH: ("mod runtime_upgrade;",),
@@ -244,32 +240,9 @@ more("time_stmt", """if at.timestamp_ms < due_ms {return Err(
     "  guard (!(atPass.time < deadline))\n")
 rule("time_stmt", "Ok(())", "  pure ()")
 rule("recognized", """#[must_use] pub fn is_recognized(&self) -> bool {
-    ((self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1) && self.plan != [0;32])
-        || (self.authorization_digest == TAIRA_2536_COMMITTED_AUTHORIZATION && self.plan == TAIRA_2536_COMMITTED_PLAN)
-}""", f"""def committed2536Authority : Nat := {COMMITTED_2536_AUTHORIZATION}
-def committed2536Plan : Nat := {COMMITTED_2536_PLAN}
-
-def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
-  ((authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) ||
-    (authorization == committed2536Authority && plan == committed2536Plan)) && plan != 0
-
-/-- Factoring out the nonzero guard preserves the exact two branches of is_recognized. -/
-theorem rustRecognized_exact (c : Context) (authorization plan : Nat) :
-    rustRecognized c authorization plan =
-      (((authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0) ||
-        (authorization == committed2536Authority && plan == committed2536Plan)) := by
-  by_cases hz : plan = 0
-  · simp [rustRecognized, hz, committed2536Plan]
-  · have hn : (plan != 0) = true := by simpa using hz
-    simp [rustRecognized, hn]
-
-/-- The historical authorization is separate from the two ordinary owner decisions. -/
-theorem committed2536_exact (c : Context) (plan : Nat)
-    (a : committed2536Authority ≠ c.ownerAuthorization)
-    (b : committed2536Authority ≠ c.otherOwnerAuthorization) :
-    rustRecognized c committed2536Authority plan = true ↔ plan = committed2536Plan := by
-  rw [rustRecognized_exact]
-  simp [a, b]
+    (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1) && self.plan != [0;32]
+}""", """def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
+  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0
 
 """)
 rule("validate", """fn validate_with(&self, qualification: Option<Digest512>,) ->
