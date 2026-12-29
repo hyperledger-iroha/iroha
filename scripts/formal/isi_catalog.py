@@ -447,7 +447,7 @@ def main(argv: list[str] | None = None) -> int:
     current_root = root.read_text(encoding="utf-8") if root.exists() else None
     if current_root != root_module():
         if options.refresh:
-            root.write_text(root_module(), encoding="utf-8")
+            root.write_text(root_module(), encoding="utf-8", newline="\n")
         else:
             problems.append(
                 "formal/lean/Iroha.lean does not import exactly the instruction modules; run with --refresh"
@@ -472,9 +472,13 @@ def main(argv: list[str] | None = None) -> int:
             "anchors": {key: anchors[key]["sha256"] for key in sorted(anchors)},
             "ledger_write_sites": sites,
         }
-        ANCHORS.write_text(json.dumps(pinned, indent=1, sort_keys=False) + "\n", encoding="utf-8")
+        ANCHORS.write_text(
+            json.dumps(pinned, indent=1, sort_keys=False) + "\n", encoding="utf-8", newline="\n"
+        )
         report = build_report(entries, registered)
-        REPORT.write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        REPORT.write_text(
+            json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+        )
     else:
         pinned = json.loads(ANCHORS.read_text(encoding="utf-8")) if ANCHORS.exists() else {}
         known = pinned.get("anchors", {})
