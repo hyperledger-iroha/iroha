@@ -22,6 +22,20 @@ export function deriveStockSettlementV1(sessionRecordBytes: Uint8Array, networkP
   outcome: GameOutcomeV1;
 };
 
+/** One exact on-chain sponsor program. The ledger never falls back to the signer. */
+export interface StockFeeSponsorV1 {
+  /** Canonical `<sponsor account>/<program name>`. */
+  readonly programId: string;
+  /** Immutable program revision as a positive decimal integer. */
+  readonly programRevision: string;
+}
+/** As the four-argument form below, with the payer that the wallet chose. The signer pays when it is undefined. */
+export function inspectStockEntryPayloadV1(
+  signable: import("./transaction-codec.js").ValidatedBrowserTransactionSignable,
+  assetDefinitionId: string, maxAmount: string,
+  operation: "OpenGameSessionV1" | "JoinGameSessionV1" | "StartGameSessionV1" | "CommitStockCheckpointV1" | StockRecoveryOperationV1,
+  feeSponsor: StockFeeSponsorV1 | undefined,
+): { body: unknown; creationTimeMs: bigint; ttlMs: bigint | null };
 export interface StockSettlementPinsV1 {
   readonly networkId: NetworkId;
   readonly networkPrefix: number;
@@ -31,8 +45,12 @@ export interface StockSettlementPinsV1 {
   readonly baseUrl?: string;
   readonly sessionId: string;
   readonly xorAssetDefinition: string;
-  /** Exact positive authority-paid Nexus cap chosen by the wallet. */
+  /** Exact positive Nexus cap chosen by the wallet. */
   readonly maxFee: string;
+  /** Payer chosen by the wallet. The signer pays when this is absent. */
+  readonly feeSponsor?: StockFeeSponsorV1;
+  /** Torii inspection of the sponsor account. Required in a browser with `feeSponsor`. */
+  readonly sponsorIdentity?: NativeAccountIdentity;
 }
 export interface StockVerificationInputV1 {
   readonly sessionRecordBytes: Uint8Array;
@@ -94,6 +112,8 @@ export interface StockSettlementReviewV1 {
   readonly authority: string;
   readonly signatureAlgorithm: "ml-dsa";
   readonly maxFee: string;
+  /** Present only when a sponsor program pays instead of `authority`. */
+  readonly feeSponsor?: StockFeeSponsorV1;
   readonly feeAssetDefinitionId: string;
   readonly creationTimeMs: string;
   readonly expiresAtMs: string;
@@ -173,7 +193,7 @@ export interface StockClaimReceiptV1 {
 export interface StockClaimReviewV1 extends Pick<StockSettlementReviewV1,
   "networkId" | "networkPrefix" | "applicationId" | "profileId" | "sessionId" | "revision" |
   "sourceDigestHex" | "assetDefinitionId" | "payoutScale" | "authority" | "signatureAlgorithm" |
-  "maxFee" | "feeAssetDefinitionId" | "creationTimeMs" | "expiresAtMs" | "payloadHashHex" | "payloadByteLength"> {
+  "maxFee" | "feeSponsor" | "feeAssetDefinitionId" | "creationTimeMs" | "expiresAtMs" | "payloadHashHex" | "payloadByteLength"> {
   readonly operation: "ClaimGamePayoutV1";
   readonly terminalHeight: string;
   readonly liability: string;
@@ -293,7 +313,7 @@ export function splitNativeStockEvidenceV1(evidenceBytes: Uint8Array, maxDecisio
 export function inspectStockEntryPayloadV1(
   signable: import("./transaction-codec.js").ValidatedBrowserTransactionSignable,
   assetDefinitionId: string, maxAmount: string,
-  operation: "OpenGameSessionV1" | "JoinGameSessionV1" | "StartGameSessionV1" | "CommitStockCheckpointV1" | StockRecoveryOperationV1,
+  operation: "OpenGameSessionV1" | "JoinGameSessionV1" | "StartGameSessionV1" | StockRecoveryOperationV1,
 ): { body: unknown; creationTimeMs: bigint; ttlMs: bigint | null };
 
 /** Validate and project a paid public lobby or initial playing state. Does not establish finality. */
@@ -310,16 +330,14 @@ export function inspectNativeStockLobbyV1(sessionRecordBytes: Uint8Array, networ
   readonly entrants: ReadonlyArray<{ readonly account: string; readonly inputKeyHex: string; readonly car: number }>;
 };
 
-/** Replay the cooperative terminal checkpoint and verify every registered ML-DSA-65 signature. */
-export function verifyNativeStockCheckpointV1(
-  sessionRecordBytes: Uint8Array, checkpointBytes: Uint8Array, networkPrefix: number,
-): { readonly terminalTick: number; readonly winnerSlots: readonly number[] };
-
-
-export type StockRecoveryOperationV1 = "ChallengeGameSessionV1" | "ExpireGameSessionV1"
+export type StockRecoveryOperationV1 = "CommitStockCheckpointV1" | "ChallengeGameSessionV1" | "ExpireGameSessionV1"
   | "CommitGameInputsV1" | "RevealGameInputsV1" | "AdvanceGameDeadlineV1";
 
-/** Verify an exact recovery instruction against the authenticated source and height. */
+/**
+ * Verify an exact recovery instruction against the authenticated source and height.
+ * A checkpoint replays the complete signed controls and checks every driver's
+ * ML-DSA-65 signature. Its `certificate` states what the drivers agreed.
+ */
 export function inspectNativeStockRecoveryV1(
   sessionRecordBytes: Uint8Array, operation: StockRecoveryOperationV1, instructionBytes: Uint8Array,
   height: string, networkPrefix: number,
@@ -328,4 +346,10 @@ export function inspectNativeStockRecoveryV1(
   readonly epoch: string;
   readonly nextTick: number;
   readonly missingSlots: readonly number[];
+  /** Present only for a checkpoint. Winners are empty until `terminal` is true. */
+  readonly certificate: {
+    readonly tick: number;
+    readonly terminal: boolean;
+    readonly winnerSlots: readonly number[];
+  } | null;
 };

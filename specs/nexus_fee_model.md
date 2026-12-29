@@ -369,6 +369,34 @@ canonical keys, but generic IVM state syscalls cannot create, overwrite, or
 delete them; updates must pass through the validating native allocation and fee
 settlement paths.
 
+## Stock race terms
+
+A Stock race moves small stakes and replays a large public input. At the shipped
+rates (0.001 XOR per instruction and 0.00005 XOR per gas unit) one settlement
+costs about 61 XOR, whatever the stake. `iroha_data_model::nexus` therefore
+defines two governed records for a Global root:
+
+- `stock_race_tariff` lowers the instruction rate to 0.0001 XOR and the gas rate
+  to 0.000000005 XOR. It keeps every other field of the current policy. An
+  account without a sponsor can then settle, claim and answer a full dispute for
+  less than the 1 XOR that it can win.
+- `stock_race_sponsor_revision` builds an `enrolled_only` program revision for
+  Open, Join, Start, Checkpoint, Settle, Claim and Expire. Its budgets are whole
+  races at the current rates. Forced dispute steps are left out, because a driver
+  who stalls could otherwise spend the program's money.
+
+The sponsor is an addition. A paused, empty or exhausted program never prevents
+an account that pays its own fee from settling or claiming.
+
+The lower tariff applies to every transaction on the root, not only to races. A
+full block of gas also becomes cheap, so operators must judge that effect before
+they enact it. Gas weights and block limits do not change.
+
+`taira_stock_race_fees` prints the tariff, its exact rollback and the sponsor
+revision from the body of `GET /v1/parameters`. It sends nothing. A revision can
+be staged only after the Stock definitions are active, because the root must have
+selected every instruction that the revision names.
+
 ## Reservations and settlement
 
 Queue admission reserves the deterministic quoted maxima authorized by the signed

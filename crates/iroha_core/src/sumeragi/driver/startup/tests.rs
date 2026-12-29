@@ -1447,6 +1447,9 @@ impl BlockStore for RefusingOriginalBinding {
     fn height(&self) -> u64 {
         self.blocks.height()
     }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        self.blocks.lane_cut_tip()
+    }
     fn committed_body(
         &self,
         height: u64,

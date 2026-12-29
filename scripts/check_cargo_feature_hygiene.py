@@ -126,7 +126,22 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "iroha_model_base/transparent_api",
         ),
     },
+    # Only the offline cut runner may link Core's one-time Taira transition.
+    "iroha_adoption_import": {
+        "adoption-tools": (),
+        "cut-run": (
+            "native-successor", "dep:iroha_config", "dep:iroha_config_base", "dep:iroha_futures",
+            "dep:iroha_p2p", "dep:rustix", "dep:tempfile", "dep:tokio", "dep:tracing-subscriber",
+            "iroha_core/taira-cut", "rustix/fs",
+        ),
+        "native-successor": (
+            "adoption-tools", "dep:base64", "dep:iroha_core", "dep:iroha_core_privacy",
+            "dep:ivm_abi", "dep:ivm_artifact_admission",
+        ),
+        "seat-sign": ("adoption-tools", "dep:iroha_config", "dep:iroha_config_base", "dep:rustix"),
+    },
     "iroha_core": {"default": ("node", "simd"),
+ "taira-cut": (),
  "runtime": ("json", "bls", "zk-ipa-native"),
  "node": ("runtime", "app_api", "gost", "sm", "telemetry", "zk-preverify"),
  "app_api": (),
@@ -394,6 +409,7 @@ CONTEXTUAL_SHIPPING_FEATURES: dict[str, tuple[str, ...]] = {
         "privacy-exact12-conformance",
         "transparent_api",
     ),
+    "iroha_adoption_import": (),
     "iroha_core": ("expensive-telemetry",),
     "iroha_core_zk": (),
     "iroha_torii": (),
@@ -459,6 +475,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
         "test-fixtures",
         "trybuild-tests",
     ),
+    "iroha_adoption_import": ("adoption-tools", "cut-run", "native-successor", "seat-sign"),
     "iroha_core": ("bench",
  "cuda",
  "dev-tests",
@@ -472,6 +489,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
  "quic",
  "sm-ffi-openssl",
  "state-commitment-prototypes",
+ "taira-cut",
  "test-network-parliament-signers",
  "test-network-private-settlement-evidence",
  "zk-proof-tags",
@@ -575,11 +593,15 @@ NONSHIPPING_EXPLICIT_OPT_IN_DEPENDENCY_ALLOWLIST: tuple[
 # whose consumer feature is not such an opt-in is refused.
 EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("iroha", "test-fixtures", "iroha_data_model/test-fixtures"),
+    ("iroha_adoption_import", "cut-run", "iroha_core/taira-cut"),
     ("iroha_cli", "cli_integration_harness", "iroha_cli_lib/cli_integration_harness"),
     ("iroha_config", "sm-ffi-openssl", "iroha_crypto/sm-ffi-openssl"),
     ("iroha_core", "iroha-core-tests", "iroha_core_privacy/test-utils"),
     ("iroha_core", "iroha-core-tests", "iroha_core_timed_ovn/test-utils"),
     ("iroha_core", "iroha-core-tests", "iroha_core_zk/test-utils"),
+    # Downstream tests compile Core's adopted-history readers as a library.
+    # Their test committee methods need model fixtures without Core's dev-dependencies.
+    ("iroha_core", "iroha-core-tests", "iroha_data_model/test-fixtures"),
     ("iroha_core", "kagemusha-simulator", "iroha_core_zk/kagemusha-simulator"),
     ("iroha_core", "privacy-release-evidence", "iroha_core_privacy/privacy-release-evidence"),
     ("iroha_core", "sm-ffi-openssl", "iroha_config/sm-ffi-openssl"),

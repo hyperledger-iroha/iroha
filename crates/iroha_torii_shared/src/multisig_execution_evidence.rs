@@ -13,6 +13,7 @@ use iroha_data_model::{
 use iroha_executor_data_model::isi::multisig::MultisigProposalId;
 use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize};
 
+pub mod dictionary;
 mod path;
 pub use path::MULTISIG_EXECUTION_EVIDENCE_PATH_V1;
 /// A complete bounded World snapshot plus room for up to three 64 KiB records,
@@ -215,6 +216,20 @@ mod tests {
             canceled_target_terminal_execution: None,
         }
     }
+    #[test]
+    fn evidence_dictionary_prepares_the_original_world_root() {
+        use sha2::{Digest as _, Sha256};
+        let data = unverified_data();
+        let bytes = norito::encode_canonical(&data).unwrap();
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let dictionary = dictionary::Dictionary::new(bytes, &digest).unwrap();
+        let reference = dictionary.world_root_reference().unwrap();
+        assert_eq!(
+            reference.root_for(&data.world_snapshot).unwrap(),
+            data.world_snapshot.root().unwrap()
+        );
+    }
+
     #[test]
     fn sole_borrowed_layout_matches_owned_native_frame_and_rejects_trailing_bytes() {
         let data = unverified_data();

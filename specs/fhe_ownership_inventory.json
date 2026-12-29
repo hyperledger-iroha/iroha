@@ -12273,6 +12273,18 @@
     {"path": "crates/iroha_torii/assets/openapi/torii.json", "kind": "source_anchor", "literals": ["hkdf-sha3-512-prf-v1"]},
     {"path": "crates/iroha/src/client/authority_originals/tests.rs", "kind": "test", "literals": ["HkdfSha3_512PrfV1"], "test_only": true},
     {
+     "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/inventory/open_acts.rs",
+     "kind": "test",
+     "literals": ["RamLfeBackend::HkdfSha3_512PrfV1"],
+     "test_only": true
+    },
+    {
+     "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/open_rows/tests.rs",
+     "kind": "test",
+     "literals": ["RamLfeBackend::HkdfSha3_512PrfV1"],
+     "test_only": true
+    },
+    {
      "path": "crates/iroha_core/src/state/world_state_snapshot/authority_originals/tests.rs",
      "kind": "test",
      "literals": ["HkdfSha3_512PrfV1"],
@@ -15855,6 +15867,7 @@
      "cfg": ["test"],
      "test_only": true
     },
+    {"path": "crates/iroha_core/src/state/taira_successor/cold/rows.rs", "patterns": ["ram_lfe"]},
     {
      "path": "crates/iroha_core/src/state/tests.rs",
      "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
@@ -15864,6 +15877,49 @@
     {"path": "crates/iroha_core/src/state/view_projection_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core/src/state/taira_successor/cold/reader.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_world_tables/src/tables.rs", "patterns": ["ram_lfe"]}
+   ]
+  },
+  {
+   "id": "adoption_import.ram_lfe_identifier",
+   "component": "iroha_adoption_import",
+   "role": "consumer",
+   "tasks": ["R.6", "R.4"],
+   "summary": "The offline Taira migration reads RAM-LFE program policies and validates them for the chain. Its test fixtures name the HKDF backend when constructing signed policies.",
+   "files": [
+    {
+     "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/inventory/fixture.rs",
+     "patterns": ["ram_lfe"],
+     "cfg": ["feature = \"native-successor\"", "test"],
+     "test_only": true
+    },
+    {
+     "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/inventory/old_rows.rs",
+     "patterns": ["ram_lfe"],
+     "cfg": ["feature = \"native-successor\""]
+    },
+    {
+     "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/inventory/open_acts.rs",
+     "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"],
+     "cfg": ["feature = \"native-successor\"", "test"],
+     "test_only": true
+    },
+    {
+     "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/inventory/tests/open.rs",
+     "patterns": ["ram_lfe"],
+     "cfg": ["feature = \"native-successor\"", "test"],
+     "test_only": true
+    },
+    {
+     "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/open_rows.rs",
+     "patterns": ["ram_lfe"],
+     "cfg": ["feature = \"native-successor\""]
+    },
+    {
+     "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/open_rows/tests.rs",
+     "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"],
+     "cfg": ["feature = \"native-successor\"", "test"],
+     "test_only": true
+    }
    ]
   },
   {
@@ -16380,6 +16436,8 @@
    "summary": "Source guards, estimators and feature-hygiene checks that name BFV, FHE, RAM-LFE or MKHE identifiers, the scanner image's FHE fixture build guidance, the workflow and Makefile entries that run this inventory's checker, the CI lane selection test that expects iroha_fhe in the foundation lane, and the registry of generated files, which names the two generated RNS-BGV vector files.",
    "files": [
     {"path": ".github/workflows/platform_native.yml", "patterns": ["fhe", "rns"]},
+    {"path": "scripts/taira_release.py", "patterns": ["bfv"]},
+    {"path": "scripts/tests/taira_deploy_build_test.py", "patterns": ["bfv"], "test_only": true},
     {"path": "scripts/tests/zk_resource_harness_public_delivery_test.py", "patterns": ["bgv", "fhe"], "test_only": true},
     {"path": ".github/workflows/pr.yml", "patterns": ["bgv", "fhe"]},
     {"path": ".oss-scanner/Dockerfile", "patterns": ["fhe"]},

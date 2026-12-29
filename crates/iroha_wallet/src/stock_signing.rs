@@ -11,6 +11,7 @@ use iroha_data_model::{
     asset::AssetDefinitionId,
     game::{GameOutcomeV1, ReplayGameSessionV1, game_winner_amounts_v1},
     isi::game::ClaimGamePayoutV1,
+    nexus::FeeSponsorProgramRevisionKey,
     transaction::{
         FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction, TransactionBuilder,
     },
@@ -47,8 +48,11 @@ pub struct StockOrderV1 {
     pub revision: u64,
     /// Independently configured native fee and pool asset.
     pub xor_asset: AssetDefinitionId,
-    /// Exact positive authority-paid Nexus limit.
+    /// Exact positive Nexus limit. This wallet pays it unless `sponsor` is set.
     pub max_fee: Quantity,
+    /// Exact on-chain program that pays the fee instead. The ledger never falls
+    /// back to the wallet. Settle and claim remain available without a sponsor.
+    pub sponsor: Option<FeeSponsorProgramRevisionKey>,
     /// Creation time of this request in Unix milliseconds.
     pub creation_time_ms: u64,
     /// Maximum lifetime is two minutes.
@@ -141,7 +145,11 @@ impl StockOrderV1 {
             row.session_id == self.session_id
                 && row.revision == self.revision
                 && (row.network_id, &row.asset_definition) == (network.network_id, &self.xor_asset)
-                && !self.max_fee.is_zero(),
+                && !self.max_fee.is_zero()
+                && self
+                    .sponsor
+                    .as_ref()
+                    .is_none_or(|program| program.revision != 0),
             "Stock selection, revision or fee mismatch"
         );
         self.require_fresh(read)
@@ -181,16 +189,19 @@ fn builder_for(
         public.try_algorithm().ok() == Some(Algorithm::MlDsa),
         "Stock requires ML-DSA-65"
     );
-    let fee = FeeChargeLimit {
+    let limits = vec![FeeChargeLimit {
         kind: FeeChargeKind::Nexus,
         asset_definition_id: order.xor_asset.clone(),
         max_amount: order.max_fee.clone(),
+    }];
+    let payment = match &order.sponsor {
+        None => FeePaymentIntent::authority(limits, None),
+        Some(FeeSponsorProgramRevisionKey {
+            program_id,
+            revision,
+        }) => FeePaymentIntent::sponsor(program_id.clone(), *revision, limits, None),
     };
-    let mut builder = TransactionBuilder::new(
-        session.network_id,
-        AccountId::new(public),
-        FeePaymentIntent::authority(vec![fee], None),
-    );
+    let mut builder = TransactionBuilder::new(session.network_id, AccountId::new(public), payment);
     builder.set_creation_time(Duration::from_millis(order.creation_time_ms));
     builder.set_ttl(Duration::from_millis(order.ttl_ms));
     let mut awards = vec![Quantity::zero(); session.participants.len()];

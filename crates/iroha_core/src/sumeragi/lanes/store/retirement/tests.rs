@@ -5,10 +5,12 @@ use std::num::NonZeroUsize;
 use super::*;
 use crate::state::StateReadOnlyWithTransactions as _;
 use crate::sumeragi::{
+    availability_schedule::AvailabilitySchedule,
     lanes::{
         lane_policy,
         merge::{advance_retirement, assert_original_burn, paid_instruction},
-        record::{PreparedLaneWrite, tests::fixture},
+        original::LaneCutTip,
+        record::{PreparedLaneWrite, original_frame, tests::fixture},
         store::{
             LaneFrameRead,
             tests::{at_height, schedule},
@@ -463,4 +465,89 @@ fn interrupted_frame_reclamation_waits_for_readers_and_rejects_misplaced_frames(
         pinned,
         "an independent inspection must retain every original frame"
     );
+}
+
+#[test]
+fn archived_lane_frames_survive_every_retirement() {
+    let kept = crate::sumeragi::threads::sumeragi_thread_builder("lane-retirement-archive")
+        .spawn(|| {
+            let config = TestChainConfig::new(crate::state::World::new(), 1_000);
+            let mut chain = CertifiedTestChain::start(config).unwrap();
+            chain.commit(Vec::new());
+            chain.commit(Vec::new());
+            let kura = chain.kura();
+            let floor = UpgradeCheckpointV1 {
+                height: 2,
+                block_hash: kura
+                    .get_durable_block_hash(NonZeroUsize::new(2).unwrap())
+                    .unwrap(),
+            };
+            kura.record_history_boundary(&floor).unwrap();
+            let (body, qc, source, budget, crypto) = fixture(1025);
+            let cut = LaneCutTip {
+                height: 1,
+                block_hash: qc.block_hash,
+                result: qc.result,
+            };
+            let mut prepared = PreparedLaneWrite::new(body, qc);
+            let current = prepared.prepare(&budget).unwrap();
+            let original = original_frame(current);
+            let directory = OwnerDirectory::open_or_create(
+                kura.store_root()
+                    .join("lanes")
+                    .join(hex::encode(source.instance().0)),
+            )
+            .unwrap();
+            drop(super::super::lock_instance(&directory).unwrap());
+            directory
+                .write_private_atomic(frame_name(1), &original, iroha_fs::PublishMode::CreateNew)
+                .unwrap();
+            let crypto: SharedCrypto = Arc::new(crypto);
+            let release = |cut| {
+                let authority = LaneStoreAuthority {
+                    schedule: Arc::new(Archived {
+                        schedule: schedule(&source),
+                        cut,
+                    }),
+                };
+                remove_released_frames(kura, &floor, &directory, &authority, &crypto, &budget)
+            };
+            let path = directory.path().join(frame_name(1));
+            release(Some(cut)).unwrap();
+            if !path.exists() {
+                return false;
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            // Control: the same release removes a retired lane that has no archived block.
+            std::fs::write(&path, current).unwrap();
+            release(None).unwrap();
+            assert!(!path.exists());
+            true
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|reason| std::panic::resume_unwind(reason));
+    assert!(kept, "a retired lane must keep its archived frames");
+}
+
+struct Archived {
+    schedule: Arc<dyn AvailabilitySchedule>,
+    cut: Option<LaneCutTip>,
+}
+impl AvailabilitySchedule for Archived {
+    fn instance(&self) -> iroha_sumeragi::types::Hash32 {
+        self.schedule.instance()
+    }
+    fn height_config(
+        &self,
+        height: u64,
+    ) -> Result<
+        Option<iroha_sumeragi::availability::SourceConfig>,
+        crate::execution_attempt::ExecutionAttemptError<io::Error>,
+    > {
+        self.schedule.height_config(height)
+    }
+    fn lane_cut_tip(&self) -> Option<LaneCutTip> {
+        self.cut
+    }
 }

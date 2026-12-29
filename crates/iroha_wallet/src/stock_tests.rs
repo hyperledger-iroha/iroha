@@ -18,8 +18,18 @@ use iroha_data_model::{
 };
 use iroha_model_base::domain::DomainId;
 
+/// First seed of the execution keys. From 100, a committee of 31 would reuse
+/// the native fixture's validator keys. This range is free at every size.
+pub(super) const EXECUTION_SEED: u8 = 32;
+
 pub(super) fn key(seed: u8) -> KeyPair {
-    KeyPair::try_from_seed(vec![seed ^ 0x80; 32], Algorithm::MlDsa).unwrap()
+    let mut material = vec![seed ^ 0x80; 32];
+    // Key generation refuses all-zero material. Large committees reach that
+    // seed, so give it a value that no other seed produces.
+    if seed == 0x80 {
+        material[31] = 1;
+    }
+    KeyPair::try_from_seed(material, Algorithm::MlDsa).unwrap()
 }
 
 pub(super) fn synthetic_record(network_id: NetworkId) -> ReplayGameSessionV1 {
@@ -64,7 +74,9 @@ pub(super) fn synthetic_record(network_id: NetworkId) -> ReplayGameSessionV1 {
         revision: 7,
         epoch: 1,
         deadline_height: 3,
+        deadline_ms: 0,
         checkpoint: None,
+        simulation_state: vec![],
         pending_certificate: None,
         next_tick: 6,
         input_commitments: vec![],
@@ -141,7 +153,7 @@ fn world_row(session: &ReplayGameSessionV1, table: &str) -> TestRow {
 
 pub(super) fn finality_keys(chain: &NativeFinalityFixture) -> Vec<PublicKey> {
     (0..chain.genesis_proof().committee.len())
-        .map(|i| key(100 + i as u8).public_key().clone())
+        .map(|i| key(EXECUTION_SEED + i as u8).public_key().clone())
         .collect()
 }
 
@@ -173,7 +185,7 @@ pub(super) fn advance(
         .map(|i| {
             (
                 i,
-                Signature::new(key(100 + i).private_key(), challenge.message()),
+                Signature::new(key(EXECUTION_SEED + i).private_key(), challenge.message()),
             )
         })
         .collect::<Vec<_>>();
@@ -243,6 +255,8 @@ pub(super) fn forced_source(network: NetworkId, dnf_slots: &[u8]) -> ReplayGameS
     row.epoch = 1;
     row.next_tick = 6;
     row.phase = GamePhaseV1::AwaitingProof;
+    row.simulation_state = execution_proofs::initial_stock_state_v1(&row.manifest, 2).unwrap();
+    assert!(execution_proofs::advance_stock_state_v1(&mut row).unwrap());
     row.dispute_root = replay_game_dispute_root_v1(&row);
     execution_proofs::validate_retained_stock_history_v1(&row).unwrap();
     row
@@ -704,6 +718,7 @@ pub(super) fn started(network: NetworkId) -> ReplayGameSessionV1 {
     row.forced_batches.clear();
     row.transcript_anchors.clear();
     row.participants[1].dnf_at_tick = None;
+    row.simulation_state = execution_proofs::initial_stock_state_v1(&row.manifest, 2).unwrap();
     row.dispute_root = replay_game_dispute_root_v1(&row);
     validate_stock_lobby_v1(&row).unwrap();
     row
@@ -713,13 +728,17 @@ pub(super) fn started(network: NetworkId) -> ReplayGameSessionV1 {
 fn stock_entry_verifies_public_terms_and_disjoint_spending_and_play_keys() {
     let chain = NativeFinalityFixture::start_pq("stock-entry");
     let mut row = started(chain.network_id());
-    assert!(stock_checkpoint_result_v1(&row, row.checkpoint.as_ref().unwrap()).is_err());
+    assert!(stock_certificate_outcome_v1(&row).unwrap().is_none());
     row.phase = GamePhaseV1::Lobby;
     row.revision = 3;
     row.roster_hash = Hash::new([]);
     row.checkpoint = None;
     row.input_commitments.clear();
     row.input_reveals.clear();
+    row.dispute_root = replay_game_dispute_root_v1(&row);
+    // A lobby has no race state yet.
+    assert!(validate_stock_lobby_v1(&row).is_err());
+    row.simulation_state.clear();
     row.dispute_root = replay_game_dispute_root_v1(&row);
     validate_stock_lobby_v1(&row).unwrap();
     let mut bad = row.clone();

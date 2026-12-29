@@ -1455,9 +1455,17 @@ def test_stock_replay_and_settlement_share_the_game_product_limits() -> None:
     assert limits["crates/iroha_data_model/src/game.rs"]["GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1"] == (
         "512 * 1024"
     )
-    assert limits["crates/iroha_core/src/gas.rs"]["STOCK_MAX_SLOT_TICKS"] == (
-        "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8"
+    gas = limits["crates/iroha_core/src/gas.rs"]
+    assert gas["STOCK_MAX_DRIVERS"] == (
+        "iroha_data_model::execution_proofs::RACE_MAX_PLAYERS_V1 as u64"
     )
+    assert gas["STOCK_MAX_TICKS"] == (
+        "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64"
+    )
+    fees = limits["crates/iroha_data_model/src/nexus/stock_race_fees.rs"]
+    assert fees["STOCK_RACE_REPLAY_MAX_GAS"] == "1_500_000"
+    assert fees["STOCK_RACE_MAX_BYTES"] == "524_288"
+    assert fees["STOCK_RACE_MAX_FORCED_STEPS"] == "2 * 1_350"
 
 
 def test_pq_archive_quorum_tracks_the_same_fault_bound_as_the_committee() -> None:

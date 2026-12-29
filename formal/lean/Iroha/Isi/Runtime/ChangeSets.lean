@@ -158,8 +158,10 @@ structure State where
 
 structure Crypto where
   verify : Attestation → Bool
-  /-- `successor_from_ordered_records` accepts: selection, due records, change set. -/
-  projects : Nat → List (Nat × Record) → ChangeSet → Bool
+  /-- The first argument selects the lifecycle engine rule. Only genesis admission may
+  check the selection the change set will meet. Ordinary admission and child scheduling
+  check the committed selection. The other inputs are selection, due records and change set. -/
+  projects : Bool → Nat → List (Nat × Record) → ChangeSet → Bool
   /-- Taira certificates require the exact chain and network authorized for this activation
   kind, a decision matching all owner pins, and all signatures over a canonical plan. -/
   certified : Activation → Certificate → Bool

@@ -48,6 +48,7 @@ isi "iroha.peer.committee.register_with_pop" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for iroha_data_model::isi::register::RegisterCommitteePeerWithPop {",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn register_peer_identity_with_pop(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn prepare_peer_identity_with_pop(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn prepare_peer_identity(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn commit_peer_identity_with_pop(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn consensus_key_ids_for_public_key(",
     "crates/iroha_core/src/state.rs::pub fn derive_committee_key_id("]

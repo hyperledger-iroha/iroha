@@ -82,6 +82,7 @@ pub fn author_payload(
 mod genesis_dataspace;
 pub use genesis_dataspace::*;
 mod npos_capture;
+pub mod taira_cut;
 
 // The SDK and ballot captures share a signed global context. Its byte fee is
 // zero, with 0.001 XOR per instruction and 0.00005 XOR per gas unit. The config

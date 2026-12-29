@@ -161,6 +161,27 @@ impl TairaSourceAnchorV1 {
     }
 }
 
+// Test-only seam, gated exactly like `TairaHistoryV1::with_test_committee_for_tests`.
+#[cfg(any(test, all(feature = "test-fixtures", feature = "transparent_api")))]
+impl TairaSourceAnchorV1 {
+    /// Take over what a test says this block certified, if it is the one directly before the A with
+    /// the certified result `archived_result`. For tests only.
+    ///
+    /// The walk hands out this evidence before it can see which A follows. A reader that keeps it
+    /// knows A from its pins. After this call the evidence and the walk agree on the committee of
+    /// A. The identity, the result, the execution and the certificate stay the original ones.
+    /// Without an entry of [`TairaHistoryV1::use_test_committee_before_archived`] for exactly this
+    /// A, nothing changes.
+    #[must_use]
+    pub fn with_test_schedule_for_tests(mut self, archived_result: &[u8; 32]) -> Self {
+        let before = super::test_before_archived::schedule(archived_result, self.height());
+        if let Some(schedule) = before {
+            self.commitment.schedule = schedule;
+        }
+        self
+    }
+}
+
 /// Descending Core header reader rooted at one fully verified Taira decision.
 /// It cannot be constructed from wire data or used to recover body custody.
 #[derive(Clone, Copy, Debug)]

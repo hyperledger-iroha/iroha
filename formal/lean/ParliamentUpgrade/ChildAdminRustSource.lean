@@ -169,7 +169,7 @@ def rustChildAction (c : Crypto) (k : Keys) (index : List Nat) (m : Admin) (s : 
     guard (s.records cs.id).isNone
     guard (rustProvenance k m.policy cs es)
     guard (index.all (fun i => (s.records i).all (fun r => r.status != .scheduled || ownRoot m r.changeSet)))
-    guard (c.projects s.selection (rustDue s index cs.effective) cs)
+    guard (c.projects false s.selection (rustDue s index cs.effective) cs)
     let width := if cs.spartan then 1 else m.policy.window
     guard (validWindow cs.effective width)
     let record : Record := ⟨cs, .scheduled, s.nowMs, s.height, s.nowMs, notice, width, []⟩

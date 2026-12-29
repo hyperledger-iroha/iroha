@@ -799,6 +799,10 @@ impl CompoundPredicate<crate::query::CommittedTransaction> {
             .downcast_ref::<CommittedTxPredicate>()
             .and_then(committed_tx_filters_from_predicate)
     }
+    /// Borrow the committed-transaction predicate tree carried by this predicate, if any.
+    pub fn committed_tx_predicate(&self) -> Option<&CommittedTxPredicate> {
+        self.payload_any()?.downcast_ref::<CommittedTxPredicate>()
+    }
     /// Evaluate the predicate against a committed transaction.
     pub fn applies(&self, input: &crate::query::CommittedTransaction) -> bool {
         if let Some(payload) = self.payload_any()
@@ -1077,6 +1081,53 @@ mod codec_tests {
         );
         assert_wire_lengths_match_active_layout(&json);
         assert_wire_lengths_match_active_layout(&tree);
+    }
+    #[test]
+    fn committed_tx_predicate_borrows_the_tree_of_every_shape() {
+        type Transactions = CompoundPredicate<query::CommittedTransaction>;
+        let entry = HashOf::from_untyped_unchecked(Hash::new(b"named entrypoint"));
+        let other = HashOf::from_untyped_unchecked(Hash::new(b"other entrypoint"));
+        let block = HashOf::from_untyped_unchecked(Hash::new(b"named block"));
+        let shapes = [
+            P::EntryEq(entry),
+            P::EntryIn(vec![entry, other]),
+            P::Or(vec![P::EntryEq(entry), P::BlockEq(block)]),
+            P::Not(Box::new(P::EntryNe(entry))),
+            P::Not(Box::new(P::BlockNin(vec![block]))),
+            P::And(vec![
+                P::EntryEq(entry),
+                P::MetadataEq {
+                    key: "kind".parse().unwrap(),
+                    value: Json::new("payment"),
+                },
+            ]),
+            P::And(vec![P::EntryEq(entry), P::TsIn(vec![1, 2])]),
+            P::Const(false),
+        ];
+        for tree in shapes {
+            let predicate = Transactions::from_committed_tx_predicate(tree.clone());
+            assert_eq!(predicate.committed_tx_predicate(), Some(&tree));
+            let bytes = norito::to_bytes(&predicate).unwrap();
+            let decoded: Transactions = norito::decode_from_bytes(&bytes).unwrap();
+            assert_eq!(decoded.committed_tx_predicate(), Some(&tree));
+            let text = norito::json::to_json(&predicate).unwrap();
+            let parsed: Transactions = norito::json::from_json(&text).unwrap();
+            assert_eq!(parsed.committed_tx_predicate(), Some(&tree), "{text}");
+        }
+        // The flattened filters lose what the tree keeps.
+        let either = Transactions::from_committed_tx_predicate(P::Or(vec![
+            P::EntryEq(entry),
+            P::EntryEq(other),
+        ]));
+        assert_eq!(either.committed_tx_filters(), None);
+        assert!(either.committed_tx_predicate().is_some());
+
+        assert_eq!(Transactions::PASS.committed_tx_predicate(), None);
+        let foreign = PredicateJsonPayload::from_predicate(&PredicateJson::default());
+        assert_eq!(
+            Transactions::with_payload(Arc::new(foreign)).committed_tx_predicate(),
+            None
+        );
     }
     #[test]
     fn raw_json_predicate_retained_graph_is_measured_and_limited() {

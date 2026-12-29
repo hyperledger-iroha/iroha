@@ -200,6 +200,8 @@ impl Actor {
         height: NonZeroUsize,
     ) -> Result<Option<iroha_data_model::block::SharedSignedBlock>, StatusSnapshotError> {
         use crate::execution_attempt::ExecutionAttemptError;
+        #[cfg(test)]
+        self.status_reads.push(height.get());
         match self
             .kura
             .get_block(height, &self.state.ivm_execution_budget())
@@ -226,12 +228,52 @@ impl Actor {
         }
     }
 
+    /// Move the start of the walk behind the archived blocks of the original Taira network.
+    ///
+    /// Only the predecessor release can decode the blocks up to its cut A, so the first block
+    /// read there is A+1. The signed boundary proves height A and its hash, and the State journal
+    /// has to agree, so the block height starts at A and stays the true one. Every counter that
+    /// adds up blocks starts at zero there and counts from A+1 on: a working choice, owner
+    /// question 46. If totals up to A are carried over instead, this is the place to add them.
+    ///
+    /// Every other network can read block 1, and this changes nothing.
+    fn begin_at_first_readable_height(
+        &mut self,
+        target: &TelemetryStatusTarget,
+    ) -> Result<(), StatusSnapshotError> {
+        let archived = self.kura.first_readable_height().get() - 1;
+        if archived == 0 || self.last_sync_block != 0 {
+            return Ok(());
+        }
+        let hash = self
+            .kura
+            .taira_encoding_boundary()
+            .map(|boundary| boundary.archived_block);
+        // A State that is shorter than the archive has no such position and is refused here.
+        let journal = self
+            .state
+            .telemetry_journal_chunk(target, archived)
+            .map_err(StatusSnapshotError::from)?;
+        if journal.checkpoint != hash {
+            return Err(StatusSnapshotError::JournalMismatch);
+        }
+        if self.metrics.block_height.get() != 0 {
+            return Err(StatusSnapshotError::CounterMismatch);
+        }
+        let height = u64::try_from(archived).map_err(|_| StatusSnapshotError::CounterOverflow)?;
+        self.metrics.block_height.inc_by(height);
+        self.last_sync_block = archived;
+        self.last_sync_hash = hash;
+        Ok(())
+    }
+
     /// Finish one finite captured target even when its original HTTP waiter expires.
     /// Verified chunk progress survives; unverified chunk counters never publish.
     pub(super) async fn classify_status_target(
         &mut self,
         target: &TelemetryStatusTarget,
     ) -> Result<(), StatusSnapshotError> {
+        self.begin_at_first_readable_height(target)?;
         // A freshly captured tip is itself the checkpoint for an empty
         // suffix. Reopening the journal and hashing an empty range provides no
         // additional witness. Retain both checkpoint and counter checks.

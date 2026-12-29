@@ -14730,6 +14730,7 @@ pub mod isi {
         }
         Ok(())
     }
+    /// Prepare a peer whose key algorithm must be in the committed list.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_peer_identity_with_pop(
         peer_id: PeerId,
@@ -14738,6 +14739,98 @@ pub mod isi {
         expiry_at: Option<u64>,
         role: ConsensusKeyRole,
         instruction_name: &'static str,
+        state_transaction: &StateTransaction<'_, '_>,
+    ) -> Result<Option<ConsensusKeyRecord>, Error> {
+        prepare_peer_identity(
+            peer_id,
+            pop,
+            activation_at,
+            expiry_at,
+            role,
+            instruction_name,
+            None,
+            state_transaction,
+        )
+    }
+    /// Prepare the peer that a bonded candidate brings to staking.
+    ///
+    /// This is the only registration whose key algorithm may lie outside the committed list. The
+    /// candidate has proved its key, its consent and its election interval, and its bond follows
+    /// in the same instruction. Administrator registrations and rotations keep the list.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_staking_peer_identity_with_pop(
+        peer_id: PeerId,
+        pop: Vec<u8>,
+        activation_at: Option<u64>,
+        expiry_at: Option<u64>,
+        role: ConsensusKeyRole,
+        instruction_name: &'static str,
+        state_transaction: &StateTransaction<'_, '_>,
+    ) -> Result<Option<ConsensusKeyRecord>, Error> {
+        let admitted = staking_admitted_algorithm(role, &peer_id, state_transaction)?;
+        prepare_peer_identity(
+            peer_id,
+            pop,
+            activation_at,
+            expiry_at,
+            role,
+            instruction_name,
+            admitted,
+            state_transaction,
+        )
+    }
+    /// The algorithm of a global validator key that the committed list lacks but staking admits.
+    ///
+    /// No instruction changes the committed list, so a network whose list names BLS-normal
+    /// alone could otherwise never register the ML-DSA-65 candidates its own voting order asks
+    /// for, nor any candidate at all once those hold the seats (`specs/sumeragi.md` §10).
+    ///
+    /// The rule is staking admission's own function, so the two checks cannot disagree. At the
+    /// authenticated current epoch it admits the target of a live voting order through E, or the
+    /// algorithm of the incumbent committee. An incumbent algorithm outside the list can only come
+    /// from a certified handoff: the list bound every genesis seat, and an ordinary election keeps
+    /// the incumbent algorithm. A refusal leaves the list alone in force.
+    fn staking_admitted_algorithm(
+        role: ConsensusKeyRole,
+        peer: &PeerId,
+        state_transaction: &StateTransaction<'_, '_>,
+    ) -> Result<Option<Algorithm>, Error> {
+        use crate::{
+            execution_attempt::ExecutionAttemptError as Attempt,
+            smartcontracts::isi::staking::staking_admits_peer,
+        };
+        let world = &state_transaction.world;
+        let Ok(algorithm) = peer.public_key().try_algorithm() else {
+            return Ok(None);
+        };
+        let listed = &world.parameters.get().sumeragi.key_allowed_algorithms;
+        if role != ConsensusKeyRole::Validator || listed.contains(&algorithm) {
+            return Ok(None);
+        }
+        if cfg!(all(test, sumeragi_core_mutation = "HC1045")) {
+            return Ok(Some(algorithm));
+        }
+        let height = state_transaction.block_height();
+        match staking_admits_peer(state_transaction, height, peer) {
+            Ok(()) => Ok(Some(algorithm)),
+            Err(Attempt::Rejected(_)) => Ok(None),
+            // An unfinished local read is retried. It never rejects the candidate.
+            Err(deferred) => Err(world.attempt_error_to_instruction_error(deferred)),
+        }
+    }
+    /// The checks of both preparations above. `staking_algorithm` extends the committed list.
+    ///
+    /// The instruction catalog in `formal/lean` names [`prepare_peer_identity_with_pop`], but the
+    /// rules that its models copy stand here. Pin this function too before a refresh.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_peer_identity(
+        peer_id: PeerId,
+        pop: Vec<u8>,
+        activation_at: Option<u64>,
+        expiry_at: Option<u64>,
+        role: ConsensusKeyRole,
+        instruction_name: &'static str,
+        staking_algorithm: Option<Algorithm>,
         state_transaction: &StateTransaction<'_, '_>,
     ) -> Result<Option<ConsensusKeyRecord>, Error> {
         // Only BLS committees need BLS batching.
@@ -14784,10 +14877,9 @@ pub mod isi {
         }
         let (activation_lead_blocks, sumeragi_params) = {
             let params = state_transaction.world.parameters.get();
-            (
-                params.sumeragi.key_activation_lead_blocks,
-                params.sumeragi.clone(),
-            )
+            let mut sumeragi = params.sumeragi.clone();
+            sumeragi.key_allowed_algorithms.extend(staking_algorithm);
+            (sumeragi.key_activation_lead_blocks, sumeragi)
         };
         let is_genesis = state_transaction._curr_block.is_genesis();
         let world = &state_transaction.world;

@@ -20,6 +20,10 @@
 //!   (`world.private_settlement_lock_counts`). Its nullifiers, outputs, recipients and append
 //!   capacity stay reserved until one of them runs.
 //!
+//! - **Stock races.** A session whose stakes are in custody, until its settlement or refund, and
+//!   a closed session with an unpaid claim. Every operation that moves an admitted race to its
+//!   outcome completes it. Opening and joining a race are new work.
+//!
 //! A restriction never removes settlement authority (§7.1):
 //!
 //! - while a definition behind an instruction has admission closed, the instructions that
@@ -425,47 +429,8 @@ pub fn step(
     instruction: &InstructionBox,
     world: &crate::state::WorldTransaction<'_, '_>,
 ) -> Option<Step> {
-    if let Some(settlement) = instruction
-        .as_any()
-        .downcast_ref::<iroha_data_model::isi::game::SettleStockSessionV1>()
-    {
-        use iroha_data_model::game::{GamePhaseV1, stock_replay_profile_id_v1};
-        return (super::stock_replay::selected(world.runtime_selection.get())
-            && world
-                .replay_game_sessions
-                .get(&settlement.session_id)
-                .is_some_and(|session| {
-                    session.profile_id == stock_replay_profile_id_v1()
-                        && matches!(
-                            session.phase,
-                            GamePhaseV1::AwaitingProof
-                                | GamePhaseV1::ForcedCommit
-                                | GamePhaseV1::ForcedReveal
-                        )
-                }))
-        .then_some(Step::Complete);
-    }
-    if let Some(checkpoint) = instruction
-        .as_any()
-        .downcast_ref::<iroha_data_model::isi::game::CommitStockCheckpointV1>(
-    ) {
-        use iroha_data_model::game::{GamePhaseV1, stock_replay_profile_id_v1};
-        // This certificate only protects already admitted stakes. It cannot open a
-        // lobby, add a player or increase exposure. The handler still checks every signature.
-        return (super::stock_replay::selected(world.runtime_selection.get())
-            && world
-                .replay_game_sessions
-                .get(&checkpoint.session_id)
-                .is_some_and(|session| {
-                    session.profile_id == stock_replay_profile_id_v1()
-                        && matches!(
-                            session.phase,
-                            GamePhaseV1::Playing
-                                | GamePhaseV1::ForcedCommit
-                                | GamePhaseV1::SelectingCheckpoint
-                        )
-                }))
-        .then_some(Step::Complete);
+    if let Some(step) = stock_race_step(instruction, world) {
+        return Some(step);
     }
     if let Some(request) = instruction.as_any().downcast_ref::<
         iroha_data_model::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1,
@@ -673,6 +638,71 @@ const ATOMIC_SETTLEMENT_COMPLETIONS: [&str; 2] = [
     AbortAtomicPrivateSettlementV1::WIRE_ID,
 ];
 
+/// Wire IDs through which any account can close an admitted Stock race and pay its awards.
+fn stock_race_completions() -> Vec<&'static str> {
+    use iroha_data_model::isi::game::*;
+    let mut wires = vec![
+        wire_id_of::<StartGameSessionV1>(),
+        wire_id_of::<CommitStockCheckpointV1>(),
+        wire_id_of::<ChallengeGameSessionV1>(),
+        wire_id_of::<CommitGameInputsV1>(),
+        wire_id_of::<RevealGameInputsV1>(),
+        wire_id_of::<AdvanceGameDeadlineV1>(),
+        wire_id_of::<SettleStockSessionV1>(),
+        wire_id_of::<ExpireGameSessionV1>(),
+    ]
+    .into_iter()
+    .map(|wire_id| wire_id.expect("Stock completions are registered built-in instructions"))
+    .collect::<Vec<_>>();
+    wires.extend(stock_claim_completions());
+    wires
+}
+
+/// Wire IDs through which the awards of a closed Stock race are paid.
+fn stock_claim_completions() -> Vec<&'static str> {
+    vec![
+        wire_id_of::<iroha_data_model::isi::game::ClaimGamePayoutV1>()
+            .expect("the claim is a registered built-in instruction"),
+    ]
+}
+
+/// How `instruction` acts on an existing Stock race, if it does. The handler still checks the
+/// phase, the deadline and every signature.
+fn stock_race_step(
+    instruction: &InstructionBox,
+    world: &crate::state::WorldTransaction<'_, '_>,
+) -> Option<Step> {
+    use iroha_data_model::{
+        game::{GamePhaseV1, stock_replay_profile_id_v1},
+        isi::game::*,
+    };
+    let any = instruction.as_any();
+    macro_rules! session {
+        ($($ty:ty => |$body:ident| $id:expr),+ $(,)?) => {
+            $(if let Some($body) = any.downcast_ref::<$ty>() { Some($id) } else)+ { None }
+        };
+    }
+    let claim = any.is::<ClaimGamePayoutV1>();
+    let id = session!(
+        StartGameSessionV1 => |body| body.session_id,
+        CommitStockCheckpointV1 => |body| body.session_id,
+        ChallengeGameSessionV1 => |body| body.session_id,
+        CommitGameInputsV1 => |body| body.input.session_id,
+        RevealGameInputsV1 => |body| body.reveal.session_id,
+        AdvanceGameDeadlineV1 => |body| body.session_id,
+        SettleStockSessionV1 => |body| body.session_id,
+        ExpireGameSessionV1 => |body| body.session_id,
+        ClaimGamePayoutV1 => |body| body.session_id,
+    )?;
+    if !super::stock_replay::selected(world.runtime_selection.get()) {
+        return None;
+    }
+    let session = world.replay_game_sessions.get(&id)?;
+    let closed = matches!(session.phase, GamePhaseV1::Settled | GamePhaseV1::Cancelled);
+    (session.profile_id == stock_replay_profile_id_v1() && closed == claim)
+        .then_some(Step::Complete)
+}
+
 /// Live obligations whose completion needs the same instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -695,17 +725,23 @@ enum Class {
     // bundles above; until then the predecessor graph of Finalize and Abort stays pinned.
     AtomicSettlement,
     OrdinaryRedemption,
+    /// Admitted Stock races with stakes in custody.
+    StockRace,
+    /// Closed Stock races with an unpaid award or refund.
+    StockClaim,
 }
 
 impl Class {
     /// Every class, in the order [`stranded`] checks them.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Escrow,
         Self::AmxDecision,
         Self::AmxSettlement,
         Self::PricedSettlement,
         Self::AtomicSettlement,
         Self::OrdinaryRedemption,
+        Self::StockRace,
+        Self::StockClaim,
     ];
 
     /// The kind of the class's obligations and what they await.
@@ -725,6 +761,8 @@ impl Class {
                 ObligationKindV1::Escrow,
                 " held by atomic private settlement bundles",
             ),
+            Self::StockRace => (ObligationKindV1::Escrow, " held by Stock races"),
+            Self::StockClaim => (ObligationKindV1::Escrow, " held for Stock claims"),
         }
     }
 
@@ -739,6 +777,8 @@ impl Class {
             Self::OrdinaryRedemption => {
                 vec![iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID]
             }
+            Self::StockRace => stock_race_completions(),
+            Self::StockClaim => stock_claim_completions(),
         }
     }
 
@@ -781,6 +821,10 @@ pub struct LiveObligations {
     /// Registered atomic private settlement bundles, which hold staged Prepare locks.
     atomic_bundles: usize,
     ordinary_redemption: bool,
+    /// Admitted Stock races with stakes in custody.
+    stock_races: usize,
+    /// Closed Stock races with an unpaid award or refund.
+    stock_claims: usize,
     /// Selected SoraFS authority custody and pending Parliament certificates.
     sorafs_authorities: usize,
     /// The distinct completion closures of the live obligations registered through the kernel,
@@ -846,7 +890,10 @@ impl LiveObligations {
             amx.amx_settlements = 0;
             amx.captured_amx = super::native_amx_capture::live_captures(world);
         }
+        let (stock_races, stock_claims) = Self::stock(world);
         Self {
+            stock_races,
+            stock_claims,
             sorafs_authorities,
             registered: Vec::new(),
             captured_escrows: super::native_escrow_capture::live_captures(world),
@@ -871,6 +918,25 @@ impl LiveObligations {
         }
     }
 
+    /// Stock races that hold stakes, then closed ones that still owe an award.
+    fn stock(world: &crate::state::WorldTransaction<'_, '_>) -> (usize, usize) {
+        use iroha_data_model::game::{GamePhaseV1, stock_replay_profile_id_v1};
+        let mut counts = (0, 0);
+        if super::stock_replay::selected(world.runtime_selection.get()) {
+            for (_, session) in world.replay_game_sessions.iter() {
+                if session.profile_id != stock_replay_profile_id_v1() || session.liability.is_zero()
+                {
+                    continue;
+                }
+                match session.phase {
+                    GamePhaseV1::Settled | GamePhaseV1::Cancelled => counts.1 += 1,
+                    _ => counts.0 += 1,
+                }
+            }
+        }
+        counts
+    }
+
     /// The live AMX participations of a root's coordinator state and of its native participant
     /// state, if it has one.
     fn amx(
@@ -892,6 +958,8 @@ impl LiveObligations {
             priced_bundles: 0,
             atomic_bundles: 0,
             ordinary_redemption: false,
+            stock_races: 0,
+            stock_claims: 0,
             sorafs_authorities: 0,
             registered: Vec::new(),
         }
@@ -1007,12 +1075,23 @@ impl LiveObligations {
             Class::PricedSettlement => self.priced_bundles,
             Class::AtomicSettlement => self.atomic_bundles,
             Class::OrdinaryRedemption => self.ordinary_redemption as usize,
+            Class::StockRace => self.stock_races,
+            Class::StockClaim => self.stock_claims,
         }
     }
 }
 
 #[cfg(test)]
 impl LiveObligations {
+    /// `races` funded Stock races, `claims` closed ones with an unpaid award and nothing else.
+    pub(crate) fn with_stock(races: usize, claims: usize) -> Self {
+        Self {
+            stock_races: races,
+            stock_claims: claims,
+            ..Self::default()
+        }
+    }
+
     /// `escrows` live escrow obligations and nothing else.
     pub(crate) fn with_escrows(escrows: usize) -> Self {
         Self {
@@ -1034,6 +1113,8 @@ impl LiveObligations {
             priced_bundles: 0,
             atomic_bundles: 0,
             ordinary_redemption: false,
+            stock_races: 0,
+            stock_claims: 0,
             sorafs_authorities: 0,
             registered: Vec::new(),
         }

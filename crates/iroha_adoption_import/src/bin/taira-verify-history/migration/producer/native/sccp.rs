@@ -7,7 +7,10 @@ use iroha_adoption_import::{
     PredecessorDerivation, predecessor::predecessor_id_bytes, retired_literal,
 };
 use iroha_data_model::{
-    account::{AccountController, AccountId, address::ChainDiscriminantGuard, protocol_domains},
+    account::{
+        AccountClass, AccountController, AccountId, address::ChainDiscriminantGuard,
+        protocol_domains,
+    },
     bridge::SccpNetworkV1,
     sccp::{
         escrow::SCCP_XOR_ASSET_ID_TEXT,
@@ -34,7 +37,9 @@ type Addresses = BTreeMap<String, String>;
 const ROUTES: &str = "sccp_routes";
 const OUTBOX: &str = "sccp_outbound_messages";
 const GENERATIONS: &str = "sccp_committee_generations";
-const STORE_LIMIT: usize = 64 << 20;
+/// Any account can start a transfer over a bridge for the fee alone, and its row stays. So only the
+/// limit of the complete State stands here.
+const STORE_LIMIT: usize = iroha_adoption_import::OLD_SNAPSHOT_LIMIT;
 
 // The predecessor's bare AccountId encoded exactly its AccountController.
 // RetiredRoute matches the independent historical Parliament effects reader.
@@ -206,6 +211,22 @@ fn controller(ids: &Addresses, c: &AccountController) -> Checked<AccountId> {
     Ok(account)
 }
 
+/// The new ID of the account that sent a transfer.
+///
+/// The message binds the old ID, so the sender may have another key since, or it may be gone.
+/// The new release pays a refund to this ID, and registers it again if it is absent.
+fn sender(ids: &Addresses, c: &AccountController) -> Checked<AccountId> {
+    let old = retired_literal(&literal(c)?, TAIRA_DISCRIMINANT).map_err(|_| 614u32)?;
+    if let Some(listed) = ids.get(&old) {
+        // A protocol account has no key, so its ID does not follow from the controller.
+        let listed = AccountId::parse_encoded(listed).map_err(|_| 616u32)?;
+        if listed.class() == AccountClass::Protocol {
+            return Err(617);
+        }
+    }
+    c.account_id().map_err(|_| 616)
+}
+
 // Even unactivated routes have escrow coordinates. They need not have a
 // balance or registration, so authenticate both IDs by derivation first.
 fn escrow(ids: &Addresses, network: SccpNetworkV1) -> Checked<(Vec<u8>, AccountId)> {
@@ -318,7 +339,7 @@ fn outbound(
     let sender = if source == old {
         escrow
     } else {
-        controller(ids, &row.sender)?
+        self::sender(ids, &row.sender)?
     };
     Ok(SccpOutboundMessageRecordV1 {
         network: row.network,

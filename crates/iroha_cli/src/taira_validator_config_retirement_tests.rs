@@ -9,6 +9,83 @@ max_bytes_per_minute = 104857600
 rate_per_minute = 600
 ";
 
+const BASE_STORAGE: &str = r"
+chain = 'fc56984b-2be7-431d-840e-21514d1883f0'
+chain_discriminant = 369
+[sorafs.storage]
+enabled = false
+max_capacity_bytes = 2684354560
+[nexus.storage]
+local_budget_bytes = 4294967296
+max_wsv_memory_bytes = 268435456
+[nexus.storage.disk_budget_weights]
+kura_blocks_bps = 2500
+wsv_snapshots_bps = 1250
+sorafs_bps = 6250
+";
+
+#[test]
+fn retirement_expands_only_base_kura_and_preserves_explicit_caps() {
+    let expanded = BASE_STORAGE
+        .replace("4294967296", "5368709120")
+        .replace("2500", "4000")
+        .replace("1250", "1000")
+        .replace("6250", "5000");
+    for (keep, retire) in [
+        ("", ""),
+        (
+            "[kura]\nmax_disk_usage_bytes = 536870912\n[zk]\nenable_verifiers = true\n",
+            SHIPPED_EGRESS,
+        ),
+    ] {
+        let input = format!("{BASE_STORAGE}{keep}{retire}");
+        let (output, changed) = project(input.as_bytes()).unwrap();
+        assert!(changed);
+        let actual: toml::Table = toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
+        let expected: toml::Table = toml::from_str(&format!("{expanded}{keep}")).unwrap();
+        assert_eq!(actual, expected);
+        let (again, changed) = project(&output).unwrap();
+        assert!(!changed);
+        assert_eq!(again.as_slice(), output.as_slice());
+    }
+}
+
+#[test]
+fn retirement_leaves_other_networks_providers_and_custom_storage_untouched() {
+    let provider = BASE_STORAGE
+        .replace("enabled = false", "enabled = true")
+        .replace("2684354560", "8053063680")
+        .replace("4294967296", "12884901888");
+    for input in [
+        provider,
+        BASE_STORAGE.replace("fc56984b", "ac56984b"),
+        BASE_STORAGE.replace("369", "370"),
+        BASE_STORAGE.replace("369", "'369'"),
+        BASE_STORAGE.replace("enabled = false", ""),
+        BASE_STORAGE.replace("false", "true"),
+        BASE_STORAGE.replace("2684354560", "2684354559"),
+        BASE_STORAGE.replace("4294967296", "4294967295"),
+        BASE_STORAGE.replace(
+            "max_wsv_memory_bytes = 268435456",
+            "max_wsv_memory_bytes = 1",
+        ),
+        BASE_STORAGE.replace("2500", "2501").replace("1250", "1249"),
+        BASE_STORAGE.replace("1250", "1251"),
+        BASE_STORAGE.replace("6250", "6249"),
+        BASE_STORAGE.replace("kura_blocks_bps = 2500", ""),
+        BASE_STORAGE.replace("2500", "'2500'"),
+        format!("{BASE_STORAGE}additional_bps = 0\n"),
+        BASE_STORAGE.replace(
+            "[nexus.storage.disk_budget_weights]",
+            "disk_budget_weights = 1",
+        ),
+    ] {
+        let (output, changed) = project(input.as_bytes()).unwrap();
+        assert!(!changed);
+        assert_eq!(output.as_slice(), input.as_bytes());
+    }
+}
+
 #[test]
 fn retirement_removes_shipped_egress_with_or_without_halo2() {
     let keep = "[soracloud_runtime]\nproduction_mode = true\n[soracloud_runtime.inrou]\nenabled = true\n[zk]\nenable_verifiers = true\n";

@@ -739,13 +739,24 @@ async fn execute(
     if response.status() != StatusCode::OK {
         return Ok(response);
     }
+    // The page is rebuilt below; this header belongs to the page and must survive that.
+    let history_start = response
+        .headers()
+        .get(routing::collection_sources::HISTORY_START_HEADER)
+        .cloned();
     let bytes = axum::body::to_bytes(response.into_body(), query.limits.bytes.source_frame_bytes)
         .await
         .map_err(|error| invalid("query", error.to_string()))?;
     let admission = acquire_query_admission(app.as_ref(), true).await?;
     routing::run_admitted_blocking(admission, "Explorer projection worker failed", move || {
         let scan = query.decode_scan(&bytes)?;
-        routing::collection_sources::row_page_response(query.page(scan)?, query.limits.bytes)
+        let mut page =
+            routing::collection_sources::row_page_response(query.page(scan)?, query.limits.bytes)?;
+        if let Some(start) = history_start {
+            page.headers_mut()
+                .insert(routing::collection_sources::HISTORY_START_HEADER, start);
+        }
+        Ok(page)
     })
     .await
 }

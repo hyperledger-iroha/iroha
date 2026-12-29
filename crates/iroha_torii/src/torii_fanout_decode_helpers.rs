@@ -1366,8 +1366,19 @@ fn query_fanout_memory_exhausted() -> Response {
 /// reservation. An inherited producer keeps its validated envelope unchanged.
 async fn acquire_finite_finality_memory(
     app: &SharedAppState,
+    admission: QueryAdmissionPermit,
+    deadline: tokio::time::Instant,
+) -> Result<QueryAdmissionPermit, Response> {
+    acquire_finite_finality_credit(app, admission, deadline, false).await
+}
+
+/// Fresh single-proof readers may rejoin the worker queue if another reader
+/// wins a slot while they wait for memory. Other reads retain immediate refusal.
+async fn acquire_finite_finality_credit(
+    app: &SharedAppState,
     mut admission: QueryAdmissionPermit,
     deadline: tokio::time::Instant,
+    retry_workers: bool,
 ) -> Result<QueryAdmissionPermit, Response> {
     if admission.fanout_memory.is_some() {
         return Ok(admission);
@@ -1379,9 +1390,10 @@ async fn acquire_finite_finality_memory(
     let pool = &app.query_fanout_inflight;
     let bytes =
         u64::try_from(envelope.working_set_bytes).map_err(|_| query_fanout_memory_exhausted())?;
-    let permit = if let Some(permit) = pool.try_acquire_parts([bytes]) {
-        permit
-    } else {
+    let permit = loop {
+        if let Some(permit) = pool.try_acquire_parts([bytes]) {
+            break permit;
+        }
         // The default native reservation fills the entire fanout pool. A
         // routed read may already own bytes and need a worker to finish. Give
         // back both workers before joining the bounded FIFO and never wait
@@ -1399,11 +1411,30 @@ async fn acquire_finite_finality_memory(
         .flatten()
         .filter(|_| tokio::time::Instant::now() < deadline)
         .ok_or_else(query_fanout_memory_exhausted)?;
-        admission = try_acquire_query_admission(app, true)
-            .filter(|renewed| renewed.fanout_memory.is_none())
+        if let Some(renewed) = try_acquire_query_admission(app, true) {
+            if renewed.fanout_memory.is_some() {
+                return Err(query_fanout_memory_exhausted());
+            }
+            admission = renewed;
+            break permit;
+        }
+        drop(permit);
+        if !retry_workers {
+            return Err(query_fanout_memory_exhausted());
+        }
+        // A CPU-first reader may still need those bytes. Retire them before
+        // waiting for the workers and retry under the original deadline.
+        admission = tokio::time::timeout_at(deadline, acquire_query_admission(app, true))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|renewed| {
+                tokio::time::Instant::now() < deadline && renewed.fanout_memory.is_none()
+            })
             .ok_or_else(query_fanout_memory_exhausted)?;
-        permit
     };
+    history_producer::HistoryProducerOwner::validate_finality_inheritance(&admission)
+        .map_err(|_| query_fanout_memory_exhausted())?;
     admission.fanout_memory = Some(QueryFanoutMemoryReservation::from_admitted_fanout(
         permit,
         envelope,

@@ -139,8 +139,10 @@ export function createStockNativeBridgeV1(runtime) {
   function inspectNativeStockRecoveryV1(sessionRecordBytes, operation, instructionBytes, height, networkPrefix) {
     checkPrefix(networkPrefix);
     const source = copyBytes(sessionRecordBytes, MAX_SESSION_BYTES, "dispute");
-    const body = copyBytes(instructionBytes, 8192, "recovery instruction");
+    const certified = operation === "CommitStockCheckpointV1";
+    const body = copyBytes(instructionBytes, certified ? 524288 : 8192, "recovery instruction");
     const phases = {
+      CommitStockCheckpointV1: ["playing", "selecting_checkpoint", "forced_commit", "forced_reveal"],
       ChallengeGameSessionV1: ["playing"], ExpireGameSessionV1: ["lobby"],
       CommitGameInputsV1: ["forced_commit"], RevealGameInputsV1: ["forced_reveal"],
       AdvanceGameDeadlineV1: ["playing", "selecting_checkpoint", "forced_commit", "forced_reveal"],
@@ -152,15 +154,31 @@ export function createStockNativeBridgeV1(runtime) {
     const serialized = native.inspectStockRecoveryV1(source, operation, body, height, networkPrefix);
     requireStock(typeof serialized === "string" && serialized.length <= 256 * 1024, "invalid recovery size");
     const result = JSON.parse(serialized);
-    exactRecord(result, ["lobby", "epoch", "next_tick", "missing_slots"]);
+    exactRecord(result, ["lobby", "epoch", "next_tick", "missing_slots", "certificate"]);
     const terms = inspectTerms(result.lobby, phases[operation]);
     const { epoch, next_tick: nextTick, missing_slots: missingSlots } = result;
     requireStock(typeof epoch === "string" && /^(?:0|[1-9][0-9]{0,3})$/u.test(epoch)
-      && Number.isInteger(nextTick) && nextTick >= Number(epoch) * 6 && nextTick <= 8100 && nextTick % 6 === 0
+      && Number.isInteger(nextTick) && nextTick >= Number(epoch) * 6 && nextTick <= 8100
+      // Only a terminal certificate, retained until its window closes, can end inside a batch.
+      && (nextTick % 6 === 0 || terms.phase === "selecting_checkpoint")
       && Array.isArray(missingSlots) && missingSlots.every((s, i) => Number.isInteger(s)
         && s >= 0 && s < terms.entrants.length && (i === 0 || s > missingSlots[i - 1])),
     "invalid recovery terms");
-    return Object.freeze({ ...terms, epoch, nextTick, missingSlots: Object.freeze(missingSlots) });
+    requireStock((result.certificate !== null) === certified, "unexpected recovery certificate");
+    const certificate = certified
+      ? inspectCertificate(result.certificate, nextTick, terms.entrants.length) : null;
+    return Object.freeze({ ...terms, epoch, nextTick, missingSlots: Object.freeze(missingSlots), certificate });
+  }
+
+  function inspectCertificate(value, nextTick, drivers) {
+    exactRecord(value, ["tick", "terminal", "winner_slots"]);
+    const { tick, terminal, winner_slots: winnerSlots } = value;
+    requireStock(Number.isInteger(tick) && tick >= nextTick && tick > 0 && tick <= 8100
+      && typeof terminal === "boolean" && (terminal || tick % 6 === 0)
+      && Array.isArray(winnerSlots) && (terminal || winnerSlots.length === 0)
+      && winnerSlots.every((s, i) => Number.isInteger(s) && s >= 0 && s < drivers && (i === 0 || s > winnerSlots[i - 1])),
+    "invalid checkpoint certificate");
+    return Object.freeze({ tick, terminal, winnerSlots: Object.freeze(winnerSlots) });
   }
 
   function inspectTerms(lobby, phases) {
@@ -183,24 +201,6 @@ export function createStockNativeBridgeV1(runtime) {
         && typeof entry.account === "string" && entry.account.length > 0, "invalid Stock entrant");
       return Object.freeze({account: entry.account, inputKeyHex: entry.input_key_hex, car: entry.car});
     })) });
-  }
-
-  function verifyNativeStockCheckpointV1(sessionRecordBytes, checkpointBytes, networkPrefix) {
-    checkPrefix(networkPrefix);
-    const source = copyBytes(sessionRecordBytes, MAX_SESSION_BYTES, "initial game");
-    const checkpoint = copyBytes(checkpointBytes, 524288, "signed checkpoint");
-    const native = resolveNativeRuntimeBinding(runtime);
-    requireStock(typeof native.verifyStockCheckpointV1 === "function", "native checkpoint verification is unavailable");
-    const serialized = native.verifyStockCheckpointV1(source, checkpoint, networkPrefix);
-    requireStock(typeof serialized === "string" && serialized.length <= 1024, "invalid checkpoint receipt");
-    const result = JSON.parse(serialized);
-    exactRecord(result, ["terminal_tick", "winner_slots"]);
-    const { terminal_tick: terminalTick, winner_slots: winnerSlots } = result;
-    requireStock(Number.isInteger(terminalTick) && terminalTick > 0 && terminalTick <= 8100
-      && Array.isArray(winnerSlots) && winnerSlots.length <= 8
-      && winnerSlots.every((s, i) => Number.isInteger(s) && s >= 0 && s < 8 && (i === 0 || s > winnerSlots[i-1])),
-    "invalid checkpoint outcome");
-    return Object.freeze({terminalTick, winnerSlots: Object.freeze(winnerSlots)});
   }
 
   function verifySource({
@@ -368,8 +368,8 @@ export function createStockNativeBridgeV1(runtime) {
     requireStock(receipt.verified === true && receipt.slot === slot, "did not pass native claim verification");
     return receipt;
   }
-  return Object.freeze({ createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, inspectNativeStockRecoveryV1, verifyNativeStockCheckpointV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockSettlementV1, verifyNativeStockClaimV1 });
+  return Object.freeze({ createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, inspectNativeStockRecoveryV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockSettlementV1, verifyNativeStockClaimV1 });
 }
 
-export const { createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, inspectNativeStockRecoveryV1, verifyNativeStockCheckpointV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockSettlementV1, verifyNativeStockClaimV1 } =
+export const { createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, inspectNativeStockRecoveryV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockSettlementV1, verifyNativeStockClaimV1 } =
   /* @__PURE__ */ createStockNativeBridgeV1(defaultNativeRuntime);

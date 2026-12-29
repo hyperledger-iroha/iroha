@@ -38,6 +38,8 @@ structure Context where
   txIdentity : Nat
   transitionHash : Nat → Nat → Nat → Option Nat → Nat → Nat
   interface : Code.Content → Interface
+  /-- The exact retired header stamps recognized on stored bytes. -/
+  retiredStamp : Code.Bytes → Bool
 
 def artifactId (s : Context) (addr hash : Nat) : Check Code.Artifact := do
   return ⟨← need (s.core.addressSpace addr) .malformed,hash⟩
@@ -82,6 +84,11 @@ def compatible (old new : Interface) : Bool :=
 def upgrade (s : Context) (addr old new : Nat) : Check Unit := do
   let prior ← artifactId s addr old
   let next ← artifactId s addr new
+  -- An identified retired predecessor never executes again and has no
+  -- comparable schema. The replacement must still pass full admission.
+  if (s.core.artifacts.code prior).any s.retiredStamp then
+    let _ ← admittedInterface s next
+    return ()
   let before ← admittedInterface s prior
   let later ← admittedInterface s next
   check (compatible before later)

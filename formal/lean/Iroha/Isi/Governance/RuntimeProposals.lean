@@ -45,7 +45,8 @@ structure RT where
   /-- `none` malformed; `some none` not committed; else trusted signers and threshold. -/
   provenance : Option (Option (List Nat × Nat))
   scheduled : Nat → Bool
-  applies : ChangeSet → Bool
+  /-- Genesis alone checks the projected lifecycle engine instead of the committed one. -/
+  applies : Bool → ChangeSet → Bool
   /-- Committed width and the projected owner transition at proposal admission.
   Scheduling reads the then-current policy again. Neither value enters the proposal. -/
   window : Nat
@@ -91,7 +92,7 @@ def admitChecks (s : State RT) (x : RAction) (es : Option (List Endorsement)) : 
    (match x with
     | .schedule c => [(c.network == s.network, .policy), (c.universal, .policy),
         (r.policy.all (fun p => decide (s.height + (noticeOf p x).blocks ≤ c.effective)), .policy),
-        (c.id.isSome, .malformed), (r.applies c, .policy), (validProposalWindow r c, .policy)]
+        (c.id.isSome, .malformed), (r.applies (s.height == 1) c, .policy), (validProposalWindow r c, .policy)]
     | .cancel id => [(r.scheduled id, .notFound)]))
 
 /-- `record_review`. -/
@@ -197,7 +198,11 @@ theorem provenance_not_checked {c rc a x w w'} (p : Option (Option (List Nat × 
   · cases x <;> exact h₂
 
 isi "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(", "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(", "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(", "crates/iroha_core/src/runtime/containment.rs::pub fn record_review("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule {",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(&self) -> bool {", "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(", "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(", "crates/iroha_core/src/runtime/containment.rs::pub fn record_review("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
@@ -242,7 +247,11 @@ theorem endorsed {c rc a k es w w' signers threshold}
   exact of_decide_eq_true this
 
 isi "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeEndorsedRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(", "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(", "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(", "crates/iroha_core/src/runtime/change_set.rs::pub fn check_provenance(", "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_change_set_provenance("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeEndorsedRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule {",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(&self) -> bool {", "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(", "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(", "crates/iroha_core/src/runtime/change_set.rs::pub fn check_provenance(", "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_change_set_provenance("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

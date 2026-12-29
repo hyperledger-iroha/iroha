@@ -20,6 +20,9 @@ impl AvailabilitySchedule for DestructionSchedule {
     fn instance(&self) -> Hash32 {
         self.original.instance()
     }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        self.original.lane_cut_tip()
+    }
 
     fn height_config(
         &self,

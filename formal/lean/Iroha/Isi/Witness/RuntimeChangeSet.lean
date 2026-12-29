@@ -16,7 +16,7 @@ def emptyLedger : Ledger := ⟨fun _ => none, fun _ => none, fun _ => 0, fun _ =
 def emptyAuthz : Authz := ⟨fun _ => [], fun _ => [], fun _ => none⟩
 
 def crypto : Crypto :=
-  ⟨fun _ => true, fun _ _ _ => true, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
+  ⟨fun _ => true, fun _ _ _ _ => true, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
 
 def keys : Keys := ⟨fun _ => 1, fun _ _ => true, fun _ => true, fun _ => 5, fun _ => 9⟩
 
@@ -32,6 +32,12 @@ def baseState : State :=
     boundary := none, receipts := fun _ => none }
 
 def universalSet : ChangeSet := ⟨7, 1, .universal, 100, 3, 4, false, false, [], []⟩
+/-- An engine available only in the projected selection suffices at genesis alone. -/
+theorem projected_engine_only_at_genesis :
+    let c := {crypto with projects := fun met _ _ _ => met}
+    let accepted := fun h => (enactGuards c [] universalSet {baseState with height := h}).all Prod.fst
+    accepted 1 = true ∧ accepted 2 = false := by decide +kernel
+
 def childSet (id : Nat) : ChangeSet := ⟨id, 1, .dataspace 3, 100, 3, 4, false, false, [], []⟩
 
 def scheduledRecord (cs : ChangeSet) : Record := ⟨cs, .scheduled, 0, 0, 0, ⟨1, 1, 1⟩, 2, []⟩

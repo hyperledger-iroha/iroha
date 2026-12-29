@@ -68,6 +68,7 @@ pub use certified_result::{
 mod checkpoint;
 pub use checkpoint::{
     MAX_FINALITY_CHECKPOINT_BYTES, SumeragiCheckpointAdvanceError, SumeragiFinalityCheckpoint,
+    TairaCheckpointSummaryV1,
 };
 mod compact;
 mod portable_prefix;
@@ -99,11 +100,11 @@ mod world_state;
 pub use world_state::{
     MAX_WORLD_STATE_SNAPSHOT_BYTES_V1, MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1,
     VerifiedWorldStateSnapshotV1, WORLD_STATE_ACCUMULATOR_LANES_V1, WorldStateElementKindV1,
-    WorldStateSchemaPolicyV1, WorldStateSnapshotEntryV1, WorldStateSnapshotV1,
-    ironwood_world_schema_v1, lthash16_world_profile_v1, native_world_schema_family_v1,
-    native_world_schemas_for_anchor_v1, world_state_element_v1, world_state_path_hash_v1,
-    world_state_root_from_accumulator_v1, world_state_selection_schema_v1,
-    world_state_value_hash_v1,
+    WorldStateRootReferenceV1, WorldStateSchemaPolicyV1, WorldStateSnapshotEntryV1,
+    WorldStateSnapshotV1, ironwood_world_schema_v1, lthash16_world_profile_v1,
+    native_world_schema_family_v1, native_world_schemas_for_anchor_v1, world_state_element_v1,
+    world_state_path_hash_v1, world_state_root_from_accumulator_v1,
+    world_state_selection_schema_v1, world_state_value_hash_v1,
 };
 
 use std::collections::BTreeMap;
@@ -1295,6 +1296,8 @@ impl SumeragiCheckpointWitness {
 
 // A historical header can anchor its own authenticated prefix. It cannot supply
 // the current signed body or metadata needed for a generic restart or light reader.
+// `TairaCurrent` starts above the archive instead. Its root holds the last archived
+// decision, so a restart needs no signed body. It never continues an archive walk.
 #[derive(Debug, Clone)]
 enum GenesisOrigin {
     Current {
@@ -1302,6 +1305,7 @@ enum GenesisOrigin {
         metadata: crate::parameter::system::ConsensusHandshakeMetadata,
     },
     TairaArchive(std::sync::Arc<BlockHeader>),
+    TairaCurrent(std::sync::Arc<taira_history::checkpoint_root::TairaCurrentRootV1>),
 }
 
 impl GenesisOrigin {
@@ -1309,6 +1313,7 @@ impl GenesisOrigin {
         match self {
             Self::Current { block, .. } => block.hash(),
             Self::TairaArchive(header) => header.hash(),
+            Self::TairaCurrent(root) => root.genesis_hash(),
         }
     }
 }
@@ -1426,10 +1431,18 @@ impl SumeragiFinalityVerifier {
     fn signed_genesis(&self) -> Result<&SignedBlock, FinalityError> {
         match &self.genesis {
             GenesisOrigin::Current { block, .. } => Ok(block),
-            GenesisOrigin::TairaArchive(_) => Err(FinalityError(
+            GenesisOrigin::TairaArchive(_) | GenesisOrigin::TairaCurrent(_) => Err(FinalityError(
                 "operation requires the original current-format signed genesis".into(),
             )),
         }
+    }
+    // Genesis identity for a reader that needs the hash and not the signed body. For every
+    // decoded genesis this is exactly `signed_genesis()?.hash()`. An archive walk is refused.
+    fn restart_genesis_hash(&self) -> Result<HashOf<BlockHeader>, FinalityError> {
+        self.taira_current_root().map_or_else(
+            || self.signed_genesis().map(SignedBlock::hash),
+            |root| Ok(root.genesis_hash()),
+        )
     }
     /// Exact chain label selected with this owner's authenticated signed genesis.
     /// This immutable value participates in the consensus instance binding.
@@ -1481,7 +1494,9 @@ impl SumeragiFinalityVerifier {
     pub const fn root_scope(&self) -> crate::block::consensus::SumeragiRootScope {
         match &self.genesis {
             GenesisOrigin::Current { metadata, .. } => metadata.sumeragi_context.root_scope,
-            GenesisOrigin::TairaArchive(_) => crate::block::consensus::SumeragiRootScope::Global,
+            GenesisOrigin::TairaArchive(_) | GenesisOrigin::TairaCurrent(_) => {
+                crate::block::consensus::SumeragiRootScope::Global
+            }
         }
     }
     /// Keep the newest `count` decisions plus at most one earlier frozen election.
@@ -1520,6 +1535,26 @@ impl SumeragiFinalityVerifier {
         self.decisions.clear();
         self.prior_selection = None;
         self
+    }
+    /// Start another proof walk from the first decision that a client can still extend.
+    ///
+    /// On every ordinary network this is exactly [`Self::into_genesis_verifier`]. A checkpoint
+    /// of the original Taira network has no readable block up to its last archived height, so
+    /// its walk restarts at that decision and the next proof is the first current block.
+    /// [`Self::into_genesis_verifier`] leaves such a verifier without a usable next proof.
+    #[must_use]
+    pub fn into_start_verifier(self) -> Self {
+        let mut start = self.into_genesis_verifier();
+        if let GenesisOrigin::TairaCurrent(root) = &start.genesis {
+            let archived = root.archived();
+            start
+                .decisions
+                .insert(archived.height(), archived.decision.clone());
+            start.prior_selection = root
+                .selection()
+                .map(|selection| Box::new(selection.decision.clone()));
+        }
+        start
     }
     /// Oldest decision still retained from this authenticated contiguous prefix.
     /// Historical witness verification also needs its parent (except at genesis).
@@ -1791,6 +1826,9 @@ impl SumeragiFinalityVerifier {
                 .ok_or_else(|| FinalityError("mandatory availability frame is absent".into()))?;
             let payload = proposal
                 .ok_or_else(|| FinalityError("canonical proposal image is absent".into()))?;
+            if let Some(root) = self.taira_current_root() {
+                root.check_first_current(height, decoded.block.hash(), decoded.result.0)?;
+            }
             self.check_successor(
                 height,
                 &decoded.block.header(),

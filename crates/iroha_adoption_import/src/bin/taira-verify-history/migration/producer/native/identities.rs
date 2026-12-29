@@ -4,10 +4,11 @@
 //! subjects first, then use one injective map for both images of every store.
 //! Refusals are numeric because even a parser diagnostic can contain an ID.
 
-use super::{TAIRA_DISCRIMINANT, currency_rekey};
+use super::{TAIRA_DISCRIMINANT, currency_rekey, open_rows::usage_policy};
 use iroha_adoption_import::{
     AdoptionRekey, DerivedRow, PredecessorDerivation, decode_retired_literal, retired_controller,
 };
+use iroha_crypto::Hash;
 use iroha_data_model::{
     Identifiable,
     account::{
@@ -17,7 +18,9 @@ use iroha_data_model::{
         recovery::{AccountRecoveryPolicy, AccountRecoveryRequest},
         rekey::{AccountAlias, AccountRekeyRecord},
     },
-    asset::{AssetDefinition, AssetId},
+    asset::{AssetDefinition, AssetDefinitionId, AssetId},
+    nft::NftId,
+    nft_market::NftCustodyPurposeV1,
     sccp::{
         escrow::SCCP_XOR_ASSET_ID_TEXT,
         registry::{SCCP_SOURCE_CHAINS_V1, route_id_for},
@@ -26,8 +29,11 @@ use iroha_data_model::{
     sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
 };
 use iroha_primitives::numeric::Quantity;
-use norito::json::{self, JsonDeserialize, JsonSerialize, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use norito::json::{self, JsonDeserialize, JsonKeyCodec, JsonSerialize, Map, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 type Checked<T> = Result<T, u32>;
 type Mapping = BTreeMap<String, AccountId>;
@@ -82,6 +88,36 @@ fn account<'a>(ids: &'a Mapping, v: &Value) -> Checked<&'a AccountId> {
 fn replace(ids: &Mapping, v: &mut Value) -> Checked<()> {
     *v = encode(account(ids, v)?)?;
     Ok(())
+}
+/// The new ID of an account that a row only names, as `owners::named` gives it. The account may
+/// not exist: the old release takes any account as a guardian, and a guardian can remove itself.
+fn rename(ids: &Mapping, v: &mut Value) -> Checked<()> {
+    let old = text(v)?;
+    let id = match ids.get(old) {
+        Some(id) => id.clone(),
+        None => unlisted(old)?,
+    };
+    *v = encode(&id)?;
+    Ok(())
+}
+/// The new ID of an old address that no row of the State explains.
+///
+/// The accounts, contracts and custody rows of the State are in the map that [`convert`] returns.
+/// Look there first. The protocol accounts of the network's own profiles and bridge routes can be
+/// named before anybody registers them, so they are compared here: such an address keeps its kind
+/// and never becomes an ordinary account. Every other address follows the published rule. A
+/// custody key looks like any other key, so nothing can tell that it is one without its row.
+pub(super) fn unlisted(old: &str) -> Checked<AccountId> {
+    static CONSTANTS: OnceLock<AdoptionRekey> = OnceLock::new();
+    let constants = if let Some(known) = CONSTANTS.get() {
+        known
+    } else {
+        let mut known = AdoptionRekey::new();
+        protocol(&mut known)?;
+        CONSTANTS.get_or_init(|| known)
+    };
+    let id = constants.rekey(&raw(old)?).map_err(|_| 173u32)?;
+    Ok(AccountId::from_id_bytes(id))
 }
 fn raw(s: &str) -> Checked<Vec<u8>> {
     decode_retired_literal(s, TAIRA_DISCRIMINANT).map_err(|_| 105)
@@ -149,6 +185,10 @@ impl norito::SerializePayload for EmbeddedAccount {
     }
 }
 
+/// Enter the two reserve accounts of an operator, each if the ledger has it.
+///
+/// The original release lets anybody register such an address, so one can be there without the
+/// other. Its ID follows from the operator and its kind alone, and nobody can sign for it.
 fn reserve(rekey: &mut AdoptionRekey, originals: &BTreeSet<Vec<u8>>) -> Checked<()> {
     for operations in originals {
         if rekey.derived_entry(operations).is_some() {
@@ -156,7 +196,6 @@ fn reserve(rekey: &mut AdoptionRekey, originals: &BTreeSet<Vec<u8>>) -> Checked<
         }
         let old = retired_controller(operations).map_err(|_| 108u32)?;
         let selection = norito::encode_canonical(&EmbeddedAccount(old)).map_err(|_| 109u32)?;
-        let mut found = 0;
         for domain in [
             domains::LOCALNET_STREAM_TOKEN_RESERVE_CUSTODY,
             domains::LOCALNET_STREAM_TOKEN_RESERVE_TREASURY,
@@ -169,10 +208,6 @@ fn reserve(rekey: &mut AdoptionRekey, originals: &BTreeSet<Vec<u8>>) -> Checked<
             let id = AccountId::from_id_bytes(rekey.rekey(operations).map_err(|_| 110u32)?);
             row.fields = vec![norito::encode_canonical(&id).map_err(|_| 109u32)?];
             rekey.insert_derived(row).map_err(|_| 111u32)?;
-            found += 1;
-        }
-        if found == 1 {
-            return Err(112);
         }
     }
     Ok(())
@@ -183,7 +218,7 @@ fn reserve(rekey: &mut AdoptionRekey, originals: &BTreeSet<Vec<u8>>) -> Checked<
 fn unwrapped<'a>(image: &str, row: &'a Value) -> Checked<&'a Value> {
     if image == "revert" && !matches!(row, Value::Null) {
         if obj(row)?.len() != 1 {
-            return Err(173);
+            return Err(178);
         }
         get(row, "value")
     } else {
@@ -194,25 +229,136 @@ fn wrapped(row: Value) -> Value {
     Value::Object(Map::from([("value".to_owned(), row)]))
 }
 
-fn enumerate(world: &Value, escrow: &AccountId) -> Checked<(Mapping, Map)> {
-    let mut rekey = currency_rekey(escrow).map_err(|_| 113u32)?;
-    protocol(&mut rekey)?;
-    // Other custody owners have no records at this historical stop. Never
-    // silently assign their retired protocol keys to ordinary signers.
-    for name in [
+type CustodyFields = fn(&str, &Value) -> Checked<Vec<Vec<u8>>>;
+
+fn network(row: &Value) -> Checked<Vec<u8>> {
+    let network = parse::<iroha_data_model::NetworkId>(get(row, "network_id")?, 176)?;
+    if network.as_bytes() != &TAIRA_NETWORK_ID_V1 {
+        return Err(177);
+    }
+    Ok(TAIRA_NETWORK_ID_V1.to_vec())
+}
+fn definition(row: &Value) -> Checked<Vec<u8>> {
+    let id = parse::<AssetDefinitionId>(get(row, "asset_definition")?, 176)?;
+    Ok(id.to_string().into_bytes())
+}
+fn hash_key(key: &str) -> Checked<Vec<u8>> {
+    let hash = Hash::decode_json_key(key).map_err(|_| 176u32)?;
+    Ok(<[u8; Hash::LENGTH]>::from(hash).to_vec())
+}
+fn escrow_fields(key: &str, row: &Value) -> Checked<Vec<Vec<u8>>> {
+    Ok(vec![
+        TAIRA_NETWORK_ID_V1.to_vec(),
+        hash_key(key)?,
+        definition(row)?,
+    ])
+}
+fn lease_fields(key: &str, row: &Value) -> Checked<Vec<Vec<u8>>> {
+    let lease = <[u8; 32]>::decode_json_key(key).map_err(|_| 176u32)?;
+    Ok(vec![
+        TAIRA_NETWORK_ID_V1.to_vec(),
+        lease.to_vec(),
+        definition(row)?,
+    ])
+}
+fn vault_fields(key: &str, _: &Value) -> Checked<Vec<Vec<u8>>> {
+    let bond = AssetDefinitionId::decode_json_key(key).map_err(|_| 176u32)?;
+    Ok(vec![bond.aid_bytes().to_vec()])
+}
+fn game_fields(key: &str, row: &Value) -> Checked<Vec<Vec<u8>>> {
+    Ok(vec![network(row)?, hash_key(key)?, definition(row)?])
+}
+fn nft_fields(key: &str, row: &Value) -> Checked<Vec<Vec<u8>>> {
+    use norito::codec::Encode as _;
+    if text(get(row, "custody")?)? != key {
+        return Err(176);
+    }
+    let purpose = parse::<NftCustodyPurposeV1>(get(row, "purpose")?, 176)?;
+    let nft = parse::<NftId>(get(row, "nft_id")?, 176)?;
+    let reservation = parse::<Hash>(get(row, "reservation_id")?, 176)?;
+    Ok(vec![
+        network(row)?,
+        <[u8; Hash::LENGTH]>::from(reservation).to_vec(),
+        purpose.encode(),
+        nft.encode(),
+    ])
+}
+
+/// The tables whose rows own a custody account: the table, the member that stores the account,
+/// its kind, and the fields of the rule. The rule and its fields are the same in both releases.
+const CUSTODY: [(&str, &str, ProtocolDomain, CustodyFields); 5] = [
+    (
         "asset_escrows",
+        "custody",
+        domains::ESCROW_CUSTODY,
+        escrow_fields,
+    ),
+    (
         "vpn_leases",
-        "bonds",
+        "custody_account_id",
+        domains::VPN_LEASE_CUSTODY,
+        lease_fields,
+    ),
+    ("bonds", "vault", domains::BOND_VAULT, vault_fields),
+    (
         "nft_custody_records",
+        "custody",
+        domains::NFT_CUSTODY,
+        nft_fields,
+    ),
+    (
         "game_sessions",
-    ] {
+        "custody",
+        domains::GAME_CUSTODY,
+        game_fields,
+    ),
+];
+
+/// Enter the custody account of every escrow, lock, lease, bond, game and held NFT, in both images.
+///
+/// Such an account holds the money of others and nobody can sign for it. Its new ID comes from
+/// the rule of its kind. The row must store exactly the account that the old release made from
+/// the same fields (114). So no row can give an ordinary key the ID of a custody account, or the
+/// other way round. What becomes of the rows themselves is decided in `open_rows`.
+fn custody(
+    rekey: &mut AdoptionRekey,
+    originals: &mut BTreeSet<Vec<u8>>,
+    world: &Value,
+) -> Checked<()> {
+    for (name, member, domain, fields) in CUSTODY {
         let table = get(world, name)?;
         for image in ["blocks", "revert"] {
-            if !obj(get(table, image)?)?.is_empty() {
-                return Err(114);
+            for (key, row) in obj(get(table, image)?)? {
+                let row = unwrapped(image, row)?;
+                if matches!(row, Value::Null) {
+                    continue;
+                }
+                let fields = fields(key, row)?;
+                let retired = rekey
+                    .insert_derived(DerivedRow {
+                        domain,
+                        predecessor: PredecessorDerivation::NonSigningKey(fields.clone()),
+                        fields,
+                        stored: Some(raw(text(get(row, member)?)?)?),
+                    })
+                    .map_err(|_| 114u32)?;
+                originals.insert(retired);
             }
         }
     }
+    Ok(())
+}
+
+/// `listed` holds old IDs that a file outside the ledger names. The conversion has none.
+fn enumerate(
+    world: &Value,
+    escrow: &AccountId,
+    listed: &BTreeSet<Vec<u8>>,
+) -> Checked<(Mapping, Map)> {
+    let mut rekey = currency_rekey(escrow).map_err(|_| 113u32)?;
+    protocol(&mut rekey)?;
+    let mut originals = listed.clone();
+    custody(&mut rekey, &mut originals, world)?;
     let params = get(world, "parameters")?;
     for image in ["blocks", "revert"] {
         let row = unwrapped(image, get(params, image)?)?;
@@ -223,7 +369,6 @@ fn enumerate(world: &Value, escrow: &AccountId) -> Checked<(Mapping, Map)> {
             return Err(115);
         }
     }
-    let mut originals = BTreeSet::new();
     for image in ["blocks", "revert"] {
         for key in obj(get(get(world, "accounts")?, image)?)?.keys() {
             originals.insert(raw(key)?);
@@ -335,7 +480,7 @@ fn recovery(ids: &Mapping, key: &str, v: &mut Value, policy: bool) -> Checked<()
             return Err(134);
         }
         for guardian in guardians {
-            replace(ids, at(guardian, "account")?)?;
+            rename(ids, at(guardian, "account")?)?;
         }
         let p: AccountRecoveryPolicy = parse(v, 135)?;
         let checked =
@@ -345,15 +490,16 @@ fn recovery(ids: &Mapping, key: &str, v: &mut Value, policy: bool) -> Checked<()
         }
     } else {
         for name in ["active_account_id_at_proposal", "proposed_by"] {
-            replace(ids, at(v, name)?)?;
+            rename(ids, at(v, name)?)?;
         }
         for name in ["approvals", "cancellation_approvals"] {
             let Value::Array(owners) = at(v, name)? else {
                 return Err(138);
             };
             let mut set = BTreeSet::new();
-            for id in owners.iter() {
-                if !set.insert(account(ids, id)?.clone()) {
+            for id in owners {
+                rename(ids, id)?;
+                if !set.insert(parse::<AccountId>(id, 139)?) {
                     return Err(139);
                 }
             }
@@ -383,7 +529,8 @@ fn contract(ids: &Mapping, key: &str, v: &mut Value) -> Checked<()> {
     } else {
         "proposer"
     };
-    replace(ids, at(origin, role)?)?;
+    // Only the record of who published it. The owners below are accounts.
+    rename(ids, at(origin, role)?)?;
     for name in ["owner", "pending_owner"] {
         let owner = at(lifecycle, name)?;
         if !matches!(owner, Value::Null)
@@ -459,6 +606,11 @@ fn translate(ids: &Mapping, name: &str, table: &Value) -> Checked<Value> {
                     "contract_subject_bindings" => contract(ids, key, &mut row)?,
                     "asset_definitions" => {
                         replace(ids, at(&mut row, "owned_by")?)?;
+                        // A policy can name an account that does not exist, like a guardian.
+                        usage_policy(&mut row, |old| {
+                            let id = ids.get(old).cloned();
+                            id.or_else(|| unlisted(old).ok()).map(|id| id.to_string())
+                        })?;
                         let definition: AssetDefinition = parse(&row, 156)?;
                         if definition.id().to_string() != *key || encode(&definition)? != row {
                             return Err(157);
@@ -555,6 +707,25 @@ fn validate(tables: &Map, before: bool) -> Checked<BTreeSet<String>> {
     Ok(known)
 }
 
+/// The accounts of the State and those of a list of old addresses, in one map.
+///
+/// A seat's file can name an account that the State does not know. It goes through the same map,
+/// so that a protocol account keeps its class. Refuses if a listed address is not in its
+/// canonical old text, or if the list would give an account of the State another ID.
+pub(super) fn with_listed(world: &Value, escrow: &AccountId, listed: &[&str]) -> Checked<Mapping> {
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let ids = listed.iter().map(|old| raw(old)).collect::<Checked<_>>()?;
+    let (state, _) = enumerate(world, escrow, &BTreeSet::new())?;
+    let (all, _) = enumerate(world, escrow, &ids)?;
+    if !listed.iter().all(|old| all.contains_key(*old)) {
+        return Err(174);
+    }
+    if !state.iter().all(|(old, id)| all.get(old) == Some(id)) {
+        return Err(175);
+    }
+    Ok(all)
+}
+
 /// Rebuild all authoritatively stored bindings before replacing any field.
 /// The caller authenticates the input snapshot and independently checks the
 /// escrow against the stake inventory. The returned map also includes former
@@ -564,7 +735,7 @@ pub(super) fn convert(world: &mut Value, escrow: &AccountId) -> Checked<Mapping>
     if obj(world)?.contains_key("account_controllers") {
         return Err(171);
     }
-    let (ids, mut controllers) = enumerate(world, escrow)?;
+    let (ids, mut controllers) = enumerate(world, escrow, &BTreeSet::new())?;
     let mut tables = Map::new();
     for name in FIELDS {
         tables.insert(name.to_owned(), translate(&ids, name, get(world, name)?)?);

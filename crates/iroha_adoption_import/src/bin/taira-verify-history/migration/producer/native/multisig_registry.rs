@@ -1,4 +1,4 @@
-//! One-cut, offline projection of registered multisig policies and their reverse
+//! Offline projection of registered multisig policies and their reverse
 //! indices. The caller authenticates both original store images and excludes
 //! touched rows. Proposal occurrences, decisions and approvals remain separate.
 use std::{
@@ -85,8 +85,17 @@ fn stage(
     Ok(())
 }
 
+/// Convert every registered policy and its reverse index. The source rows give the number of
+/// both: each account row must decode, and each signer must have exactly one index row.
 pub(super) fn convert(records: &mut Records, addresses: &Addresses) -> Checked<()> {
-    project(records, addresses, 41, 68)
+    let count = |prefix| {
+        records
+            .keys()
+            .filter(|key| key.as_ref().starts_with(prefix))
+            .count()
+    };
+    let (accounts, members) = (count(ACCOUNT), count(SIGNATORY));
+    project(records, addresses, accounts, members)
 }
 
 fn project(
@@ -185,21 +194,74 @@ fn project(
     Ok(())
 }
 
+/// The accounts, in their old text, that a registration names and the address table does not
+/// hold. This is only for the text of a refusal.
+pub(super) fn unlisted(records: &Records, addresses: &Addresses) -> BTreeSet<String> {
+    let mut missing = BTreeSet::new();
+    for (key, bytes) in records {
+        if !key.as_ref().starts_with(ACCOUNT) {
+            continue;
+        }
+        let Ok(old) = norito::decode_from_bytes::<RetiredRegistration>(bytes) else {
+            continue;
+        };
+        for controller in old.spec.signatories.keys().chain([&old.account_id]) {
+            let literal = predecessor_id_bytes(controller)
+                .ok()
+                .and_then(|id| retired_literal(&id, TAIRA_DISCRIMINANT).ok());
+            missing.extend(literal.filter(|literal| !addresses.contains_key(literal)));
+        }
+    }
+    missing
+}
+
+/// One registered account with two signers as the old release stored it, the addresses of all
+/// three, and the controller of the account.
+#[cfg(test)]
+pub(super) fn sample() -> (Records, Addresses, AccountController) {
+    let _scope = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let (records, addresses, old) = tests::fixture();
+    (records, addresses, old.account_id)
+}
+
+/// The same for an account with other signers or another quorum. Each signer has a seed and a
+/// weight. [`sample`] has the signers `(3, 2)` and `(7, 1)` and the quorum 3.
+#[cfg(test)]
+pub(super) fn sample_of(
+    signers: &[(u8, u8)],
+    quorum: u16,
+) -> (Records, Addresses, AccountController) {
+    let _scope = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let (records, addresses, old) = tests::registration(signers, quorum);
+    (records, addresses, old.account_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
 
-    fn fixture() -> (Records, Addresses, RetiredRegistration) {
+    pub(super) fn fixture() -> (Records, Addresses, RetiredRegistration) {
+        registration(&[(3, 2), (7, 1)], 3)
+    }
+
+    /// The seed and the weight of each signer, and the quorum.
+    pub(super) fn registration(
+        signers: &[(u8, u8)],
+        quorum: u16,
+    ) -> (Records, Addresses, RetiredRegistration) {
         let mut addresses = Addresses::new();
         let mut records = Records::new();
-        let entries = [(3, 2u8), (7, 1u8)].map(|(n, weight)| {
-            let key = KeyPair::from_seed(vec![n; 32], Algorithm::Ed25519);
-            (key.public_key().clone(), weight)
-        });
+        let entries: Vec<_> = signers
+            .iter()
+            .map(|&(n, weight)| {
+                let key = KeyPair::from_seed(vec![n; 32], Algorithm::Ed25519);
+                (key.public_key().clone(), weight)
+            })
+            .collect();
         let policy = MultisigPolicy::new(
-            3,
+            quorum,
             entries
                 .iter()
                 .map(|(key, weight)| MultisigMember::new(key.clone(), u16::from(*weight)).unwrap())
@@ -215,7 +277,7 @@ mod tests {
                     .into_iter()
                     .map(|(key, w)| (AccountController::single(key), w))
                     .collect(),
-                quorum: NonZeroU16::new(3).unwrap(),
+                quorum: NonZeroU16::new(quorum).unwrap(),
                 transaction_ttl_ms: NonZeroU64::new(850).unwrap(),
             },
         };
@@ -305,9 +367,29 @@ mod tests {
         let mut changed = records.clone();
         changed.insert(key, norito::to_bytes(&old).unwrap());
         reject(changed, &addresses, 1141);
-        let mut immutable = records.clone();
-        assert_eq!(convert(&mut immutable, &addresses), Err(1144));
-        assert_eq!(immutable, records);
+        // `convert` takes the counts from the rows. Here they are one account and two signers.
+        let [mut counted, mut fixed] = [records.clone(), records];
+        assert_eq!(convert(&mut counted, &addresses), Ok(()));
+        assert_eq!(project(&mut fixed, &addresses, 1, 2), Ok(()));
+        assert_eq!(counted, fixed);
+    }
+
+    #[test]
+    fn counts_from_the_source_still_refuse_a_missing_or_additional_index_row() {
+        let _scope = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+        let (records, addresses, old) = fixture();
+        let member = path(SIGNATORY, old.spec.signatories.keys().next().unwrap()).unwrap();
+        let mut missing = records.clone();
+        let index = missing.remove(&member).unwrap();
+        let mut additional = records.clone();
+        additional.insert("multisig/signatory/additional".parse().unwrap(), index);
+        let mut unregistered = records;
+        unregistered.remove(&path(ACCOUNT, &old.account_id).unwrap());
+        for mut rows in [missing, additional, unregistered] {
+            let before = rows.clone();
+            assert_eq!(convert(&mut rows, &addresses), Err(1144));
+            assert_eq!(rows, before);
+        }
     }
 
     #[test]

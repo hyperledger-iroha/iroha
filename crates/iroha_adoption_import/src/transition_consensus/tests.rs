@@ -1,4 +1,19 @@
 use super::*;
+use crate::{
+    genesis_stakes::{GenesisSelfStakeV1, stage_genesis_stakes},
+    tests::{bytes, list, vectors},
+};
+use iroha_crypto::{Algorithm, KeyPair, bls_normal_pop_prove};
+use iroha_data_model::{
+    nexus::ValidatorElectionPolicyV1,
+    parameter::system::SumeragiNposParameters,
+    sumeragi::epoch::{
+        BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, ValidatorEpochBoundaryV1,
+    },
+    sumeragi_finality::ScheduledSlot,
+};
+use iroha_model_base::peer::PeerId;
+use iroha_primitives::numeric::Quantity;
 
 fn proof(height: u64) -> SumeragiFinalityProof {
     let bytes: &[u8] = match height {
@@ -97,4 +112,207 @@ fn wrong_cut_or_duplicate_edge_is_refused() {
     assert_eq!(progress.advance(&second), Err(TransitionError::Schedule));
     let third = history.advance_with_source_anchor(&proof(3)).unwrap();
     assert!(progress.finish(history, &third).is_err());
+}
+
+/// The same epoch with another leader seed. No block of the real epoch continues it.
+#[cfg(feature = "native-successor")]
+fn reseeded(schedule: &ScheduleOutcome, byte: usize) -> ScheduleOutcome {
+    let mut schedule = schedule.clone();
+    schedule.current.leader_seed[byte] ^= 1;
+    for slot in [&mut schedule.next, &mut schedule.after_next] {
+        let ScheduledSlot::Ready(slot) = slot else {
+            panic!("the epoch goes on");
+        };
+        slot.epoch.leader_seed[byte] ^= 1;
+    }
+    schedule
+}
+
+/// Nobody here can sign an archived block again. So the test turns the case round: the block is
+/// the real one, and the reader holds another epoch than the one that finalized it.
+#[cfg(feature = "native-successor")]
+#[test]
+fn a_block_that_the_held_epoch_did_not_finalize_passes_only_with_its_own_entry() {
+    let origin = TairaOriginV1::authenticate(&proof(1)).unwrap();
+    let mut history = origin.clone().into_history();
+    let second = history.advance_with_source_anchor(&proof(2)).unwrap();
+    let real = second.commitment().schedule.clone();
+    let foreign = reseeded(&real, 0);
+    let mut walk = history
+        .clone()
+        .with_test_committee_for_tests(foreign.clone());
+    let third = history.advance_with_source_anchor(&proof(3)).unwrap();
+
+    let advance = |anchor: &TairaSourceAnchorV1| {
+        let mut progress = Progress::begin(&origin).unwrap();
+        progress.advance(&second).unwrap();
+        let applied = ScheduledSlot::Ready(ScheduledConfig {
+            height: foreign.height,
+            epoch: foreign.current.clone(),
+            params: *foreign.next.params(),
+        });
+        progress.schedule = ConsensusSchedule::from_owned_entries(vec![
+            applied,
+            foreign.next.clone(),
+            foreign.after_next.clone(),
+        ])
+        .unwrap();
+        progress.advance(anchor)
+    };
+    // With an empty table the reader compares the block with the epoch that it holds.
+    assert_eq!(advance(&third), Err(TransitionError::Schedule));
+    // The name alone is not enough. A walk must have verified the block with it.
+    TairaHistoryV1::use_test_committee_before_archived(third.result(), real);
+    assert_eq!(advance(&third), Err(TransitionError::Schedule));
+    walk.advance(&proof(3)).unwrap();
+    assert_eq!(advance(&third), Ok(()));
+
+    // Another block at this height is refused as before.
+    let unknown = *b"no block has this result either.";
+    let schedule = reseeded(&third.commitment().schedule, 1);
+    TairaHistoryV1::use_test_committee_before_archived(unknown, schedule);
+    let changed = third.clone().with_test_schedule_for_tests(&unknown);
+    assert_ne!(changed.commitment(), third.commitment());
+    assert_eq!(advance(&changed), Err(TransitionError::Schedule));
+    // So is the named block, if the reader does not stand directly before it.
+    let mut early = Progress::begin(&origin).unwrap();
+    assert_eq!(early.advance(&third), Err(TransitionError::Schedule));
+}
+
+/// The last block of epoch 1 and of epoch 2 in [`with_an_open_election`].
+const NEXT_LAST: u64 = 3_601;
+const FROZEN_LAST: u64 = 7_201;
+
+fn strangers() -> Vec<ValidatorCommitteeMemberV1> {
+    [0xD1, 0xD2, 0xD3]
+        .map(|seed| {
+            let key = KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal);
+            ValidatorCommitteeMemberV1 {
+                validator: PeerId::new(key.public_key().clone()),
+                proof_of_possession: bls_normal_pop_prove(key.private_key()).unwrap(),
+            }
+        })
+        .to_vec()
+}
+
+/// The fixture cut with an open election. Block 3 belongs to epoch 1, and block 1 has chosen
+/// the committee of epoch 2: the first of the four validators and three strangers.
+fn with_an_open_election() -> TransitionConsensus {
+    let (mut cut, third) = source();
+    let mut next = cut.next().unwrap().clone();
+    let authorization = &mut next.epoch.authorization;
+    authorization.epoch = 1;
+    authorization.first_height = 2;
+    authorization.last_height = NEXT_LAST;
+    authorization.decision = ValidatorEpochDecisionV1::Retain;
+    authorization.previous_authorization_id = [1; 32];
+    authorization.beacon = BeaconEpochBindingV1::Installed(InstalledBeaconEpochBindingV1 {
+        session_id: [2; 32],
+        transcript_hash: [3; 32],
+    });
+    let authorization = next.epoch.authorization;
+    let mut committee = strangers();
+    committee.push(next.epoch.committee[0].clone());
+    committee.sort_by(|left, right| left.validator.cmp(&right.validator));
+    let policy = SumeragiNposParameters::default();
+    let preparation = ValidatorCommitteePreparationV1 {
+        version: 1,
+        network_id: next.epoch.network_id,
+        selection_epoch: 0,
+        selection_height: 1,
+        selection_anchor: proof(1).block_header.hash(),
+        target_epoch: 2,
+        first_height: NEXT_LAST + 1,
+        last_height: FROZEN_LAST,
+        authority_generation: authorization.authority_generation + 1,
+        preparing_authorization_id: authorization.authorization_id().unwrap(),
+        election_seed: [4; 32],
+        eligibility: ValidatorElectionPolicyV1 {
+            epoch_length_blocks: FROZEN_LAST - NEXT_LAST,
+            ..ValidatorElectionPolicyV1::from_npos_parameters(&policy).unwrap()
+        },
+        committee,
+    };
+    let slots = [2, 3, 4].map(|height| {
+        ScheduledSlot::Ready(ScheduledConfig {
+            height,
+            ..next.clone()
+        })
+    });
+    cut.state.schedule = ConsensusSchedule::from_owned_entries(slots.to_vec()).unwrap();
+    let mut selecting = third.commitment().clone();
+    selecting.height = 1;
+    selecting.beacon = None;
+    selecting.schedule.boundary = Some(ValidatorEpochBoundaryV1 {
+        version: 1,
+        height: 1,
+        predecessor_context_id: [5; 32],
+        selection_anchor: preparation.selection_anchor,
+        next: next.epoch,
+        preparation: Some(preparation),
+    });
+    cut.state.retain(&selecting).unwrap();
+    assert!(cut.preparations()[&2].outcome.is_none());
+    cut
+}
+
+#[test]
+fn a_chosen_account_without_an_office_has_no_duty() {
+    let cut = with_an_open_election();
+    let obligations = cut.obligations().unwrap();
+    let offices = cut.next().unwrap().epoch.committee.iter();
+    let offices = offices.map(|seat| seat.validator.public_key().clone());
+    assert_eq!(
+        obligations.live.keys().cloned().collect::<BTreeSet<_>>(),
+        offices.collect::<BTreeSet<_>>()
+    );
+    // The import of the stakes compares the two maps.
+    assert_eq!(obligations.historical, obligations.live);
+}
+
+#[test]
+fn a_chosen_validator_in_office_keeps_its_duty_until_the_later_height() {
+    let cut = with_an_open_election();
+    let obligations = cut.obligations().unwrap();
+    let duties = cut.next().unwrap().epoch.committee.iter();
+    let duties = duties.map(|seat| obligations.live[seat.validator.public_key()]);
+    assert_eq!(
+        duties.collect::<Vec<_>>(),
+        [FROZEN_LAST, NEXT_LAST, NEXT_LAST, NEXT_LAST]
+    );
+}
+
+/// A committee that was only chosen does not stop the import of the stakes. A fifth account
+/// that signed a block of the original network still does.
+#[test]
+fn an_account_that_really_served_still_stops_the_import_of_the_stakes() {
+    let mut cut = with_an_open_election();
+    let data = vectors();
+    let owners = list(&data, "positive").iter();
+    let mut stakes = Vec::new();
+    for (seat, owner) in cut.next().unwrap().epoch.committee.iter().zip(owners) {
+        for lane in [0, 2] {
+            stakes.push(GenesisSelfStakeV1 {
+                lane,
+                retired: bytes(owner, "retired_id_hex"),
+                peer: seat.validator.public_key().clone(),
+                principal: Quantity::one(),
+            });
+        }
+    }
+    stage_genesis_stakes(&stakes, &cut.obligations().unwrap()).unwrap();
+
+    let (_, third) = source();
+    let mut served = third.commitment().clone();
+    served.schedule.current.committee[0] = strangers().remove(0);
+    cut.state.retain(&served).unwrap();
+    let obligations = cut.obligations().unwrap();
+    assert_eq!(
+        (obligations.historical.len(), obligations.live.len()),
+        (5, 4)
+    );
+    assert_eq!(
+        stage_genesis_stakes(&stakes, &obligations),
+        Err(TransitionError::Election)
+    );
 }

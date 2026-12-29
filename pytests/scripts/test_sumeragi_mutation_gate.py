@@ -753,6 +753,14 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (861, "sumeragi/lanes/store/retirement.rs"),
     (862, "sumeragi/lanes/store/retirement.rs"),
     (875, "sumeragi/node.rs"),
+    (1101, "sumeragi/lanes/original.rs"),
+    (1102, "sumeragi/lanes/original.rs"),
+    (1103, "sumeragi/lanes/original.rs"),
+    (1104, "sumeragi/lanes/store.rs"),
+    (1105, "sumeragi/lanes/store/retirement.rs"),
+    (1106, "sumeragi/lanes/store/recovery.rs"),
+    (1108, "sumeragi/lanes/executor.rs"),
+    (1110, "sumeragi/proposal_admission.rs"),
 ])
 def test_lane_isolation_and_retirement_controls_bind_their_native_cause(number, owner):
     identifier = f"HC{number}"
@@ -767,6 +775,22 @@ def test_lane_isolation_and_retirement_controls_bind_their_native_cause(number, 
     spec = (ROOT / "specs/sumeragi.md").read_text()
     (row,) = re.findall(rf"^\| {identifier} \| .+$", spec, re.MULTILINE)
     assert name in row
+
+
+def test_archived_anchor_rule_has_its_own_control_for_each_hook():
+    """HC1107 guards two admission paths. One control alone would leave the other hook unobserved."""
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC1107"]
+    core = ROOT / "crates/iroha_core/src"
+    hook = 'all(test, sumeragi_core_mutation = "HC1107")'
+    counts = {path.relative_to(core).as_posix(): path.read_text().count(hook) for path in core.rglob("*.rs")}
+    assert {path: count for path, count in counts.items() if count} == {
+        "sumeragi/lanes/mod.rs": 1, "sumeragi/lanes/global.rs": 1}
+    assert len(rule.tests) == len(set(rule.tests)) == len({cause.cause for cause in rule.causes}) == 2
+    (row,) = re.findall(r"^\| HC1107 \| .+$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE)
+    for selector, cause in zip(rule.tests, rule.causes):
+        control = named_rust_function((ROOT / cause.source).read_text(), selector.rsplit("::", 1)[-1])
+        assert cause.cause in control
+        assert selector in row
 
 
 def test_visible_commit_marker_has_a_sync_recovery_control():

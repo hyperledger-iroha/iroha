@@ -21569,7 +21569,7 @@
         ]
       },
       {
-        "reason": "Game sessions have their own participant, resource, reservation, admission frame and signed checkpoint replay limits. The Stock gas charge reserves all eight slots for the full race tick limit. The race relation also limits players. The native execution-proof catalog caps the canonical proof envelope at 4 MiB. Every transaction carrying these records remains subject to transaction.max_tx_bytes (10 MiB) and transaction.max_instructions.",
+        "reason": "Game sessions have their own participant, resource, reservation, admission frame and signed checkpoint replay limits. Stock gas accounts for driver slots and replay ticks, capped at the race player and tick limits. The Stock tariff, transaction size, forced-step and per-payer fee ceilings bound sponsor and wallet costs for one race. The race relation also limits players. The native execution-proof catalog caps the canonical proof envelope at 4 MiB. Every transaction carrying these records remains subject to transaction.max_tx_bytes (10 MiB) and transaction.max_instructions.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/execution_proofs.rs",
@@ -21627,10 +21627,31 @@
           {
             "path": "crates/iroha_core/src/gas.rs",
             "symbols": [
-              "STOCK_MAX_SLOT_TICKS"
+              "STOCK_MAX_DRIVERS",
+              "STOCK_MAX_TICKS"
             ],
             "exprs": {
-              "STOCK_MAX_SLOT_TICKS": "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8"
+              "STOCK_MAX_DRIVERS": "iroha_data_model::execution_proofs::RACE_MAX_PLAYERS_V1 as u64",
+              "STOCK_MAX_TICKS": "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/nexus/stock_race_fees.rs",
+            "symbols": [
+              "STOCK_RACE_STEP_MAX_GAS",
+              "STOCK_RACE_REPLAY_MAX_GAS",
+              "STOCK_RACE_MAX_BYTES",
+              "STOCK_RACE_MAX_FORCED_STEPS",
+              "STOCK_RACE_FEE_CAP",
+              "FORCED_STEP_MAX_BYTES"
+            ],
+            "exprs": {
+              "STOCK_RACE_STEP_MAX_GAS": "80_000",
+              "STOCK_RACE_REPLAY_MAX_GAS": "1_500_000",
+              "STOCK_RACE_MAX_BYTES": "524_288",
+              "STOCK_RACE_MAX_FORCED_STEPS": "2 * 1_350",
+              "STOCK_RACE_FEE_CAP": "\"0.0125\"",
+              "FORCED_STEP_MAX_BYTES": "16_384"
             }
           }
         ]
@@ -23830,6 +23851,11 @@
               "MAX_PAYLOAD_BYTES": "64 * 1024 * 1024",
               "MAX_CHUNK_SIZE_BYTES": "2 * 1024 * 1024",
               "MAX_DATA_CHUNKS": "1024"
+            },
+            "term_of": {
+              "MAX_PAYLOAD_BYTES": [
+                "crates/iroha_torii_shared/src/da/upload.rs: DA_UPLOAD_MAX_BYTES"
+              ]
             }
           },
           {
@@ -30269,7 +30295,7 @@
           "MAX_BYTES"
         ],
         "exprs": {
-          "MAX_BYTES": "1_024"
+          "MAX_BYTES": "2_048"
         }
       },
       {
@@ -30480,7 +30506,7 @@
         ]
       },
       {
-        "reason": "These sizes bound offline Taira recovery. They cap export of the replay index, canonical re-encoding of rekeyed owner tables and World components, and readback of the consensus key registry. Exceeding one stops construction or verification of a migration package before installation. The live transaction and proof paths use their own budgets.",
+        "reason": "These sizes bound offline Taira recovery. They cap replay entries and transaction counts, snapshot reads, re-encoding of owner tables and World components, and readback of the consensus key registry. The snapshot ceiling is 4 GiB or the largest addressable size on a narrower host. Exceeding a bound stops migration before installation. Live transaction and proof paths have separate budgets.",
         "files": [
           {
             "path": "crates/iroha_core/src/state/taira_replay_membership.rs",
@@ -30488,7 +30514,7 @@
               "MAX_ENTRIES"
             ],
             "exprs": {
-              "MAX_ENTRIES": "262_144"
+              "MAX_ENTRIES": "1 << 24"
             }
           },
           {
@@ -30497,7 +30523,7 @@
               "LIMIT"
             ],
             "exprs": {
-              "LIMIT": "64 << 20"
+              "LIMIT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND"
             }
           },
           {
@@ -30512,10 +30538,30 @@
           {
             "path": "crates/iroha_core/src/state/taira_successor.rs",
             "symbols": [
-              "MAX_COMPONENT"
+              "MAX_COMPONENT",
+              "MAX_TRANSACTIONS"
             ],
             "exprs": {
-              "MAX_COMPONENT": "64 << 20"
+              "MAX_COMPONENT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND",
+              "MAX_TRANSACTIONS": "1 << 24"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/snapshot.rs",
+            "symbols": [
+              "TAIRA_SNAPSHOT_BOUND"
+            ],
+            "exprs": {
+              "TAIRA_SNAPSHOT_BOUND": "if usize::BITS > 32 { 4 << 30 } else { usize::MAX }"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/state/taira_successor/cold/rows.rs",
+            "symbols": [
+              "LIMIT"
+            ],
+            "exprs": {
+              "LIMIT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND"
             }
           }
         ]
@@ -30563,21 +30609,19 @@
         ]
       },
       {
-        "reason": "Fixed facts of the one commissioned Taira migration. Heights 22,483 (the last block of the old runtime), 22,484 (the first of the new one) and 22,436 (the anchor of the SCCP transfer history), the committed timestamp of archived block 10,471 and the 87 pairs of old and new multisig proposal identifiers each match exactly one pinned archive, and a digest pins the same content again. LIMIT and HISTORY_LIMIT cap the stored migration receipt (8 KiB) and the re-encoded five-row runtime journal (4 MiB) before those digests are compared. Only the Taira network reads them, and none is a ceiling of a live transaction, block or proof.",
+        "reason": "Taira migration requires an archive through at least height 22,483 to include the reviewed closed journal. The SCCP transfer anchor at 22,436 and the timestamp of archived block 10,471 are fixed historical facts. LIMIT and HISTORY_LIMIT cap the stored migration receipt (8 KiB) and re-encoded five-row journal (4 MiB) before their digests are checked. These checks apply to migration and leave live transaction, block and proof budgets unchanged.",
         "files": [
           {
             "path": "crates/iroha_core/src/runtime/taira_migration.rs",
             "symbols": [
-              "LAST",
-              "FIRST",
               "LIMIT",
-              "HISTORY_LIMIT"
+              "HISTORY_LIMIT",
+              "EARLIEST"
             ],
             "exprs": {
-              "LAST": "22_483",
-              "FIRST": "LAST + 1",
               "LIMIT": "8192",
-              "HISTORY_LIMIT": "4 << 20"
+              "HISTORY_LIMIT": "4 << 20",
+              "EARLIEST": "22_483"
             }
           },
           {
@@ -30587,15 +30631,6 @@
             ],
             "exprs": {
               "AT_MS": "1_794_054_860_464"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-            "symbols": [
-              "PAIRS"
-            ],
-            "exprs": {
-              "PAIRS": "87"
             }
           },
           {
@@ -30846,6 +30881,167 @@
             "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs: KEY"
           ]
         }
+      },
+      {
+        "reason": "Historical Sumeragi records have bounded predecessor key fields, append encoding metadata, seat proof and context reads, entry tags and original quorum certificates. These limits constrain reading and checking archived data against its commitments. They grant no extra capacity to current proposals or execution proofs.",
+        "files": [
+          {
+            "path": "crates/iroha_sumeragi/src/safety/predecessor.rs",
+            "symbols": [
+              "MAX_KEY_BYTES"
+            ],
+            "exprs": {
+              "MAX_KEY_BYTES": "128"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/kura/taira_append.rs",
+            "symbols": [
+              "ENCODING_PINS_MAX_BYTES"
+            ],
+            "exprs": {
+              "ENCODING_PINS_MAX_BYTES": "1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/lanes/original/table.rs",
+            "symbols": [
+              "PROOF_LIMIT",
+              "CONTEXT_LIMIT",
+              "READ_BUDGET"
+            ],
+            "exprs": {
+              "PROOF_LIMIT": "MAX_FINALITY_BLOCK_BYTES + 1024 * 1024",
+              "CONTEXT_LIMIT": "NonZeroUsize::new(64 * 1024 * 1024).unwrap()",
+              "READ_BUDGET": "512 * 1024 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/lanes/original.rs",
+            "symbols": [
+              "ENTRY_TAG_BYTES"
+            ],
+            "exprs": {
+              "ENTRY_TAG_BYTES": "size_of::<u32>()"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/lanes/record/original.rs",
+            "symbols": [
+              "MAX_ORIGINAL_QC_BYTES"
+            ],
+            "exprs": {
+              "MAX_ORIGINAL_QC_BYTES": "1024 + MAX_BITMAP_BYTES + SIGNATURE_LEN"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "The last archived height fixes the shape of the Taira handover test fixture. No production verifier takes a limit from this fixture.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/taira_cut.rs",
+            "symbols": [
+              "LAST_ARCHIVED"
+            ],
+            "exprs": {
+              "LAST_ARCHIVED": "31"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "The local Tokio worker and blocking thread stack range bounds host memory configuration. It does not select a consensus or proof verification budget.",
+        "files": [
+          {
+            "path": "crates/iroha_config/src/parameters/defaults.rs",
+            "symbols": [
+              "TOKIO_STACK_BYTES_MIN",
+              "TOKIO_STACK_BYTES_MAX"
+            ],
+            "exprs": {
+              "TOKIO_STACK_BYTES_MIN": "8 * 1024 * 1024",
+              "TOKIO_STACK_BYTES_MAX": "64 * 1024 * 1024"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Fixed signature widths from the consensus, settlement and SCCP encodings. The original certificate size includes a signature field. Each scheme fixes its own width independently of general proof admission.",
+        "files": [
+          {
+            "path": "crates/iroha_crypto/src/signature/bls/consensus.rs",
+            "symbols": [
+              "SIGNATURE_LEN"
+            ],
+            "exprs": {
+              "SIGNATURE_LEN": "96"
+            },
+            "term_of": {
+              "SIGNATURE_LEN": [
+                "crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_crypto/src/signature/mldsa_consensus.rs",
+            "symbols": [
+              "SIGNATURE_LEN"
+            ],
+            "exprs": {
+              "SIGNATURE_LEN": "ML_DSA_65_SIGNATURE_BYTES"
+            },
+            "term_of": {
+              "SIGNATURE_LEN": [
+                "crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_crypto/src/signature/mldsa_settlement.rs",
+            "symbols": [
+              "SIGNATURE_LEN"
+            ],
+            "exprs": {
+              "SIGNATURE_LEN": "ML_DSA_65_SIGNATURE_BYTES"
+            },
+            "term_of": {
+              "SIGNATURE_LEN": [
+                "crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_sccp/src/v1/committee.rs",
+            "symbols": [
+              "SIGNATURE_LEN"
+            ],
+            "exprs": {
+              "SIGNATURE_LEN": "96"
+            },
+            "term_of": {
+              "SIGNATURE_LEN": [
+                "crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "reason": "The multisig evidence dictionary bounds original and compressed data for the read API. A refusal to compress or decode evidence does not change execution or transaction validity.",
+        "files": [
+          {
+            "path": "crates/iroha_torii_shared/src/multisig_execution_evidence/dictionary.rs",
+            "symbols": [
+              "MAX_ORIGINAL",
+              "MAX_ENCODED"
+            ],
+            "exprs": {
+              "MAX_ORIGINAL": "32 * 1024 * 1024",
+              "MAX_ENCODED": "2 * 1024 * 1024"
+            }
+          }
+        ]
       }
     ],
     "literals": {
@@ -31285,12 +31481,6 @@
               "path": "crates/iroha_core/src/query/native_receipts/reward_history.rs",
               "sites": {
                 "height < 2": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core/src/sumeragi/finality.rs",
-              "sites": {
-                "height > 2": 1
               }
             },
             {
@@ -32712,10 +32902,8 @@
             {
               "path": "crates/iroha_data_model/src/sumeragi_finality/checkpoint.rs",
               "sites": {
-                "self.height().min(3)": 1,
                 "tip.height().min(3)": 1,
-                "tip.height().saturating_sub(2).max(1)": 2,
-                "self.height().saturating_sub(2).max(1)": 1
+                "tip.height().saturating_sub(2).max(1)": 1
               }
             },
             {
@@ -35194,12 +35382,6 @@
               }
             },
             {
-              "path": "crates/iroha_core/src/sumeragi/finality/retained.rs",
-              "sites": {
-                "tip.height() <= 2": 1
-              }
-            },
-            {
               "path": "crates/iroha_core/src/kura/checkpoint_prefix.rs",
               "sites": {
                 "manifest.height < 2": 1,
@@ -35814,17 +35996,6 @@
           ]
         },
         {
-          "reason": "The offline Taira replay index writer bounds the combined prefix and tip rows it can reconstruct and reopen. A larger migration cut fails before any live State is published.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/state/taira_successor.rs",
-              "sites": {
-                "prefix.len().saturating_add(tip.len()) > 500_000": 1
-              }
-            }
-          ]
-        },
-        {
           "reason": "The base of the fixed-width hexadecimal time in a State key. The key orders the open replication orders of the SoraFS ledger by deadline, and the parsed deadline is compared with the block time. The literal is a number base, not a byte, count or work bound.",
           "files": [
             {
@@ -35865,17 +36036,6 @@
               "sites": {
                 ".min( std::num::NonZeroUsize::new(self.capacity.saturating_mul(4)) .unwrap_or(std::num::NonZeroUsize::MIN), )": 1,
                 "self.capacity < 2": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The restored Taira multisig reservations are exactly two rows for each of the 87 pinned pairs. This comparison stops the walk at the first surplus row; the exact count and the pinned digest decide afterwards.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-              "sites": {
-                "count > 2 * PAIRS": 1
               }
             }
           ]
@@ -36025,6 +36185,88 @@
                 "i < 5": 1,
                 "i < 2": 2,
                 "i < 64": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Checkpoint witnesses cover at most the last three heights available since the archive boundary. Reader and append checks distinguish genesis, a predecessor and the first two successor heights. These comparisons select the required chain history for continuity checks, independently of general resource limits.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/sumeragi_finality/checkpoint.rs",
+              "sites": {
+                "self.height().saturating_sub(2).max(base)": 1,
+                "height.saturating_sub(base.saturating_sub(1)).min(3)": 1,
+                "tip.height().saturating_sub(2).max(base)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/kura/taira_append.rs",
+              "sites": {
+                "checkpoint.height < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/retained.rs",
+              "sites": {
+                "walk_floor(&kura).max(2)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality.rs",
+              "sites": {
+                "chain.first_current_height().max(2)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/node/taira_cut.rs",
+              "sites": {
+                "height > self.archived.height() + 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "An optional single-proof GET may wait for the next committed height for up to 400 ms and half the remaining time. The wait affects when the read returns and grants no authority to the result.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/finality_interval.rs",
+              "sites": {
+                "(deadline.saturating_duration_since(Instant::now()) / 2).min(Duration::from_millis(400))": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The multisig evidence endpoint considers compression starting at 64 KiB and requires a result at most half as large as the original. This selects a response encoding after execution.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/multisig_execution_evidence.rs",
+              "sites": {
+                "(64 * 1024..=MAX_ORIGINAL).contains(&original.len())": 1,
+                "MAX_ENCODED.min(original.len() / 2)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The host pointer width determines whether the Taira snapshot reader can represent a 4 GiB ceiling. Narrower hosts saturate at usize::MAX.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/snapshot.rs",
+              "sites": {
+                "usize::BITS > 32": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The Taira fixture requires a stored suffix of at least two blocks and a committed height within that suffix. This is a fixture precondition.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/native_execution_tip/taira_fixture.rs",
+              "sites": {
+                "adoption.stored >= 2": 1
               }
             }
           ]

@@ -84,7 +84,20 @@ def instAliases : ContractAlias.State :=
 
 def instContext : Context :=
   ⟨instCore, instAliases, fun a => if a = instSubject then some 100 else none, fun _ => none, 0, 1,
-   fun _ _ _ _ _ => 60, fun _ => instInterface⟩
+   fun _ _ _ _ _ => 60, fun _ => instInterface, fun _ => false⟩
+
+/-- Retired code can be replaced, but missing code gives no exemption and an
+unregistered replacement is refused even when its predecessor was retired. -/
+theorem retired_predecessor_requires_admitted_replacement :
+    let a := {instArtifacts with
+      code := fun k => if k = ⟨5, 6⟩ then some [0,6] else instArtifacts.code k}
+    let s := {instContext with
+      core := {instCore with artifacts := a}
+      retiredStamp := fun b => b == [0,6]}
+    (upgrade s 100 6 7).isOk = true ∧ (upgrade s 100 8 7).isOk = false ∧
+      (upgrade s 100 6 8).isOk = false ∧
+      (upgrade {s with retiredStamp := fun _ => false} 100 6 7).isOk = false := by
+  decide +kernel
 
 def instCodecs : Codecs :=
   ⟨fun _ => none, fun _ => none, fun _ _ => none, id, some, fun _ => "addr", fun _ => "hash",

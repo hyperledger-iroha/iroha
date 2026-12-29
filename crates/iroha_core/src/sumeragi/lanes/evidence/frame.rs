@@ -16,6 +16,7 @@ use iroha_sumeragi::{
 };
 
 use crate::sumeragi::lanes::{
+    original::{LaneCutTip, LaneFrameFormat},
     record::LaneRecord,
     store::read::{ReadRecord, RecordPoll},
 };
@@ -89,9 +90,17 @@ pub(in crate::sumeragi) struct FundedLaneFrameRead {
     height: u64,
     budget: AllocationBudget,
     source: Option<FundedLaneSource>,
+    format: LaneFrameFormat,
     stage: Stage,
 }
 impl FundedLaneFrameRead {
+    /// Select the encoding of this height from the incarnation's authenticated cut tip.
+    #[must_use]
+    pub(in crate::sumeragi) fn with_lane_cut_tip(mut self, cut: Option<LaneCutTip>) -> Self {
+        self.format = LaneFrameFormat::at(cut, self.height);
+        self
+    }
+
     pub(in crate::sumeragi) fn new(
         directory: iroha_fs::OwnerDirectory,
         source: FundedLaneSource,
@@ -102,6 +111,7 @@ impl FundedLaneFrameRead {
             height: source.0.get().height(),
             budget,
             source: Some(source),
+            format: LaneFrameFormat::Current,
             stage: Stage::Unopened,
         }
     }
@@ -131,7 +141,7 @@ impl FundedLaneFrameRead {
                     &format!("{:020}.frame", self.height),
                     budget.clone(),
                 ) {
-                    Ok(read) => self.stage = Stage::Reading(read),
+                    Ok(read) => self.stage = Stage::Reading(read.with_format(self.format)),
                     Err(error) => {
                         self.stage = Stage::Unopened;
                         return Err(error.into());

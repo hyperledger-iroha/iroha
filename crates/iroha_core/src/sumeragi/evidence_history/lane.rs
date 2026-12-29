@@ -17,7 +17,8 @@ use crate::sumeragi::lanes::evidence::frame::{
 use crate::{
     query::native_receipts::lane_payload::{LaneAuthority, LanePayload, LanePayloadError},
     sumeragi::{
-        crypto::BlsCrypto, lanes::evidence::LaneAncestry,
+        crypto::BlsCrypto,
+        lanes::{evidence::LaneAncestry, original::LaneCutTip},
         runtime_availability::history::LaneEvidenceContext,
     },
 };
@@ -30,6 +31,8 @@ pub(super) struct LaneProofRead {
     tip: crate::state::NativeExecutionTip,
     instance: Hash32,
     kura: std::sync::Arc<crate::kura::Kura>,
+    // Selects the encoding of old frames only. The rules that judge evidence are the same.
+    lane_cut_tip: Option<LaneCutTip>,
     budget: AllocationBudget,
     crypto: BlsCrypto,
     headers: ChargedBuffer<FundedLaneBody>,
@@ -104,6 +107,7 @@ impl LaneProofRead {
             network,
             budget,
             kura,
+            lane_cut_tip,
         } = context;
         let cursor = match LaneAncestry::new(instance, authority, genesis, frontier, height, window)
         {
@@ -120,6 +124,7 @@ impl LaneProofRead {
                         network,
                         budget,
                         kura,
+                        lane_cut_tip,
                     },
                     io::Error::new(io::ErrorKind::InvalidData, error).into(),
                 ));
@@ -139,6 +144,7 @@ impl LaneProofRead {
             tip,
             instance,
             kura,
+            lane_cut_tip,
             budget,
             crypto,
             headers,
@@ -189,11 +195,10 @@ impl LaneProofRead {
                     .as_ref()
                     .expect("nonempty ancestry retains its original directory")
                     .retain()?;
-                self.frame = Some(FundedLaneFrameRead::new(
-                    directory,
-                    source,
-                    self.budget.clone(),
-                ));
+                self.frame = Some(
+                    FundedLaneFrameRead::new(directory, source, self.budget.clone())
+                        .with_lane_cut_tip(self.lane_cut_tip),
+                );
             }
             if self.ready.is_none() {
                 self.ready = Some(

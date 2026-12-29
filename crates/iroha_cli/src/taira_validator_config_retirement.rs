@@ -1,4 +1,4 @@
-//! Exact retired-table removal for the root-owned routine Taira updater.
+//! Exact configuration migrations for the root-owned routine Taira updater.
 //!
 //! Preparation never replaces a live config. Each stopped install is one atomic sibling rename;
 //! a retained original permits explicit pre-start recovery after a partial cohort install. A
@@ -93,7 +93,87 @@ impl RetireValidatorConfig {
     }
 }
 
-/// Remove retired settings without changing any other TOML value.
+/// Give only the original Taira base profile another GiB of Kura capacity.
+/// The WSV and SoraFS shares in bytes and any explicit Kura cap stay unchanged.
+#[cfg(any(target_os = "linux", test))]
+fn expand_base_storage(table: &mut toml::Table) -> Result<bool> {
+    use iroha_config::parameters::defaults::taira;
+    use iroha_torii_shared::{TAIRA_CHAIN_DISCRIMINANT, TAIRA_CHAIN_ID};
+
+    let bytes = |section: &toml::Table, key: &str| {
+        section
+            .get(key)
+            .and_then(toml::Value::as_integer)
+            .and_then(|value| u64::try_from(value).ok())
+    };
+    let Some(provider) = table
+        .get("sorafs")
+        .and_then(|value| value.get("storage"))
+        .and_then(toml::Value::as_table)
+    else {
+        return Ok(false);
+    };
+    if table.get("chain").and_then(toml::Value::as_str) != Some(TAIRA_CHAIN_ID)
+        || table
+            .get("chain_discriminant")
+            .and_then(toml::Value::as_integer)
+            != Some(i64::from(TAIRA_CHAIN_DISCRIMINANT))
+        || provider.get("enabled").and_then(toml::Value::as_bool) != Some(false)
+        || bytes(provider, "max_capacity_bytes") != Some(taira::SORAFS_STORAGE_CAP_BYTES)
+    {
+        return Ok(false);
+    }
+    let Some(storage) = table
+        .get_mut("nexus")
+        .and_then(|value| value.get_mut("storage"))
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return Ok(false);
+    };
+    if bytes(storage, "local_budget_bytes") != Some(taira::NEXUS_STORAGE_BUDGET_BYTES)
+        || bytes(storage, "max_wsv_memory_bytes") != Some(taira::NEXUS_MAX_WSV_MEMORY_BYTES)
+    {
+        return Ok(false);
+    }
+    let Some(weights) = storage
+        .get_mut("disk_budget_weights")
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return Ok(false);
+    };
+    let changes = [
+        (
+            "kura_blocks_bps",
+            taira::NEXUS_KURA_BLOCKS_BPS,
+            taira::EXPANDED_NEXUS_KURA_BLOCKS_BPS,
+        ),
+        (
+            "wsv_snapshots_bps",
+            taira::NEXUS_WSV_SNAPSHOTS_BPS,
+            taira::EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS,
+        ),
+        (
+            "sorafs_bps",
+            taira::NEXUS_SORAFS_BPS,
+            taira::EXPANDED_NEXUS_SORAFS_BPS,
+        ),
+    ];
+    if weights.len() != changes.len()
+        || changes.iter().any(|&(key, original, _)| {
+            weights.get(key).and_then(toml::Value::as_integer) != Some(i64::from(original))
+        })
+    {
+        return Ok(false);
+    }
+    let budget = i64::try_from(taira::EXPANDED_NEXUS_STORAGE_BUDGET_BYTES)?;
+    for (key, _, expanded) in changes {
+        weights.insert(key.into(), toml::Value::Integer(i64::from(expanded)));
+    }
+    storage.insert("local_budget_bytes".into(), toml::Value::Integer(budget));
+    Ok(true)
+}
+
+/// Project the known retired settings without changing any other TOML value.
 #[cfg(any(target_os = "linux", test))]
 fn project(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool)> {
     ensure!(
@@ -147,6 +227,7 @@ fn project(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool)> {
                 changed = true;
             }
         }
+        changed |= expand_base_storage(&mut table)?;
         let output = if changed {
             let rendered = Zeroizing::new(
                 toml::to_string(&table).map_err(|_| eyre!("cannot encode retired config"))?,

@@ -3,6 +3,9 @@
 //! This is a native component test. It injects signed conflicting votes only into the sans-IO
 //! Kernel and never exposes a real-node fault switch or an evidence submission endpoint.
 
+#[path = "replacement/voting_upgrade.rs"]
+mod voting_upgrade;
+
 use super::*;
 use std::collections::BTreeMap;
 
@@ -89,6 +92,10 @@ fn administrator() -> KeyPair {
 }
 
 pub(super) fn fund_signed_genesis(config: &mut TestChainConfig) {
+    fund_signed_genesis_for(config, policy().epoch_length_blocks);
+}
+
+fn fund_signed_genesis_for(config: &mut TestChainConfig, epoch_length: std::num::NonZeroU64) {
     super::fund_original_validator_in_signed_genesis(config);
     assert_eq!(
         config.genesis_key.public_key(),
@@ -97,7 +104,7 @@ pub(super) fn fund_signed_genesis(config: &mut TestChainConfig) {
     config
         .genesis_parameters
         .push(Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
-            std::num::NonZeroU64::new(EPOCH).unwrap(),
+            epoch_length,
         )));
     // The signed genesis grants the administrator exactly the permission needed
     // by its later committed lane/committee policy updates.

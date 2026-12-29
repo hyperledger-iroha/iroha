@@ -5,7 +5,7 @@
 
 use crate::state::StateView;
 use crate::sumeragi::{
-    certified_chain::{CertifiedBlock, CertifiedChain},
+    certified_chain::{CertifiedBlock, CertifiedChain, TairaArchivedDecisionV1},
     native_journal::{NativeJournalError, with_verified_native_journal},
 };
 use crate::{
@@ -20,51 +20,100 @@ use crate::{
 };
 use iroha_allocation::AllocationBudget;
 use iroha_data_model::sumeragi::epoch::{
-    BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, ValidatorGenerationV1,
+    BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, ValidatorEpochContextV1,
+    ValidatorGenerationV1,
 };
 use iroha_data_model::{
     NetworkId,
+    block::BlockHeader,
     isi::consensus_keys::{ThresholdKeyLifecycleActionV1, ThresholdKeyLifecycleCertificateV1},
     nexus::{
         ValidatorCommitteePreparationV1, ValidatorCommitteeStatusV1, ValidatorCommitteeTransitionV1,
     },
     sumeragi::finality::{NativeFinalityJournal, NativeFinalityLimits},
+    sumeragi_finality::{ExecutionResultCommitment, taira_history::TairaSourceAnchorV1},
 };
 use iroha_model_base::chain::ChainId;
 use norito::{NoritoDeserialize, NoritoSerialize};
 
 mod pages;
 pub use pages::{
-    CommitteeHistoryPagesV1, verify_paged_validator_committee_provisioning_evidence_v1,
+    CommitteeHistoryPagesV1, verify_adopted_validator_committee_provisioning_evidence_v1,
+    verify_adopted_validator_committee_selection_evidence_v1,
+    verify_paged_validator_committee_provisioning_evidence_v1,
     verify_paged_validator_committee_selection_evidence_v1,
 };
 
+/// One certified decision that a committee selection can be joined to.
+///
+/// It borrows only from a decision that a native reader already authenticated: a current block, or
+/// one height of the original Taira archive. No raw header or commitment converts into it.
+#[derive(Clone, Copy)]
+pub struct CommitteeDecisionV1<'a> {
+    header: BlockHeader,
+    commitment: &'a ExecutionResultCommitment,
+}
+
+impl CommitteeDecisionV1<'_> {
+    fn height(&self) -> u64 {
+        self.commitment.height
+    }
+}
+
+impl<'a> From<&'a CertifiedBlock> for CommitteeDecisionV1<'a> {
+    fn from(block: &'a CertifiedBlock) -> Self {
+        Self {
+            header: block.block().header(),
+            commitment: block.commitment(),
+        }
+    }
+}
+
+impl<'a> From<&'a TairaArchivedDecisionV1> for CommitteeDecisionV1<'a> {
+    fn from(decision: &'a TairaArchivedDecisionV1) -> Self {
+        Self {
+            header: decision.header(),
+            commitment: decision.commitment(),
+        }
+    }
+}
+
+impl<'a> From<&'a TairaSourceAnchorV1> for CommitteeDecisionV1<'a> {
+    fn from(anchor: &'a TairaSourceAnchorV1) -> Self {
+        Self {
+            header: anchor.header(),
+            commitment: anchor.commitment(),
+        }
+    }
+}
+
 /// Join an observed transition to the exact independently certified native selecting boundary.
 ///
-/// Both blocks must come from the same independently authenticated chain reader. This verifies
+/// Both decisions must come from the same independently authenticated chain. This verifies
 /// the immutable selection binding; it grants no execution, custody or activation authority.
 ///
 /// # Errors
 /// Rejects a changed network, target, height, predecessor, frozen preparation or preparing epoch.
-pub fn validate_validator_committee_selection_binding_v1(
+pub fn validate_validator_committee_selection_binding_v1<'a>(
     selection: &ValidatorCommitteeTransitionV1,
-    selecting: &CertifiedBlock,
-    latest: &CertifiedBlock,
+    selecting: impl Into<CommitteeDecisionV1<'a>>,
+    latest: impl Into<CommitteeDecisionV1<'a>>,
     target_epoch: u64,
 ) -> Result<(), String> {
+    let (selecting, latest) = (selecting.into(), latest.into());
     selection.validate()?;
     let preparation = &selection.preparation;
     if preparation.target_epoch != target_epoch
-        || preparation.network_id != latest.commitment().schedule.current.network_id
-        || selecting.commitment().schedule.current.network_id != preparation.network_id
+        || preparation.network_id != latest.commitment.schedule.current.network_id
+        || selecting.commitment.schedule.current.network_id != preparation.network_id
         || selecting.height() != preparation.selection_height
         || selecting.height() > latest.height()
-        || selecting.block().header().prev_block_hash() != Some(preparation.selection_anchor)
+        || selecting.header.prev_block_hash() != Some(preparation.selection_anchor)
     {
         return Err("committee selection native finality binding differs".into());
     }
     let boundary = selecting
-        .commitment()
+        .commitment
         .schedule
         .boundary
         .as_ref()
@@ -260,18 +309,19 @@ fn selection_for_attempt(
     Ok(selected)
 }
 
-fn verify_selected_receipts(
+fn verify_selected_receipts<'a>(
     transition: &ValidatorCommitteeTransitionV1,
-    selecting: &CertifiedBlock,
-    latest: &CertifiedBlock,
+    selecting: impl Into<CommitteeDecisionV1<'a>>,
+    latest: impl Into<CommitteeDecisionV1<'a>>,
     target_epoch: u64,
 ) -> Result<VerifiedValidatorCommitteeSelectionV1, NativeJournalError> {
+    let (selecting, latest) = (selecting.into(), latest.into());
     let latest_height = latest.height();
     let preparation = &transition.preparation;
     validate_validator_committee_selection_binding_v1(transition, selecting, latest, target_epoch)?;
-    let current = &latest.commitment().schedule.current;
+    let current = &latest.commitment.schedule.current;
     let boundary = selecting
-        .commitment()
+        .commitment
         .schedule
         .boundary
         .as_ref()
@@ -283,9 +333,8 @@ fn verify_selected_receipts(
                 .selection_epoch
                 .checked_add(1)
                 .ok_or("epoch overflow")?
-        || selecting.commitment().schedule.current.authorization.epoch
-            != preparation.selection_epoch
-        || selecting.block().header().prev_block_hash() != Some(preparation.selection_anchor)
+        || selecting.commitment.schedule.current.authorization.epoch != preparation.selection_epoch
+        || selecting.header.prev_block_hash() != Some(preparation.selection_anchor)
         || boundary.selection_anchor != preparation.selection_anchor
         || boundary.preparation.as_ref() != Some(preparation)
         || boundary.next != *current
@@ -427,9 +476,12 @@ pub fn verify_validator_committee_provisioning_evidence_v1(
                         selected,
                         session_budget,
                         |height| {
-                            reader
-                                .certified(height)
-                                .map_err(NativeJournalError::History)
+                            Ok(reader
+                                .certified(height)?
+                                .commitment()
+                                .schedule
+                                .current
+                                .clone())
                         },
                     )
                 })(),
@@ -444,7 +496,8 @@ fn verify_provisioning_receipts(
     network: NetworkId,
     selected: VerifiedValidatorCommitteeSelectionV1,
     session_budget: &AllocationBudget,
-    mut certified: impl FnMut(u64) -> Result<CertifiedBlock, NativeJournalError>,
+    // The authenticated signing epoch at one height, never an unverified projection.
+    mut epoch_at: impl FnMut(u64) -> Result<ValidatorEpochContextV1, NativeJournalError>,
 ) -> Result<VerifiedValidatorCommitteeProvisioningV1, ValidatorCommitteeProvisioningEvidenceError> {
     let status = &evidence.status;
     let transition = &status
@@ -467,10 +520,7 @@ fn verify_provisioning_receipts(
     {
         return Err("pending beacon certificate differs from its preparing authority".into());
     }
-    let finalizing = certified(certificate.effective_height)?;
-    let latest = certified(selected.observed_height)?;
-    let current = &latest.commitment().schedule.current;
-    if finalizing.commitment().schedule.current != *current {
+    if epoch_at(certificate.effective_height)? != epoch_at(selected.observed_height)? {
         return Err("pending beacon certificate names a different native epoch".into());
     }
     selected
@@ -511,4 +561,4 @@ fn verify_provisioning_receipts(
 
 #[cfg(test)]
 #[path = "validator_committee_evidence/tests.rs"]
-mod tests;
+pub(crate) mod tests;

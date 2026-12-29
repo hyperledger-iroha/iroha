@@ -123,8 +123,28 @@ def stockStarted : World (State Unit) :=
   let b := after (joinSession stockCtx bob { joinArgs ⟨2, .mlDsa65⟩ with stake := 0 }) a
   after (start stockCtx 3) b
 
+/-- The adapter decides the forced batch on the track. The same six ticks can
+end the race, continue it, or be refused as an invalid transition. -/
+theorem stock_forced_batch_uses_engine :
+    let phase := fun (result : Option Bool) =>
+      let c := {stockCtx with crypto := {stockCtx.crypto with advanceStock := fun _ => result}}
+      (stockStarted.fam.sessions 3).bind fun s =>
+        let t := {s with phase := .reveal, reveals := s.players.map (fun _ => some (List.replicate 12 0))}
+        (advanceBatch c t false).map Session.phase
+    phase (some true) = some .proof ∧ phase (some false) = some .commit ∧ phase none = none := by
+  decide +kernel
+
 def stockPrefix (signature : Sig) : StockCheckpointArgs :=
   ⟨3, ⟨⟨3, 0, 6, 11, 21, false⟩, [⟨0, signature⟩, ⟨1, signature⟩], List.replicate 12 1⟩, none⟩
+
+/-- A rival buys a thousand blocks within the minimum time and still cannot end the selection.
+Time alone does not end it either. Both limits together do. -/
+theorem stock_blocks_cannot_cut_selection :
+    let w := after (challenge stockCtx 3 0 0 ⟨3309, 0⟩) stockStarted
+    (advanceDeadline { stockCtx with height := 1040, time := 180000 } 3).succeeds w = false ∧
+    (advanceDeadline { stockCtx with height := 40, time := 180001 } 3).succeeds w = false ∧
+    (advanceDeadline { stockCtx with height := 41, time := 180001 } 3).succeeds w = true := by
+  decide +kernel
 
 /-- A nonparticipant can submit the Stock prefix with both ML-DSA-65 signatures. -/
 theorem stock_checkpoint_succeeds :
@@ -166,6 +186,14 @@ def stockProving : World (State Unit) :=
 
 def stockProof : Proof := { theProof with profile := 1, payload := List.replicate 52 7 }
 def stockOutcome : Outcome := { outcome with tick := 6 }
+
+/-- A declared result covers at most one additional forced batch and cannot
+settle while the session is still collecting commitments. -/
+theorem stock_settlement_requires_sealed_covered_history :
+    let accepts := fun phase next => (stockProving.fam.sessions 3).any fun s =>
+      verifiedHistory stockCtx.crypto {s with phase := phase, nextTick := next} stockProof stockOutcome
+    accepts .proof 12 = true ∧ accepts .proof 13 = false ∧ accepts .commit 6 = false := by
+  decide +kernel
 
 /-- The proof of a selected terminal history can still settle after admission closes. -/
 theorem stock_settlement_succeeds :
