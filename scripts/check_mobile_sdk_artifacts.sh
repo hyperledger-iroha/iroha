@@ -775,7 +775,8 @@ check_pr_swift_loader() {
   preimage="$(run_isolated_checker_python -c "$hash_file" "$checked_in")" || return 1
   run_source_authenticated_python "$ROOT_DIR/scripts/update_norito_bridge_swift_pins.py" \
     --root "$ROOT_DIR" --artifact-dir "$artifact_root" --lockfile-path "$CARGO_LOCKFILE" \
-    --expected-preimage-sha256 "$preimage" --output "$projected" || return 1
+    --expected-preimage-sha256 "$preimage" --output "$projected" \
+    ${NORITO_BRIDGE_OUTPUT_LOCK_FD+"--artifact-lock-fd=$NORITO_BRIDGE_OUTPUT_LOCK_FD"} || return 1
   run_isolated_checker_python "$ROOT_DIR/scripts/check_mobile_sdk_artifact_pin_commit.py" \
     --root "$ROOT_DIR" --manifest-commit "$commit" --artifact-root "${projected%/*}" \
     --prospective-loader "$projected" || return 1

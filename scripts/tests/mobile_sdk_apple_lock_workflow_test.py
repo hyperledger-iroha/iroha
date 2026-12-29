@@ -258,7 +258,12 @@ run_source_authenticated_python() {
      "$2" == --root && "$3" == "$ROOT_DIR" && "$4" == --artifact-dir && "$5" == "$ARTIFACT" &&
      "$6" == --lockfile-path && "$7" == "$CARGO_LOCKFILE" &&
      "$8" == --expected-preimage-sha256 && "$9" == "$PREIMAGE" &&
-     "${10}" == --output && $# == 11 ]] || return 1
+     "${10}" == --output ]] || return 1
+  if [[ -n "${NORITO_BRIDGE_OUTPUT_LOCK_FD+x}" ]]; then
+    [[ $# == 12 && "${12}" == "--artifact-lock-fd=$NORITO_BRIDGE_OUTPUT_LOCK_FD" ]] || return 1
+  else
+    [[ $# == 11 ]] || return 1
+  fi
   cp "$FIXTURE" "${11}"
 }
 stage="$(mktemp -d "$ARTIFACT/.NoritoBridge.publish.XXXXXX")"
@@ -338,6 +343,13 @@ check_pr_swift_loader "$ARTIFACT" "$ARTIFACT/NoritoBridge.artifacts.json" \
                     self.assertIn(name + '="${' + name + ':-}"', context)
                 self.assertIn('--pr-loader-sha256 "${MOBILE_SDK_PR_LOADER_SHA256:-}"',
                               after.split("--scratch-dir", 1)[0])
+
+    def test_package_passes_its_source_lock_to_the_isolated_pin_owner(self) -> None:
+        result = self.check(
+            GITHUB_WORKFLOW="Mobile SDK Artifacts", GITHUB_JOB="apple-mobile-sdk",
+            NORITO_BRIDGE_OUTPUT_LOCK_FD="9",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_rejects_missing_or_mismatched_output_and_wrong_context(self) -> None:
         for setting, value in [

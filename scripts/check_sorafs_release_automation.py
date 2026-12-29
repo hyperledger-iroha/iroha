@@ -2587,6 +2587,8 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
         )
         expected_job_inventory = (
             "sdk-parity",
+            "python-native-parity",
+            "rust-python-parity",
             "mobile-parity",
             "csharp-parity",
         )
@@ -2599,8 +2601,23 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
             "sdk-parity": (
                 "runs-on: macos-15",
                 'IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"',
+                "bash ci/sdk_sorafs_orchestrator.sh --javascript-swift",
+                "name: sorafs-orchestrator-sdk-",
+            ),
+            "python-native-parity": (
+                "runs-on: macos-15",
+                'python-version: "3.12"',
+                'IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"',
+                "bash scripts/tests/check_sorafs_python_native_sdk_evidence_contract.sh",
                 "bash ci/check_sorafs_python_native_sdk.sh",
-                "bash ci/sdk_sorafs_orchestrator.sh",
+                "name: sorafs-python-native-abi-",
+            ),
+            "rust-python-parity": (
+                "runs-on: ubuntu-24.04",
+                'python-version: "3.12"',
+                'IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"',
+                "bash ci/sdk_sorafs_orchestrator.sh --rust-python",
+                "name: sorafs-orchestrator-rust-python-",
             ),
             "mobile-parity": (
                 "runs-on: ubuntu-latest",
@@ -2672,6 +2689,9 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
                     errors.append(
                         f"{relative}: `{job_name}` missing contract marker `{marker}`"
                     )
+            if job_name in {"sdk-parity", "python-native-parity", "rust-python-parity"}:
+                if re.findall(r"(?m)^\s*if:\s*(.+)$", job) != ["always()"]:
+                    errors.append(f"{relative}: {job_name} must run unconditionally with evidence upload")
             if job_name == "mobile-parity":
                 stages = (
                     "Build and authenticate the exact-ABI Kotlin bridge",

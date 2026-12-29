@@ -319,7 +319,7 @@ summary: dict[str, object] = {
     "git_rev": git_rev,
     "artifact_dir": run_dir,
     "fixture_snapshot_dir": fixture_dir,
-    "matrix_path": matrix_path,
+    "matrix_path": str(matrix_path),
     "results": results,
     "success": bool(results) and all(entry["status"] == "passed" for entry in results),
 }
@@ -543,19 +543,30 @@ run_swift_parity() {
   )
 }
 
-run_sdk_test rust "orchestrator parity" \
-  cargo test -p sorafs_orchestrator rust_orchestrator_fetch_suite_is_deterministic -- --nocapture
+run_fixture_parity() {
+  case "$#" in
+    0) ;;
+    1) [[ "$1" == --rust-python || "$1" == --javascript-swift ]] || return 64 ;;
+    *) return 64 ;;
+  esac
+  if [[ $# == 0 || "$1" == --rust-python ]]; then
+    run_sdk_test rust "orchestrator parity" \
+      cargo test -p sorafs_orchestrator rust_orchestrator_fetch_suite_is_deterministic -- --nocapture
 
-run_sdk_test rust "signed orderbook submission boundary" \
-  cargo test -p iroha_data_model sorafs::orderbook_submission::tests -- --nocapture
+    run_sdk_test rust "signed orderbook submission boundary" \
+      cargo test -p iroha_data_model sorafs::orderbook_submission::tests -- --nocapture
 
-run_sdk_test python "bindings parity (iroha_python_rs)" \
-  cargo test -p iroha_python_rs sorafs_multi_fetch_local -- --nocapture
+    run_sdk_test python "bindings parity (iroha_python_rs)" \
+      cargo test -p iroha_python_rs sorafs_multi_fetch_local -- --nocapture
+  fi
+  if [[ $# == 0 || "$1" == --javascript-swift ]]; then
+    run_sdk_test javascript "orchestrator parity" \
+      run_javascript_parity
 
-run_sdk_test javascript "orchestrator parity" \
-  run_javascript_parity
+    run_sdk_test swift "orchestrator and appeal-finance parity" \
+      run_swift_parity
+  fi
+}
 
-run_sdk_test swift "orchestrator and appeal-finance parity" \
-  run_swift_parity
-
-echo "[sorafs-sdk] all orchestrator parity suites passed"
+run_fixture_parity "$@"
+echo "[sorafs-sdk] requested orchestrator parity suites passed"

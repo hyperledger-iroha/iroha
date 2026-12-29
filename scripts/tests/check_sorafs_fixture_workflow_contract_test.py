@@ -819,7 +819,19 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
     assert "check_mobile_sdk_artifacts.sh --apple-only" in parity
     assert parity.count("IROHA_JS_NATIVE_BUILD_PROFILE:") == 1
     assert 'IROHA_JS_NATIVE_BUILD_PROFILE: "release"' in parity
-    assert parity.count('IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"') == 3
+    assert parity.count('IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"') == 5
+    for job, platform, command in (
+        ("sdk-parity", "macos-15", "sdk_sorafs_orchestrator.sh --javascript-swift"),
+        ("rust-python-parity", "ubuntu-24.04", "sdk_sorafs_orchestrator.sh --rust-python"),
+        ("python-native-parity", "macos-15", "check_sorafs_python_native_sdk.sh"),
+    ):
+        section = parity.split(f"  {job}:\n", 1)[1].split("\n  mobile-parity:", 1)[0]
+        section = re.split(r"(?m)^  [a-z-]+:$", section, maxsplit=1)[0]
+        assert f"runs-on: {platform}" in section
+        assert 'IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"' in section
+        assert section.count(f"run: bash ci/{command}\n") == 1
+        assert re.findall(r"(?m)^\s*if:\s*(.+)$", section) == ["always()"]
+        assert "if-no-files-found: error" in section
     assert '"crates/iroha_js_host/**"' in parity
     assert '"python/iroha_torii_client/**"' in parity
     assert "bash ci/sdk_sorafs_orchestrator.sh" in parity
@@ -903,12 +915,12 @@ PARITY_SUITE_COMMANDS = (
 def test_sdk_parity_suite_reports_any_failing_command(
     tmp_path: Path, suite: str, failing: str | None
 ) -> None:
-    """Run the actual suites with recording tools: one failure must fail the suite."""
+    """A failing command must stop the suite and survive in the exit summary."""
 
     commands = [command for owner, command in PARITY_SUITE_COMMANDS if owner == suite]
     runner = read("ci/sdk_sorafs_orchestrator.sh")
-    start = runner.index("run_sdk_test() {\n")
-    functions = runner[start : runner.index("\nrun_sdk_test rust ", start)]
+    start = runner.index("write_summary() {\n")
+    functions = runner[start : runner.index("\nrun_fixture_parity() {", start)]
 
     root = tmp_path.resolve()
     log = root / "commands.log"
@@ -943,6 +955,13 @@ def test_sdk_parity_suite_reports_any_failing_command(
             "REPO_ROOT": str(root),
             "RUN_DIR": str(root),
             "RESULTS_TSV": str(root / "results.tsv"),
+            "SUMMARY_WRITTEN": "0",
+            "SUMMARY_PATH": str(root / "summary.json"),
+            "MATRIX_PATH": str(root / "matrix.md"),
+            "FIXTURE_SNAPSHOT_DIR": str(root),
+            "METADATA_SNAPSHOT": str(root / "metadata.json"),
+            "GIT_REV": "test",
+            "GENERATED_AT": "2026-01-01T00:00:00Z",
             "COMMAND_LOG": str(log),
             "FAILING_COMMAND": failing or "",
         },
@@ -950,6 +969,12 @@ def test_sdk_parity_suite_reports_any_failing_command(
         text=True,
     )
     status = (root / "results.tsv").read_text().split("\t")[2]
+    assert (root / "summary.json").is_file(), result.stderr
+    summary = json.loads((root / "summary.json").read_text())
+    assert summary["success"] is (failing is None)
+    assert summary["results"][0]["status"] == status
+    assert summary["matrix_path"] == str(root / "matrix.md")
+    assert f"| sdk | label | {status} |" in (root / "matrix.md").read_text()
     observed = log.read_text()
     ran = [command for command in commands if command in observed]
     if failing is None:
@@ -1568,3 +1593,23 @@ def test_node_test_command_fails_when_its_one_file_is_missing(tmp_path: Path) ->
 
     assert status("present.test.js") == 0
     assert status("missing.test.js") != 0
+
+@pytest.mark.parametrize(
+    ("args", "expected", "code"),
+    [
+        ([], ["rust", "rust", "python", "javascript", "swift"], 0),
+        (["--rust-python"], ["rust", "rust", "python"], 0),
+        (["--javascript-swift"], ["javascript", "swift"], 0),
+        (["--rust"], [], 64),
+        (["--rust-python", "--javascript-swift"], [], 64),
+    ],
+)
+def test_parity_runner_partitions_the_same_five_suites(args, expected, code):
+    runner = read("ci/sdk_sorafs_orchestrator.sh")
+    dispatch = runner[runner.index("run_fixture_parity() {"):]
+    result = subprocess.run(
+        ["bash", "-euc", 'run_sdk_test() { echo "$1"; }\n' + dispatch, "parity", *args],
+        text=True, capture_output=True,
+    )
+    assert result.returncode == code, result.stderr
+    assert [row for row in result.stdout.splitlines() if not row.startswith("[")] == expected

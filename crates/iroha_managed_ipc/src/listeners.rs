@@ -575,6 +575,9 @@ mod tests {
                 "--nocapture",
             ])
             .env("IROHA_LISTENER_TEST_DIRECTORY", directory.path())
+            // Keep nested libtest summaries (including runtime children) off the
+            // parent harness's stdout while retaining their diagnostics.
+            .stdout(std::io::stderr())
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();

@@ -155,8 +155,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Verify Python native ABI evidence retention contract
-        run: bash scripts/tests/check_sorafs_python_native_sdk_evidence_contract.sh
       - name: Bind the canonical mobile Python
         run: |
           mobile_python="$(python3 -I -S -c '
@@ -267,13 +265,44 @@ jobs:
         env:
           MOBILE_SDK_PR_LOADER_SHA256: ${{ github.event_name == 'pull_request' && (steps.norito-bridge.outputs.swift_loader_sha256 || 'missing') || '' }}
         run: bash scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
+      - name: Run JavaScript and Swift fixture parity
+        run: bash ci/sdk_sorafs_orchestrator.sh --javascript-swift
+      - name: Upload parity evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sorafs-orchestrator-sdk-${{ github.run_id }}
+          path: |
+            artifacts/sorafs_orchestrator_sdk/
+            !artifacts/sorafs_orchestrator_sdk/latest
+          if-no-files-found: error
+          retention-days: 30
+
+  # Keep the native Python ABI check on macOS without sharing the Apple
+  # cross-build's six-hour job budget.
+  python-native-parity:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify Python native ABI evidence retention contract
+        run: bash scripts/tests/check_sorafs_python_native_sdk_evidence_contract.sh
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - name: Fetch the locked Rust dependency graph
+        run: cargo fetch --locked
       - name: Run exact Python 3.12 native ABI reference parity
         env:
           SORAFS_PYTHON_SDK_EVIDENCE_DIR: ${{ runner.temp }}/iroha-sorafs-python-native-abi-evidence
           SORAFS_PYTHON_SDK_PYTHON_BIN: python3
         run: bash ci/check_sorafs_python_native_sdk.sh
-      - name: Run Rust, Python, JavaScript, and Swift fixture parity
-        run: bash ci/sdk_sorafs_orchestrator.sh
       - name: Upload verified Python native ABI evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -282,11 +311,37 @@ jobs:
           path: ${{ runner.temp }}/iroha-sorafs-python-native-abi-evidence/python-native-abi.json
           if-no-files-found: error
           retention-days: 30
+
+  # The data-model test binary exceeds the Mach-O compact unwind offset limit.
+  # Run both Rust fixture owners and the Python binding against the same checkout.
+  rust-python-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang cmake pkg-config protobuf-compiler libssl-dev libudev-dev
+          cargo fetch --locked
+      - name: Run Rust and Python fixture parity
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: bash ci/sdk_sorafs_orchestrator.sh --rust-python
       - name: Upload parity evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sorafs-orchestrator-sdk-${{ github.run_id }}
+          name: sorafs-orchestrator-rust-python-${{ github.run_id }}
           path: |
             artifacts/sorafs_orchestrator_sdk/
             !artifacts/sorafs_orchestrator_sdk/latest

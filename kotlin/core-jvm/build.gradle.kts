@@ -85,6 +85,17 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 tasks.test {
+    // Debug JNI calls share the Gradle test worker's stack with the JVM.
+    jvmArgs("-Xss8m")
+    if (providers.environmentVariable("GITHUB_ACTIONS").orNull == "true") {
+        // Preserve the last native-backed test class even on abrupt worker exit.
+        addTestListener(object : TestListener {
+            override fun beforeSuite(suite: TestDescriptor) {
+                suite.className?.let { println("Running core-jvm tests in $it") }
+            }
+        })
+    }
+
     // Explorer display decoding is pinned to independent current Rust instruction frames.
     inputs.file(rootProject.layout.projectDirectory.dir("..").file(
         "crates/iroha_data_model/tests/fixtures/instruction_box_generated_identity_frames.json",

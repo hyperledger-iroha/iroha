@@ -123,9 +123,9 @@ jobs:
   native:
     name: Native ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    # Cold native builds exercise both default and feature-off DIF before the
-    # configuration, journal, source-delivery and supervision checks below.
-    timeout-minutes: 120
+    # A cold Intel Mac exhausted 120 minutes during the configuration checks.
+    # Allow time for the remaining journal, delivery and supervision tests.
+    timeout-minutes: ${{ matrix.target == 'x86_64-apple-darwin' && 240 || 120 }}
     strategy:
       fail-fast: false
       matrix:
