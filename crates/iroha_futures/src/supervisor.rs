@@ -21,9 +21,16 @@
 //!   (for reference, see [Registry - Elixir](https://hexdocs.pm/elixir/1.17.0-rc.1/Registry.html)).
 use error_stack::Report;
 use iroha_logger::{Instrument, prelude::Span};
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::{AbortHandle, JoinHandle, JoinSet},
     time::timeout,
 };
@@ -407,11 +414,18 @@ enum ChildExitResult {
     Panic,
     Cancel,
 }
-/// Signal indicating system shutdown. Could be cloned around.
+/// A one-way shutdown signal shared by all clones.
 ///
-/// It is effectively a wrap around [`CancellationToken`], but with different naming.
+/// Hot loops can check the flag without locking the list of asynchronous waiters.
 #[derive(Clone, Debug, Default)]
-pub struct ShutdownSignal(CancellationToken);
+pub struct ShutdownSignal(Arc<ShutdownState>);
+
+#[derive(Debug, Default)]
+struct ShutdownState {
+    sent: AtomicBool,
+    waiters: Notify,
+}
+
 impl ShutdownSignal {
     /// Constructor
     pub fn new() -> Self {
@@ -419,15 +433,23 @@ impl ShutdownSignal {
     }
     /// Send the shutdown signal, resolving all [`Self::receive`] futures.
     pub fn send(&self) {
-        self.0.cancel();
+        self.0.sent.store(true, Ordering::Release);
+        // Even a concurrent sender must wake existing waiters before returning.
+        self.0.waiters.notify_waiters();
     }
     /// Receive the shutdown signal. Resolves after [`Self::send`].
     pub async fn receive(&self) {
-        self.0.cancelled().await
+        // notify_waiters covers a Notified from creation, even before its
+        // first poll. Create it before checking the flag to close the race.
+        let notified = self.0.waiters.notified();
+        if !self.is_sent() {
+            notified.await;
+        }
     }
-    /// Sync check whether the shutdown signal was sent
+    /// Check for shutdown without waiting for a lock.
+    #[inline]
     pub fn is_sent(&self) -> bool {
-        self.0.is_cancelled()
+        self.0.sent.load(Ordering::Acquire)
     }
 }
 /// Spawn [`std::thread`] as a future that finishes when the thread finishes and panics
@@ -604,10 +626,6 @@ pub enum OnShutdown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
     use tokio::{
         sync::{mpsc, oneshot},
         time::sleep,
@@ -695,6 +713,45 @@ mod tests {
             .downcast_ref::<std::io::Error>()
             .expect("OS I/O source type");
         assert_eq!(source.raw_os_error(), Some(2));
+    }
+
+    #[test]
+    fn shutdown_signal_wakes_all_waiters_and_stays_sent_across_clones() {
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let signal = ShutdownSignal::new();
+        let other = signal.clone();
+        assert!(!other.is_sent());
+        let mut first = std::pin::pin!(signal.receive());
+        let mut second = std::pin::pin!(other.receive());
+        let woken = [Arc::new(Woken::default()), Arc::new(Woken::default())];
+        for (waiter, flag) in [first.as_mut(), second.as_mut()].into_iter().zip(&woken) {
+            let waker = Waker::from(Arc::clone(flag));
+            assert!(waiter.poll(&mut Context::from_waker(&waker)).is_pending());
+        }
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| other.send())
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        });
+        assert!(signal.is_sent());
+        assert!(woken.iter().all(|flag| flag.0.load(Ordering::Acquire)));
+        signal.send();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        assert!(second.as_mut().poll(&mut cx).is_ready());
+        assert!(std::pin::pin!(other.receive()).poll(&mut cx).is_ready());
+        assert!(!ShutdownSignal::default().is_sent());
     }
 
     #[tokio::test]

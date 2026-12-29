@@ -3415,6 +3415,154 @@ remaining work includes the artifact decision, parent-chain traversal,
 valid memory and thread-local addresses, actual atomic observations,
 Rust variant layout, lowering through ThinLTO and the final linked code.
 
+**Durable proof recovery.** The deploy build in Appendix C.9 uses the ordinary verifier for execution
+effects. [DeployRecover](tools/FastpqDeployRecover.lean) follows the
+inlined call from `Producer::advance_job`. [DeployPrepare](tools/FastpqDeployPrepare.lean)
+selects the entry at the job cursor in either source layout and reconstructs
+the 784-byte prepared object. [DeployDemand](tools/FastpqDeployDemand.lean)
+checks when the two allocation estimates lead to a reservation request.
+Overflow stops before the call. Materialization can consume credit, so
+the object holds the reservation returned by that operation.
+
+[DeployGate](tools/FastpqDeployGate.lean) follows the predecessors of the
+472-byte success copy over all 104 edges. [DeployOperand](tools/FastpqDeployOperand.lean)
+recovers the decoded fields and the child call's inputs.
+[DeployEquality](tools/FastpqDeployEquality.lean) compares the active
+source fields, including lane identity and incarnation on routed entries.
+[DeployPublic](tools/FastpqDeployPublic.lean) derives five public policy
+limits. [DeployArtifact](tools/FastpqDeployArtifact.lean) gives the 36
+branch and call conditions on the path to the copy. The digest comparison
+uses all 32 bytes of the recomputed digest.
+
+[DeployDelivery](tools/FastpqDeployDelivery.lean) joins the return routes
+to the caller. [DeployBinding](tools/FastpqDeployBinding.lean) tracks the
+same selected entry through the worker and the child's 152 public input
+bytes. [DeployDurable](tools/FastpqDeployDurable.lean) combines the slot
+writes and thread-local changes on one path. For a normal return,
+`exactStore` characterizes the cursor store in terms of caller readiness,
+a returned verifier call, the 36 conditions and the length comparison.
+With a valid cursor and memory views, `cursorIff` gives the exact test
+for advancing one entry. The `advanced` theorem recovers the selected
+entry, reservation, digest and result. The `funded` theorem links that
+entry to the original allocation request. A later timeout can follow
+a successful store.
+
+[DeployAttempt](tools/FastpqDeployAttempt.lean) selects the first active
+attempt for the underlying pool, falling back to the budget's default
+route. [DeployLimit](tools/FastpqDeployLimit.lean) follows the read guard.
+[DeployReserve](tools/FastpqDeployReserve.lean) and
+[DeployRequest](tools/FastpqDeployRequest.lean) distinguish prepaid grants,
+successful exchanges, shortfalls, incomplete retries and abnormal exits.
+[DeployBalance](tools/FastpqDeployBalance.lean) relates the winning exchange
+to the prior accounting state. A fully prepaid grant needs no exchange.
+
+[DeployMaterial](tools/FastpqDeployMaterial.lean) derives the child
+reservation and the public fields. [DeployCredit](tools/FastpqDeployCredit.lean)
+ties those calls to the selected entry. On successful preparation, the
+reservation still has its original owner and exactly the verification
+estimate. [DeploySettlement](tools/FastpqDeploySettlement.lean) follows
+the two words into the worker under byte and word coherence.
+[DeploySplit](tools/FastpqDeploySplit.lean) and
+[DeployRefund](tools/FastpqDeployRefund.lean) account for later charges
+and the destination of each completed refund.
+
+[DeployView](tools/FastpqDeployView.lean) checks the child's independent
+comparison. [DeploySelection](tools/FastpqDeploySelection.lean) maps
+the native layout to the six public fields of a charged payment.
+[DeployChecked](tools/FastpqDeployChecked.lean) proves equality of the
+inner and outer digest bytes and gives a necessary and sufficient test
+for the decoded public inputs to represent that payment. The test reads
+the witness roots and four source fields. It leaves the identity of the
+durable job and the signed transaction to be proved.
+
+[DeployOrdered](tools/FastpqDeployOrdered.lean) follows the block's
+two-pass transaction writer and the transfer scratch path. It proves
+the count, wire budget, agreement of the two writers and exact recovery
+of the ordered bodies from their hash input. The commitment includes
+the signatures. The call key hashes the tagged payload instead.
+[DeployOccurrence](tools/FastpqDeployOccurrence.lean) obtains the
+Network slot from admission and recovers the signed transfer at
+`entryIndex`, even when earlier calls have no quantity effects.
+Its local result takes the seal digest as an input.
+
+[DeploySealed.joined](tools/FastpqDeploySealed.lean) derives that digest
+from the producer and connects it to the decoded artifact. The proof
+uses the archive's full list of leaves, the resident fields of that
+vector and the recovery cursor. It does not require prior agreement on
+the transaction hash or the six decoded public fields.
+
+* [DeploySink](tools/FastpqDeploySink.lean) checks Norito's comparison
+  writer, including error priority. [DeployFrame](tools/FastpqDeployFrame.lean)
+  and [DeployCompared](tools/FastpqDeployCompared.lean) follow the optional
+  suffix comparison, the full frame and the compact transaction vector.
+* [DeployProposal](tools/FastpqDeployProposal.lean) follows validation,
+  preparation, retries and stale reads. A live registry allocation and
+  the chain identify the encoding profile. A skipped offer retains the
+  old cache. An offered job that never runs clears it.
+* [DeploySealIR](tools/FastpqDeploySealIR.lean) and
+  [DeployAssignment](tools/FastpqDeployAssignment.lean) follow the saved
+  pointer, chain and hash through the arm64 LLVM layouts. The setter
+  reads three words of StateBlock and writes the presence tag at 55205
+  and the 32-byte digest at 55206.
+* [DeployInventory](tools/FastpqDeployInventory.lean) gives each nonempty
+  journal row its dense index. [DeployResident](tools/FastpqDeployResident.lean)
+  derives the leaf address for both owner layouts. Given the resident
+  vector and matching cursor, only the two witness roots remain to check
+  for equality of all 152 public bytes.
+* [DeployOutcome](tools/FastpqDeployOutcome.lean) characterizes successful
+  assignment and inventory construction. When the general serializer
+  succeeds, changing the schedule preserves the resulting leaf list.
+
+[DeployArchivePayment.joined](tools/FastpqDeployArchivePayment.lean)
+specializes this result to a recovered nonempty source. It takes the
+published file bytes and the decoded statement index as inputs. It derives
+the selected leaf and cursor, the original signed entry, the matching tape
+payload and the public input criterion for the admitted transfer.
+
+* [ArchiveWire](tools/FastpqDeployArchiveWire.lean) recovers six compact
+  fields and each original member range. [ArchiveRecord](tools/FastpqDeployArchiveRecord.lean)
+  requires a unique D7 write and recomputes the inventory and statement
+  root. The empty branch does not consult the tape file.
+* [ArchiveRead](tools/FastpqDeployArchiveRead.lean) connects those checks
+  to the canonical frame and bare tape bodies. [ArchiveJournal](tools/FastpqDeployArchiveJournal.lean)
+  connects the selected tape to normalization and the expected inputs.
+  Repeated lookup keys must agree on the payload for the reconstructed store.
+* [ArchiveFinish](tools/FastpqDeployArchiveFinish.lean) proves the order
+  of reverse completion and preservation of the supplied charge labels.
+  [ArchiveMemory](tools/FastpqDeployArchiveMemory.lean) covers initialized
+  prefixes, capacity and 240-byte leaf placement.
+* [CustodyNative](tools/FastpqDeployCustodyNative.lean) follows linked
+  owner moves. [ArchiveMount](tools/FastpqDeployArchiveMount.lean)
+  derives both addresses and reads the statement index at artifact byte 608.
+
+The proofs take the original journal, file continuity, certified lane
+projection, typed encoder and decoder contracts and callback behavior as
+inputs. Connecting the projected owner, tape and leaf to one live heap
+and deriving these inputs from the node remain open. The archived replay
+lives in `checks/credit/ordered/seal/custody/`.
+
+[DeployNativePrepare](tools/FastpqDeployNativePrepare.lean) follows the
+standalone archive adapter under an in-range branch relocation.
+The pinned Mach-O inlines that adjustment in Core unit 62 and calls the
+archive directly. The archive's `LinkedArchive.selection` checks that route.
+[DeployNativeCursor](tools/FastpqDeployNativeCursor.lean) derives the
+length comparison and cursor store in Core unit 46.
+[DeployNativeCredit](tools/FastpqDeployNativeCredit.lean) decodes the
+reservation transfer in unit 62 and joins it to that store.
+[DeployLinked](tools/FastpqDeployLinked.lean) resolves five direct calls
+and two branch islands and recovers both object traces from the linked
+words. The proofs require valid register and memory views across gaps,
+the stated call contracts and the projected normal path. General compiler
+correctness, loading, dynamic binding and the remaining runtime steps
+are open. See `checks/credit/ordered/` in the whitepaper source archive
+for the image digest, Rust and Lean replays, and the link checks.
+
+The LLVM results start at the projected instructions. The installed
+engine, live memory views, call outcomes and publication events remain
+inputs. Authenticating the selected source and checking the child proof
+require their own correspondence results. The recovered digest bytes
+alone do not establish either property.
+
 From the repository root, replay the projection with the pinned Lean
 toolchain. To check the original archive instead, replace `--ir FILE`
 with `--rlib FILE` and put LLVM 23 on the search path.
@@ -3439,7 +3587,9 @@ the pinned build's `target/deploy/deps` and `source` to its source tree.
 The paired-library check covers FASTPQ and Norito. To include the Core
 and Rayon compiler units, run `bash checks/scope/replay.sh controls` at
 the root of the extracted whitepaper archive. It checks the saved
-bitcode, generated Lean equalities and negative controls.
+bitcode, generated Lean equalities and negative controls. For the complete
+recovery check use `bash checks/durable/replay.sh` in the same archive.
+Its `projections` mode re-extracts the operands without compiling Lean.
 
 ```sh
 python3.12 -B scripts/formal/fastpq_deploy_scope.py --source-root "$source" \
@@ -3447,7 +3597,10 @@ python3.12 -B scripts/formal/fastpq_deploy_scope.py --source-root "$source" \
   --norito "$deps/libnorito-72944fe65e07e047.rlib"
 (cd formal/lean && export LEAN_PATH="$out" &&
   for name in Context Release Layers ScopeIR Scope Decode Worker Policy \
-      Registry Cold Cross Executor Handoff Wait Lock Publication LockPublication; do
+      Registry Cold Cross Executor Handoff Wait Lock Publication LockPublication \
+      Recover Prepare Demand Equality Public Gate Operand Artifact Delivery \
+      Binding Durable Limit Reserve Request Attempt Split Material Refund Credit \
+      Settlement View NativePrepare NativeCursor NativeCredit; do
     mod="FastpqDeploy$name"
     lean --root=tools -o "$out/$mod.olean" "tools/$mod.lean" &&
       leanchecker -v "$mod" || exit 1

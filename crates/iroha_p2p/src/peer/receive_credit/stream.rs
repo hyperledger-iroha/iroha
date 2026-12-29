@@ -98,7 +98,7 @@ impl From<Header> for Tail {
 enum Body<T> {
     // Keep the fixed ring cells independent of application message size.
     Retained(Box<T>),
-    Prepared(record::PreparedRecord, SharedByteLease),
+    Prepared(record::PreparedRecord, Charge),
 }
 
 struct Queued<T> {
@@ -113,7 +113,7 @@ struct Queued<T> {
 struct FlushedData {
     record: Vec<u8>,
     spare_raw: Vec<u8>,
-    lease: SharedByteLease,
+    lease: Charge,
 }
 
 /// One Data record or a bounded write of independently sealed controls.
@@ -124,7 +124,7 @@ struct Writing {
     class: Option<Class>,
     tail: Option<Tail>,
     ownership: Option<OutboundPostOwnership>,
-    bytes: Option<SharedByteLease>,
+    bytes: Option<Charge>,
 }
 impl Writing {
     /// Transport controls with independently authenticated empty bodies.
@@ -504,7 +504,7 @@ pub(in crate::peer) struct CreditStream<E: Enc, T: Pload + ClassifyTopic> {
     read_first: bool,
     ledger: Ledger,
     queued: [VecDeque<Queued<T>>; CLASS_COUNT],
-    send_bytes: [Arc<SharedByteBudget>; CLASS_COUNT],
+    send_bytes: [Arc<Partition>; CLASS_COUNT],
     maximum: [usize; CLASS_COUNT],
     next: [u64; CLASS_COUNT],
     cursor: usize,
@@ -595,8 +595,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             read_first: false,
             ledger: Ledger::new(source),
             queued: std::array::from_fn(|_| VecDeque::new()),
-            send_bytes: bytes
-                .map(|n| SharedByteBudget::new(n, 0).expect("validated send partition")),
+            send_bytes: bytes.map(Partition::new),
             maximum,
             next: [1; CLASS_COUNT],
             cursor: 0,
@@ -663,12 +662,11 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         // before attempting the new reservation.
         let class = header.class()?;
         let budget = &self.send_bytes[class.index()];
-        let reuse = flushed
-            .filter(|old| old.lease.bytes == charge && Arc::ptr_eq(&old.lease.budget, budget));
+        let reuse = flushed.filter(|old| old.lease.matches(budget, charge));
         let (recycled, bytes) = if let Some(old) = reuse {
             ((old.record, old.spare_raw), old.lease)
         } else {
-            let bytes = budget.try_reserve(charge, false).ok_or(Error::Format)?;
+            let bytes = budget.try_reserve(charge).ok_or(Error::Format)?;
             ((Vec::new(), Vec::new()), bytes)
         };
         // During promotion the new head is still in slot zero. A matching
@@ -703,7 +701,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         &mut self,
         post: RetainedPost<T>,
     ) -> Result<(), (Error, RetainedPost<T>)> {
-        let payload = post.message.as_ref().expect("unconsumed post");
+        let payload = &post.message;
         let topic = payload.topic();
         let class = Class::ordinary_for_topic(topic);
         let i = class.index();
@@ -1302,7 +1300,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
 #[cfg(test)]
 #[tokio::test]
 async fn malformed_tag_fences_reader_without_delivery_or_unspent_grant_reuse() {
-    use super::tests::{crypto, peer, pool, used};
+    use super::tests::{crypto, peer, pool};
     use crate::network::admission_class_tests::AdmissionFixture as Fixture;
     use iroha_crypto::encryption::ChaCha20Poly1305;
     let p = pool(3);
@@ -1394,7 +1392,7 @@ async fn malformed_tag_fences_reader_without_delivery_or_unspent_grant_reuse() {
         "failed but unclosed reader still owns its control tenure"
     );
     assert_eq!(
-        used(&stream.ledger.source.partition.counts[Class::Lane.index()]),
+        stream.ledger.source.partition.counts[Class::Lane.index()].retained_total(),
         1,
         "unspent grant remains owned until reader close"
     );

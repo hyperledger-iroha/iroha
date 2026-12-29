@@ -109,6 +109,7 @@ async fn reports_unsuccessful_status_without_consuming_body() {
         client().get(&url, 4, Duration::from_secs(1)).await,
         Err(PollError {
             kind: PollErrorKind::Status(StatusCode::SERVICE_UNAVAILABLE),
+            responded: true,
             ..
         })
     ));
@@ -168,8 +169,9 @@ async fn deadline_covers_stalled_headers_and_dripping_body() {
             client().get(&url, 128, Duration::from_millis(100)).await,
             Err(PollError {
                 kind: PollErrorKind::Deadline,
+                responded,
                 ..
-            })
+            }) if responded == body_started
         ));
         task.await.unwrap();
     }

@@ -81,9 +81,14 @@ def test_taira_cut_is_only_forwarded_by_the_non_default_offline_tool() -> None:
 
 def test_core_test_library_owns_model_fixtures_only_through_its_test_opt_in() -> None:
     core = _guarded_document("iroha_core")
+    features = FEATURE_HYGIENE.cargo_visible_features(core)
+    closure = FEATURE_HYGIENE.local_default_feature_closure(features)
+    assert closure.isdisjoint({"iroha-core-tests", "taira-cut"})
     assert "test-fixtures" not in core["dependencies"]["iroha_data_model"]["features"]
     assert "test-fixtures" in core["dev-dependencies"]["iroha_data_model"]["features"]
-    assert "iroha_data_model/test-fixtures" in core["features"]["iroha-core-tests"]
+    assert [
+        name for name, members in features.items() if "iroha_data_model/test-fixtures" in members
+    ] == ["iroha-core-tests"]
     assert "iroha-core-tests" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
     assert "test-fixtures" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_data_model"]
     core["features"]["default"].append("iroha-core-tests")

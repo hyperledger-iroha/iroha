@@ -9,7 +9,7 @@ const N: usize = Class::COUNT;
 pub struct Pool {
     budgets: OutboundPostByteBudgets,
     maximum: [usize; N],
-    shared: [Arc<SharedByteBudget>; N],
+    shared: [Arc<Partition>; N],
     private: [usize; N],
     sources: Mutex<HashMap<PeerId, Weak<Source>>>,
 }
@@ -17,14 +17,14 @@ pub struct Pool {
 pub(super) struct Source {
     pool: Arc<Pool>,
     physical: Arc<SharedByteBudget>,
-    private: [Arc<SharedByteBudget>; N],
+    private: [Arc<Partition>; N],
 }
 #[derive(Debug)]
 pub(super) struct Lease {
     #[cfg(test)]
     pub(super) class: Class,
     _source: Arc<Source>,
-    _class: SharedByteLease,
+    _class: Charge,
     _physical: SharedByteLease,
 }
 fn share(total: usize, index: usize, count: usize) -> usize {
@@ -80,8 +80,7 @@ impl Pool {
         Ok(Arc::new(Self {
             budgets,
             maximum,
-            shared: caps
-                .map(|bytes| SharedByteBudget::new(bytes, 0).expect("positive admitted class cap")),
+            shared: caps.map(Partition::new),
             private,
             sources: Mutex::new(HashMap::new()),
         }))
@@ -105,9 +104,7 @@ impl Pool {
         let source = Arc::new(Source {
             pool: Arc::clone(self),
             physical,
-            private: self.private.map(|bytes| {
-                SharedByteBudget::new(bytes.max(1), 0).expect("positive private sublimit")
-            }),
+            private: self.private.map(Partition::new),
         });
         sources.insert(peer.clone(), Arc::downgrade(&source));
         Ok(source)
@@ -127,14 +124,14 @@ impl Source {
         };
         let primary = (|| {
             Some((
-                self.pool.shared[i].try_reserve(bytes, false)?,
+                self.pool.shared[i].try_reserve(bytes)?,
                 physical.try_reserve(bytes, false)?,
             ))
         })();
         let (class_lease, physical) = match primary {
             Some(pair) => pair,
             None if !class.is_low() => (
-                self.private[i].try_reserve(bytes, false)?,
+                self.private[i].try_reserve(bytes)?,
                 self.physical.try_reserve(bytes, false)?,
             ),
             None => return None,
@@ -212,6 +209,49 @@ mod tests {
         Pool::new(budgets, [1024; N]).unwrap()
     }
     #[test]
+    fn retained_post_moves_the_original_charge_through_refusal_flush_and_drop() {
+        use crate::network::admission_class_tests::AdmissionFixture as Fixture;
+        use oneshot::error::TryRecvError;
+
+        let pool = pool();
+        let (senders, mut receivers) = handles::class_channels(1);
+        let handle = handles::PeerHandle {
+            senders,
+            termination_sender: watch::channel(false).0,
+            post_admission: Admission::Granted(pool.bind(&peer(75)).unwrap()),
+        };
+        let low = Class::Low.index();
+        let message = Fixture::Low(7);
+        let lengths = run::checked_data_message_lengths(&message).unwrap();
+        let charge = lengths.post + receive_credit::ENVELOPE_BYTES;
+        for flush in [true, false] {
+            let Ok(mut ack) = handle.post_recover_with_flush_ack(message.clone(), None) else {
+                panic!("the first post fits the mailbox");
+            };
+            // A full FIFO returns the second payload and releases just its charge.
+            assert!(matches!(
+                handle.post_recover(Fixture::Low(8)),
+                Err(handles::RecoverPostError::Full(Fixture::Low(8)))
+            ));
+            let retained = receivers[low].try_recv().unwrap();
+            assert_eq!(retained.payload_frame_len, lengths.payload_frame);
+            let (payload, owner) = retained.into_parts();
+            assert!(matches!(payload, Fixture::Low(7)));
+            assert_eq!(pool.shared[low].retained_total(), charge);
+            assert_eq!(pool.budgets.retained_low_total(), charge);
+            assert_eq!(ack.try_recv(), Err(TryRecvError::Empty));
+            if flush {
+                owner.acknowledge_flush();
+                assert_eq!(ack.try_recv(), Ok(()));
+            } else {
+                drop(owner);
+                assert_eq!(ack.try_recv(), Err(TryRecvError::Closed));
+            }
+            assert_eq!(pool.shared[low].retained_total(), 0);
+            assert_eq!(pool.budgets.retained_low_total(), 0);
+        }
+    }
+    #[test]
     fn shared_saturation_preserves_each_peers_protected_post_and_reconnect_owner() {
         let pool = pool();
         let a = pool.bind(&peer(71)).unwrap();
@@ -224,8 +264,8 @@ mod tests {
         let mut held = Vec::new();
         {
             let class = Class::Safety;
-            let quota = a.private[class.index()].max_bytes;
-            held.push(a.private[class.index()].try_reserve(quota, false).unwrap());
+            let quota = a.private[class.index()].limit;
+            held.push(a.private[class.index()].try_reserve(quota).unwrap());
             assert!(a.reserve(class, 1024).is_none());
             let lease = b
                 .reserve(class, 1024)
@@ -258,11 +298,9 @@ mod tests {
         let pool = pool();
         let source = pool.bind(&peer(74)).unwrap();
         let i = Class::Payload.index();
-        let shared = pool.shared[i]
-            .try_reserve(pool.shared[i].max_bytes, false)
-            .unwrap();
+        let shared = pool.shared[i].try_reserve(pool.shared[i].limit).unwrap();
         let private = source.private[i]
-            .try_reserve(source.private[i].max_bytes, false)
+            .try_reserve(source.private[i].limit)
             .unwrap();
         assert!(source.reserve(Class::Payload, 1024).is_none());
         let control = source.reserve(Class::Control, 1024).unwrap();

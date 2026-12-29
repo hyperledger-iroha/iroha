@@ -34,7 +34,7 @@ def artifact (returned : Image) :=
   build (fun r => if r = 16 then fun i => returned (8+i) else returned) decoding
 
 theorem decoded (x : Image) (i : Nat) (hi : i < 656) : artifact x i = x i := by
-  simp only [artifact,build,decoding,read]
+  simp [artifact,build,decoding,read]
   repeat' first | rfl | omega | split
   all_goals congr 1 <;> omega
 
@@ -54,7 +54,7 @@ theorem viewBytes (x : Image) (addr : Nat) :
     (∀ i : Fin 8, view x addr (16+i.val) = encode (addr+24) i.val) ∧
     (∀ i : Fin 184, view x addr (24+i.val) = x (176+i.val)) := by
   refine ⟨?_,?_,?_⟩
-  all_goals intro i; simp only [view,build,viewing,read]
+  all_goals intro i; simp [view,build,viewing,read]
   all_goals repeat' first | rfl | omega | split
   all_goals try rw [decoded _ _ (by omega)]
   all_goals congr 1 <;> omega
@@ -80,7 +80,7 @@ theorem boundBytes (record : Image) (viewAddr : Nat) :
     (∀ i : Fin 8, inputs record viewAddr i.val = encode viewAddr i.val) ∧
     ∀ i : Fin 224, inputs record viewAddr (8+i.val) = record i.val := by
   constructor
-  all_goals intro i; simp only [inputs,build,binding,read]
+  all_goals intro i; simp [inputs,build,binding,read]
   all_goals repeat' first | rfl | omega | split
   all_goals congr 1 <;> omega
 
@@ -90,7 +90,7 @@ def checkedMoves : List Move := [(112,22,112,184),(0,297,0,8),(8,23,0,104)]
 def checked (x : Image) := build (fun r => if r = 23 then fun i => x (8+i) else x) checkedMoves
 
 theorem checkedBytes (x : Image) (i : Fin 296) : checked x i.val = x i.val := by
-  simp only [checked,build,checkedMoves,read]
+  simp [checked,build,checkedMoves,read]
   repeat' first | rfl | omega | split
   all_goals congr 1 <;> omega
 

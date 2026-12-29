@@ -104,6 +104,40 @@ fn redirected_run_skips_audio_even_with_an_explicit_player() {
     );
     assert!(output.starts_with("[headless] DEMO"), "{output}");
 }
+#[cfg(unix)]
+#[test]
+fn headless_interrupt_exits_cleanly_after_polling_starts() {
+    let _serial = crate::serial_guard();
+    let mut child = Command::new(monitor_bin())
+        .args([
+            "--spawn-lite",
+            "--no-audio",
+            "--interval",
+            "200",
+            "--headless-max-frames",
+            "15",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn interruptible monitor");
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(lines.next().unwrap().unwrap().starts_with("[headless]"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .expect("send Ctrl+C to test monitor")
+            .success()
+    );
+    // The frame cap bounds the test if the interrupt is lost.
+    let remaining = lines.count();
+    assert!(child.wait().unwrap().success());
+    assert!(
+        remaining < 14,
+        "monitor ran to its frame limit despite Ctrl+C"
+    );
+}
+
 #[test]
 fn headless_max_frames_triggers_auto_exit() {
     let _serial = crate::serial_guard();
@@ -215,10 +249,10 @@ fn attach_mode_with_stubs_runs_cleanly() {
         8,
     );
     assert!(stdout.contains("[headless]"));
-    assert!(
-        stdout.contains("telemetry online"),
-        "expected telemetry in {stdout}"
-    );
+    for stub in [&stub1, &stub2] {
+        let online = format!("{}: telemetry online", stub.addr);
+        assert_eq!(stdout.matches(&online).count(), 1, "{stdout}");
+    }
 }
 fn spawn_status_metrics_stub(delay: Duration, commit_time_ms: u64) -> Option<StatusStub> {
     use axum::{Router, http::header::CONTENT_TYPE, routing::get};
@@ -226,16 +260,8 @@ fn spawn_status_metrics_stub(delay: Duration, commit_time_ms: u64) -> Option<Sta
     use norito::json;
 
     let mut payload: Status = json::from_json(support::status_body()).expect("Torii status");
-    // Keep this peer's first online event visible in the headless output. The
-    // complete, unmodified golden document is exercised in the polling tests.
+    // Retain the golden document's other notices in the same frame as startup.
     payload.commit_time_ms = commit_time_ms;
-    payload.crypto.sm_helpers_available = false;
-    payload.crypto.sm_openssl_preview_enabled = false;
-    if let Some(consensus) = &mut payload.sumeragi {
-        consensus.tx_queue_saturated = false;
-        consensus.lane_governance_sealed_total = 0;
-        consensus.lane_governance_sealed_aliases.clear();
-    }
     let body = json::to_json(&payload).expect("encode canonical status");
     let app = Router::new()
         .route(

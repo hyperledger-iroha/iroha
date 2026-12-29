@@ -1,7 +1,8 @@
 //! ASCII prologue and the playback handle retained for the whole monitor session.
 use crate::{ascii::AsciiAnimator, etenraku};
 use eyre::{Context as _, Result};
-use std::io::Write as _;
+use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span, widgets::Widget as _};
+use std::io::Write;
 use tokio::{
     process::Child,
     time::{Duration, sleep},
@@ -54,7 +55,7 @@ impl ThemeOptions {
             ThemePlayback::Silent
         };
         if self.animate {
-            render_ascii_intro().await?;
+            render_ascii_intro(std::io::stdout()).await?;
         }
         Ok(playback)
     }
@@ -164,18 +165,42 @@ fn start_ensemble() -> Result<ThemePlayback> {
 fn start_ensemble() -> Result<ThemePlayback> {
     Err(eyre::eyre!("built-in audio is unavailable in this build"))
 }
-async fn render_ascii_intro() -> Result<()> {
-    let mut anim = AsciiAnimator::new();
-    let mut stdout = std::io::stdout();
-    for _ in 0..6 {
-        print!("\x1b[2J\x1b[H");
-        let frame = anim.frame(72);
-        // Raw mode needs an explicit carriage return between rows.
-        for line in frame {
-            println!("{line}\r");
+/// The scene as colored text. Raw mode needs a carriage return after each row.
+fn ansi_rows(scene: &Buffer) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for row in scene.content().chunks(usize::from(scene.area.width.max(1))) {
+        let mut ink = Color::Reset;
+        let mut cells = row.iter();
+        while let Some(cell) = cells.next() {
+            if cell.fg != ink
+                && let Color::Rgb(red, green, blue) = cell.fg
+            {
+                let _ = write!(text, "\x1b[38;2;{red};{green};{blue}m");
+                ink = cell.fg;
+            }
+            text.push_str(cell.symbol());
+            // A wide glyph owns the following blank cell.
+            for _ in 1..Span::raw(cell.symbol()).width() {
+                cells.next();
+            }
         }
-        println!("\r\n   ♪  Etenraku  ·  越天楽  ♪   \r");
-        stdout.flush().wrap_err("flush intro")?;
+        text.push_str("\x1b[0m\r\n");
+    }
+    text
+}
+async fn render_ascii_intro(mut output: impl Write + Send) -> Result<()> {
+    let mut anim = AsciiAnimator::default();
+    for _ in 0..6 {
+        let mut scene = Buffer::empty(Rect::new(0, 0, 72, 20));
+        anim.render(scene.area, &mut scene);
+        writeln!(
+            output,
+            "\x1b[2J\x1b[H{}\r\n   ♪  Etenraku  ·  越天楽  ♪   \r",
+            ansi_rows(&scene)
+        )
+        .wrap_err("write intro")?;
+        output.flush().wrap_err("flush intro")?;
         sleep(Duration::from_millis(140)).await;
         anim.advance();
     }
@@ -185,6 +210,27 @@ async fn render_ascii_intro() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intro_rows_carry_color_and_skip_wide_glyph_cells() {
+        let mut scene = Buffer::empty(Rect::new(0, 0, 4, 2));
+        scene.set_string(0, 0, "祭ab", Color::Rgb(1, 2, 3));
+        assert_eq!(
+            ansi_rows(&scene),
+            "\x1b[38;2;1;2;3m祭ab\x1b[0m\r\n    \x1b[0m\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn intro_reports_a_broken_output_pipe() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let error = render_ascii_intro(writer).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
 
     #[tokio::test]
     async fn intro_renders_without_audio() {

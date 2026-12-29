@@ -5,9 +5,9 @@
 
 use super::{Error, Result, RootKind, runtime};
 use std::{
-    io::Read,
-    path::Path,
-    process::Stdio,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -31,38 +31,113 @@ pub(super) fn daemon_refusal(
     timeout: Duration,
 ) -> Result<Option<String>> {
     let mut command = runtime::daemon_command(daemon, config, root_kind)?;
-    let mut child = command
-        .arg("--check-config")
-        .arg("--json")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = read_in_background(child.stdout.take());
-    let stderr = read_in_background(child.stderr.take());
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
+    command.stdin(Stdio::null());
+    DaemonCheck::spawn(command, config.to_owned())?.check(config, deadline, timeout)
+}
+
+/// A read-only check owned by the operation holding the generation lock. The
+/// fresh path can build the daemon's immutable catalog during genesis signing.
+/// No validator, listener handoff or configuration read is authorized by spawn.
+pub(super) struct DaemonCheck {
+    child: Child,
+    config: PathBuf,
+}
+
+impl DaemonCheck {
+    /// Peer zero's final directory does not exist until atomic publication.
+    /// Start in its parent and let the daemon enter it after the pipe handoff.
+    pub(super) fn prepare_global(daemon: &Path, directory: &Path) -> Result<Self> {
+        let config = directory
+            .join(super::generation::DIRECTORY)
+            .join("peer0.toml");
+        let mut command = runtime::daemon_command(daemon, &config, &RootKind::Global)?;
+        command
+            .current_dir(directory)
+            .arg("--managed-wait-for-generation")
+            .stdin(Stdio::piped());
+        Self::spawn(command, config)
+    }
+
+    fn spawn(mut command: Command, config: PathBuf) -> Result<Self> {
+        let child = command
+            .arg("--check-config")
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        Ok(Self { child, config })
+    }
+
+    /// Release only the check for the exact published path, then require the
+    /// ordinary successful exit and Ready report within the original budget.
+    pub(super) fn check(
+        mut self,
+        published: &Path,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<Option<String>> {
+        if published.as_os_str() != self.config.as_os_str() {
+            return Err(Error::Invalid(
+                "preflight configuration path changed".into(),
+            ));
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
+            return Err(Error::Timeout(timeout));
         }
-        thread::sleep(POLL);
-    };
-    let (stdout, stderr) = (finish(stdout), finish(stderr));
-    status.map_or_else(
-        || Err(Error::Timeout(timeout)),
-        |status| {
-            Ok(interpret(
-                status.success(),
-                &status.to_string(),
-                &stdout,
-                &stderr,
-            ))
-        },
-    )
+        let released = match self.child.stdin.take() {
+            // A single byte followed by EOF. Keep an early refusal's diagnostics,
+            // but never accept a success from a child that missed publication.
+            Some(mut gate) => self.child.try_wait()?.is_none() && gate.write_all(&[1]).is_ok(),
+            None => true,
+        };
+        let readers = [
+            read_in_background(self.child.stdout.take()),
+            read_in_background(self.child.stderr.take()),
+        ];
+        let status = loop {
+            if Instant::now() >= deadline {
+                break Err(Error::Timeout(timeout));
+            }
+            match self.child.try_wait() {
+                Ok(Some(status)) if readers.iter().all(JoinHandle::is_finished) => {
+                    break Ok(status);
+                }
+                Err(error) => break Err(Error::from(error)),
+                _ => {}
+            }
+            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+        };
+        // Reap the owned child even if observation failed. A descendant could
+        // still hold a pipe open past the deadline, so only join finished readers.
+        drop(self);
+        let output = finish(readers);
+        let status = status?;
+        let [stdout, stderr] = output.ok_or(Error::Timeout(timeout))?;
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout(timeout));
+        }
+        if status.success() && !released {
+            return Ok(Some("iroha3d exited before generation publication".into()));
+        }
+        Ok(interpret(
+            status.success(),
+            &status.to_string(),
+            &stdout,
+            &stderr,
+        ))
+    }
+}
+
+impl Drop for DaemonCheck {
+    fn drop(&mut self) {
+        // Preparation, publication and context binding may each fail before
+        // check(). Reap only this operation's own child on every early return.
+        drop(self.child.stdin.take());
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 fn read_in_background(stream: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
@@ -76,8 +151,14 @@ fn read_in_background(stream: Option<impl Read + Send + 'static>) -> JoinHandle<
     })
 }
 
-fn finish(reader: JoinHandle<Vec<u8>>) -> Vec<u8> {
-    reader.join().unwrap_or_default()
+fn finish(readers: [JoinHandle<Vec<u8>>; 2]) -> Option<[Vec<u8>; 2]> {
+    // Collect both outcomes before resuming a worker panic. A missing stream
+    // can never turn a partial or failed check into a successful Ready report.
+    let joined = readers.map(|reader| reader.is_finished().then(|| reader.join()));
+    let [stdout, stderr] = joined.map(|outcome| {
+        outcome.map(|result| result.unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
+    });
+    Some([stdout?, stderr?])
 }
 
 fn interpret(succeeded: bool, exit: &str, stdout: &[u8], stderr: &[u8]) -> Option<String> {
@@ -119,6 +200,20 @@ fn last_diagnostic(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_report_cannot_hide_a_reader_panic() {
+        let readers = [
+            read_in_background(Some(&br#"{"status":"ready"}"#[..])),
+            thread::spawn(|| std::panic::panic_any(42_u32)),
+        ];
+        while !readers.iter().all(JoinHandle::is_finished) {
+            thread::yield_now();
+        }
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish(readers)))
+            .expect_err("stderr reader panic must propagate");
+        assert_eq!(panic.downcast_ref::<u32>(), Some(&42));
+    }
 
     #[test]
     fn ready_report_accepts_and_other_statuses_refuse() {
@@ -171,6 +266,99 @@ mod tests {
         let long = "x".repeat(MAX_REASON_CHARS * 2);
         let reason = interpret(false, "1", b"", long.as_bytes()).unwrap();
         assert_eq!(reason.chars().count(), MAX_REASON_CHARS);
+    }
+
+    #[cfg(unix)]
+    fn staged_probe(directory: &Path, body: &str) -> DaemonCheck {
+        let daemon = directory.join("check");
+        std::fs::write(&daemon, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        std::fs::set_permissions(&daemon, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        DaemonCheck::prepare_global(&daemon, directory).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_generation_check_waits_for_the_exact_published_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let config = directory.join("generation/peer0.toml");
+        let timeout = Duration::from_secs(10);
+        let deadline = Instant::now() + timeout;
+        let probe = staged_probe(
+            directory,
+            r#"
+            test "$1" = --config
+            test "$3" = --managed-wait-for-generation
+            test "$4" = --check-config
+            test "$5" = --json
+            test ! -e "$2"
+            touch prepared
+            test "$(cat)" = "$(printf '\001')"
+            test "$(cat "$2")" = published
+            printf '{"status":"ready"}'
+        "#,
+        );
+        while !directory.join("prepared").exists() {
+            assert!(Instant::now() < deadline, "daemon never entered preflight");
+            thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::create_dir(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "published").unwrap();
+        assert_eq!(probe.check(&config, deadline, timeout).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_generation_rejects_early_success_and_preserves_daemon_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let config = directory.join("generation/peer0.toml");
+        let timeout = Duration::from_secs(10);
+        for (body, reason) in [
+            (
+                r#"printf '{"status":"ready"}'"#,
+                "iroha3d exited before generation publication",
+            ),
+            ("echo 'invalid genesis' >&2; exit 1", "invalid genesis"),
+        ] {
+            let mut probe = staged_probe(directory, body);
+            let deadline = Instant::now() + timeout;
+            while probe.child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                probe.check(&config, deadline, timeout).unwrap().as_deref(),
+                Some(reason)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_generation_cancels_without_releasing_a_replaced_or_late_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let config = directory.join("generation/peer0.toml");
+        let timeout = Duration::from_secs(10);
+        let body = r#"if test -n "$(cat)"; then touch released; fi"#;
+        let check = staged_probe(directory, body);
+        assert!(matches!(
+            check.check(
+                &config.with_file_name("peer1.toml"),
+                Instant::now() + timeout,
+                timeout
+            ),
+            Err(Error::Invalid(_))
+        ));
+        let check = staged_probe(directory, body);
+        assert!(matches!(
+            check.check(&config, Instant::now(), timeout),
+            Err(Error::Timeout(value)) if value == timeout
+        ));
+        drop(staged_probe(directory, body));
+        assert!(!directory.join("released").exists());
     }
 
     #[cfg(unix)]

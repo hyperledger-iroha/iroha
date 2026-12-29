@@ -12,11 +12,12 @@ use iroha_executor_data_model::isi::multisig::{MultisigRegister, MultisigSpec};
 use iroha_test_network::Network;
 use iroha_test_samples::{ALICE_KEYPAIR, BOB_KEYPAIR};
 
-/// Register a two-member policy on the private root and return the height all four validators applied.
+/// Register a one-of-two policy and return the block height all four validators applied.
 pub(super) fn exercise(network: &Network, client: &Client) -> Result<u64> {
+    // Private roots with implicit receipt require two distinct members even at threshold one.
     let alice = MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1)?;
     let bob = MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1)?;
-    let policy = MultisigPolicy::new(2, vec![alice, bob])?;
+    let policy = MultisigPolicy::new(1, vec![alice, bob])?;
     let expected = AccountId::new_multisig(policy.clone());
     let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).unwrap());
     let registration = MultisigRegister::from_spec(None, spec.clone());
