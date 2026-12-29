@@ -248,6 +248,7 @@ fn the_rest_of_a_row_is_all_that_the_caller_did_not_choose() {
             let mut bytes = value.unwrap().into_owned();
             if raw.starts_with(b"NRT0") {
                 use norito::core::{Header, hardware_crc64};
+                norito::core::from_bytes_view(raw).unwrap();
                 let header = Header::read(raw).unwrap();
                 let payload = &raw[raw.len() - usize::try_from(header.length).unwrap()..];
                 assert_eq!(header.checksum, hardware_crc64(payload));

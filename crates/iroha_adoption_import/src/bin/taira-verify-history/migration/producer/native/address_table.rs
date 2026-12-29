@@ -13,6 +13,8 @@
 //! and nothing refuses. So the command prints each of them with the lists that name it, and
 //! writes them to `not-in-state.tsv`. They have no mark in `addresses.tsv`: its readers accept
 //! three columns and no other line.
+//!
+//! Supply the original `1.norito` in the private directory holding the snapshot.
 
 use super::{
     AccountId, ChainDiscriminantGuard, Path, Result, TAIRA_DISCRIMINANT, digest, hash,
@@ -79,6 +81,24 @@ fn unknown(
 /// Convert every account of the pinned State, and every listed one, and write the table to a new private directory.
 /// This signs and installs nothing.
 pub(in crate::migration) fn run(args: &[String]) -> Result<()> {
+    write_table(args, |snapshot| {
+        let local = snapshot
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let inputs = super::PrivateDirectory::open(local)?;
+        let origin = super::authenticated_origin(&inputs)?;
+        Ok(origin.authority().to_string().into_bytes())
+    })
+}
+
+/// Exercise the projection and publication with the fixture's pinned gas identity.
+#[cfg(test)]
+pub(super) fn write_fixture(args: &[String]) -> Result<()> {
+    write_table(args, |_| super::genesis_escrow_seed())
+}
+
+fn write_table(args: &[String], escrow_seed: impl FnOnce(&Path) -> Result<Vec<u8>>) -> Result<()> {
     let [snapshot, pin, output, lists @ ..] = args else {
         return Err(USAGE.into());
     };
@@ -95,7 +115,7 @@ pub(in crate::migration) fn run(args: &[String]) -> Result<()> {
     let refused = |code: u32| format!("address_table_refused={code}");
     let state = parts(std::str::from_utf8(&bytes)?).map_err(refused)?;
     let world = parts(state.get("world").ok_or("the State has no world")?).map_err(refused)?;
-    let seed = super::genesis_escrow_seed()?;
+    let seed = escrow_seed(snapshot)?;
     let escrow = AccountId::protocol(LOCALNET_GAS_CUSTODY, &[&seed]);
     let (_, mut addresses) = account_projection(&world, &escrow).map_err(refused)?;
     let mut files = Vec::new();

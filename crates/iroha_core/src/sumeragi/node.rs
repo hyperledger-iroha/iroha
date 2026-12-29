@@ -1142,6 +1142,28 @@ fn restored_current_identity(inputs: &PrepareInputs) -> Result<StartupIdentity, 
     })
 }
 
+// A configured archive requires a fresh keyed claim, including at the encoding cut.
+fn authenticate_startup_snapshot(
+    state: &State,
+    height: u64,
+    has_archive: bool,
+) -> Result<bool, NodeError> {
+    // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
+    // configuration installed, rebuild its complete selected schema and require the parent
+    // State root that the certified successor of its tip binds, before anything is built
+    // from it or replayed onto it. Nonempty LtHash snapshots are refused by the decoder:
+    // a World-only root cannot authenticate the State-level fields.
+    let authenticated = state
+        .authenticate_restored_keyed_state()
+        .map_err(|reason| state_root_error(height, reason))?;
+    if has_archive && !authenticated {
+        return Err(NodeError::Input(
+            "Taira adoption requires a freshly authenticated keyed snapshot".into(),
+        ));
+    }
+    Ok(authenticated)
+}
+
 // A State restored from an authenticated snapshot at `height` (E56). The stored signed genesis
 // supplies the instance identity and the restored native tip the applied cut; nothing is
 // re-executed here, and replay continues from the block after the tip. An isolated replay
@@ -1163,20 +1185,8 @@ fn prepare_restored(
     let current_identity = (!inputs.state.kura().has_taira_archive())
         .then(|| restored_current_identity(&inputs))
         .transpose()?;
-    // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
-    // configuration installed, rebuild its complete selected schema and require the parent
-    // State root that the certified successor of its tip binds, before anything is built
-    // from it or replayed onto it. Nonempty LtHash snapshots are refused by the decoder:
-    // a World-only root cannot authenticate the State-level fields.
-    let authenticated = inputs
-        .state
-        .authenticate_restored_keyed_state()
-        .map_err(|reason| state_root_error(height, reason))?;
-    if current_identity.is_none() && !authenticated {
-        return Err(NodeError::Input(
-            "Taira adoption requires a freshly authenticated keyed snapshot".into(),
-        ));
-    }
+    let authenticated =
+        authenticate_startup_snapshot(&inputs.state, height, current_identity.is_none())?;
     // An earlier replay can leave a valid published prefix on this temporary
     // State. It cannot supply evidence of a snapshot start on a later check.
     if isolated_source.is_some()

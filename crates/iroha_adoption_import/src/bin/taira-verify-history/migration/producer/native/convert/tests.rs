@@ -59,14 +59,12 @@ fn the_authenticated_tip_has_the_text_that_the_old_release_writes() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_snapshot_with_another_schedule_than_the_certified_one_is_refused() {
     use iroha_data_model::sumeragi_finality::{
         SumeragiFinalityProof, taira_history::TairaOriginV1,
     };
-    let bytes: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/sumeragi/taira-adoption/1.norito"
-    ));
+    let bytes = crate::archive_fixture::proof(1);
     let genesis: SumeragiFinalityProof =
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap();
@@ -151,23 +149,17 @@ fn decisions() -> [TairaSourceAnchorV1; 2] {
     use iroha_data_model::sumeragi_finality::{
         SumeragiFinalityProof, taira_history::TairaOriginV1,
     };
-    macro_rules! proof {
-        ($name:literal) => {{
-            let bytes: &[u8] = include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../fixtures/sumeragi/taira-adoption/",
-                $name
-            ));
-            let limits = norito::canonical_decode_limits(bytes.len());
-            let proof: SumeragiFinalityProof =
-                norito::decode_canonical_with_limits(bytes, limits).unwrap();
-            proof
-        }};
-    }
-    let origin = TairaOriginV1::authenticate(&proof!("1.norito")).unwrap();
+    let proof = |height| {
+        let bytes = crate::archive_fixture::proof(height);
+        norito::decode_canonical_with_limits::<SumeragiFinalityProof>(
+            bytes,
+            norito::canonical_decode_limits(bytes.len()),
+        )
+        .unwrap()
+    };
+    let origin = TairaOriginV1::authenticate(&proof(1)).unwrap();
     let mut history = origin.into_history();
-    [proof!("2.norito"), proof!("3.norito")]
-        .map(|proof| history.advance_with_source_anchor(&proof).unwrap())
+    [proof(2), proof(3)].map(|proof| history.advance_with_source_anchor(&proof).unwrap())
 }
 
 /// An upload that stays in the archive. Its key wants to look like another line.
@@ -222,6 +214,10 @@ fn sample(snapshot: &[u8], signed: &SignedChoices, accepted: Vec<OfflineRemainde
 /// of the stopped sponsor rules. The run makes both lists again, and one that differs in either
 /// value stops it.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn signed_choices_with_another_list_are_refused() {
     use iroha_adoption_import::taira_cut::SignedList;
     use offline_money::fixture;
@@ -265,6 +261,10 @@ fn signed_choices_with_another_list_are_refused() {
 /// The four seats compare `values.json`. The same State with another accepted list must give
 /// another text there, and nothing but the two members of the list may differ.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn values_json_differs_between_two_seats_with_different_accepted_lists() {
     use offline_money::fixture;
     let snapshot = fixture::open_world().0.snapshot();
@@ -297,6 +297,10 @@ fn values_json_differs_between_two_seats_with_different_accepted_lists() {
 
 /// Surface registry and local settings differences that the root may not reveal.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn values_json_shows_the_registry_and_the_settings_that_value_3_does_not_cover() {
     use offline_money::fixture;
     let snapshot = fixture::open_world().0.snapshot();
@@ -351,6 +355,10 @@ fn values_json_shows_the_registry_and_the_settings_that_value_3_does_not_cover()
 
 /// The new State does not hold these proposals, so the printed lines must name them.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn every_archived_proposal_has_a_line_and_the_last_line_has_their_number() {
     use offline_money::fixture;
     let snapshot = fixture::open_world().0.snapshot();
@@ -371,6 +379,10 @@ fn every_archived_proposal_has_a_line_and_the_last_line_has_their_number() {
 
 /// The lines are sorted, a key stays inside its quotes, and the digest covers every line.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn every_archived_row_has_a_line_and_the_last_line_has_their_number_and_digest() {
     use offline_money::fixture;
     let snapshot = fixture::open_world().0.snapshot();
@@ -423,6 +435,10 @@ fn every_archived_row_has_a_line_and_the_last_line_has_their_number_and_digest()
 /// The signed list of refused triggers leaves out what does not go on. Only a trigger of the
 /// present image counts, and no row of another table.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn only_the_present_triggers_of_the_list_are_archived_triggers() {
     use offline_money::fixture;
     let snapshot = fixture::open_world().0.snapshot();
@@ -598,101 +614,91 @@ fn money_snapshot(height: u64, money: Option<&offline_money::fixture::World>) ->
 #[cfg(unix)]
 #[test]
 fn open_money_is_checked_before_the_archive_and_before_any_table() {
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    private(&root);
-    let snapshot = money_snapshot(22_508, None);
-    publish(&root.join(SNAPSHOT), &snapshot).unwrap();
-    let absent = root.join("absent");
-    let seat = Seat {
-        archive: &absent,
-        height: 22_508,
-        block: [1; 32],
-        result: [2; 32],
-        snapshot: &root,
-        local: &root,
-        release: &absent,
-    };
-    let source = reconstruct::parts(str::from_utf8(&snapshot).unwrap()).unwrap();
-    let world = reconstruct::parts(&source["world"]).unwrap();
-    let expected = offline_money::Tables::of(&world).err().unwrap().to_string();
-    let text = convert(&seat, Accepted::Nothing).err().unwrap().to_string();
-    assert_eq!(text, expected);
-}
-
-/// The checks that refuse the cut come first. This World is unreadable for them, and the
-/// archive does not exist. The refusal must be the one of the first check.
-#[cfg(unix)]
-#[test]
-fn a_malformed_account_table_cannot_mask_the_open_money_refusal() {
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    private(&root);
-    publish(&root.join(SNAPSHOT), br#"{"world":{"accounts":{}}}"#).unwrap();
-    let absent = root.join("absent");
-    let seat = Seat {
-        archive: &absent,
-        height: 22_508,
-        block: [1; 32],
-        result: [2; 32],
-        snapshot: &root,
-        local: &root,
-        release: &absent,
-    };
-    let world = br#"{"accounts":{}}"#;
-    let world = reconstruct::parts(str::from_utf8(world).unwrap()).unwrap();
-    let expected = offline_money::Tables::of(&world).err().unwrap().to_string();
-    let text = convert(&seat, Accepted::Nothing).err().unwrap().to_string();
-    assert_eq!(text, expected);
+    // A broken account table must not mask the wallet refusal.
+    for snapshot in [
+        br#"{"world":{"accounts":{}}}"#.to_vec(),
+        money_snapshot(22_508, None),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        private(&root);
+        publish(&root.join(SNAPSHOT), &snapshot).unwrap();
+        let absent = root.join("absent");
+        let seat = Seat {
+            archive: &absent,
+            height: 22_508,
+            block: [1; 32],
+            result: [2; 32],
+            snapshot: &root,
+            local: &root,
+            release: &absent,
+        };
+        let source = reconstruct::parts(str::from_utf8(&snapshot).unwrap()).unwrap();
+        let world = reconstruct::parts(&source["world"]).unwrap();
+        let expected = offline_money::Tables::of(&world).err().unwrap().to_string();
+        let text = convert(&seat, Accepted::Nothing).err().unwrap().to_string();
+        assert_eq!(text, expected);
+    }
 }
 
 /// The real case: 52.12 and 1 are open. Without a list the text of the money check arrives here
-/// unchanged. With the exact amounts, from the file or signed, the conversion goes on to the
-/// archive, which does not exist.
+/// unchanged. With the exact amounts, the money-only snapshot fails the account check,
+/// and the complete snapshot reaches the missing archive.
 #[cfg(unix)]
 #[test]
 fn open_money_stops_the_conversion_unless_its_exact_amount_is_accepted() {
     use offline_money::fixture;
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    private(&root);
-    let snapshot = money_snapshot(7, Some(&fixture::open_world().0));
-    publish(&root.join(SNAPSHOT), &snapshot).unwrap();
-    let absent = root.join("absent");
-    let seat = Seat {
-        archive: &absent,
-        height: 7,
-        block: [1; 32],
-        result: [2; 32],
-        snapshot: &root,
-        local: &root,
-        release: &absent,
-    };
-    let open = "offline_money_refused=1711";
-    let first = || {
-        let list = accepted_on_file(&root).unwrap();
-        let refusal = convert(&seat, Accepted::Unsigned(&list)).err().unwrap();
-        refusal.to_string()
-    };
-    let text = first();
-    assert!(text.starts_with(open), "{text}");
-    assert!(text.contains("open_units=5212 accepted_units=0"), "{text}");
-    let rows = fixture::file(&fixture::exact());
-    publish(&root.join(offline_money::RECORD), rows.as_bytes()).unwrap();
-    let text = first();
-    assert!(!text.contains("offline_money"), "{text}");
-    assert!(text.contains(absent.to_str().unwrap()), "{text}");
+    let money = fixture::open_world().0;
+    for (snapshot, complete) in [
+        (money.snapshot(), false),
+        (money_snapshot(7, Some(&money)), true),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        private(&root);
+        publish(&root.join(SNAPSHOT), &snapshot).unwrap();
+        let absent = root.join("absent");
+        let seat = Seat {
+            archive: &absent,
+            height: 7,
+            block: [1; 32],
+            result: [2; 32],
+            snapshot: &root,
+            local: &root,
+            release: &absent,
+        };
+        let check_next = |text: &str| {
+            assert!(!text.contains("offline_money"), "{text}");
+            if complete {
+                assert!(text.contains(absent.to_str().unwrap()), "{text}");
+            } else {
+                assert_eq!(text, "source_state_refused=18");
+            }
+        };
+        let open = "offline_money_refused=1711";
+        let first = || {
+            let list = accepted_on_file(&root).unwrap();
+            let refusal = convert(&seat, Accepted::Unsigned(&list)).err().unwrap();
+            refusal.to_string()
+        };
+        let text = first();
+        assert!(text.starts_with(open), "{text}");
+        assert!(text.contains("open_units=5212 accepted_units=0"), "{text}");
+        let rows = fixture::file(&fixture::exact());
+        publish(&root.join(offline_money::RECORD), rows.as_bytes()).unwrap();
+        let text = first();
+        check_next(&text);
 
-    // The file still accepts both amounts. The signed list decides, and it is empty.
-    let again = |rows| {
-        let signed = fixture::signed(&snapshot, rows);
-        reproduce(&seat, &signed).err().unwrap().to_string()
-    };
-    let text = again(Vec::new());
-    assert!(text.starts_with(open), "{text}");
-    let text = again(fixture::exact());
-    assert!(!text.contains("offline_money"), "{text}");
-    assert!(text.contains(absent.to_str().unwrap()), "{text}");
+        // The file still accepts both amounts. The signed list decides, and it is empty.
+        let again = |rows| {
+            let signed = fixture::signed(&snapshot, rows);
+            reproduce(&seat, &signed).err().unwrap().to_string()
+        };
+        let text = again(Vec::new());
+        assert!(text.starts_with(open), "{text}");
+        let text = again(fixture::exact());
+        check_next(&text);
+    }
 }
 
 /// The seat of a rehearsal, from the environment. No path or height is in the code.

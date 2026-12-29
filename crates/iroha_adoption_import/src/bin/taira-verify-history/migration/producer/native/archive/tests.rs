@@ -1,23 +1,8 @@
-//! The store frames are made from the public fixtures, which the export tool wrote.
+//! Reconstruct store frames from authenticated operator-held exports.
 use super::*;
 
-const FIXTURES: [&[u8]; 3] = [
-    include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/sumeragi/taira-adoption/1.norito"
-    )),
-    include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/sumeragi/taira-adoption/2.norito"
-    )),
-    include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/sumeragi/taira-adoption/3.norito"
-    )),
-];
-
 fn exported(height: u64) -> SumeragiFinalityProof {
-    let bytes = FIXTURES[usize::try_from(height).unwrap() - 1];
+    let bytes = crate::archive_fixture::proof(height);
     norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
         .unwrap()
 }
@@ -76,6 +61,7 @@ fn store(frames: &[Vec<u8>]) -> tempfile::TempDir {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_block_store_gives_the_same_proofs_as_the_export_tool() {
     let root = store(&[stored(1), stored(2), stored(3)]);
     let archive = Archive::open(root.path(), 3).unwrap();
@@ -88,9 +74,11 @@ fn a_block_store_gives_the_same_proofs_as_the_export_tool() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_folder_of_exported_proofs_is_read_as_it_stands() {
     let root = tempfile::tempdir().unwrap();
-    for (height, bytes) in (1..).zip(FIXTURES) {
+    for height in 1..=3 {
+        let bytes = crate::archive_fixture::proof(height);
         std::fs::write(root.path().join(format!("{height}.norito")), bytes).unwrap();
     }
     let archive = Archive::open(root.path(), 3).unwrap();
@@ -101,6 +89,7 @@ fn a_folder_of_exported_proofs_is_read_as_it_stands() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_store_for_another_cut_or_with_a_missing_block_is_refused() {
     let frames = [stored(1), stored(2), stored(3)];
     let root = store(&frames);
@@ -126,6 +115,7 @@ fn a_store_for_another_cut_or_with_a_missing_block_is_refused() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_changed_certificate_is_refused_or_changes_the_proof() {
     let frame = stored(2);
     assert_eq!(current_proof(&frame, 2).unwrap(), exported(2));
@@ -140,7 +130,11 @@ fn a_changed_certificate_is_refused_or_changes_the_proof() {
 
 #[test]
 fn a_walk_refuses_a_cut_at_or_below_the_foundation() {
-    let root = store(&[stored(1), stored(2), stored(3)]);
+    // Height validation precedes the first read of a block.
+    let root = store(&[vec![1], vec![2], vec![3]]);
     let archive = Archive::open(root.path(), 3).unwrap();
-    assert!(walk(&archive, 3, [1; 32], [1; 32]).is_err());
+    let refusal = walk(&archive, 3, [1; 32], [1; 32])
+        .err()
+        .expect("invalid cut accepted");
+    assert_eq!(refusal.to_string(), "invalid predecessor height");
 }

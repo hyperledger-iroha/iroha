@@ -411,6 +411,7 @@ pub(super) fn build_source_state(
 
 #[cfg(test)]
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_state_restores_ahead_of_its_store_only_at_the_end_of_the_archive() {
     let cut = crate::state::native_execution_tip::taira_cut_fixture::CutStore::new();
     assert!(at_taira_cut(cut.kura(), 3, 3));

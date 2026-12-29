@@ -63,6 +63,7 @@ fn load(root: &TairaCheckpointRootV1) -> Result<SumeragiFinalityVerifier, Finali
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_audited_archive_and_its_decoded_root_start_the_same_verifier_at_a() {
     let (_, anchor) = walked(A);
     assert_eq!(anchor.epoch_opening_height(), None);
@@ -98,6 +99,7 @@ fn an_audited_archive_and_its_decoded_root_start_the_same_verifier_at_a() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_started_verifier_never_reads_or_exports_an_archived_block() {
     let mut verifier = load(&root()).unwrap();
     for height in [1, 2, A, 31] {
@@ -112,6 +114,7 @@ fn a_started_verifier_never_reads_or_exports_an_archived_block() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_root_refuses_another_genesis_and_every_changed_archived_fact() {
     type Change = fn(&mut TairaCheckpointRootV1);
     load(&root()).unwrap();
@@ -192,6 +195,7 @@ fn the_root_refuses_another_genesis_and_every_changed_archived_fact() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn only_the_audited_decision_at_a_starts_the_current_format() {
     let (_, earlier) = walked(2);
     let (_, anchor) = walked(A);
@@ -224,6 +228,7 @@ fn only_the_audited_decision_at_a_starts_the_current_format() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn only_a_test_archive_names_its_own_foundation() {
     let real = (
         migration::FOUNDATION_HEIGHT,
@@ -245,6 +250,7 @@ fn only_a_test_archive_names_its_own_foundation() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_archived_epoch_without_an_opening_block_is_the_one_that_block_1_signed() {
     type Change = fn(&mut ValidatorEpochContextV1);
     let origin = TairaOriginV1::authenticate(&proof(1)).unwrap();
@@ -286,6 +292,7 @@ fn an_archived_epoch_without_an_opening_block_is_the_one_that_block_1_signed() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_archived_epoch_signs_every_current_block_up_to_its_end() {
     let verifier = load(&root()).unwrap();
     let root = verifier.taira_current_root().unwrap();
@@ -304,6 +311,7 @@ fn the_archived_epoch_signs_every_current_block_up_to_its_end() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_first_current_block_must_be_the_expected_one() {
     let verifier = load(&root()).unwrap();
     let root = verifier.taira_current_root().unwrap();
@@ -326,6 +334,7 @@ fn the_first_current_block_must_be_the_expected_one() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_epoch_after_genesis_names_the_block_that_opened_it() {
     let (_, anchor) = walked(A);
     let mut schedule = anchor.commitment().schedule.clone();
@@ -335,6 +344,7 @@ fn an_epoch_after_genesis_names_the_block_that_opened_it() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_open_election_is_restored_with_every_new_walk() {
     // No public original freezes an election. Block 2 stands in for that archived boundary.
     let verifier = load(&root()).unwrap();
@@ -356,10 +366,9 @@ fn an_open_election_is_restored_with_every_new_walk() {
     assert_eq!(restarted.decisions.len(), 1);
 }
 
-/// The compact reader now asks for the genesis hash and not for the signed body. For a decoded
-/// genesis the answer must stay exactly the old one, and an archive walk must stay refused.
+/// For a decoded genesis the compact reader still returns the original hash.
 #[test]
-fn the_genesis_hash_for_light_readers_changes_only_above_the_archive() {
+fn a_light_reader_uses_the_hash_of_the_ordinary_signed_genesis() {
     let fixture = NativeFinalityFixture::new();
     let ordinary = fixture.verifier();
     assert_eq!(
@@ -371,7 +380,11 @@ fn the_genesis_hash_for_light_readers_changes_only_above_the_archive() {
         fixture.genesis().hash()
     );
     SumeragiCommitVerifierV1::new(&ordinary).unwrap();
+}
 
+#[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+fn the_genesis_hash_for_light_readers_changes_only_above_the_archive() {
     let (history, _) = walked(A);
     assert_eq!(
         history.native.restart_genesis_hash().unwrap_err(),
@@ -390,6 +403,7 @@ fn the_genesis_hash_for_light_readers_changes_only_above_the_archive() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_compact_checkpoint_selects_no_epoch_below_the_archive_boundary() {
     let mut verifier = load(&root()).unwrap();
     let checkpoint = SumeragiCommitCheckpointV1::from_authenticated_genesis(&verifier).unwrap();
@@ -412,10 +426,15 @@ fn a_compact_checkpoint_selects_no_epoch_below_the_archive_boundary() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_portable_prefix_starts_at_the_archive_only_on_the_original_network() {
     let verifier = load(&root()).unwrap();
     let prefix = PortablePrefixVerifierV1::above_taira_archive(&verifier).unwrap();
     assert_eq!(prefix.height(), A);
+}
+
+#[test]
+fn an_ordinary_network_has_no_archive_for_a_portable_prefix() {
     let ordinary = NativeFinalityFixture::new().verifier();
     assert!(PortablePrefixVerifierV1::above_taira_archive(&ordinary).is_err());
 }

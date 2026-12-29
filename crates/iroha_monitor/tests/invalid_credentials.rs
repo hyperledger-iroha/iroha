@@ -17,7 +17,6 @@ fn invalid_endpoint_surfaces_warning() {
             &format!("http://{}", stub.addr),
             "--interval",
             "200",
-            "--no-theme",
         ],
         7,
     );

@@ -192,18 +192,17 @@ mod tests {
         }
     }
 
-    /// The repository's template names relative folders. They count from the folder in which the
-    /// node is started, and nothing else is assumed when nobody names it.
+    /// A seat can add relative manifest folders to the public configuration. Only the
+    /// directory in which the node is started can resolve those paths.
     #[test]
-    fn the_folders_of_the_template_count_from_the_named_node_directory() {
+    fn relative_manifest_folders_count_from_the_named_node_directory() {
         let template = TomlSource::inline(
             include_str!("../../../../../../../../configs/soranexus/taira/config.toml")
                 .parse()
                 .unwrap(),
         );
-        let registry = &template.table()["nexus"]["registry"];
-        let [manifests, cache] = ["manifest_directory", "cache_directory"]
-            .map(|name| registry[name].as_str().expect("the template sets both"));
+        assert!(template.table()["nexus"].get("registry").is_none());
+        let [manifests, cache] = ["fixtures/manifests", "fixtures/cache"];
         assert!(Path::new(manifests).is_relative() && Path::new(cache).is_relative());
         let text = file(&format!(
             "[nexus.registry]\nmanifest_directory = '{manifests}'\ncache_directory = '{cache}'\n"

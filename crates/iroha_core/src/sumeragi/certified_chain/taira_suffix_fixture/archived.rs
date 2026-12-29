@@ -4,14 +4,14 @@
 //! epoch. No test has a key of the real committee. So a test that lets seats vote A+1 needs an
 //! archive whose A already names its own keys. The ledger block, its transactions, its execution
 //! and its parent stay those of the public original. The consensus header, the certified schedule,
-//! the availability signature and the commit certificate are new. The archive verifier checks all
-//! of them. It cannot know that A-1 certified this committee, so the caller registers that one
-//! statement with [`TairaHistoryV1::use_test_committee_before_archived`].
+//! the active SCCP committee root, the availability signature and the commit certificate are new.
+//! The archive verifier checks all of them. It cannot know that A-1 certified this committee,
+//! so the caller registers that fact with [`TairaHistoryV1::use_test_committee_before_archived`].
 
 use super::*;
 use crate::sumeragi::certified_chain::archived_decision::fixture::reframe;
 use iroha_data_model::sumeragi_finality::{
-    FinalityValidator, SumeragiFinalityProof, taira_history::TairaHistoryV1,
+    FinalityValidator, SumeragiFinalityProof, context_committee_root, taira_history::TairaHistoryV1,
 };
 
 /// The resultless proposal that the validators of an archived block signed.
@@ -23,6 +23,20 @@ fn proposal(proof: &SumeragiFinalityProof) -> Vec<u8> {
         let absent = norito::codec::encode_adaptive(&None::<CommitCertificate>);
         vec![absent.clone(), absent]
     })
+}
+
+// Only the test seats certify A. Preserve SCCP activity, messages and history, and
+// refuse a change of generation: A lies inside the single fixture epoch.
+fn rebind_committee(
+    header: SccpFinalityHeaderV1,
+    epoch: &ValidatorEpochContextV1,
+) -> SccpFinalityHeaderV1 {
+    assert!(header.is_active(), "A has an active SCCP generation");
+    assert!(!header.is_rotation(), "the fixture does not rotate at A");
+    let mut fields = header.fields();
+    fields.committee_root = context_committee_root(epoch).unwrap();
+    assert_ne!(fields.committee_root, header.committee_root());
+    SccpFinalityHeaderV1::from_fields(&fields).unwrap()
 }
 
 impl SuffixAuthor {
@@ -54,21 +68,28 @@ impl SuffixAuthor {
             ..original.clone()
         };
         let (header, availability) = author.seal(&crypto, header, &payload);
-        let mut commitment = anchor.commitment().clone();
-        assert!(
-            commitment.beacon.is_none() && !anchor.active_result(),
-            "a pulse or an active result would name the original committee"
-        );
-        commitment.schedule = author.outcome(height, None);
-        let preimage = CertifiedResultV1::new(
-            SccpFinalityHeaderV1::inactive(
-                *author.network.as_bytes(),
+        let scope = SumeragiRootScope::Global.into();
+        let certified =
+            CertifiedResultV1::decode(anchor.archive_certificate().result_preimage(), scope)
+                .unwrap();
+        certified
+            .check_block(
                 height,
                 u64::try_from(anchor.header().creation_time().as_millis()).unwrap(),
             )
-            .unwrap(),
+            .unwrap();
+        let (original_header, mut commitment) = certified.into_parts();
+        assert_eq!(&commitment, anchor.commitment());
+        assert_eq!(original_header.is_active(), anchor.active_result());
+        assert!(
+            commitment.beacon.is_none(),
+            "a pulse would name the original committee"
+        );
+        commitment.schedule = author.outcome(height, None);
+        let preimage = CertifiedResultV1::new(
+            rebind_committee(original_header, &commitment.schedule.current),
             commitment,
-            SumeragiRootScope::Global.into(),
+            scope,
         )
         .unwrap()
         .preimage()
@@ -107,6 +128,38 @@ mod tests {
     use iroha_crypto::Algorithm;
 
     #[test]
+    fn resigning_preserves_active_sccp_messages_and_history_under_the_new_committee() {
+        use iroha_data_model::sumeragi_finality::{
+            SccpFinalityHeaderFieldsV1, certified_result::FLAG_ACTIVE,
+        };
+
+        let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new(b"synthetic committee test"),
+        ));
+        let mut keys = crate::sumeragi::test_chain::fixture_keys();
+        keys.sort_by_key(|key| core_key(key.public_key()).unwrap());
+        let epoch = fixture_epoch(network, &keys, 1_000);
+        let mut fields = SccpFinalityHeaderFieldsV1 {
+            network_id: *network.as_bytes(),
+            height: 3,
+            timestamp_ms: 3_000,
+            flags: FLAG_ACTIVE,
+            message_count: 1,
+            sccp_root: [2; 32],
+            history_size: 2,
+            history_root: [3; 32],
+            generation: 1,
+            committee_root: [4; 32],
+            ..SccpFinalityHeaderFieldsV1::default()
+        };
+        let original = SccpFinalityHeaderV1::from_fields(&fields).unwrap();
+        let changed = rebind_committee(original, &epoch);
+        fields.committee_root = context_committee_root(&epoch).unwrap();
+        assert_eq!(changed.fields(), fields);
+    }
+
+    #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn a_registered_committee_lets_every_walk_take_exactly_the_block_that_it_signed() {
         let archive = ArchiveFixture::new();
         let anchor = archive.anchor();
@@ -150,6 +203,7 @@ mod tests {
         // The ledger block and its execution are the original ones.
         assert_eq!(changed.header(), anchor.header());
         assert_eq!(changed.block_hash(), anchor.block_hash());
+        assert_eq!(changed.active_result(), anchor.active_result());
         assert_eq!(
             changed.commitment().execution,
             anchor.commitment().execution

@@ -657,14 +657,32 @@ and the context hash from the authenticated genesis handshake. Missing,
 oversized or altered inputs fail with code 1314. The preimage stays out
 of generated records and release packages.
 
-Run the original archive replay separately on the isolated host. Only this
-test reads `TAIRA_MIGRATION_INPUT_DIR`.
+Keep the signed historical originals outside the checkout. They contain
+former routing and committee settings. The offline commands
+`taira-observe-boundary` and `taira-verify-snapshot` take the proof directory
+as their first argument and authenticate its `1.norito`. Keep that same
+genesis proof in the source directory for native state and currency
+conversion, in the local directory for authorization and transition
+verification, and beside the snapshot for boundary review and
+`taira-verify-history --migration address-table`. The address table command
+authenticates `1.norito` in the snapshot's private directory before deriving
+the gas custody identity or publishing any rows.
 
-```sh
-TAIRA_MIGRATION_INPUT_DIR="$SOURCE" cargo test --offline -p iroha_adoption_import \
-  --features native-successor --bin taira-verify-history \
-  original_context_binds_the_complete_tail_and_only_the_original_staking_profile -- --ignored
-```
+For archive qualification, supply a private directory with
+`source-nexus-amx-context.bin` and the four original proofs `1.norito`,
+`2.norito`, `3.norito` and `31.norito`. Run
+`python3 scripts/replay_adoption_archive.py "$SOURCE"` on the isolated host.
+The replay selects the archive-dependent Rust cases and checks each result.
+The ordinary unit suites continue to run synthetic and malformed-input tests.
+
+The ordinary Apple suite exercises native rejection of malformed input
+from a small caller stack. For signed replay, put
+`kagemusha-public-checkpoint49.norito` and `kagemusha-public-proof49-50-page.json`
+in an absolute directory outside the checkout. Run
+`TAIRA_MIGRATION_INPUT_DIR="$SOURCE" python3.12 scripts/test_swift_local.py`.
+This adds the two `TAIRA_ARCHIVE_REPLAY` tests to the full suite. The tests
+require the exact lengths and digests of both originals. Verify both signed
+cases ran before accepting the archive replay.
 
 Require the pre-policy layout and decode
 exactly eleven staking fields. Check both validator modes and the
@@ -2236,10 +2254,11 @@ taira-checkpoint-check [--tip-compared HEIGHT BLOCK_HASH CONTEXT_ID] \
   "$CHECKPOINT" migration-request.bin taira-migration-certificate.norito
 ```
 
-The two other files are the statement and the certificate of operation 4. The program accepts
-the statement only with the signatures of the four validators that block 1 of the network
-names. The checkpoint must name exactly the same encoding boundary. The program reads three
-files, writes none and contacts nobody. The client release ships the checkpoint together with
+The other two arguments name the statement and the certificate from operation 4.
+Place the original genesis proof `1.norito` beside `migration-request.bin`. The program
+authenticates the proof and checks the statement against all four validators named in
+block 1. The checkpoint must name exactly the same encoding boundary. The program reads
+four files, writes none and contacts nobody. The client release ships the checkpoint together with
 the eight boundary values that it prints: `network`, `foundation_height`, `foundation_block`,
 `last_archived`, `archived_block`, `archived_result`, `current_block` and `current_result`.
 

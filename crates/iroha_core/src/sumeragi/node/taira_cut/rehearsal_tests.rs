@@ -11,7 +11,8 @@
 //!
 //! Each scenario runs in a child process of its own. The views and limits are real time, so run
 //! this module by itself with one test thread (`RUST_TEST_THREADS=1`, or `--test-threads=1` and
-//! the filter `rehearsal_tests`). The lock in `alone` keeps the scenarios apart only inside one
+//! the filter `rehearsal_tests` with `--ignored` and the authenticated archive).
+//! The lock in `alone` keeps the scenarios apart only inside one
 //! test process, not under a runner that starts one process for each test.
 //!
 //! A scenario that hangs ends its own process after a limit and prints what it waited for.
@@ -39,14 +40,24 @@ const SHORT: Duration = Duration::from_secs(10);
 const LONG: Duration = Duration::from_mins(1);
 
 /// Run `scenario` in a child process that runs only the test `name`.
-fn alone(name: &str, scenario: impl FnOnce()) {
+fn alone(name: &str, scenario: impl FnOnce() + Send + 'static) {
     static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock();
     let (_, module) = module_path!().split_once("::").unwrap();
     if !crate::unit_test_support::run_in_isolated_harness(&format!("{module}::{name}")) {
         in_time(SCENARIO_LIMIT, name.to_owned(), || {
-            start_process();
-            scenario();
+            // Like the native replay tests, the four-seat fixture needs more
+            // stack than a debug libtest worker. Keep the process watchdog active.
+            std::thread::Builder::new()
+                .name("isolated-cut-rehearsal".into())
+                .stack_size(32 * 1024 * 1024)
+                .spawn(move || {
+                    start_process();
+                    scenario();
+                })
+                .unwrap()
+                .join()
+                .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
         });
     }
 }
@@ -118,6 +129,7 @@ fn finish_second(
 /// results and State roots, and each block carries exactly its chosen transaction. A third
 /// transaction gets no block.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn four_seats_make_both_blocks_with_the_same_bytes_results_and_roots() {
     alone(
         "four_seats_make_both_blocks_with_the_same_bytes_results_and_roots",
@@ -161,6 +173,7 @@ fn four_seats_make_both_blocks_with_the_same_bytes_results_and_roots() {
 /// transaction. No other seat votes for it. The next leader's block becomes final, and the
 /// deviating seat finishes it too.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_foreign_block_gets_no_certificate_and_the_next_leader_finishes() {
     alone(
         "a_foreign_block_gets_no_certificate_and_the_next_leader_finishes",
@@ -264,6 +277,7 @@ fn stopped_after(kind: Kind) {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_seat_stopped_after_its_prepare_signs_only_the_same_vote_again() {
     alone(
         "a_seat_stopped_after_its_prepare_signs_only_the_same_vote_again",
@@ -272,6 +286,7 @@ fn a_seat_stopped_after_its_prepare_signs_only_the_same_vote_again() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_seat_stopped_after_its_commit_signs_only_the_same_vote_again() {
     alone(
         "a_seat_stopped_after_its_commit_signs_only_the_same_vote_again",
@@ -282,6 +297,7 @@ fn a_seat_stopped_after_its_commit_signs_only_the_same_vote_again() {
 /// The first proposal of A+1 never arrives. The view ends with a certificate, the next leader
 /// proposes another block, and that one becomes final and names the skipped leader.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_lost_first_proposal_changes_the_view_and_a_second_block_is_final() {
     alone(
         "a_lost_first_proposal_changes_the_view_and_a_second_block_is_final",
@@ -333,6 +349,7 @@ fn a_lost_first_proposal_changes_the_view_and_a_second_block_is_final() {
 /// Three seats finish both blocks. The fourth starts afterwards at A and gets them from the
 /// others. No transaction is handed to it.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_late_fourth_seat_fetches_both_blocks() {
     alone("a_late_fourth_seat_fetches_both_blocks", || {
         let mut copies = copies(4);
@@ -362,6 +379,7 @@ fn a_late_fourth_seat_fetches_both_blocks() {
 /// The step that finishes the cut replays both blocks on a new copy at A. They pass only in
 /// order, and the State ends with the same root as that of a seat that voted.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_new_copy_replays_both_blocks_in_order_to_the_same_root() {
     alone(
         "a_new_copy_replays_both_blocks_in_order_to_the_same_root",
@@ -399,6 +417,7 @@ fn a_new_copy_replays_both_blocks_in_order_to_the_same_root() {
 /// Ruling 55, the first half. One seat has new choices, and the others still vote a block of the
 /// earlier ones. Without a certificate the seat neither votes nor stops. With one it finishes.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_block_of_earlier_choices_waits_for_its_certificate() {
     alone(
         "a_block_of_earlier_choices_waits_for_its_certificate",
@@ -488,6 +507,7 @@ fn all_change_their_choices(lost: Kind) -> (Rehearsal, [[SignedTransaction; 2]; 
 /// there is a certificate for that, but no Commit. Then all four take the new choices. The next
 /// leader offers the same block again, and all finish it with its earlier transaction.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_prepared_block_of_earlier_choices_is_finished_after_all_changed() {
     alone(
         "a_prepared_block_of_earlier_choices_is_finished_after_all_changed",
@@ -511,6 +531,7 @@ fn a_prepared_block_of_earlier_choices_is_finished_after_all_changed() {
 /// The same without a certificate. The votes for the earlier block stand in all records and hold
 /// nobody back: a later leader's block with the new transaction is final.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn old_votes_without_a_certificate_do_not_stop_the_new_choices() {
     alone(
         "old_votes_without_a_certificate_do_not_stop_the_new_choices",
@@ -530,6 +551,7 @@ fn old_votes_without_a_certificate_do_not_stop_the_new_choices() {
 /// the new choices, and the unused new first transaction still lies in every queue. A+2 carries
 /// only the new second one.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn after_an_earlier_first_block_the_second_carries_only_the_new_transaction() {
     alone(
         "after_an_earlier_first_block_the_second_carries_only_the_new_transaction",
@@ -571,6 +593,7 @@ fn after_an_earlier_first_block_the_second_carries_only_the_new_transaction() {
 /// The control. Two seats prepare the same block and reach no certificate, neither for the block
 /// nor for the end of the view. A third one is enough for both blocks.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn two_seats_finish_nothing_and_a_third_is_enough() {
     alone("two_seats_finish_nothing_and_a_third_is_enough", || {
         let mut copies = copies(3);

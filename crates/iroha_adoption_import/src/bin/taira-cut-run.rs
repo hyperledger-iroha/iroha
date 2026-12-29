@@ -39,6 +39,9 @@ use std::{
 use iroha_crypto::Hash;
 use iroha_data_model::sumeragi_finality::{MAX_FINALITY_BLOCK_BYTES, SumeragiFinalityProof};
 
+#[cfg(test)]
+use iroha_data_model::archive_fixture;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[path = "taira-cut-run/cutrun.rs"]

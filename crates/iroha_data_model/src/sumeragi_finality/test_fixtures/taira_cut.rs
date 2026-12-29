@@ -60,15 +60,7 @@ const TRANSCRIPT: [u8; 32] = [3; 32];
 
 /// The public originals of the network, as the archive holds them.
 fn original(height: u64) -> SumeragiFinalityProof {
-    let bytes: &[u8] = match height {
-        1 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-        2 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-        3 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/3.norito"),
-        LAST_ARCHIVED => {
-            include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/31.norito")
-        }
-        _ => panic!("no public original at height {height}"),
-    };
+    let bytes = crate::archive_fixture::proof(height);
     norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
         .expect("public original")
 }
@@ -482,7 +474,7 @@ impl TairaCutFixture {
     /// Two fixtures with another `label` are two different continuations of the same archive.
     ///
     /// # Panics
-    /// `tip` is not above A.
+    /// `tip` is not above A or `TAIRA_MIGRATION_INPUT_DIR` lacks the authenticated archive.
     #[must_use]
     pub fn new(label: &str, tip: u64) -> Self {
         Self::with_later_label(label, label, tip)
@@ -494,7 +486,7 @@ impl TairaCutFixture {
     /// hold two different certified blocks A+2. Only a committee that signs twice can do this.
     ///
     /// # Panics
-    /// `tip` is not above A.
+    /// `tip` is not above A or `TAIRA_MIGRATION_INPUT_DIR` lacks the authenticated archive.
     #[must_use]
     pub fn with_later_label(label: &str, later: &str, tip: u64) -> Self {
         assert!(tip > LAST_ARCHIVED, "no current block at or below A");
@@ -602,6 +594,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn the_blocks_above_the_cut_pass_the_ordinary_verifier_over_two_epoch_boundaries() {
         let tip = SETTLING + 4;
         let fixture = TairaCutFixture::new("taira-cut-fixture", tip);
@@ -623,6 +616,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn another_label_is_another_continuation_of_the_same_archive() {
         let [first, second] = ["first", "second"].map(|label| {
             let fixture = TairaCutFixture::new(label, LAST_ARCHIVED + 1);

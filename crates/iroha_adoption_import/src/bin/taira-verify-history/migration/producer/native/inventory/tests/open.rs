@@ -213,8 +213,8 @@ fn another_number_or_word_in_a_row_is_refused() {
         ("nfts", r#""note""#, r#""notes""#),
         (
             "ram_lfe_program_policies",
-            r#""active":false"#,
             r#""active":true"#,
+            r#""active":false"#,
         ),
         (
             "repo_agreements",

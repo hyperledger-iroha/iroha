@@ -288,6 +288,9 @@ mod tests {
         assert_eq!(quiet().fast_enough(seconds(3)).unwrap(), None);
         let almost = Duration::from_millis(5_999);
         let warning = quiet().fast_enough(almost).unwrap().unwrap();
+        // The four seats synchronize at the start of the trials.
+        assert!(TOGETHER.contains("When all four seats show this text, press Return on all four"));
+        assert!(TOGETHER.contains("all four execute at the same moment"));
         // The seats have already started the trials. Do not repeat the startup prompt.
         assert!(!warning.contains("press Return"), "{warning}");
         for part in [

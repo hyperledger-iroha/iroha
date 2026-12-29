@@ -13,6 +13,11 @@
     )
 )]
 mod model_mutation_guard;
+
+#[cfg(any(test, feature = "test-fixtures"))]
+#[path = "tests/archive_fixture.rs"]
+pub mod archive_fixture;
+
 #[cfg(test)]
 extern crate self as iroha_data_model;
 // One allocator owner per Model unit-test binary; the standalone target reuses this source.

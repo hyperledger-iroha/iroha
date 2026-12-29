@@ -24,6 +24,7 @@ fn served(prepared: &ParentServicePreparation) -> *const u8 {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_preparation_serves_the_certificate_of_the_named_proof_file() {
     let store = CutStore::new();
     let view = store.state().view();
@@ -65,6 +66,7 @@ fn a_preparation_serves_the_certificate_of_the_named_proof_file() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_named_certificate_is_refused_out_of_order_or_for_another_block() {
     let store = CutStore::new();
     let view = store.state().view();

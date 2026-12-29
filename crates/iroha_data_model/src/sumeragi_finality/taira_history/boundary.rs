@@ -137,6 +137,7 @@ mod tests {
         )
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn archive_is_strictly_after_the_immutable_foundation() {
         let (cut, hashes) = fixture();
@@ -170,6 +171,7 @@ mod tests {
         }
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn a_gap_or_wrong_result_cannot_advance_the_verified_prefix() {
         let (mut cut, _) = fixture();

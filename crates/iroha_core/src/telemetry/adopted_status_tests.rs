@@ -147,6 +147,7 @@ fn sums(telemetry: &Telemetry) -> [u64; 5] {
 }
 
 #[tokio::test(start_paused = true)]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn an_adopted_network_reports_its_true_height_and_counts_from_the_cut() {
     let sut = AdoptedStatus::start(AdoptedTairaStore::new(2, 2));
     let tip_time = sut.store.block(A + 2).header().creation_time();
@@ -177,6 +178,7 @@ async fn an_adopted_network_reports_its_true_height_and_counts_from_the_cut() {
 }
 
 #[tokio::test(start_paused = true)]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn a_later_sync_continues_after_the_last_classified_current_block() {
     let sut = AdoptedStatus::start(AdoptedTairaStore::new(3, 2));
     assert_eq!(sut.status().await.unwrap().1, A + 2);
@@ -196,6 +198,7 @@ async fn a_later_sync_continues_after_the_last_classified_current_block() {
 }
 
 #[tokio::test(start_paused = true)]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn a_state_that_grows_over_the_cut_counts_from_the_first_current_block() {
     let sut = AdoptedStatus::start(AdoptedTairaStore::new(2, 1));
     // State below A: there is no true status yet. Nothing is kept from the refused request.
@@ -232,6 +235,7 @@ async fn a_state_that_grows_over_the_cut_counts_from_the_first_current_block() {
 }
 
 #[tokio::test(start_paused = true)]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn a_restart_between_two_chunks_counts_every_current_block_once() {
     // A chunk holds 64 blocks, so the walk ends its first chunk at A+64 and needs a second.
     let sut = AdoptedStatus::start(AdoptedTairaStore::new(65, 65));
@@ -303,6 +307,7 @@ async fn an_ordinary_network_still_reads_and_counts_every_block_from_genesis() {
 }
 
 #[tokio::test(start_paused = true)]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn a_missing_first_current_block_is_reported_and_adds_nothing() {
     let sut = AdoptedStatus::start(AdoptedTairaStore::new(2, 2));
     let first = NonZeroUsize::new(4).unwrap();
@@ -325,6 +330,7 @@ async fn a_missing_first_current_block_is_reported_and_adds_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn a_missing_later_current_block_adds_nothing_from_its_chunk() {
     let sut = AdoptedStatus::start(AdoptedTairaStore::new(3, 3));
     sut.store
@@ -345,6 +351,7 @@ async fn a_missing_later_current_block_adds_nothing_from_its_chunk() {
 }
 
 #[tokio::test(start_paused = true)]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn an_archive_without_its_checkpoint_keeps_the_refusal_of_kura() {
     let sut = AdoptedStatus::start(AdoptedTairaStore::with(Adoption {
         stored: 2,
@@ -364,6 +371,7 @@ async fn an_archive_without_its_checkpoint_keeps_the_refusal_of_kura() {
 }
 
 #[tokio::test(start_paused = true)]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn a_state_that_differs_from_the_signed_boundary_at_a_is_refused() {
     let archive = ArchiveFixture::new();
     let blocks = SuffixAuthor::after(

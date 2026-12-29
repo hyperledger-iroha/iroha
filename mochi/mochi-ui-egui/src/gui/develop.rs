@@ -15,30 +15,22 @@ use mochi_core::{
 /// Instruction builder choices, in their segmented-control order.
 const ACTIONS: [&str; 4] = ["Mint", "Burn", "Transfer", "Register account"];
 
-/// The Contracts view's call/view form; it survives view switches but not network changes.
-#[derive(Clone, Debug)]
-pub(super) struct CallForm {
-    pub(super) alias: String,
-    pub(super) entrypoint: String,
-    pub(super) arguments: String,
-    /// Fee cap in the generated fee asset, as typed.
-    pub(super) max_fee: String,
-    /// The last result, or why it failed.
-    pub(super) output: Option<Result<String, String>>,
-}
+mod calls;
 
-impl Default for CallForm {
-    fn default() -> Self {
-        Self {
-            alias: String::new(),
-            entrypoint: String::new(),
-            arguments: "{}".into(),
-            // Generous on a localnet: gas at Kagami's default budget fits well inside it.
-            max_fee: "100".into(),
-            output: None,
-        }
-    }
+#[cfg(test)]
+pub(super) fn tests_shop() -> std::sync::Arc<mochi_core::developer::ContractInstance> {
+    use std::sync::{Arc, OnceLock};
+    static SHOP: OnceLock<Arc<mochi_core::developer::ContractInstance>> = OnceLock::new();
+    Arc::clone(SHOP.get_or_init(|| {
+        Arc::new(
+            mochi_core::developer::ContractInstance::test_interface(include_str!(
+                "../../../fixtures/proofs/MochiShop.ko"
+            ))
+            .unwrap(),
+        )
+    }))
 }
+pub(super) use calls::{CallForm, ContractInspection, Invocation};
 
 /// A JSON object with one placeholder per declared parameter, e.g. `{"start": "0"}`.
 pub(super) fn argument_template<'a>(
@@ -110,6 +102,9 @@ impl ReviewStatus {
 /// What the review card's buttons ask for.
 enum ReviewAction {
     Submit,
+    Transaction(String),
+    Block(u64),
+    Token(String),
     Close,
     CreateToken,
     /// Send the developer's balance of this definition instead of minting it.
@@ -270,6 +265,16 @@ pub(crate) fn is_contract_input(path: &std::path::Path) -> bool {
 }
 
 impl Desktop {
+    /// Keep submitted receipts visible while editing. Neither an old signature nor
+    /// a quote still on its way back may authorize a different draft.
+    pub(super) fn invalidate_review(&mut self) {
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        if self.submission.is_none() {
+            self.preview = None;
+            self.reveal_review = false;
+        }
+    }
+
     pub(super) fn composer(&mut self, ui: &mut Ui) {
         let _address_profile = self.selected.as_ref().map(|selected| {
             iroha_data_model::account::address::ChainDiscriminantGuard::enter(
@@ -279,7 +284,7 @@ impl Desktop {
         let palette = widgets::palette(ui);
         widgets::page_title(
             ui,
-            "Transactions",
+            "Compose a transaction",
             "Build instructions, review the exact signed transaction, then submit it once.",
         );
         widgets::card(ui, |ui| {
@@ -290,32 +295,41 @@ impl Desktop {
                 .enumerate()
                 .map(|(index, label)| (index, *label))
                 .collect::<Vec<_>>();
-            widgets::segmented(ui, &mut self.action, &options);
+            let mut edited = widgets::segmented(ui, &mut self.action, &options);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.asset)
-                        .hint_text(if self.action == 3 {
-                            "Account ID"
-                        } else {
-                            "Asset ID"
-                        })
-                        .desired_width(420.0),
-                );
+                edited |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.asset)
+                            .hint_text(if self.action == 3 {
+                                "Account ID"
+                            } else {
+                                "Asset ID"
+                            })
+                            .desired_width(420.0),
+                    )
+                    .changed();
                 if self.action != 3 {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.quantity)
-                            .hint_text("Quantity")
-                            .desired_width(110.0),
-                    );
+                    edited |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.quantity)
+                                .hint_text("Quantity")
+                                .desired_width(110.0),
+                        )
+                        .changed();
                 }
             });
             if self.action == 2 {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.destination)
-                        .hint_text("Destination account ID")
-                        .desired_width(540.0),
-                );
+                edited |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.destination)
+                            .hint_text("Destination account ID")
+                            .desired_width(540.0),
+                    )
+                    .changed();
+            }
+            if edited {
+                self.invalidate_review();
             }
             if ui
                 .button(format!("{}  Add instruction", icon::NEW))
@@ -349,7 +363,7 @@ impl Desktop {
                 )
                 .changed()
             {
-                self.preview = None;
+                self.invalidate_review();
             }
             ui.horizontal(|ui| {
                 if ui
@@ -363,7 +377,7 @@ impl Desktop {
                 }
                 if ui.button("Clear draft").clicked() {
                     self.drafts = "[]".into();
-                    self.preview = None;
+                    self.invalidate_review();
                 }
             });
         });
@@ -394,7 +408,7 @@ impl Desktop {
         match result {
             Ok(drafts) => {
                 self.drafts = drafts;
-                self.preview = None;
+                self.invalidate_review();
             }
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -426,8 +440,16 @@ impl Desktop {
         };
         let network = selected.network.clone();
         let peer = self.peer;
-        self.preview = None;
+        // Replace settled evidence only after a new review succeeds.
+        self.invalidate_review();
+        self.review_origin = if drafts_json.is_some() {
+            View::Accounts
+        } else {
+            View::Composer
+        };
+        let revision = self.draft_revision;
         self.spawn(move || Message::Previewed {
+            revision,
             result: handle
                 .block_on(network.preview(peer, &drafts))
                 .map_err(|error| error.to_string()),
@@ -448,8 +470,12 @@ impl Desktop {
         };
         let network = selected.network.clone();
         let peer = self.peer;
-        self.preview = None;
+        // Replace settled evidence only after a new review succeeds.
+        self.invalidate_review();
+        self.review_origin = View::Accounts;
+        let revision = self.draft_revision;
         self.spawn(move || Message::Previewed {
+            revision,
             result: handle
                 .block_on(network.preview_token(peer, &name, &label, &supply))
                 .map_err(|error| error.to_string()),
@@ -457,12 +483,25 @@ impl Desktop {
         });
     }
 
-    /// The reviewed, signed transaction shared by Accounts and Transactions, with how its
+    /// The reviewed, signed transaction shared by Accounts and Compose, with how its
     /// single submission settled.
     pub(super) fn transaction_preview(&mut self, ui: &mut Ui, ledger: Option<&LedgerSnapshot>) {
         let Some(preview) = &self.preview else {
             return;
         };
+        if self.submission.is_none() && self.view != self.review_origin {
+            if ui
+                .link(format!(
+                    "Return to the signed review in {}",
+                    self.review_origin.label()
+                ))
+                .clicked()
+            {
+                self.view = self.review_origin;
+                self.reveal_review = true;
+            }
+            return;
+        }
         let palette = widgets::palette(ui);
         let developer = self
             .selected
@@ -543,10 +582,7 @@ impl Desktop {
                         if let Some(exact) = exact {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(exact)
-                                        .small()
-                                        .monospace()
-                                        .color(palette.faint),
+                                    RichText::new(exact).monospace().color(palette.muted),
                                 )
                                 .wrap(),
                             )
@@ -687,7 +723,7 @@ impl Desktop {
                     ReviewStatus::Signed => {
                         if ui
                             .add_enabled(
-                                !self.busy,
+                                !self.busy && self.ready(),
                                 widgets::primary_button(palette, "Submit reviewed transaction"),
                             )
                             .clicked()
@@ -695,7 +731,15 @@ impl Desktop {
                             action = Some(ReviewAction::Submit);
                         }
                     }
-                    ReviewStatus::Applied(_) => {
+                    ReviewStatus::Applied(height) => {
+                        if ui.button(format!("Open block #{height}")).clicked() {
+                            action = Some(ReviewAction::Block(*height));
+                        }
+                        if let Some(definition) = created_token(preview)
+                            && ui.button("View token").clicked()
+                        {
+                            action = Some(ReviewAction::Token(definition));
+                        }
                         if ui.add(widgets::primary_button(palette, "Done")).clicked() {
                             action = Some(ReviewAction::Close);
                         }
@@ -706,6 +750,15 @@ impl Desktop {
                         }
                     }
                     ReviewStatus::Submitting | ReviewStatus::Unconfirmed(_) => {}
+                }
+                if matches!(
+                    status,
+                    ReviewStatus::Applied(_)
+                        | ReviewStatus::Unconfirmed(_)
+                        | ReviewStatus::Rejected(_)
+                ) && ui.button("Inspect transaction").clicked()
+                {
+                    action = Some(ReviewAction::Transaction(preview.hash().to_owned()));
                 }
                 if ui.button("Copy signed Norito hex").clicked() {
                     widgets::copy_to_clipboard(
@@ -728,6 +781,12 @@ impl Desktop {
         }
         match action {
             Some(ReviewAction::Submit) => self.submit_reviewed(),
+            Some(ReviewAction::Transaction(hash)) => self.inspect_transaction(&hash),
+            Some(ReviewAction::Token(definition)) => self.inspect_definition(&definition),
+            Some(ReviewAction::Block(height)) => {
+                self.view = View::Blocks;
+                self.open_block(height);
+            }
             Some(ReviewAction::Close) => {
                 self.preview = None;
                 self.submission = None;
@@ -752,6 +811,13 @@ impl Desktop {
 
     /// Submit the reviewed preview once, then wait for the network to settle its original hash.
     pub(super) fn submit_reviewed(&mut self) {
+        if self.busy
+            || self.submission.is_some()
+            || !self.ready()
+            || self.view != self.review_origin
+        {
+            return;
+        }
         let (Some(selected), Some(handle), Some(preview)) = (
             &self.selected,
             self.runtime.as_ref().map(|r| r.handle().clone()),
@@ -766,7 +832,9 @@ impl Desktop {
             hash: hash.clone(),
             outcome: None,
         });
+        let revision = self.draft_revision;
         self.spawn(move || Message::Submitted {
+            revision,
             result: handle
                 .block_on(network.submit(peer, &preview))
                 .map_err(|error| error.to_string()),
@@ -799,14 +867,20 @@ impl Desktop {
                 });
             });
             ui.add_space(4.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.contract_path)
-                    .hint_text("Contract path")
-                    .desired_width(f32::INFINITY),
-            );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.contract_path)
+                        .hint_text("Contract path")
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                self.reset_contract_options();
+            }
+            self.contract_proof_controls(ui);
             ui.add(
                 egui::TextEdit::singleline(&mut self.contract_alias)
-                    .hint_text("Alias (optional; generated in the selected dataspace)")
+                    .hint_text("Alias (optional, generated in the selected data space)")
                     .desired_width(f32::INFINITY),
             );
             egui::CollapsingHeader::new("Package options").show(ui, |ui| {
@@ -821,9 +895,12 @@ impl Desktop {
                 ui.checkbox(&mut self.locked, "Require unchanged dependency lock");
             });
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(
-                    &mut self.auto_approve,
-                    "Approve automatically when fees are at most",
+                ui.add_enabled(
+                    self.ready() && !self.busy,
+                    egui::Checkbox::new(
+                        &mut self.auto_approve,
+                        "Approve new deployments here up to",
+                    ),
                 );
                 ui.add_enabled(
                     self.auto_approve,
@@ -834,7 +911,14 @@ impl Desktop {
             if ui
                 .add_enabled(
                     !self.busy && self.workspace.is_some() && !self.contract_path.trim().is_empty(),
-                    widgets::primary_button(palette, "Prepare deployment"),
+                    widgets::primary_button(
+                        palette,
+                        if self.auto_approve {
+                            "Deploy within cap or review"
+                        } else {
+                            "Prepare deployment"
+                        },
+                    ),
                 )
                 .clicked()
             {
@@ -843,12 +927,13 @@ impl Desktop {
             widgets::hint(
                 ui,
                 if self.auto_approve {
-                    "Deployments within the cap dispatch without the review, and Activity records each approval. Larger or mixed-asset fees still ask first."
+                    "Within the cap, a new deployment submits immediately. Activity records approval. Recovery always asks. Changing the source path or environment clears approval."
                 } else {
                     "Mochi shows the exact deployment and quoted fees before anything is dispatched."
                 },
             );
         });
+        let mut inspect_deployed = false;
         if let Some(receipt) = &self.receipt {
             ui.add_space(12.0);
             widgets::accent_card(ui, Some(palette.matcha), |ui| {
@@ -869,6 +954,17 @@ impl Desktop {
                     (&receipt[..at], &receipt[at + 1..])
                 });
                 ui.add(egui::Label::new(RichText::new(summary).monospace()).wrap());
+                if self.call.deployed_alias.is_some()
+                    && self.ready()
+                    && ui
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new("Inspect deployed contract and views"),
+                        )
+                        .clicked()
+                {
+                    inspect_deployed = true;
+                }
                 if !json.is_empty() {
                     egui::CollapsingHeader::new("Receipt JSON")
                         .id_salt("mochi-receipt-json")
@@ -879,6 +975,9 @@ impl Desktop {
             });
         }
         ui.add_space(12.0);
+        if inspect_deployed {
+            self.call.inspect_receipt();
+        }
         self.contract_calls(ui);
         ui.add_space(12.0);
         widgets::card(ui, |ui| {
@@ -903,123 +1002,6 @@ impl Desktop {
                 .clicked()
             {
                 self.deploy(true);
-            }
-        });
-    }
-
-    /// Call or view a deployed contract through the same service as `kagami contract`.
-    fn contract_calls(&mut self, ui: &mut Ui) {
-        let palette = widgets::palette(ui);
-        let ready = self.ready() && !self.busy;
-        let (mut view, mut call) = (false, false);
-        widgets::card(ui, |ui| {
-            widgets::card_title(ui, icon::CONTRACTS, "Call or view a contract");
-            widgets::hint(
-                ui,
-                "Views read state for free. Calls change state and pay at most the fee cap; their journal resumes an uncertain outcome.",
-            );
-            ui.add_space(4.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.call.alias)
-                    .hint_text("Contract alias (filled in after a deployment)")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.call.entrypoint)
-                    .hint_text("Entrypoint, e.g. hajimari")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add(
-                egui::TextEdit::multiline(&mut self.call.arguments)
-                    .code_editor()
-                    .desired_rows(3)
-                    .hint_text("Named arguments as JSON, e.g. {\"start\": \"1\"}")
-                    .desired_width(f32::INFINITY),
-            );
-            let filled =
-                !self.call.alias.trim().is_empty() && !self.call.entrypoint.trim().is_empty();
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        ready && filled,
-                        egui::Button::new(format!("{}  View", icon::OK)),
-                    )
-                    .on_hover_text("Read-only; nothing is signed")
-                    .clicked()
-                {
-                    view = true;
-                }
-                if ui
-                    .add_enabled(ready && filled, widgets::primary_button(palette, "Call"))
-                    .on_hover_text("Signs and submits one bounded call")
-                    .clicked()
-                {
-                    call = true;
-                }
-                ui.label(RichText::new("fee cap").color(palette.muted));
-                ui.add(egui::TextEdit::singleline(&mut self.call.max_fee).desired_width(72.0));
-            });
-            if !self.ready() {
-                widgets::hint(ui, "Start the environment to call its contracts.");
-            }
-            if let Some(output) = &self.call.output {
-                let (accent, text) = match output {
-                    Ok(text) => (palette.matcha, text),
-                    Err(text) => (palette.aka, text),
-                };
-                ui.add_space(6.0);
-                widgets::accent_card(ui, Some(accent), |ui| {
-                    ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
-                });
-            }
-        });
-        if view {
-            self.run_contract(false);
-        } else if call {
-            self.run_contract(true);
-        }
-    }
-
-    /// Run the call card's View, or with `mutate` its Call, in the background.
-    pub(super) fn run_contract(&mut self, mutate: bool) {
-        let (Some(workspace), Some(selected)) = (self.workspace.clone(), &self.selected) else {
-            return;
-        };
-        let network = selected.network.clone();
-        let form = self.call.clone();
-        self.call.output = None;
-        self.spawn(move || {
-            let result = if mutate {
-                workspace
-                    .call_contract(
-                        &network,
-                        &form.alias,
-                        &form.entrypoint,
-                        &form.arguments,
-                        &form.max_fee,
-                    )
-                    .map(|report| {
-                        let mut lines = vec![format!(
-                            "{} `{}` {} on {}",
-                            form.alias.trim(),
-                            form.entrypoint.trim(),
-                            report.status,
-                            report.context
-                        )];
-                        if let Some(receipt) = &report.receipt {
-                            lines.push(format!("call hash: {}", receipt.call.hash));
-                        }
-                        lines.push(format!("journal: {}", report.journal.display()));
-                        lines.join("\n")
-                    })
-            } else {
-                workspace
-                    .view_contract(&network, &form.alias, &form.entrypoint, &form.arguments)
-                    .and_then(|view| Ok(norito::json::to_string_pretty(&view.result)?))
-            };
-            Message::ContractResult {
-                mutated: mutate,
-                result: result.map_err(|error| error.to_string()),
             }
         });
     }
@@ -1392,9 +1374,73 @@ mod tests {
     }
 
     #[test]
+    fn late_quote_cannot_replace_newer_draft_or_its_review() {
+        let mut desktop = Desktop::model("unused".into());
+        desktop.busy = true;
+        let revision = desktop.draft_revision;
+        desktop.invalidate_review();
+        desktop.drafts = "newer edit".into();
+        desktop
+            .sender
+            .send((
+                desktop.epoch,
+                Message::Previewed {
+                    revision,
+                    result: Ok(offline_mint_preview()),
+                    drafts: Some("old instructions".into()),
+                },
+            ))
+            .unwrap();
+        desktop.poll();
+        assert!(!desktop.busy && desktop.preview.is_none() && !desktop.reveal_review);
+        assert_eq!(desktop.drafts, "newer edit");
+    }
+
+    #[test]
+    fn edits_preserve_submitted_evidence_but_remove_an_unsubmitted_signature() {
+        let mut desktop = Desktop::model("unused".into());
+        let preview = offline_mint_preview();
+        desktop.preview = Some(preview.clone());
+        desktop.invalidate_review();
+        assert!(desktop.preview.is_none());
+        desktop.submission = Some(Submission {
+            hash: preview.hash().into(),
+            outcome: None,
+        });
+        let revision = desktop.draft_revision;
+        let hash = preview.hash().to_owned();
+        desktop.preview = Some(preview);
+        desktop.invalidate_review();
+        desktop
+            .sender
+            .send((
+                desktop.epoch,
+                Message::Submitted {
+                    revision,
+                    hash,
+                    result: Ok(SubmissionOutcome::Applied { block_height: 7 }),
+                },
+            ))
+            .unwrap();
+        desktop.poll();
+        assert!(
+            !desktop.reveal_review,
+            "a late receipt must not scroll away from new edits"
+        );
+        assert!(desktop.submission.as_ref().unwrap().outcome.is_some());
+        assert_eq!(
+            desktop.preview.as_ref().unwrap().hash(),
+            desktop.submission.as_ref().unwrap().hash
+        );
+        desktop.clear_network();
+        assert!(desktop.preview.is_none() && desktop.submission.is_none());
+    }
+
+    #[test]
     fn review_cards_name_tokens_and_show_exact_identifiers_until_submitted() {
         let mut desktop = Desktop::model(std::path::PathBuf::from("unused"));
         let preview = offline_mint_preview();
+        desktop.view = View::Accounts;
         let exact = preview.summaries()[0].clone();
         assert!(exact.starts_with(&format!("Mint 100 to {XOR}#")), "{exact}");
         desktop.preview = Some(preview);
@@ -1417,6 +1463,35 @@ mod tests {
             !desktop.reveal_review,
             "rendering consumes the scroll request"
         );
+    }
+
+    #[test]
+    fn another_form_can_return_to_a_signed_review_but_cannot_submit_it() {
+        use super::super::tests::{click_label, render_frame, text_position};
+        let mut desktop = Desktop::model("unused".into());
+        desktop.view = View::Composer;
+        desktop.review_origin = View::Accounts;
+        desktop.preview = Some(offline_mint_preview());
+        let frame = review_frame(&mut desktop, &xor_ledger());
+        assert!(text_position(&frame, "Submit reviewed transaction").is_none());
+        click_label(
+            &egui::Context::default(),
+            "Return to the signed review in Accounts",
+            |ui| {
+                desktop.transaction_preview(ui, None);
+            },
+        );
+        assert_eq!(desktop.view, View::Accounts);
+        desktop.view = View::Composer;
+        desktop.review_origin = View::Composer;
+        desktop.asset = "old-asset".into();
+        let context = egui::Context::default();
+        let mut draw = |ui: &mut Ui| {
+            egui::CentralPanel::default().show(ui, |ui| desktop.composer(ui));
+        };
+        click_label(&context, "old-asset", &mut draw);
+        let _ = render_frame(&context, vec![egui::Event::Paste("edit".into())], &mut draw);
+        assert!(desktop.preview.is_none());
     }
 
     #[test]

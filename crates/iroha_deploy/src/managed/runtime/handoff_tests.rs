@@ -271,8 +271,8 @@ fn delayed_worker_refuses_the_original_expired_budget_and_closes_starting_withou
     let closed = child.wait().unwrap();
     observed.unwrap();
     assert!(closed.success());
-    let contents = directory.read("handoff-child.log", MAX_METADATA).unwrap();
-    let log = std::str::from_utf8(&contents).unwrap();
+    let log_bytes = directory.read("handoff-child.log", MAX_METADATA).unwrap();
+    let log = std::str::from_utf8(&log_bytes).unwrap();
     let elapsed = log
         .split_once("managed_startup component=worker phase=generation_validated elapsed_us=")
         .expect("worker timed generation validation before checking the inherited deadline")

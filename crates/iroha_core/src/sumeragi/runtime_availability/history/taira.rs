@@ -468,12 +468,7 @@ mod tests {
     use iroha_sumeragi::types::Hash32;
 
     fn proof(height: u64) -> SumeragiFinalityProof {
-        let bytes: &[u8] = match height {
-            1 => include_bytes!("../../../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-            2 => include_bytes!("../../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-            3 => include_bytes!("../../../../../../fixtures/sumeragi/taira-adoption/3.norito"),
-            _ => unreachable!(),
-        };
+        let bytes = crate::archive_fixture::proof(height);
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap()
     }
@@ -543,6 +538,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn archived_lane_rejection_never_advances_the_original_cursor_or_accepts_a_foreign_context() {
         let genesis = proof(1);
         let origin = TairaOriginV1::authenticate(&genesis).unwrap();
@@ -723,6 +719,7 @@ mod tests {
     /// The archive walk is the only source of a cut tip in production. It names the lane's last
     /// merged block of the State of A, neither an earlier one nor one that A+1 merged.
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn the_cut_tip_is_the_last_merged_block_of_the_last_archived_state() {
         // The tip of this State, 3, is outside the walk from height 4 on.
         let (chain, record, _epoch) = fixed_lane_chain_at(3);

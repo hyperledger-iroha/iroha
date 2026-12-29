@@ -60,6 +60,12 @@ the current directory. Both frontends call the same
 services and select the same retained context. The desktop does not own a
 separate network generator or supervisor.
 
+Choose **Try MochiShop offline** to prove a sample contract locally. To work
+with a running network, choose **Quickstart**. Home offers **Create a token**,
+**Try a contract** and **Connect your app** when all four validators are ready.
+Use **Compose** to prepare a transaction and **Transactions** to inspect a
+committed one.
+
 ## Retained state
 
 Generated configuration, keys, journals and ledger files stay in private OS
@@ -67,7 +73,7 @@ application storage outside the project. Each workspace has its own selection.
 Repeated `localnet up` and `down`/`up` retain the same network and account.
 Repeated unchanged deployment recovers its original evidence and verifies
 current code and alias state.
-The result says which localnet or private dataspace applied the deployment.
+The result says which localnet or private data space applied the deployment.
 Any parent receipt is shown separately as historical evidence; parent observation
 failure preserves the original successful deployment and recovery journal.
 
@@ -103,7 +109,7 @@ The repository's `cargo xtask` alias enables the required `dev-tools` feature.
 
 The release acceptance gates include clean-install runs on macOS/Linux ARM64
 and x86-64 and Windows x86-64. Source compilation and component tests do not
-establish those native runtime results. Private dataspace attachment and startup
+establish those native runtime results. Private data space attachment and startup
 latency remain separate acceptance gates in the repository's developer-experience
 specification.
 

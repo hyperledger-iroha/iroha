@@ -162,6 +162,7 @@ fn taira_snapshot_needs_are_the_exact_limits_of_a_reader() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn taira_rehearsal_counts_the_text_that_capture_writes() {
     let store = AdoptedTairaStore::new(2, 1);
     let state = store.state();
@@ -213,6 +214,7 @@ fn taira_rehearsal_counts_the_text_that_capture_writes() {
 
 #[cfg(feature = "taira-cut")]
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn taira_source_signatures_name_the_first_wrong_seat() {
     use crate::{
         kura::taira_fixture::ArchiveFixture,

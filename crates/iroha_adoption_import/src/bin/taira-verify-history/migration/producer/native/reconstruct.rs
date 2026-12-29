@@ -229,7 +229,10 @@ fn verify_against(
     super::policy::verify_staking_transition(
         original.get("parameters").ok_or(1300u32)?,
         target_world.get("parameters").ok_or(1300u32)?,
-        &super::policy::recover_staking(inputs)?,
+        &super::policy::recover_staking(
+            inputs,
+            &super::authenticated_origin(inputs).map_err(|_| 1313u32)?,
+        )?,
     )?;
     super::lane_custody::same_policy(
         original.get("parameters").ok_or(1300u32)?,
@@ -1265,7 +1268,10 @@ fn materialize(
         let recovered = super::policy::review_staking(
             world.get("parameters").ok_or(1300u32)?,
             escrow,
-            &super::policy::recover_staking(inputs)?,
+            &super::policy::recover_staking(
+                inputs,
+                &super::authenticated_origin(inputs).map_err(|_| 1313u32)?,
+            )?,
         )?;
         world.insert("parameters", Cow::Owned(recovered));
         // Retain the complete closed lineage in the native codec. The

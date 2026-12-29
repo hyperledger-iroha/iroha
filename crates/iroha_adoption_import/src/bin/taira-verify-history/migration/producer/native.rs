@@ -18,13 +18,14 @@ use iroha_core::state::{
         stage_world,
     },
 };
+use iroha_crypto::PublicKey;
 use iroha_data_model::{
     Identifiable,
     account::{
         Account, AccountDetails, AccountId, address::ChainDiscriminantGuard, rekey::AccountAlias,
     },
     asset::{AssetDefinition, AssetId, AssetValue},
-    sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+    sumeragi_finality::{pq::TAIRA_NETWORK_ID_V1, taira_history::TairaOriginV1},
 };
 use norito::json::{self, JsonDeserialize, Value};
 use std::{collections::BTreeMap, io::BufReader, str};
@@ -504,28 +505,63 @@ fn registration(
     })
 }
 
+const GENESIS_FILE: &str = "1.norito";
+const GENESIS_BYTES: usize = 116_072;
+const GENESIS_SHA256: &str = "b352b7478c8e120052c29d78802dd61ffbf557cece93ff4421cc05cd31a422a0";
+
+// Pin the exact proof before decoding. Only its authenticated authority and
+// signed consensus context may supply the historical escrow and staking terms.
+pub(in crate::migration) fn authenticated_genesis<T>(
+    inputs: &PrivateDirectory,
+    project: impl FnOnce(&[u8]) -> T,
+) -> Result<(TairaOriginV1, T)> {
+    use iroha_data_model::sumeragi_finality::SumeragiFinalityProof;
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let bytes = inputs.read(GENESIS_FILE, GENESIS_BYTES)?;
+    if bytes.len() != GENESIS_BYTES || hex::encode(hash(&bytes)) != GENESIS_SHA256 {
+        return Err("genesis proof differs from the archive".into());
+    }
+    let proof: SumeragiFinalityProof = norito::decode_canonical_with_limits(
+        &bytes,
+        norito::canonical_decode_limits(GENESIS_BYTES),
+    )?;
+    if norito::encode_canonical(&proof)?.as_slice() != bytes.as_slice() {
+        return Err("noncanonical genesis proof".into());
+    }
+    let origin =
+        TairaOriginV1::authenticate(&proof).map_err(|_| "genesis authentication refused")?;
+    Ok((origin, project(&bytes)))
+}
+
+pub(in crate::migration) fn authenticated_origin(
+    inputs: &PrivateDirectory,
+) -> Result<TairaOriginV1> {
+    authenticated_genesis(inputs, |_| ()).map(|(origin, ())| origin)
+}
+
+// Reconstruct the same gas identity in intermediate projections without holding
+// the operator's proof in process-global state. Authentication checks this pin.
 fn genesis_escrow_seed() -> Result<Vec<u8>> {
-    use iroha_data_model::sumeragi_finality::{
-        SumeragiFinalityProof, taira_history::TairaOriginV1,
-    };
-    let bytes = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/sumeragi/taira-adoption/1.norito"
-    ));
-    let proof: SumeragiFinalityProof =
-        norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))?;
-    let origin = TairaOriginV1::authenticate(&proof)
-        .map_err(|_| "currency genesis authentication refused")?;
-    Ok(origin.authority().to_string().into_bytes())
+    Ok(TairaOriginV1::pinned_authority()?.to_string().into_bytes())
+}
+
+#[cfg(test)]
+fn synthetic_authority() -> PublicKey {
+    iroha_crypto::KeyPair::from_seed(vec![82; 32], iroha_crypto::Algorithm::Ed25519)
+        .public_key()
+        .clone()
 }
 
 // The old gas custody public key was a deterministic non-signing placeholder.
 // Recompute it from signed genesis. Only that exact historical ID can map
 // to this protocol account, which must match the independently staged reserve.
-fn currency_rekey(escrow: &AccountId) -> Result<iroha_adoption_import::AdoptionRekey> {
+fn currency_rekey(
+    escrow: &AccountId,
+    authority: &PublicKey,
+) -> Result<iroha_adoption_import::AdoptionRekey> {
     use iroha_adoption_import::{AdoptionRekey, DerivedRow, PredecessorDerivation};
     use iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY;
-    let seed = genesis_escrow_seed()?;
+    let seed = authority.to_string().into_bytes();
     let expected = AccountId::protocol(LOCALNET_GAS_CUSTODY, &[&seed]);
     if escrow != &expected {
         return Err("unexpected currency escrow account".into());
@@ -555,6 +591,7 @@ fn add_currency(
     catalog: &Value,
     directory: &PrivateDirectory,
     stakes: &NposRows,
+    authority: &PublicKey,
     rows: &mut IssueRows,
 ) -> Result<()> {
     use iroha_adoption_import::{decode_retired_literal, retired_controller};
@@ -637,7 +674,7 @@ fn add_currency(
     if stakes.escrow_holdings.len() != 1 {
         return Err("unexpected currency escrow count".into());
     }
-    let table = currency_rekey(escrow)?
+    let table = currency_rekey(escrow, authority)?
         .account_table(ids, TAIRA_DISCRIMINANT)
         .map_err(|_| "currency controller mapping refused")?;
     let mut mapping = BTreeMap::new();
@@ -1006,7 +1043,8 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
         private.as_ref(),
     )?;
     if let Some(dir) = &currency {
-        add_currency(&catalog, dir, &stakes, &mut issue)?;
+        let origin = authenticated_origin(&source.src)?;
+        add_currency(&catalog, dir, &stakes, origin.authority(), &mut issue)?;
         dir.revalidate()?;
     }
     let world = stage_world(&budget, Some(&issue), &stakes, Some(&services))?;
@@ -1164,34 +1202,71 @@ mod tests {
         }
     }
     #[test]
+    fn native_currency_escrow_has_no_signing_controller() {
+        check_currency_escrow(&synthetic_authority());
+    }
+
+    #[test]
+    fn genesis_requires_the_exact_private_archive_file() {
+        use iroha_fs::{OwnerDirectory, PublishMode};
+        let tmp = tempfile::tempdir().unwrap();
+        let inputs = OwnerDirectory::open(tmp.path())
+            .unwrap()
+            .create_private_child("inputs")
+            .unwrap();
+        assert!(authenticated_origin(&inputs).is_err());
+        inputs
+            .write_atomic("other.norito", &[1], PublishMode::CreateNew)
+            .unwrap();
+        assert!(authenticated_origin(&inputs).is_err());
+        for size in [0, GENESIS_BYTES - 1, GENESIS_BYTES, GENESIS_BYTES + 1] {
+            inputs
+                .write_atomic(GENESIS_FILE, &vec![0; size], PublishMode::Replace)
+                .unwrap();
+            let failure = authenticated_origin(&inputs)
+                .err()
+                .expect("invalid genesis accepted");
+            if size == GENESIS_BYTES {
+                assert_eq!(
+                    failure.to_string(),
+                    "genesis proof differs from the archive"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(inputs.path().join(GENESIS_FILE)).unwrap();
+            std::os::unix::fs::symlink("other.norito", inputs.path().join(GENESIS_FILE)).unwrap();
+            assert!(authenticated_origin(&inputs).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn native_currency_genesis_escrow_has_no_signing_controller() {
+        let directory =
+            std::env::var_os("TAIRA_MIGRATION_INPUT_DIR").expect("private archive directory");
+        let inputs = PrivateDirectory::open(directory).unwrap();
+        let origin = authenticated_origin(&inputs).unwrap();
+        assert_eq!(
+            genesis_escrow_seed().unwrap(),
+            origin.authority().to_string().into_bytes()
+        );
+        check_currency_escrow(origin.authority());
+    }
+
+    fn check_currency_escrow(authority: &PublicKey) {
         use iroha_adoption_import::{
             PredecessorDerivation, rekey_controller_id, retired_controller,
         };
-        use iroha_data_model::{
-            account::protocol_domains::LOCALNET_GAS_CUSTODY,
-            sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
-        };
-        let bytes = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/sumeragi/taira-adoption/1.norito"
-        ));
-        let proof: SumeragiFinalityProof = norito::decode_canonical_with_limits(
-            bytes,
-            norito::canonical_decode_limits(bytes.len()),
-        )
-        .unwrap();
-        let key = TairaOriginV1::authenticate(&proof)
-            .unwrap()
-            .authority()
-            .to_string()
-            .into_bytes();
+        use iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY;
+        let key = authority.to_string().into_bytes();
         let escrow = AccountId::protocol(LOCALNET_GAS_CUSTODY, &[&key]);
         let original =
             PredecessorDerivation::NonSigningKey(vec![key]).retired_id(LOCALNET_GAS_CUSTODY);
         let signing = AccountId::from_id_bytes(rekey_controller_id(&original).unwrap());
-        assert!(currency_rekey(&signing).is_err());
-        let mapping = currency_rekey(&escrow).unwrap();
+        assert!(currency_rekey(&signing, authority).is_err());
+        let mapping = currency_rekey(&escrow, authority).unwrap();
         let table = mapping
             .account_table([original.clone()], TAIRA_DISCRIMINANT)
             .unwrap();

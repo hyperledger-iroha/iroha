@@ -855,15 +855,9 @@ mod taira_tests {
             )
             .unwrap()
         };
-        let first = proof(include_bytes!(
-            "../../../../../../fixtures/sumeragi/taira-adoption/1.norito"
-        ));
-        let second = proof(include_bytes!(
-            "../../../../../../fixtures/sumeragi/taira-adoption/2.norito"
-        ));
-        let third = proof(include_bytes!(
-            "../../../../../../fixtures/sumeragi/taira-adoption/3.norito"
-        ));
+        let first = proof(crate::archive_fixture::proof(1));
+        let second = proof(crate::archive_fixture::proof(2));
+        let third = proof(crate::archive_fixture::proof(3));
         let mut walk = TairaOriginV1::authenticate(&first).unwrap().into_history();
         walk.advance(&second).unwrap();
         let anchor = walk.advance_with_source_anchor(&third).unwrap();
@@ -876,6 +870,7 @@ mod taira_tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn taira_parent_service_uses_the_archived_schedule_only_for_the_first_current_parent() {
         let anchor = archived_edge();
         assert!(archived_predecessor(None, 4).unwrap().is_none());
@@ -911,6 +906,7 @@ mod taira_tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn taira_parent_service_refuses_a_foreign_native_parent_and_mixed_retry() {
         use crate::{
             state::World,

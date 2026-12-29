@@ -394,12 +394,8 @@ mod tests {
     }
 
     pub(super) fn inputs() -> (TransitionConsensus, Vec<GenesisSelfStakeV1>) {
-        let first = parse(include_bytes!(
-            "../../../../fixtures/sumeragi/taira-adoption/1.norito"
-        ));
-        let second = parse(include_bytes!(
-            "../../../../fixtures/sumeragi/taira-adoption/2.norito"
-        ));
+        let first = parse(crate::archive_fixture::proof(1));
+        let second = parse(crate::archive_fixture::proof(2));
         let origin = TairaOriginV1::authenticate(&first).unwrap();
         let mut progress = Progress::begin(&origin).unwrap();
         let mut history = origin.into_history();
@@ -425,6 +421,7 @@ mod tests {
         (verified, stakes)
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn deterministic_records_preserve_original_seats_and_every_lane() {
         let (cut, mut source) = inputs();
@@ -460,6 +457,7 @@ mod tests {
         }
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn independently_checked_target_rejects_validly_encoded_substitutions() {
         let (cut, source) = inputs();
@@ -486,6 +484,7 @@ mod tests {
         assert!(target.verify_readback(&bytes).is_err());
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn reassigned_controllers_require_original_source_comparison() {
         let (cut, source) = inputs();
@@ -557,6 +556,7 @@ mod tests {
         }
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn pinned_stake_tables_preserve_aggregate_custody_and_excess_balance() {
         let (cut, source) = inputs();
@@ -593,6 +593,7 @@ mod tests {
         refuse(|r| *r.holdings.values_mut().next().unwrap() = Quantity::from(8u64));
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn active_original_tenure_and_explicit_escrow_are_mandatory() {
         let (cut, source) = inputs();

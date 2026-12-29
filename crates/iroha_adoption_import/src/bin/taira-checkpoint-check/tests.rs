@@ -146,8 +146,10 @@ fn the_boundary_comes_only_from_a_handoff_that_all_four_validators_signed() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn four_other_keys_cannot_stand_for_the_validators_of_the_network() {
-    let validators = genesis_validators().unwrap();
+    let archive = taira_genesis::archive();
+    let validators = genesis_validators(&archive).unwrap();
     assert_eq!(validators.len(), 4);
     // Complete and correctly signed, but by keys that block 1 does not name.
     let keys = keys();
@@ -158,15 +160,19 @@ fn four_other_keys_cannot_stand_for_the_validators_of_the_network() {
     assert!(error.to_string().contains(refused), "{error}");
     // The program itself compares with block 1, and not with the keys in the statement.
     let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
     let files = [&b"checkpoint"[..], &request, &certificate]
         .into_iter()
         .enumerate()
         .map(|(place, bytes)| {
-            let path = folder.path().join(place.to_string());
+            let path = root.join(place.to_string());
             std::fs::write(&path, bytes).unwrap();
             path.into_os_string()
-        });
-    let error = run(files).unwrap_err();
+        })
+        .collect::<Vec<_>>();
+    assert!(run(files.iter().cloned()).is_err());
+    std::fs::copy(archive.join("1.norito"), folder.path().join("1.norito")).unwrap();
+    let error = run(files.into_iter()).unwrap_err();
     assert!(error.to_string().contains(refused), "{error}");
 }
 

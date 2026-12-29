@@ -11,6 +11,7 @@ use iroha_data_model::sumeragi_finality::taira_history::{TairaHistoryV1, TairaSo
 const CHANGED: &str = "certified result changes its signing incumbent";
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_archived_block_that_a_test_signed_again_passes_only_with_its_own_entry() {
     let archive = ArchiveFixture::new();
     let real = archive.anchor();

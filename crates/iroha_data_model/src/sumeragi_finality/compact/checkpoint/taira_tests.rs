@@ -34,6 +34,7 @@ fn record(
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_root_supplies_the_election_that_no_client_can_read() {
     let fixture = TairaCutFixture::new("compact election", SETTLING + 1);
     let native = fixture.start();
@@ -59,6 +60,7 @@ fn the_root_supplies_the_election_that_no_client_can_read() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_root_adds_no_election_to_another_epoch() {
     let fixture = TairaCutFixture::new("compact other epoch", SETTLING + 1);
     let native = fixture.start();
@@ -75,6 +77,7 @@ fn the_root_adds_no_election_to_another_epoch() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_local_record_must_continue_the_epochs_behind_the_pinned_boundary() {
     let fixture = TairaCutFixture::new("compact record", SETTLING + 4);
     let native = fixture.start();
@@ -109,6 +112,7 @@ fn a_local_record_must_continue_the_epochs_behind_the_pinned_boundary() {
 /// The epoch of the first current block follows from the pinned boundary. So a local record
 /// with another one is wrong, whoever stored it.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_record_cannot_change_the_epoch_that_the_boundary_fixes() {
     let fixture = TairaCutFixture::new("compact fixed epoch", LAST_ARCHIVED + 1);
     // The synthetic epoch of A overlaps the long genesis epoch of the public originals, and no

@@ -14,10 +14,7 @@ use iroha_data_model::{
 use norito::codec::{DecodeAll as _, Encode as _};
 
 fn origin() -> TairaOriginV1 {
-    let bytes = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/sumeragi/taira-adoption/1.norito"
-    ));
+    let bytes = crate::archive_fixture::proof(1);
     let proof: SumeragiFinalityProof =
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap();
@@ -109,6 +106,7 @@ fn original(record: &SccpCommitteeGenerationV1, owners: [&[u8]; 4]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn signed_taira_owners_preserve_exact_slots_lifecycle_and_original_pool() {
     let origin = origin();
     let (mut record, owners) = fixture(&origin);
@@ -131,6 +129,7 @@ fn signed_taira_owners_preserve_exact_slots_lifecycle_and_original_pool() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn taira_rejects_foreign_mixed_or_reordered_generation_members_and_signing_keys() {
     let origin = origin();
     let (mut record, owners) = fixture(&origin);
@@ -179,6 +178,7 @@ fn taira_rejects_foreign_mixed_or_reordered_generation_members_and_signing_keys(
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn taira_fact_retry_is_atomic_and_distinct_from_current_application() {
     let origin = origin();
     let (record, owners) = fixture(&origin);

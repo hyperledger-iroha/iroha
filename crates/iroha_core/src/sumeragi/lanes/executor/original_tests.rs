@@ -24,7 +24,7 @@ use crate::sumeragi::{
     driver::PublicationSession,
     lanes::{
         AdmissionError, LaneChainView, admit,
-        global::{AppliedWatch, GlobalAnchors},
+        global::{AppliedWatch, GlobalAnchors, matches_applied_anchor},
         lane_height_config,
         original::tests::{original_batch, result_of},
         store::original_tests::Lane,
@@ -66,7 +66,7 @@ impl AnchorSource for Archived {
         expected: HashOf<BlockHeader>,
     ) -> Result<Option<bool>, PublicationError> {
         Ok(self.applied_hash(height).map(|hash| {
-            hash == expected && height >= self.first_anchor() && record.admits_anchor(height)
+            matches_applied_anchor(record, self.first_anchor(), height, hash, expected)
         }))
     }
     fn wait_for(&self, height: u64, _: Duration) -> bool {
@@ -543,11 +543,23 @@ fn a_validator_refuses_a_lane_block_anchored_at_the_last_archived_block() {
     ));
 }
 
-/// A running seat asks the committed chain itself before it signs or reuses a lane block. An
-/// archived global block is applied there and its hash agrees, but it is no anchor, even for a
-/// lane that was active at its height.
+/// Exercise the live eligibility rule even when the signed archive is unavailable.
 #[test]
 fn a_running_seat_takes_no_archived_global_block_as_a_lane_anchor() {
+    let anchors = Archived {
+        applied: AtomicU64::new(A + 1),
+    };
+    let record = SumeragiLaneRecord {
+        active_from: 1,
+        ..record()
+    };
+    assert_anchor_boundary(&anchors, &record, A + 1, global_hash);
+}
+
+/// Repeat the same checks against the actual committed State and audited archive.
+#[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+fn a_running_seat_uses_the_audited_archive_boundary_for_lane_anchors() {
     let chain = AdoptedTairaStore::new(2, 1);
     let first = chain.last_archived() + 1;
     let record = SumeragiLaneRecord {
@@ -561,14 +573,23 @@ fn a_running_seat_takes_no_archived_global_block_as_a_lane_anchor() {
         Arc::clone(chain.state()),
         Arc::new(AppliedWatch::new(first, Some(chain.hash(first)))),
     );
+    assert_anchor_boundary(&anchors, &record, first, |height| chain.hash(height));
+}
+
+fn assert_anchor_boundary(
+    anchors: &impl AnchorSource,
+    record: &SumeragiLaneRecord,
+    first: u64,
+    hash: impl Fn(u64) -> HashOf<BlockHeader>,
+) {
     assert_eq!(anchors.first_anchor(), first);
     let admits = |height: u64, named: u64| {
         anchors
-            .admits_applied_anchor(&record, height, chain.hash(named))
+            .admits_applied_anchor(record, height, hash(named))
             .unwrap()
     };
     for height in 1..first {
-        assert_eq!(anchors.applied_hash(height), Some(chain.hash(height)));
+        assert_eq!(anchors.applied_hash(height), Some(hash(height)));
         assert!(record.admits_anchor(height));
         assert_eq!(
             admits(height, height),
@@ -578,6 +599,6 @@ fn a_running_seat_takes_no_archived_global_block_as_a_lane_anchor() {
     }
     assert_eq!(admits(first, first), Some(true));
     assert_eq!(admits(first, first - 1), Some(false));
-    // The next block is stored, but no State has applied it.
+    // The next hash is known, but State has not applied its block.
     assert_eq!(admits(first + 1, first + 1), None);
 }

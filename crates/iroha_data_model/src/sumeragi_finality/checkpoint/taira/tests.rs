@@ -32,12 +32,13 @@ const ORDINARY: [(&[u8], [u8; 32], u64); 3] = [
 ];
 
 fn taira() -> NetworkId {
-    let bytes: &[u8] =
-        include_bytes!("../../../../../../fixtures/sumeragi/taira-adoption/1.norito");
+    let bytes = crate::archive_fixture::proof(1);
     let proof: SumeragiFinalityProof =
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap();
-    NetworkId::from_genesis_hash(proof.block_header.hash())
+    let network = NetworkId::from_genesis_hash(proof.block_header.hash());
+    assert_eq!(network.as_bytes(), &pq::TAIRA_NETWORK_ID_V1);
+    network
 }
 
 #[test]
@@ -63,8 +64,10 @@ fn an_ordinary_checkpoint_keeps_its_exact_bytes_through_import_and_export() {
 
 #[test]
 fn a_checkpoint_that_only_claims_the_original_network_is_refused() {
-    let network = taira();
-    assert_eq!(network.as_bytes(), &pq::TAIRA_NETWORK_ID_V1);
+    // The forged claim needs only the network identifier, never a real proof.
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+        iroha_crypto::Hash::from_marked_bytes(pq::TAIRA_NETWORK_ID_V1).unwrap(),
+    ));
     for (bytes, _, _) in ORDINARY {
         let ordinary = SumeragiFinalityCheckpoint::decode_canonical(bytes).unwrap();
         // The selected network alone changes nothing about an ordinary checkpoint.
@@ -142,6 +145,7 @@ fn refused(result: Loaded) -> String {
 /// The attack of the review: an honest window, whose tip is so high that it does not repeat
 /// the first current block, in front of the root of another cut.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_changed_root_behind_an_honest_window_is_refused_by_the_boundary_of_the_caller() {
     let tip = LAST_ARCHIVED + 4;
     let honest = TairaCutFixture::new("honest continuation", tip);
@@ -166,6 +170,7 @@ fn a_changed_root_behind_an_honest_window_is_refused_by_the_boundary_of_the_call
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn no_entry_imports_a_taira_checkpoint_without_the_boundary_of_the_caller() {
     let fixture = TairaCutFixture::new("no boundary", LAST_ARCHIVED + 1);
     let checkpoint = fixture.checkpoint(LAST_ARCHIVED + 1);
@@ -210,6 +215,7 @@ fn no_entry_imports_a_taira_checkpoint_without_the_boundary_of_the_caller() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn every_field_of_the_boundary_must_be_the_one_that_the_caller_expects() {
     type Change = fn(&mut TairaEncodingBoundaryV1);
     let fixture = TairaCutFixture::new("every field", LAST_ARCHIVED + 2);
@@ -242,18 +248,15 @@ fn every_field_of_the_boundary_must_be_the_one_that_the_caller_expects() {
 
 #[test]
 fn an_ordinary_network_loads_as_before_and_has_no_boundary() {
-    let fixture = TairaCutFixture::new("ordinary", LAST_ARCHIVED + 1);
     for (bytes, _, _) in ORDINARY {
         let checkpoint = SumeragiFinalityCheckpoint::decode_canonical(bytes).unwrap();
-        let load = |boundary| {
-            SumeragiFinalityVerifier::from_trusted_checkpoint_at_boundary(
-                &checkpoint,
-                &checkpoint.network_id(),
-                checkpoint.chain_id(),
-                boundary,
-            )
-        };
-        let (verifier, tip) = load(None).unwrap();
+        let (verifier, tip) = SumeragiFinalityVerifier::from_trusted_checkpoint_at_boundary(
+            &checkpoint,
+            &checkpoint.network_id(),
+            checkpoint.chain_id(),
+            None,
+        )
+        .unwrap();
         assert_eq!(tip.height(), checkpoint.height());
         assert!(verifier.taira_encoding_boundary().is_none());
         assert_eq!(
@@ -263,7 +266,23 @@ fn an_ordinary_network_loads_as_before_and_has_no_boundary() {
         for height in [0, 1, LAST_ARCHIVED] {
             verifier.check_readable_height(height).unwrap();
         }
-        let error = refused(load(Some(fixture.boundary())));
+    }
+}
+
+#[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+fn an_ordinary_network_refuses_the_original_taira_boundary() {
+    let fixture = TairaCutFixture::new("ordinary", LAST_ARCHIVED + 1);
+    for (bytes, _, _) in ORDINARY {
+        let checkpoint = SumeragiFinalityCheckpoint::decode_canonical(bytes).unwrap();
+        let error = refused(
+            SumeragiFinalityVerifier::from_trusted_checkpoint_at_boundary(
+                &checkpoint,
+                &checkpoint.network_id(),
+                checkpoint.chain_id(),
+                Some(fixture.boundary()),
+            ),
+        );
         assert!(
             error.contains("only a checkpoint of the original"),
             "{error}"
@@ -273,6 +292,7 @@ fn an_ordinary_network_loads_as_before_and_has_no_boundary() {
 
 /// The case of the real network: A lies in a later epoch, with an election still open.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_client_crosses_the_epoch_boundary_that_settles_an_archived_election() {
     let tip = SETTLING + 4;
     let fixture = TairaCutFixture::new("open election", tip);
@@ -301,6 +321,7 @@ fn a_client_crosses_the_epoch_boundary_that_settles_an_archived_election() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_checkpoint_must_carry_the_archived_decision_of_an_open_election() {
     let fixture = TairaCutFixture::new("missing election", SETTLING + 1);
     for height in LAST_ARCHIVED + 1..=SETTLING + 1 {
@@ -317,6 +338,7 @@ fn a_checkpoint_must_carry_the_archived_decision_of_an_open_election() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_height_before_the_archive_boundary_has_its_own_refusal() {
     let fixture = TairaCutFixture::new("readable heights", LAST_ARCHIVED + 1);
     let client = fixture.walked(LAST_ARCHIVED + 1);
@@ -333,6 +355,7 @@ fn a_height_before_the_archive_boundary_has_its_own_refusal() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_publisher_reads_every_fact_from_the_file_itself() {
     let fixture = TairaCutFixture::new("publisher", SETTLING + 1);
     let read = |checkpoint: &SumeragiFinalityCheckpoint, expected: &TairaEncodingBoundaryV1| {
@@ -410,6 +433,7 @@ fn summary(
 /// Three of the four validators can certify a second A+2 over the same A+1. Every client loads
 /// a checkpoint over it, so only the block that all four signed in the handoff can refuse it.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn another_certified_second_block_is_refused_by_the_signed_handoff() {
     let (second, tip) = (LAST_ARCHIVED + 2, LAST_ARCHIVED + 5);
     let honest = TairaCutFixture::new("signed second block", tip);
@@ -457,6 +481,7 @@ fn another_certified_second_block_is_refused_by_the_signed_handoff() {
 
 /// Why a tip above A+3 is never proven, although the file still holds the signed A+2 at A+4.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_saved_second_block_proves_nothing_unless_the_tip_names_it() {
     let (second, tip) = (LAST_ARCHIVED + 2, LAST_ARCHIVED + 4);
     let honest = TairaCutFixture::new("saved second block", tip);
@@ -495,6 +520,7 @@ fn a_saved_second_block_proves_nothing_unless_the_tip_names_it() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_local_decoder_refusal_of_the_root_stays_local() {
     const LIMIT: usize = 64 * 1024 * 1024;
     let fixture = TairaCutFixture::new("local refusal", LAST_ARCHIVED + 1);

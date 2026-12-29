@@ -1029,12 +1029,24 @@ mod tests {
 
     #[test]
     fn staged_taira_decode_distinguishes_an_enclosing_refusal_from_bad_storage() {
+        let mut chain = fixture();
+        chain.commit(Vec::new());
+        let proof = crate::sumeragi::finality::build_proof(&chain.state().view(), 2).unwrap();
+        assert_staged_proof_refusals(&norito::encode_canonical(&proof).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+    fn archived_taira_decode_distinguishes_an_enclosing_refusal_from_bad_storage() {
+        assert_staged_proof_refusals(crate::archive_fixture::proof(2));
+    }
+
+    fn assert_staged_proof_refusals(bytes: &[u8]) {
         let root = tempfile::tempdir().unwrap();
         let dir = OwnerDirectory::open(root.path())
             .unwrap()
             .create_private_child("taira-history")
             .unwrap();
-        let bytes = include_bytes!("../../../../../../fixtures/sumeragi/taira-adoption/2.norito");
         dir.write_atomic("2.norito", bytes, PublishMode::CreateNew)
             .unwrap();
         let read = || PqArchivedDecisionV1::read_staged_taira(&dir, 2);

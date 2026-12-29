@@ -29954,19 +29954,23 @@ mod multisig_native_norito_dto_tests {
         // Replace only the outer owner to prove the current V1 decoder rejects the
         // retired payload even after its first frame identity check passes.
         bytes[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<MultisigProposeDtoV1>());
+        let view = norito::core::from_bytes_view(&bytes)
+            .expect("retired sponsor fixture must retain a valid frame and checksum");
+        let alias = b"sponsor@lab.test";
+        assert!(view.as_bytes().windows(alias.len()).any(|field| field == alias));
         norito::decode_from_bytes::<MultisigProposeDtoV1>(&bytes)
             .expect_err("unsupported sponsor metadata payload must not decode under current owner");
     }
     routing_test! { sync retired_multisig_sponsor_metadata_native_fixture_is_rejected
         let bytes = hex::decode(
-            "4e525430000055d4aca04764986b7830e36cc7b2bfb9003403000000000000c451acc6dd15a8f70251014f000000004a210000000000000001000111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101004f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110100010001000a0108d2040000000000001301111073706f6e736f7240706f622e6362736910010e0d515220696e766f696365203432d8040200000000000000a6020f0e69726f68612e7472616e7366657294020c010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900e400000000000000e600289487e97fb60202000000de0180014f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101112001c30173013b0134014101180147011401b601f40144018f016a0108019a01380e01000000090800000000000000000b05010000000504000000004f000000004a2100000000000000010001220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122a6020f0e69726f68612e7472616e7366657294020c010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900e4000000000000005a9e96352b9536ab0202000000de0180014f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101112001c30173013b0134014101180147011401b601f40144018f016a0108019a01380e01000000090800000000000000000b05010000000a04020000004f000000004a2100000000000000010001330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133",
+            "4e525430000055d4aca04764986b7830e36cc7b2bfb9003403000000000000f9dbe9fa7a43a9bf0251014f000000004a210000000000000001000111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101004f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110100010001000a0108d2040000000000001301111073706f6e736f72406c61622e7465737410010e0d515220696e766f696365203432d8040200000000000000a6020f0e69726f68612e7472616e7366657294020c010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900e400000000000000e600289487e97fb60202000000de0180014f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101112001c30173013b0134014101180147011401b601f40144018f016a0108019a01380e01000000090800000000000000000b05010000000504000000004f000000004a2100000000000000010001220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122a6020f0e69726f68612e7472616e7366657294020c010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900e4000000000000005a9e96352b9536ab0202000000de0180014f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101112001c30173013b0134014101180147011401b601f40144018f016a0108019a01380e01000000090800000000000000000b05010000000a04020000004f000000004a2100000000000000010001330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133",
         )
         .expect("fixture hex");
         assert_retired_multisig_payload_rejected_under_current_owner(bytes);
     }
     routing_test! { sync retired_multisig_account_sponsor_metadata_native_fixture_is_rejected
         let bytes = hex::decode(
-            "4e525430000055d4aca04764986b7830e36cc7b2bfb9004302000000000000af7359993510158c02640162010000005d01010201005701000000000000004e4a210000000000000001000111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011102010001004f000000004a210000000000000001000122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201000b01090864656164626565660701050463326c6e0a010873658e10940100001301111073706f6e736f7240706f622e6362736910010e0d515220696e766f696365203432c4020100000000000000ba020f0e69726f68612e7472616e73666572a80220010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900f800000000000000a25f939a2d0a8f7e0202000000f201930162010000005d01010201005701000000000000004e4a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110201002001be01f5013c011c01cd0117014901e1018001df01ba01d60151019b01fd01660e01000000090801000000000000000c0602000000f40104020000004f000000004a2100000000000000010001330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133",
+            "4e525430000055d4aca04764986b7830e36cc7b2bfb9004302000000000000bfac25b8aef14c2202640162010000005d01010201005701000000000000004e4a210000000000000001000111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011102010001004f000000004a210000000000000001000122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201000b01090864656164626565660701050463326c6e0a010873658e10940100001301111073706f6e736f72406c61622e7465737410010e0d515220696e766f696365203432c4020100000000000000ba020f0e69726f68612e7472616e73666572a80220010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900f800000000000000a25f939a2d0a8f7e0202000000f201930162010000005d01010201005701000000000000004e4a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110201002001be01f5013c011c01cd0117014901e1018001df01ba01d60151019b01fd01660e01000000090801000000000000000c0602000000f40104020000004f000000004a2100000000000000010001330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133",
         )
         .expect("fixture hex");
         assert_retired_multisig_payload_rejected_under_current_owner(bytes);
@@ -34642,7 +34646,7 @@ pub enum TxHistoryAssetSelector {
     DefinitionId(iroha_data_model::asset::id::AssetDefinitionId),
 }
 fn tx_matches_asset_selector(
-    tx: &iroha_data_model::query::CommittedTransaction,
+    tx: &impl HistoryTransaction,
     selector: &TxHistoryAssetSelector,
 ) -> bool {
     let assets = tx_collect_asset_ids(tx);
@@ -34667,7 +34671,7 @@ fn executable_contains_asset_id(
     found
 }
 fn tx_collect_asset_ids(
-    tx: &iroha_data_model::query::CommittedTransaction,
+    tx: &impl HistoryTransaction,
 ) -> Vec<iroha_data_model::asset::AssetId> {
     use iroha_data_model::transaction::signed::TransactionEntrypoint;
     let mut out = Vec::new();
@@ -34693,7 +34697,7 @@ fn tx_collect_asset_ids(
 
 
 fn tx_matches_account_history_subject(
-    tx: &iroha_data_model::query::CommittedTransaction,
+    tx: &impl HistoryTransaction,
     account_id: &iroha_data_model::account::AccountId,
 ) -> bool {
     match tx.entrypoint() {
@@ -38694,7 +38698,7 @@ mod explorer_lookup_tests {
             .build(&owner_id)],
             [
                 dm::Asset::new(
-                    dm::AssetId::new(definition_id.clone(), owner_id),
+                    dm::AssetId::new(definition_id.clone(), owner_id.clone()),
                     iroha_primitives::numeric::Quantity::from(60_u32),
                 ),
                 dm::Asset::new(
@@ -38708,6 +38712,52 @@ mod explorer_lookup_tests {
             &mut world,
             iroha_data_model::block::consensus::SumeragiRootScope::Global,
         );
+        // The keyless citizen module uses the citizenship asset even if the original
+        // voting asset is absent. Never add the two balances across different assets.
+        {
+            let mut policy = iroha_config::parameters::actual::Governance {
+                citizenship_asset_id: definition_id.clone(),
+                bond_escrow_account: escrow_id.clone(),
+                ..Default::default()
+            };
+            let original = policy.voting_asset_id.clone();
+            assert_ne!(original, definition_id);
+            assert_eq!(ballot_escrows_for_asset(&definition_id, &policy, None), None);
+            assert_eq!(
+                ballot_escrows_for_asset(&definition_id, &policy, Some(&owner_id)),
+                Some((&owner_id, None)),
+            );
+            assert_eq!(
+                ballot_escrows_for_asset(&original, &policy, Some(&owner_id)),
+                Some((&escrow_id, None)),
+            );
+            policy.voting_asset_id = definition_id.clone();
+            assert_eq!(
+                ballot_escrows_for_asset(&definition_id, &policy, Some(&owner_id)),
+                Some((&escrow_id, Some(&owner_id))),
+            );
+        }
+        // Two distinct escrows count both balances. An identical escrow counts only once.
+        {
+            let view = world.view();
+            let zero = Quantity::zero();
+            let visibility = DataspaceReadVisibility::all_for_tests();
+            for (second, expected) in [(None, 40_u32), (Some(&escrow_id), 40), (Some(&owner_id), 100)] {
+                let locked = escrow_balances(
+                    &view, &visibility, &definition_id, &escrow_id, second, &zero,
+                ).expect("valid supply").expect("both accounts visible");
+                assert_eq!(locked.as_ref(), &Quantity::from(expected));
+            }
+            for account in [&escrow_id, &owner_id] {
+                // An exact holding scope is narrower than a global definition grant.
+                let restricted = visibility.clone().with_exact_account(
+                    BTreeSet::from([DataSpaceId::UNIVERSAL]), account.clone(),
+                );
+                assert!(escrow_balances(
+                    &view, &restricted, &definition_id, &escrow_id, Some(&owner_id), &zero,
+                ).expect("valid supply").is_none());
+            }
+        }
         let mut state = State::new_with_pre_genesis_nexus_for_testing(
             world,
             iroha_config::parameters::actual::Nexus::default(),
@@ -55479,7 +55529,90 @@ fn handle_v1_explorer_domains_sync(
 
     })
 }
-fn explorer_circulating_quantity(
+/// The citizen module can select a distinct, protocol-controlled escrow.
+/// Never report the founding account on a malformed or split selection.
+pub(crate) fn selected_citizen_escrow(
+    world: &impl WorldReadOnly,
+) -> Result<Option<AccountId>, Error> {
+    iroha_core::runtime::citizen_referenda_keyless_custody(world.runtime_selection())
+        .map(|roles| roles.map(|(escrow, _)| escrow))
+        .map_err(|_| conversion_error("invalid citizen referendum custody selection".into()))
+}
+
+/// Count only the escrow balances denominated in the requested asset. With
+/// separate definitions a deposit of XOR into a legacy escrow is not a ballot bond.
+pub(crate) fn explorer_governance_locked<'a>(
+    world: &'a impl WorldReadOnly,
+    visibility: &DataspaceReadVisibility,
+    definition: &AssetDefinitionId,
+    gov: &iroha_config::parameters::actual::Governance,
+    zero: &'a Quantity,
+) -> Result<Option<std::borrow::Cow<'a, Quantity>>, Error> {
+    if definition != &gov.voting_asset_id && definition != &gov.citizenship_asset_id {
+        return Ok(None);
+    }
+    let selected = selected_citizen_escrow(world)?;
+    let Some((first, second)) = ballot_escrows_for_asset(definition, gov, selected.as_ref()) else {
+        return Ok(None);
+    };
+    escrow_balances(world, visibility, definition, first, second, zero)
+}
+
+fn ballot_escrows_for_asset<'a>(
+    definition: &AssetDefinitionId,
+    gov: &'a iroha_config::parameters::actual::Governance,
+    selected: Option<&'a AccountId>,
+) -> Option<(&'a AccountId, Option<&'a AccountId>)> {
+    let citizen = selected.filter(|_| definition == &gov.citizenship_asset_id);
+    if definition == &gov.voting_asset_id {
+        Some((&gov.bond_escrow_account, citizen))
+    } else {
+        citizen.map(|account| (account, None))
+    }
+}
+
+fn escrow_balances<'a>(
+    world: &'a impl WorldReadOnly,
+    visibility: &DataspaceReadVisibility,
+    voting_asset: &AssetDefinitionId,
+    founding: &AccountId,
+    selected: Option<&AccountId>,
+    zero: &'a Quantity,
+) -> Result<Option<std::borrow::Cow<'a, Quantity>>, Error> {
+    use std::borrow::Cow;
+    let selected = selected.filter(|id| *id != founding);
+    let mut locked = Cow::Borrowed(zero);
+    for account in std::iter::once(founding).chain(selected) {
+        let id = world
+            .assets_in_account_iter(account)
+            .map(|entry| entry.id)
+            .find(|id| {
+                id.definition() == voting_asset
+                    && matches!(id.scope(), dm::asset::AssetBalanceScope::Global)
+            });
+        let Some(id) = id else {
+            if !visibility.can_read_all || visibility.exact_account_id().is_some() {
+                return Ok(None);
+            }
+            continue;
+        };
+        if !visibility.allows_asset(world, id) {
+            return Ok(None);
+        }
+        if let Some(value) = world.assets().get(id) {
+            locked = if locked.as_ref() == zero {
+                Cow::Borrowed(value.as_ref())
+            } else {
+                Cow::Owned(locked.checked_add(value.as_ref()).map_err(|error| {
+                    conversion_error(format!("governance locked quantity overflow: {error}"))
+                })?)
+            };
+        }
+    }
+    Ok(Some(locked))
+}
+
+pub(crate) fn explorer_circulating_quantity(
     total: &iroha_primitives::numeric::Quantity,
     locked: &iroha_primitives::numeric::Quantity,
 ) -> Result<iroha_primitives::numeric::Quantity, Error> {
@@ -55534,7 +55667,7 @@ fn handle_v1_explorer_asset_definitions_sync(
 ) -> Result<AxResponse, Error> {
     with_explorer_response_byte_budget(byte_budget, || {
     let world = state.world_view();
-    let (voting_asset_id, bond_escrow_account) = state.governance_voting_asset_and_bond_escrow();
+    let gov = &state.gov;
     let mut page = crate::explorer::asset_definitions_page_for_filters(
         &world,
         domain,
@@ -55544,25 +55677,20 @@ fn handle_v1_explorer_asset_definitions_sync(
         byte_budget,
     )
     .map_err(explorer_world_cursor_error)?;
-    // Enrich the governance voting asset definition with locked/circulating supply figures.
-    // (Other assets default to null for these fields.)
+    // There are at most two different definitions. Keep any owned sums alive
+    // through serialization and count an asset common to both roles only once.
     let zero_locked_quantity = Quantity::zero();
-    if page.items.iter().any(|item| item.id == voting_asset_id) {
-        // Borrow the committed key instead of cloning the escrow controller to build a lookup ID.
-        let escrow_asset_id = world.assets_in_account_iter(bond_escrow_account)
-            .map(|entry| entry.id)
-            .find(|asset| asset.definition() == voting_asset_id
-                && matches!(asset.scope(), dm::asset::AssetBalanceScope::Global));
-        if visibility.can_read_all || escrow_asset_id.is_some_and(|id| visibility.allows_asset(&world, id)) {
-            let locked = escrow_asset_id.and_then(|id| world.assets().get(id))
-                .map_or(&zero_locked_quantity, |value| value.as_ref());
-            for item in &mut page.items {
-                if item.id == voting_asset_id {
-                    item.locked_quantity = Some(locked);
-                    item.circulating_quantity = Some(explorer_circulating_quantity(item.total_quantity, locked)?);
-                    break;
-                }
-            }
+    let mut holdings = [None, None];
+    let relevant = page.items.iter_mut().filter(|item| {
+        item.id == &gov.voting_asset_id || item.id == &gov.citizenship_asset_id
+    });
+    for (item, locked) in relevant.zip(&mut holdings) {
+        *locked = explorer_governance_locked(
+            &world, visibility, item.id, gov, &zero_locked_quantity,
+        )?;
+        if let Some(quantity) = locked.as_deref() {
+            item.locked_quantity = Some(quantity);
+            item.circulating_quantity = Some(explorer_circulating_quantity(item.total_quantity, quantity)?);
         }
     }
     bounded_explorer_json_response(&page, byte_budget)
@@ -55962,7 +56090,9 @@ pub fn handle_v1_explorer_blocks_sync(
 // Clients recognise the original Taira network by block 1 and look its old blocks up by hash. This
 // release cannot read those bodies, so it answers with the committed height and hash alone.
 #[cfg(all(test, feature = "app_api"))]
-routing_test! { async explorer_names_every_block_of_the_original_archive
+#[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+async fn explorer_names_every_block_of_the_original_archive() {
     let store = iroha_core::sumeragi::certified_chain::AdoptedTairaStore::new(3, 3);
     let first_current = store.last_archived() + 1;
     for height in 1..=first_current {
@@ -55989,7 +56119,10 @@ routing_test! { async explorer_names_every_block_of_the_original_archive
             assert_eq!(payload.get("hash"), Some(&expected));
             // Only a block that this release can read has a time.
             assert_eq!(
-                payload.get("created_at").and_then(norito::json::Value::as_str) == Some(""),
+                payload
+                    .get("created_at")
+                    .and_then(norito::json::Value::as_str)
+                    == Some(""),
                 height < first_current
             );
         }
@@ -57774,18 +57907,12 @@ pub async fn handle_v1_explorer_asset_definition_detail(
         asset_definition_dataspace_for_read(&world, &definition_id)?,
     );
     let zero_locked_quantity = Quantity::zero();
-    if definition_id == governance.voting_asset_id {
-        let escrow_asset_id = AssetId::new(
-            definition_id.clone(),
-            governance.bond_escrow_account.clone(),
-        );
-        if visibility.allows_asset(&world, &escrow_asset_id) {
-            let locked = world.assets().get(&escrow_asset_id)
-                .map_or(&zero_locked_quantity, |value| value.as_ref());
-            let circulating = explorer_circulating_quantity(definition.total_quantity(), locked)?;
-            dto.locked_quantity = Some(locked);
-            dto.circulating_quantity = Some(circulating);
-        }
+    let locked = explorer_governance_locked(
+        &world, &visibility, &definition_id, &governance, &zero_locked_quantity,
+    )?;
+    if let Some(quantity) = locked.as_deref() {
+        dto.locked_quantity = Some(quantity);
+        dto.circulating_quantity = Some(explorer_circulating_quantity(definition.total_quantity(), quantity)?);
     }
     owner.json(&dto)
     })

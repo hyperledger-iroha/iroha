@@ -4546,7 +4546,7 @@ execute only as certified. Every run requires five new commits after 30 s (varia
 windows detect a stall before the general O-LIVE deadline. → O-TIME, O-LIVE, O-AGR, O-FAULT
 (the guard permits only `ExecutorFailed`, never `ExecutionMismatch`).
 
-F40 is a fixed driver test outside the randomized sweeps. In
+F40 comprises fixed driver and daemon tests outside the randomized sweeps. In
 `f40_signed_prefix_recovers_with_quorum_under_pressure` (seed 0, four honest
 members), drop votes and bare QCs for 20 s. Measure the charged files at 14 s, limit
 one or two stores to those bytes plus seven maximum records, and restart member 0
@@ -4602,8 +4602,25 @@ physically release those additional files before pruning. The four drivers
 commit three distinct new blocks with intervening restarts at the original
 capacity. The preloaded files model occupancy only. They do not represent
 16,360 Prepare votes. Both file tests use the simulator's signing and execution
-fixtures. A production-limit partition soak with ordinary proposal traffic on
-separate daemon processes remains open.
+fixtures.
+
+[`four_full_validators_heal_and_restart`](../integration_tests/tests/sumeragi/full_capacity.rs)
+starts four release daemons at genesis and stops them with their installed
+keys and records. A [deterministic prefix](../crates/iroha_core/src/sumeragi/test_chain/f40/prefix.rs)
+continues the four cores offline. It delays execution and row delivery while
+rotating leaders author nonempty proposals and sign timeout votes. Every store
+must reopen and authenticate 4,090 disjoint RS16 bodies, refuse another
+ordinary entry and retain the certified reserve. This exercises the entry limit.
+The fixed-byte tests above cover byte exhaustion separately.
+
+The four daemons restart with their own final records and no reachable P2P
+peers. They accept the same signed transaction during isolation. Opening the
+loopback routes is the only intervention until all four apply height 2. At
+least three must physically release original files before their applied height
+advances. Independent genesis-anchored readers check identical block and result
+hashes and exact three-vote certificates at heights 2–4. After checking disk
+pruning, the test restarts all four, submits new work and verifies height 5,
+four signing seats and twelve clean process exits.
 
 ### 13.4 Mutations that MUST be detected
 

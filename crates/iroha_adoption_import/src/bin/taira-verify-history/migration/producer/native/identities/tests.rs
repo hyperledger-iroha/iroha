@@ -1,4 +1,4 @@
-//! Fixtures carry only synthetic identities and an original public genesis.
+//! Fixtures use synthetic signers and the pinned gas custody identity.
 use super::*;
 use iroha_adoption_import::{predecessor::predecessor_id_bytes, retired_literal};
 use iroha_crypto::{Algorithm, KeyPair};
@@ -6,7 +6,6 @@ use iroha_data_model::{
     Registrable,
     account::{MultisigMember, MultisigPolicy, recovery::RecoveryGuardian},
     asset::{AssetBalancePolicy, AssetDefinitionId},
-    sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
 };
 fn original(bytes: &[u8]) -> String {
     retired_literal(bytes, TAIRA_DISCRIMINANT).unwrap()
@@ -91,18 +90,7 @@ fn fixture() -> (Value, AccountId) {
         "parameters".to_owned(),
         row(&[("blocks", row(&[])), ("revert", Value::Null)]),
     );
-    let bytes = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/sumeragi/taira-adoption/1.norito"
-    ));
-    let g: SumeragiFinalityProof =
-        norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
-            .unwrap();
-    let seed = TairaOriginV1::authenticate(&g)
-        .unwrap()
-        .authority()
-        .to_string()
-        .into_bytes();
+    let seed = super::super::genesis_escrow_seed().unwrap();
     let escrow = AccountId::protocol(domains::LOCALNET_GAS_CUSTODY, &[&seed]);
     let old_escrow =
         PredecessorDerivation::NonSigningKey(vec![seed]).retired_id(domains::LOCALNET_GAS_CUSTODY);
@@ -595,7 +583,8 @@ fn controllers_survive_native_storage_order_for_single_and_weighted_keys() {
     }
 }
 
-fn address_table_target() -> tempfile::TempDir {
+/// Both snapshot and handoff directories are owner-only from the start.
+fn address_folder() -> tempfile::TempDir {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
@@ -605,8 +594,35 @@ fn address_table_target() -> tempfile::TempDir {
     builder.prefix("address-table-").tempdir().unwrap()
 }
 
+fn address_command(
+    source: &std::path::Path,
+    genesis: Option<&[u8]>,
+) -> fn(&[String]) -> crate::Result<()> {
+    use super::super::address_table;
+    let Some(bytes) = genesis else {
+        return address_table::write_fixture;
+    };
+    iroha_fs::PrivateDirectory::open(source)
+        .unwrap()
+        .write_atomic("1.norito", bytes, iroha_fs::PublishMode::CreateNew)
+        .unwrap();
+    address_table::run
+}
+
+#[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+fn both_address_tables_use_the_authenticated_genesis_beside_the_snapshot() {
+    let genesis = crate::archive_fixture::proof(1);
+    check_address_classes(Some(genesis));
+    check_listed_addresses(Some(genesis));
+}
+
 #[test]
 fn the_address_table_names_every_account_once_with_its_class() {
+    check_address_classes(None);
+}
+
+fn check_address_classes(genesis: Option<&[u8]>) {
     use super::super::address_table;
     use sha2::{Digest as _, Sha256};
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
@@ -631,8 +647,8 @@ fn the_address_table_names_every_account_once_with_its_class() {
     ]);
     let bytes = json::to_json(&row(&[("world", w)])).unwrap().into_bytes();
     let pin = hex::encode(Sha256::digest(&bytes));
-    let source = address_table_target();
-    let target = address_table_target();
+    let source = address_folder();
+    let target = address_folder();
     let snapshot = source.path().canonicalize().unwrap().join("state.json");
     let output = target.path().canonicalize().unwrap().join("table");
     std::fs::write(&snapshot, bytes).unwrap();
@@ -644,9 +660,18 @@ fn the_address_table_names_every_account_once_with_its_class() {
         ]
     };
     // Another pin stops before anything is written.
-    assert!(address_table::run(&args(&"0".repeat(64))).is_err());
+    assert_eq!(
+        address_table::run(&args(&"0".repeat(64)))
+            .unwrap_err()
+            .to_string(),
+        "the State snapshot differs from its independent pin"
+    );
     assert!(!output.exists());
-    address_table::run(&args(&pin)).unwrap();
+    // A correct snapshot pin alone cannot authorize the command.
+    assert!(address_table::run(&args(&pin)).is_err());
+    assert!(!output.exists());
+    let run = address_command(snapshot.parent().unwrap(), genesis);
+    run(&args(&pin)).unwrap();
     let text = std::fs::read_to_string(output.join("addresses.tsv")).unwrap();
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines[0], "old\tnew\tclass");
@@ -661,21 +686,25 @@ fn the_address_table_names_every_account_once_with_its_class() {
     assert_eq!(lines.len(), 1 + expected.len());
     assert_eq!(found, expected);
     // An existing table is never replaced.
-    assert!(address_table::run(&args(&pin)).is_err());
+    assert!(run(&args(&pin)).is_err());
 }
 
 #[test]
 fn the_address_table_takes_listed_accounts_and_keeps_every_state_row() {
-    use super::super::address_table;
+    check_listed_addresses(None);
+}
+
+fn check_listed_addresses(genesis: Option<&[u8]>) {
     use sha2::{Digest as _, Sha256};
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
     let (w, _) = fixture();
     let bytes = json::to_json(&row(&[("world", w)])).unwrap().into_bytes();
     let pin = hex::encode(Sha256::digest(&bytes));
-    let source = address_table_target();
-    let target = address_table_target();
+    let source = address_folder();
+    let target = address_folder();
     let source = source.path().canonicalize().unwrap();
     let target = target.path().canonicalize().unwrap();
+    let run = address_command(&source, genesis);
     let snapshot = source.join("state.json");
     std::fs::write(&snapshot, bytes).unwrap();
     let table = |name: &str, lists: &[String]| {
@@ -685,7 +714,7 @@ fn the_address_table_takes_listed_accounts_and_keeps_every_state_row() {
             .into();
         args.insert(1, pin.clone());
         args.extend_from_slice(lists);
-        address_table::run(&args)
+        run(&args)
             .ok()
             .map(|()| std::fs::read_to_string(output.join("addresses.tsv")).unwrap())
     };
@@ -973,4 +1002,13 @@ fn the_usage_policy_of_an_asset_names_its_accounts_by_their_new_ids() {
     assert_eq!(named, expected);
     let words = get(metadata, "contact").unwrap();
     assert_eq!(words, &Value::String(old(&single(2))));
+}
+
+#[test]
+fn account_projection_refuses_escrow_derived_from_a_different_authority() {
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let (mut w, _) = fixture();
+    let seed = key(81).to_string().into_bytes();
+    let other = AccountId::protocol(domains::LOCALNET_GAS_CUSTODY, &[&seed]);
+    assert_eq!(convert(&mut w, &other).unwrap_err(), 113);
 }

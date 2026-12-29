@@ -242,6 +242,7 @@ mod tests {
     use super::*;
     use crate::sumeragi_finality::taira_history::tests::proof;
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn pinned_genesis_has_the_original_sccp_penalty_delay() {
         let mut origin = TairaOriginV1::authenticate(&proof(1)).unwrap();
@@ -255,6 +256,7 @@ mod tests {
         assert!(origin.sccp_slashing_delay_blocks().is_err());
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn sccp_requires_exact_authenticated_archived_tip_even_after_refusal() {
         let first = proof(1);
@@ -310,6 +312,7 @@ mod tests {
         result
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn direct_or_batched_submit_is_refused_even_with_rejected_status() {
         let _flags = codec::DecodeFlagsGuard::enter(codec::default_encode_flags());

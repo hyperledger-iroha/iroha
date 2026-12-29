@@ -1,6 +1,6 @@
 # Historical ballot source captures
 
-The [archive index](parliament_ballot_archived_sources.sha256) identifies 71
+The [archive index](parliament_ballot_archived_sources.sha256) identifies 78
 source snapshots that included private deployment examples. They are absent
 from the public checkout. Each entry retains its original path and SHA-256
 digest from the [B6 checkpoint](parliament_ballot_b6/B6_ARTIFACTS_SHA256SUMS).

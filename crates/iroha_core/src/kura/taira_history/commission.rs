@@ -264,29 +264,14 @@ impl Commission {
 mod tests {
     use super::*;
     use iroha_crypto::{Hash, HashOf};
-    use iroha_data_model::{NetworkId, sumeragi_finality::pq::TAIRA_NETWORK_ID_V1};
     use iroha_fs::{OwnerDirectory, PublishMode};
-
-    fn pins() -> TairaEncodingBoundaryV1 {
-        let block = |value| HashOf::from_untyped_unchecked(Hash::prehashed(value));
-        TairaEncodingBoundaryV1 {
-            network: NetworkId::from_genesis_hash(block(TAIRA_NETWORK_ID_V1)),
-            foundation_height: FOUNDATION_HEIGHT,
-            foundation_block: block(FOUNDATION_BLOCK),
-            last_archived: FOUNDATION_HEIGHT + 1,
-            archived_block: block([3; 32]),
-            archived_result: [4; 32],
-            current_block: block([5; 32]),
-            current_result: [6; 32],
-        }
-    }
 
     #[test]
     fn cannot_move_foundation_or_substitute_encoding_pins_for_local_evidence() {
         let home = tempfile::tempdir().unwrap();
         let owner = OwnerDirectory::open(home.path()).unwrap();
         let root = owner.create_private_child("pq-finality").unwrap();
-        let expected = pins();
+        let expected = crate::kura::taira_fixture::synthetic_boundary();
         assert!(Commission::read(&root, &expected).is_err());
         let local = TairaMigrationEvidenceV1 {
             source_snapshot: [1; 32],
@@ -387,6 +372,7 @@ mod tests {
     /// parent, the parent root and the certificate of A+2 are right in every case below. Only
     /// the signed hash and result tell this A+2 from the A+2 of another run.
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn a_certified_a_plus_2_that_the_four_did_not_sign_is_refused() {
         use crate::{
             kura::taira_fixture::ArchiveFixture,
@@ -462,6 +448,7 @@ mod tests {
     /// The test constructor replaces the four signatures and nothing else. A file that a node
     /// reads always needs them, also in this test build.
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn unsigned_test_facts_still_need_the_authenticated_last_block() {
         use crate::kura::taira_fixture::ArchiveFixture;
 

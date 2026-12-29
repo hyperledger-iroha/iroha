@@ -273,6 +273,13 @@ pub(in crate::migration) fn review_boundary(
     if <[u8; 32]>::from(Sha256::digest(&donor)) != cut.snapshot_sha256 {
         return Err(1353);
     }
+    // The operator keeps the signed genesis beside the pinned donor.
+    let local = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let inputs = PrivateDirectory::open(local).map_err(|_| 1313u32)?;
+    crate::migration::producer::native::authenticated_origin(&inputs).map_err(|_| 1313u32)?;
     reconstruct::review_cut(
         std::str::from_utf8(&donor).map_err(|_| 1354u32)?,
         cut.height,

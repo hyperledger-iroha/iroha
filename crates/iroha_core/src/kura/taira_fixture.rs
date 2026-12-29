@@ -1,7 +1,7 @@
 //! Adopted-store fixture for the certified-chain readers. Never in a release build.
 //!
-//! Heights 1 to 3 are the public originals of the network under
-//! `fixtures/sumeragi/taira-adoption`: F is 2 and A is 3. They pass the same steps as a strict
+//! Heights 1 to 3 come from the authenticated operator archive outside the checkout.
+//! F is 2 and A is 3. They pass the same steps as a strict
 //! startup audit. The current blocks after A come from the caller. No test has the keys of the
 //! real committee, so an author registers its own committee for its exact A+1. Without that
 //! registration the audit refuses A+1.
@@ -24,11 +24,26 @@ use iroha_data_model::sumeragi_finality::{
 use iroha_fs::{OwnerDirectory, PrivateDirectory, PublishMode};
 
 const FOUNDATION: u64 = 2;
-const PUBLIC_ORIGINALS: [&[u8]; 3] = [
-    include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-    include_bytes!("../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-    include_bytes!("../../../../fixtures/sumeragi/taira-adoption/3.norito"),
-];
+
+/// Structurally valid pins for testing refusals before the first proof is opened.
+#[cfg(test)]
+pub(crate) fn synthetic_boundary() -> TairaEncodingBoundaryV1 {
+    use iroha_data_model::sumeragi_finality::{
+        pq::TAIRA_NETWORK_ID_V1,
+        taira_history::migration::{FOUNDATION_BLOCK, FOUNDATION_HEIGHT},
+    };
+    let block = |value| HashOf::from_untyped_unchecked(Hash::prehashed(value));
+    TairaEncodingBoundaryV1 {
+        network: NetworkId::from_genesis_hash(block(TAIRA_NETWORK_ID_V1)),
+        foundation_height: FOUNDATION_HEIGHT,
+        foundation_block: block(FOUNDATION_BLOCK),
+        last_archived: FOUNDATION_HEIGHT + 1,
+        archived_block: block([3; 32]),
+        archived_result: [4; 32],
+        current_block: block([5; 32]),
+        current_result: [6; 32],
+    }
+}
 
 /// The three public originals, staged as a commissioning export.
 pub(crate) struct ArchiveFixture {
@@ -64,8 +79,8 @@ impl ArchiveFixture {
             .unwrap();
         let staged = root.create_child("taira-history").unwrap();
         let mut proofs = Vec::new();
-        for (index, original) in PUBLIC_ORIGINALS.into_iter().enumerate() {
-            let height = index as u64 + 1;
+        for height in 1..=3 {
+            let original = crate::archive_fixture::proof(height);
             let changed = resigned
                 .as_ref()
                 .filter(|(last, _)| last.height() == height)
@@ -213,26 +228,15 @@ pub(crate) fn configured_kura(
     let checkpoint = archive.checkpoint;
     let mut kura = Kura::blank_kura_for_testing();
     Arc::get_mut(&mut kura).unwrap().taira_history = Some(Arc::new(archive));
+    // Production startup gives the journal the same archive for every prefix re-audit.
+    kura.block_store
+        .lock()
+        .taira_history
+        .clone_from(&kura.taira_history);
     if startup != Startup::Uninstalled {
         kura.set_upgrade_checkpoint(&checkpoint).unwrap();
     }
     kura
-}
-
-/// Bind the stopped node's single primary before writing its canonical journal to disk.
-#[cfg(test)]
-pub(crate) fn bind_taira_primary(kura: &Kura, archive: &ArchiveFixture, catalog: &LaneCatalog) {
-    assert_eq!(catalog.lanes().len(), 1);
-    let lanes = LaneConfig::from_catalog(catalog);
-    let incarnation = crate::state::derive_static_lane_incarnations(catalog)[&LaneId::SINGLE];
-    kura.bind_lane_storage_network(archive.anchor().network_id())
-        .unwrap();
-    kura.establish_or_verify_configured_primary_geometry_anchor(
-        lanes.primary(),
-        incarnation,
-        LaneLifecycleParameterV1::catalog_hash(catalog),
-    )
-    .unwrap();
 }
 
 /// Store the archived frames and then the current blocks, as an adopted journal holds them.
@@ -243,6 +247,22 @@ pub(crate) fn store_adopted_journal(
     current: &[SignedBlock],
 ) {
     assert_eq!(hashes.len(), frames.len() + current.len());
+    // A stopped seat has no State to provision its configured primary. Bind the same
+    // genesis and initial lane identity before making any canonical journal nonempty.
+    // Fixtures that already installed State must agree with that durable binding.
+    if let Some(&genesis) = hashes.first() {
+        let catalog = LaneCatalog::default();
+        let lanes = LaneConfig::from_catalog(&catalog);
+        let incarnation = crate::state::derive_static_lane_incarnations(&catalog)[&LaneId::SINGLE];
+        kura.bind_lane_storage_network(NetworkId::from_genesis_hash(genesis))
+            .expect("bind the adopted journal to its archived genesis");
+        kura.establish_or_verify_configured_primary_geometry_anchor(
+            lanes.primary(),
+            incarnation,
+            LaneLifecycleParameterV1::catalog_hash(&catalog),
+        )
+        .expect("anchor the configured primary before populating the adopted journal");
+    }
     {
         let mut store = kura.block_store.lock();
         let mut offset = 0;
@@ -370,6 +390,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn the_strict_audit_admits_a_plus_1_only_for_a_committee_that_a_test_selected() {
         let selected = journal();
         selected.audit().unwrap();
@@ -382,6 +403,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn a_selected_test_committee_relaxes_no_other_check_of_a_plus_1() {
         // The parent link names another result of A.
         let archive = ArchiveFixture::new();
@@ -421,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn an_adopted_store_starts_from_disk_in_strict_mode() {
         let journal = journal();
         let home = tempfile::tempdir().unwrap();
@@ -443,7 +466,6 @@ mod tests {
         let lanes = LaneConfig::from_catalog(&catalog);
         let (stopped, _) =
             Kura::new_with_configured_lane_catalog(&config, &lanes, &catalog).unwrap();
-        bind_taira_primary(&stopped, &journal.archive, &catalog);
         store_adopted_journal(&stopped, &journal.hashes, &journal.frames, &journal.current);
         drop(stopped);
         // Without its archive the same store does not open.
@@ -479,6 +501,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn the_strict_audit_refuses_each_damaged_archived_height_where_it_occurs() {
         let replace = |journal: &Journal, height: u64, bytes: &[u8]| {
             journal
@@ -513,6 +536,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn the_audit_record_refuses_what_the_history_walk_refuses_with_the_same_error() {
         let archive = ArchiveFixture::new();
         let walk = archive.origin().clone().into_history();
@@ -539,6 +563,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn an_archived_header_with_a_data_availability_commitment_ends_the_audit() {
         // No test can sign a changed archived header, so the walk would refuse it first. This
         // calls the step that every height passes after the walk has verified it.

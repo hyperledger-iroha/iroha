@@ -834,6 +834,13 @@ impl Rehearsal {
         self.wait(&format!("seats {seats:?} applied {height}"), |run| {
             seats.iter().all(|seat| run.seats[seat].applied(height))
         });
+        for &seat in seats {
+            assert_eq!(
+                self.state(seat).transactions_latest_height_for_testing(),
+                usize::try_from(height).unwrap(),
+                "transaction membership of seat {seat} at height {height}"
+            );
+        }
     }
 
     fn describe(&self) -> String {

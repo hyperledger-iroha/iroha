@@ -469,12 +469,7 @@ mod tests {
     use super::{fixture::original, *};
 
     fn staged(height: u64) -> SumeragiFinalityProof {
-        let bytes: &[u8] = match height {
-            1 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-            2 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-            3 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/3.norito"),
-            _ => panic!("no public fixture at {height}"),
-        };
+        let bytes = crate::archive_fixture::proof(height);
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap()
     }
@@ -486,6 +481,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn original_frames_are_seven_bytes_shorter_and_verify_their_own_quorum() {
         for height in [2, 3] {
             let proof = staged(height);
@@ -504,6 +500,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn a_changed_certificate_never_becomes_an_original_frame() {
         let proof = staged(3);
         let check = |wire: &[u8]| check_original_frame(instance(), &proof, wire).map(drop);

@@ -164,6 +164,7 @@ pub(super) fn lanes(record: SumeragiLaneRecord) -> SumeragiLaneState {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_executor_is_positioned_at_the_audited_decision_of_a() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
@@ -201,6 +202,7 @@ fn the_executor_is_positioned_at_the_audited_decision_of_a() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_state_or_a_store_that_does_not_stand_at_a_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let cases = [
@@ -225,6 +227,7 @@ fn a_state_or_a_store_that_does_not_stand_at_a_is_refused() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_state_with_other_tips_than_the_audited_decisions_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let changes: [fn(&mut NativeExecutionTipRecord); 3] = [
@@ -272,6 +275,7 @@ fn epoch_ends<const LAST: u64>(slots: &mut [ScheduledSlot]) {
 
 /// Only the end of the epoch differs from the State that the first test starts on.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_a_whose_run_needs_the_beacon_or_ends_an_epoch_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let cases: [(fn(&mut [ScheduledSlot]), u64, &str); 3] = [
@@ -386,6 +390,7 @@ pub(super) fn each_block() -> BlockEventFilter {
 
 /// Only the trigger differs from the State that the first test starts on.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_state_whose_trigger_can_run_without_a_transaction_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let cases: [fn(&State, Duration); 4] = [
@@ -425,6 +430,7 @@ fn a_state_whose_trigger_can_run_without_a_transaction_is_refused() {
 
 /// Only the parameter differs from the State that the first test starts on.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_state_that_pays_out_validation_fees_is_refused() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
@@ -443,6 +449,7 @@ fn a_state_that_pays_out_validation_fees_is_refused() {
 
 /// An adopted store belongs to the ordinary start, also in a program with the feature.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_adopted_store_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     input_refused(
@@ -453,6 +460,7 @@ fn an_adopted_store_is_refused() {
 
 /// The feature gives a node start nothing: the private copy at the cut is no commissioned store.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_node_start_on_the_private_copy_is_refused() {
     let store = CutStore::new();
     node_start_refused(
@@ -488,6 +496,7 @@ fn a_lane_store_that_does_not_end_at_its_merge_cursor_is_refused() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_lane_store_that_cannot_be_read_is_refused() {
     input_refused(
         require_lanes_at_cursors(&lanes(lane(7, 2)), A, |_| {
@@ -509,6 +518,7 @@ fn a_lane_store_that_cannot_be_read_is_refused() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_replay_that_does_not_follow_the_state_stores_nothing() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
@@ -544,6 +554,7 @@ fn fixture_committee(slots: &mut [ScheduledSlot]) {
 /// A seat can hand in a block with a correct certificate and a damaged result. No test can sign
 /// for the real committee of A+1, so this replays A+2 under the committee of the fixture.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_replay_that_fails_after_the_store_names_the_file_to_replace() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
@@ -633,6 +644,7 @@ fn a_refusal_after_a_block_is_stored_names_the_file_to_replace() {
 
 /// The committee that A certified for A+1 is the real one, and the fixture's own signed this.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_replay_with_a_wrong_certificate_stores_nothing() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
@@ -712,6 +724,7 @@ fn only_the_certificate_of_the_block_itself_passes_before_it_is_stored() {
 /// fixture was not built to execute a block, so the values of a trial are tested on a certified
 /// test chain, in `trial/tests.rs`.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_refused_trial_at_the_cut_leaves_state_and_store_unchanged() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
@@ -737,6 +750,7 @@ fn a_refused_trial_at_the_cut_leaves_state_and_store_unchanged() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_trial_above_a_is_refused() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
@@ -755,6 +769,7 @@ fn a_trial_above_a_is_refused() {
 
 /// The handed-out proof file is checked before anything is assembled.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_trial_with_another_proof_than_a_valid_one_of_a_is_refused() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
@@ -810,6 +825,7 @@ fn start_inputs(dir: &Path, assert_fresh_key: bool) -> StartInputs<P2pNet<IrohaN
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_observer_cannot_start_a_cut_seat_or_open_its_signing_records() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
@@ -827,6 +843,7 @@ fn an_observer_cannot_start_a_cut_seat_or_open_its_signing_records() {
 
 /// The key of a seat signed for this chain before. Without its own records it could sign twice.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_seat_without_its_live_safety_records_does_not_start() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
@@ -853,6 +870,7 @@ fn a_seat_without_its_live_safety_records_does_not_start() {
 /// The ordinary installation gives a generated key a fresh record. At the cut that record would
 /// hide that the live one is missing.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_generated_key_gets_no_fresh_safety_record_at_the_cut() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();

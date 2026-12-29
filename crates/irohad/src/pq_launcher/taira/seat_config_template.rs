@@ -1,8 +1,7 @@
-//! Test support: a complete seat file of the old release, and the accounts in it in both forms.
+//! Test support for migrating a synthetic old seat built from the public Taira configuration.
 //!
-//! `seat_config_template.toml` is the Taira template of the old release, byte for byte
-//! (`configs/soranexus/taira/config.toml` at commit 5434cdcc41). Every key here comes from a
-//! fixed test seed and protects nothing.
+//! The historical settings and keys added here exist only in tests. The checked-in public
+//! template remains the single source for the network, catalog and onboarding scopes.
 
 use super::{accounts::DISCRIMINANT, *};
 use iroha_crypto::{ExposedPrivateKey, consensus_pop_prove};
@@ -11,16 +10,12 @@ use iroha_data_model::account::{
     address::{I105_SYMBOLS, i105_checksum_digits, write_i105_sentinel},
 };
 
-const TEMPLATE: &str = include_str!("seat_config_template.toml");
+const TEMPLATE: &str = include_str!("../../../../../configs/soranexus/taira/config.toml");
 
 /// The accounts of the template, as the templates of the old and of the new release have them.
 pub(in super::super) const OPERATOR: [&str; 2] = [
     "testuﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
     "testQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
-];
-const SPONSOR: [&str; 2] = [
-    "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A",
-    "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
 ];
 const TREASURY: [&str; 2] = [
     "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
@@ -30,6 +25,9 @@ const SUBMITTER: [&str; 2] = [
     "testuﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
     "testQﾌ2AｻﾜﾓHﾀｻMVi2XﾕﾕﾄﾀｸQﾐmﾔLmkkﾋR21ARヱPﾀﾜｳヱﾔ4ﾇﾍ3ｶ8poKﾓ7hﾗoWCﾜﾗQ8TKVC",
 ];
+
+const PUBLISHED: [[&str; 2]; 3] = [OPERATOR, TREASURY, SUBMITTER];
+const SPONSOR: u8 = 25;
 
 /// Seeds of the accounts that belong to keys.
 pub(in super::super) const ONBOARDING: u8 = 21;
@@ -99,8 +97,8 @@ pub(in super::super) fn account(seed: u8) -> [String; 2] {
 
 /// Every account of these files, in the old and in the new form.
 pub(in super::super) fn all_accounts() -> Vec<[String; 2]> {
-    let published = [OPERATOR, SPONSOR, TREASURY, SUBMITTER].map(|pair| pair.map(str::to_owned));
-    let seeds = [ONBOARDING, FAUCET, SIGNER, CUSTODY].map(account);
+    let published = PUBLISHED.map(|pair| pair.map(str::to_owned));
+    let seeds = [ONBOARDING, FAUCET, SIGNER, CUSTODY, SPONSOR].map(account);
     published.into_iter().chain(seeds).collect()
 }
 
@@ -159,14 +157,26 @@ pub(in super::super) fn seat_text() -> String {
     let [onboarding, faucet, signer] =
         [ONBOARDING, FAUCET, SIGNER].map(|seed| account(seed)[0].clone());
     let hash = |byte: &str| format!("blake3:{}", byte.repeat(32));
-    let mut text = TEMPLATE.to_owned();
+    let sponsor = format!("{}/test_sponsor", account(SPONSOR)[0]);
+    let mut text = retired_template();
+    // Exercise the retired frame limits and both sponsor settings without publishing a
+    // sponsored network profile.
     for (from, to) in [
-        // The native updater retires this exact shipped policy before checking
-        // a seat. Keep the archived input intact and model its staged state.
         (
-            "[soracloud_runtime.egress]\ndefault_allow = false\nallowed_hosts = []\n\
-             rate_per_minute = 600\nmax_bytes_per_minute = 104857600\n\n",
-            String::new(),
+            "[network]\n",
+            "[network]\nmax_frame_bytes = 23068700\nmax_frame_bytes_block_sync = 23068672\n\
+             max_frame_bytes_tx_gossip = 13631488\n"
+                .to_owned(),
+        ),
+        (
+            "[torii.account_onboarding]\n",
+            format!("[torii.account_onboarding]\nfee_sponsor_program_id = \"{sponsor}\"\n"),
+        ),
+        (
+            "fee_payer = \"authority\"\n",
+            format!(
+                "fee_payer = \"sponsor\"\nfee_program_id = \"{sponsor}\"\nfee_program_revision = 1\n"
+            ),
         ),
         ("1337\",\n]\n", format!("1337\",\n{peers}]\n")),
         ("\" },\n]\n", format!("\" }},\n{proofs}]\n")),
@@ -212,19 +222,9 @@ pub(in super::super) fn seat_text() -> String {
             "/run/secrets/iroha/onboarding".to_owned(),
         ),
         (
-            "REPLACE_WITH_TAIRA_BOI_ONBOARDING_CREDENTIAL_ID",
-            "boi".to_owned(),
-        ),
-        (
-            "REPLACE_WITH_TAIRA_DPN_ONBOARDING_CREDENTIAL_ID",
-            "dpn".to_owned(),
-        ),
-        (
             "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_CREDENTIAL_ID",
             "canary".to_owned(),
         ),
-        ("REPLACE_WITH_TAIRA_BOI_ONBOARDING_TOKEN_HASH", hash("a1")),
-        ("REPLACE_WITH_TAIRA_DPN_ONBOARDING_TOKEN_HASH", hash("a2")),
         (
             "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_TOKEN_HASH",
             hash("a3"),
@@ -258,15 +258,66 @@ pub(in super::super) fn seat_text() -> String {
     ] {
         text = replace_once(&text, from, &to);
     }
-    // The comments of the template speak of placeholders, but no setting has one now.
     assert!(!text.contains("REPLACE_WITH"));
     text
 }
 
+/// Keep the public lanes and add a manifest requirement to each one for the folder checks.
+fn retired_template() -> String {
+    let mut text = TEMPLATE.to_owned();
+    for [old, new] in PUBLISHED {
+        assert!(text.contains(new));
+        text = text.replace(new, old);
+    }
+    let text = replace_once(
+        &text,
+        "[nexus.staking]\n",
+        "[nexus.registry]\n\
+         manifest_directory = \"fixtures/manifests\"\n\
+         cache_directory = \"fixtures/manifests\"\n\
+         poll_interval_ms = 10000\n\n[nexus.staking]\n",
+    );
+    let public = "visibility = \"public\"\n";
+    assert_eq!(text.matches(public).count(), 4);
+    text.replace(public, &format!("{public}governance = \"parliament\"\n"))
+}
+
 /// The shared tables of [`seat_text`] as the policy file of the four seats, in the old form.
 pub(in super::super) fn policy_text() -> String {
-    let tables = TEMPLATE.split_once("[nexus.registry]").unwrap().1;
-    format!("[nexus]\nlane_count = 8\n\n[nexus.registry]{tables}")
+    let template = retired_template();
+    let (_, nexus) = template.split_once("[nexus]\n").unwrap();
+    let (header, rest) = nexus.split_once("[nexus.storage]").unwrap();
+    let (_, tables) = rest.split_once("[nexus.registry]").unwrap();
+    format!("[nexus]\n{header}[nexus.registry]{tables}")
+}
+
+#[test]
+fn the_seat_uses_the_public_catalog_and_scoped_onboarding() {
+    let public = TEMPLATE.parse::<toml::Table>().unwrap();
+    let seat = seat_text().parse::<toml::Table>().unwrap();
+    assert!(public["nexus"].get("registry").is_none());
+    assert_eq!(seat["nexus"]["staking"], public["nexus"]["staking"]);
+    assert_eq!(
+        seat["nexus"]["dataspace_catalog"],
+        public["nexus"]["dataspace_catalog"]
+    );
+    assert_eq!(
+        seat["nexus"]["routing_policy"],
+        public["nexus"]["routing_policy"]
+    );
+    let credentials = seat["torii"]["account_onboarding"]["credentials"]
+        .as_array()
+        .unwrap();
+    assert_eq!(credentials.len(), 1);
+    assert_eq!(
+        credentials[0]["scope"]["dataspace"].as_str(),
+        Some("universal")
+    );
+    assert_eq!(credentials[0]["id"].as_str(), Some("canary"));
+    assert_eq!(
+        credentials[0]["token_hash"].as_str().unwrap(),
+        format!("blake3:{}", "a3".repeat(32))
+    );
 }
 
 #[test]

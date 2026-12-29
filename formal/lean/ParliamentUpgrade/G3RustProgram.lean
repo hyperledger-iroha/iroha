@@ -95,30 +95,8 @@ def rustDue (cert : Certificate) (atPass : Anchor) : Option Unit := do
   guard (!(atPass.time < deadline))
   pure ()
 
-def committed2536Authority : Nat := 11316811022742049540376392198527910888771994212196218003207342876777081702464
-def committed2536Plan : Nat := 34067429695378073219971945419149970515593800988914106528264848901099689792091
-
 def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
-  ((authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) ||
-    (authorization == committed2536Authority && plan == committed2536Plan)) && plan != 0
-
-/-- Factoring out the nonzero guard preserves the exact two branches of is_recognized. -/
-theorem rustRecognized_exact (c : Context) (authorization plan : Nat) :
-    rustRecognized c authorization plan =
-      (((authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0) ||
-        (authorization == committed2536Authority && plan == committed2536Plan)) := by
-  by_cases hz : plan = 0
-  · simp [rustRecognized, hz, committed2536Plan]
-  · have hn : (plan != 0) = true := by simpa using hz
-    simp [rustRecognized, hn]
-
-/-- The historical authorization is separate from the two ordinary owner decisions. -/
-theorem committed2536_exact (c : Context) (plan : Nat)
-    (a : committed2536Authority ≠ c.ownerAuthorization)
-    (b : committed2536Authority ≠ c.otherOwnerAuthorization) :
-    rustRecognized c committed2536Authority plan = true ↔ plan = committed2536Plan := by
-  rw [rustRecognized_exact]
-  simp [a, b]
+  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0
 
 def rustValidate (c : Context) (candidatePolicyOK : Bool) : Purpose → Bool
   | .candidate => candidatePolicyOK

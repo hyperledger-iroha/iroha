@@ -6,7 +6,8 @@ repository's locked dependencies. No artifact selector may already be set. This
 local-unit recipe never modifies dist or qualifies release/device artifacts.
 Cargo reuses a stable target lane; each run retains create-only Swift build
 outputs, evidence and logs under target/qualification. No child is timed out,
-killed, or retried on failure.
+killed, or retried on failure. Set TAIRA_MIGRATION_INPUT_DIR to an absolute
+directory outside the checkout to also run both authenticated archive tests.
 """
 from __future__ import annotations
 
@@ -75,6 +76,16 @@ def run_suite(root: Path, target: Path, jobs: int | None, config: dict[str, str]
                  and target != root / "target" and target.is_relative_to(root / "target")
                  and not target.is_relative_to(root / "target/qualification"),
                  "Cargo lane must be a canonical child of target, outside qualification")
+    environment = environment.copy()
+    archive = environment.pop("TAIRA_MIGRATION_INPUT_DIR", None)
+    if archive is not None:
+        directory = Path(archive)
+        unit.require(directory.is_absolute() and directory.is_dir()
+                     and not directory.resolve(strict=True).is_relative_to(root),
+                     "TAIRA_MIGRATION_INPUT_DIR must be an absolute directory outside the checkout")
+        for name in ("kagemusha-public-checkpoint49.norito", "kagemusha-public-proof49-50-page.json"):
+            path = directory / name
+            unit.require(not path.is_symlink() and path.is_file(), f"missing regular archive file: {name}")
     qualification = root / "target/qualification"
     for directory in (root / "target", qualification):
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -116,6 +127,9 @@ def run_suite(root: Path, target: Path, jobs: int | None, config: dict[str, str]
     swift_test = [swift, "test", "--package-path", str(root / "IrohaSwift"),
                   "--configuration", "debug", "--disable-automatic-resolution",
                   "--manifest-cache", "none", "--scratch-path", str(swift_scratch)]
+    if archive is not None:
+        swift_environment["TAIRA_MIGRATION_INPUT_DIR"] = archive
+        swift_test.extend(["-Xswiftc", "-DTAIRA_ARCHIVE_REPLAY"])
     if jobs is not None:
         swift_test.extend(["--jobs", str(jobs), "-Xswiftc", f"-j{jobs}"])
     try:

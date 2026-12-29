@@ -113,7 +113,128 @@ fn assert_archived(error: crate::Error) {
     );
 }
 
+/// A height filter must stop before reading the predecessor, even when the
+/// account has no matching rows. A second source read can exhaust admission.
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+async fn exact_account_queries_never_read_the_previous_block() {
+    let (store, history) = AdoptedTairaStore::with_history();
+    let sender = history.sender.to_string();
+    for target in [
+        CollectionTarget::AccountTransactions(sender.clone()),
+        CollectionTarget::AccountHistory(sender),
+        CollectionTarget::Transactions,
+        CollectionTarget::ContractActivity,
+    ] {
+        store.kura().reset_canonical_query_reads_for_test();
+        let result = page(
+            store.state(),
+            &target,
+            ListQuery::new().filter(
+                field("block_height")
+                    .gte(6_u64)
+                    .and(field("block_height").lte(6_u64)),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.kura().canonical_query_reads_for_test().0,
+            1,
+            "{target:?}"
+        );
+        assert!(result.next_cursor.is_none());
+        if matches!(
+            target,
+            CollectionTarget::AccountTransactions(_) | CollectionTarget::Transactions
+        ) {
+            assert_eq!(heights(&result.items), [6]);
+            assert_eq!(
+                result.items[0]["block_hash"].as_str().unwrap(),
+                store.block(6).hash().to_string()
+            );
+        } else {
+            assert!(result.items.is_empty());
+        }
+    }
+}
+
+/// Limit the actual source decoder to one complete carrier. A movement page
+/// with zero matches must advance just as a nonempty transaction page does.
+#[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
+    use crate::history_producer::HistoryProducerOwner as Owner;
+    for movements in [false, true] {
+        let (store, history) = AdoptedTairaStore::with_history();
+        let sender = history.sender.to_string();
+        let target = if movements {
+            CollectionTarget::AccountHistory(sender)
+        } else {
+            CollectionTarget::AccountTransactions(sender)
+        };
+        let read = |owner: &Owner, query| {
+            owner.physical_scope(|| {
+                futures::FutureExt::now_or_never(page(store.state(), &target, query)).unwrap()
+            })
+        };
+        let measured = Owner::for_test();
+        let exact = read(
+            &measured,
+            ListQuery::new().filter(field("block_height").gte(6_u64)),
+        )
+        .unwrap();
+        let spent =
+            usize::try_from(measured.allocation_context().consumed_allocated_bytes()).unwrap();
+        let query = ListQuery::new().filter(field("block_height").gte(5_u64));
+        let request = Owner::for_test();
+        // Leave exactly enough source capacity for block 6. Even the small
+        // JSON cursor key must come out of the separate output allowance.
+        let burn = request.allocation_limit_for_test() - HISTORY_CONTINUATION_RESERVE - spent;
+        request
+            .scope(|| norito::core::reserve_decode_allocation(burn))
+            .unwrap();
+        let first = read(&request, query.clone()).unwrap();
+        assert_eq!(first.items, exact.items);
+        assert!(
+            request.allocation_context().consumed_allocated_bytes()
+                <= (request.allocation_limit_for_test() - HISTORY_CONTINUATION_RESERVE + 32) as u64
+        );
+        let cursor = first
+            .next_cursor
+            .clone()
+            .expect("must preserve the unexamined carrier");
+        let limits = collection_limits();
+        let next = query.cursor(cursor);
+        let prepared = collections::prepare(target.spec(), target.scope(), &next, &limits).unwrap();
+        match target {
+            CollectionTarget::AccountHistory(_) => {
+                assert_eq!(prepared.resume_before_block(), Some(6))
+            }
+            _ => assert_eq!(prepared.resume_position(), Some((6, 0))),
+        }
+        store.kura().reset_canonical_query_reads_for_test();
+        let tail = page(store.state(), &target, next).await.unwrap();
+        assert_eq!(store.kura().canonical_query_reads_for_test().0, 1);
+        let expected = page(store.state(), &target, query.clone()).await.unwrap();
+        assert!(tail.next_cursor.is_none());
+        assert_eq!(heights(&tail.items), [5]);
+        assert_eq!([first.items.clone(), tail.items].concat(), expected.items);
+        row_page_response_owned(first, limits.bytes, &request).unwrap();
+
+        let starved = Owner::for_test();
+        let source = starved
+            .source_allocation_context(starved.allocation_limit_for_test() - 1)
+            .unwrap();
+        assert!(
+            source.with(|| read(&starved, ListQuery::new())).is_err(),
+            "no cursor and no apparent success when even the first read failed"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn history_pages_end_normally_at_the_first_block_after_the_cut() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -162,6 +283,7 @@ async fn history_pages_end_normally_at_the_first_block_after_the_cut() {
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn a_contract_event_after_the_cut_is_found_and_the_page_names_its_first_height() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -192,6 +314,7 @@ async fn a_contract_event_after_the_cut_is_found_and_the_page_names_its_first_he
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn explorer_lists_end_at_the_first_block_after_the_cut() {
     let (store, history) = AdoptedTairaStore::with_history();
     let query = || crate::explorer::ExplorerCursorQuery {
@@ -242,6 +365,7 @@ async fn explorer_lists_end_at_the_first_block_after_the_cut() {
 /// The block list goes on below the cut, unlike the lists of transactions: it names each old block
 /// by its height and hash, with an empty time. The block page says "not found" only for a hash.
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn the_block_list_names_old_blocks_and_the_block_page_knows_no_block_above_the_tip() {
     let (store, _) = AdoptedTairaStore::with_history();
     let response = handle_v1_explorer_blocks(
@@ -286,6 +410,7 @@ async fn the_block_list_names_old_blocks_and_the_block_page_knows_no_block_above
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn an_exact_old_transaction_is_answered_with_its_height_in_every_history_collection() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -351,6 +476,7 @@ async fn an_exact_old_transaction_is_answered_with_its_height_in_every_history_c
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn an_old_transaction_is_named_inside_every_shape_of_filter() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -388,6 +514,7 @@ async fn an_old_transaction_is_named_inside_every_shape_of_filter() {
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn trigger_completions_and_issuance_figures_name_the_first_height() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -423,6 +550,7 @@ async fn trigger_completions_and_issuance_figures_name_the_first_height() {
 /// Both reads look back over a fixed number of blocks. Right after the cut that window reaches
 /// archived blocks, and then the faucet puzzle and the explorer metrics answered 503.
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn short_look_backs_stop_at_the_first_block_after_the_cut() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -468,6 +596,7 @@ async fn short_look_backs_stop_at_the_first_block_after_the_cut() {
 /// A payment service that asks about an old, committed payment must never hear "status absent"
 /// or `404 transaction_details_not_found`: it would pay again.
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn status_and_details_of_an_old_transaction_never_report_it_absent() {
     let (store, history) = AdoptedTairaStore::with_history();
     let app = app(&store);

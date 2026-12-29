@@ -6,20 +6,21 @@ use reqwest::{Client, ClientBuilder, StatusCode, redirect};
 use tokio::time::Instant;
 
 #[derive(Clone)]
-pub(super) struct PollingClient {
+pub(crate) struct PollingClient {
     client: Client,
 }
 
 #[derive(Debug)]
-pub(super) struct PollResponse {
-    pub(super) body: Vec<u8>,
-    pub(super) truncated: bool,
+pub(crate) struct PollResponse {
+    pub(super) status: StatusCode,
+    pub(crate) body: Vec<u8>,
+    pub(crate) truncated: bool,
     /// Time until response headers, matching the monitor's existing latency metric.
-    pub(super) latency: Duration,
+    pub(crate) latency: Duration,
 }
 
 #[derive(Debug)]
-pub(super) struct PollError {
+pub(crate) struct PollError {
     kind: PollErrorKind,
     source: Option<reqwest::Error>,
 }
@@ -32,6 +33,14 @@ enum PollErrorKind {
 }
 
 impl PollError {
+    /// An HTTP response confirms reachability even when access is restricted.
+    pub(crate) fn http_status(&self) -> Option<StatusCode> {
+        match self.kind {
+            PollErrorKind::Status(code) => Some(code),
+            PollErrorKind::Transport | PollErrorKind::Deadline => None,
+        }
+    }
+
     fn transport(source: reqwest::Error) -> Self {
         Self {
             kind: PollErrorKind::Transport,
@@ -68,9 +77,15 @@ impl fmt::Display for PollError {
 }
 
 impl PollingClient {
-    pub(super) fn new() -> Result<Self, reqwest::Error> {
+    pub(crate) fn new() -> Result<Self, reqwest::Error> {
         Ok(Self {
             client: Self::builder().build()?,
+        })
+    }
+
+    pub(crate) fn for_operator() -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            client: Self::builder().redirect(redirect::Policy::none()).build()?,
         })
     }
 
@@ -80,7 +95,7 @@ impl PollingClient {
             .referer(false)
             .http1_only()
             .http1_max_headers(100)
-            .pool_max_idle_per_host(2)
+            .pool_max_idle_per_host(4)
             // Keep the raw-body contract even when another workspace consumer
             // enables compression features on reqwest.
             .no_gzip()
@@ -89,32 +104,70 @@ impl PollingClient {
             .no_zstd()
     }
 
-    pub(super) async fn get(
+    pub(crate) async fn get(
         &self,
         url: &str,
         limit: usize,
         timeout: Duration,
     ) -> Result<PollResponse, PollError> {
-        tokio::time::timeout(timeout, self.get_inner(url, limit))
+        self.get_json(url, limit, timeout, reqwest::header::HeaderMap::new())
+            .await
+    }
+
+    pub(crate) async fn get_json(
+        &self,
+        url: &str,
+        limit: usize,
+        timeout: Duration,
+        headers: reqwest::header::HeaderMap,
+    ) -> Result<PollResponse, PollError> {
+        let request = self
+            .client
+            .get(url)
+            .headers(headers)
+            .header(reqwest::header::ACCEPT, "application/json");
+        tokio::time::timeout(timeout, Self::get_inner(request, limit, None))
             .await
             .map_err(|_| PollError::deadline())?
     }
 
-    async fn get_inner(&self, url: &str, limit: usize) -> Result<PollResponse, PollError> {
+    /// Retain one designated error response for typed inspection by the caller.
+    /// Keep the same deadline and a smaller cap for that error body.
+    pub(super) async fn get_inspecting(
+        &self,
+        url: &str,
+        limit: usize,
+        timeout: Duration,
+        inspect: Option<StatusCode>,
+    ) -> Result<PollResponse, PollError> {
+        tokio::time::timeout(
+            timeout,
+            Self::get_inner(self.client.get(url), limit, inspect),
+        )
+        .await
+        .map_err(|_| PollError::deadline())?
+    }
+
+    async fn get_inner(
+        request: reqwest::RequestBuilder,
+        limit: usize,
+        inspect: Option<StatusCode>,
+    ) -> Result<PollResponse, PollError> {
         let start = Instant::now();
-        let mut response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(PollError::transport)?;
+        let mut response = request.send().await.map_err(PollError::transport)?;
         let latency = start.elapsed();
-        if !response.status().is_success() {
-            return Err(PollError::status(response.status()));
-        }
+        let status = response.status();
+        let limit = if status.is_success() {
+            limit
+        } else if Some(status) == inspect {
+            limit.min(4096)
+        } else {
+            return Err(PollError::status(status));
+        };
         let declared_length = response.content_length();
         if declared_length.is_some_and(|length| length > limit as u64) {
             return Ok(PollResponse {
+                status,
                 body: Vec::new(),
                 truncated: true,
                 latency,
@@ -125,6 +178,7 @@ impl PollingClient {
         while let Some(chunk) = response.chunk().await.map_err(PollError::transport)? {
             if chunk.len() > limit - body.len() {
                 return Ok(PollResponse {
+                    status,
                     body,
                     truncated: true,
                     latency,
@@ -133,6 +187,7 @@ impl PollingClient {
             body.extend_from_slice(&chunk);
         }
         Ok(PollResponse {
+            status,
             body,
             truncated: false,
             latency,

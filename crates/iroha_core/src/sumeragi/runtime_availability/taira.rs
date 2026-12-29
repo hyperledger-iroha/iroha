@@ -75,17 +75,13 @@ mod tests {
     use iroha_data_model::sumeragi_finality::taira_history::TairaOriginV1;
 
     fn proof(height: u64) -> SumeragiFinalityProof {
-        let bytes: &[u8] = match height {
-            1 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-            2 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-            3 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/3.norito"),
-            _ => unreachable!(),
-        };
+        let bytes = crate::archive_fixture::proof(height);
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap()
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn startup_reopens_original_headers_and_only_the_certified_successor_schedule() {
         let origin = TairaOriginV1::authenticate(&proof(1)).unwrap();
         let instance = origin.instance();

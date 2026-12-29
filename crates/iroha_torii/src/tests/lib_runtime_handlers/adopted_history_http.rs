@@ -226,6 +226,7 @@ mod adopted_history_http {
     }
 
     #[tokio::test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     async fn every_explorer_list_route_names_the_first_block_after_the_cut() {
         let (store, _) = AdoptedTairaStore::with_history();
         let fixture = taira(&store);
@@ -249,9 +250,14 @@ mod adopted_history_http {
 
     /// The contract rollups count the readable blocks only, so they name the first one.
     #[tokio::test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     async fn a_contract_rollup_names_the_first_block_after_the_cut() {
         let (store, _) = AdoptedTairaStore::with_history();
         assert_rollup(taira(&store), Some("4")).await;
+    }
+
+    #[tokio::test]
+    async fn a_contract_rollup_on_an_ordinary_network_sends_no_header() {
         let (_chain, fixture) = ordinary();
         assert_rollup(fixture, None).await;
     }
@@ -274,6 +280,7 @@ mod adopted_history_http {
     /// A page across the cut holds the headers above it and says where they start. A page that
     /// names only archived heights is refused by name, never answered as empty.
     #[tokio::test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     async fn ledger_headers_end_at_the_first_block_after_the_cut() {
         let (store, _) = AdoptedTairaStore::with_history();
         let fixture = taira(&store);
@@ -319,6 +326,7 @@ mod adopted_history_http {
     /// A client recognises the network by the hash of block 1. That hash, the height and the
     /// parent are exact for every old block. Its time, counts and transactions root are unknown.
     #[tokio::test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     async fn the_block_page_recognises_the_original_network_by_block_1() {
         let (store, _) = AdoptedTairaStore::with_history();
         let fixture = taira(&store);
@@ -355,6 +363,7 @@ mod adopted_history_http {
 
     /// The three routes by which a wallet backend confirms a payment, without a signature.
     #[tokio::test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     async fn a_payment_after_the_cut_is_confirmed_and_an_old_one_is_never_absent() {
         let (store, history) = AdoptedTairaStore::with_history();
         let fixture = taira(&store);
@@ -423,12 +432,12 @@ mod adopted_history_http {
     fn signed_before_the_cut(height: u64) -> (Vec<u8>, &'static [u8]) {
         let (frame, signed, payload): (&'static [u8], _, _) = match height {
             2 => (
-                include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
+                iroha_data_model::archive_fixture::proof(2),
                 774..2_406,
                 916..2_404,
             ),
             3 => (
-                include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/3.norito"),
+                iroha_data_model::archive_fixture::proof(3),
                 840..2_474,
                 982..2_472,
             ),
@@ -443,6 +452,7 @@ mod adopted_history_http {
     /// eight bytes read as a length far above the size of the body, so the refusal is a limit of
     /// the decoder. The payment is not queued, and the refusal says nothing about its old result.
     #[tokio::test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     async fn a_transaction_signed_before_the_cut_is_refused_before_it_is_read() {
         let (store, _) = AdoptedTairaStore::with_history();
         let fixture = taira(&store);
@@ -480,27 +490,35 @@ mod adopted_history_http {
         fixture.shutdown().await;
     }
 
+    #[cfg(feature = "telemetry")]
+    async fn assert_height(fixture: RuntimeApiRouterFixture, height: usize) {
+        let response = send(&fixture, "/status/blocks", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], height.to_string().as_bytes());
+        fixture.shutdown().await;
+    }
+
     /// A block watcher reads the true height: the archived blocks count.
     #[cfg(feature = "telemetry")]
     #[tokio::test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     async fn the_committed_height_counts_the_archived_blocks() {
-        async fn assert_height(fixture: RuntimeApiRouterFixture, height: usize) {
-            let response = send(&fixture, "/status/blocks", None).await;
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(
-                response.headers()[header::CONTENT_TYPE],
-                "application/json; charset=utf-8"
-            );
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            assert_eq!(&body[..], height.to_string().as_bytes());
-            fixture.shutdown().await;
-        }
         let (store, _) = AdoptedTairaStore::with_history();
         let height = store.state().committed_height();
         assert_eq!((store.last_archived(), height), (3, 6));
         assert_height(taira_with(&store, MaybeTelemetry::for_tests()), height).await;
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn the_committed_height_of_an_ordinary_network_counts_from_genesis() {
         let (_chain, fixture) = ordinary_with(MaybeTelemetry::for_tests());
         assert_height(fixture, 2).await;
     }
@@ -508,6 +526,7 @@ mod adopted_history_http {
     /// Discovery uses State alone, so the cut does not change it. An account address in the old text
     /// form is refused by name before any read, not taken for an unknown account.
     #[tokio::test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     async fn discovery_answers_and_an_old_account_address_is_refused_by_name() {
         // An Ed25519 account of the layout before the cut (`specs/account_id_commitment.md`, N7).
         const OLD_ADDRESS: &str = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP";

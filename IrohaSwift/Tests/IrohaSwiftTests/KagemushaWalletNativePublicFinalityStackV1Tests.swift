@@ -8,7 +8,6 @@ import XCTest
 // The finality test deliberately has no selected transaction row, so its final status
 // is a refusal. A returned -508 is NOT asserted to be an authenticated positive result.
 final class KagemushaWalletNativePublicFinalityStackV1Tests: XCTestCase {
-    private var directory: URL { Bundle.module.resourceURL! }
     private let network = "hash:CA7BEBB1579D7F490C23BCBABD27E116BF2F921A7DB69862F0AD28E22257B465#450F"
     private let chain = "fc56984b-2be7-431d-840e-21514d1883f0"
 
@@ -43,19 +42,34 @@ final class KagemushaWalletNativePublicFinalityStackV1Tests: XCTestCase {
         guard pthread_join(thread, nil) == 0 else { throw Failure.pthread }
         try XCTUnwrap(call.result).get()
     }
-    private enum Failure: Error { case pthread, missingSymbol, native(Int32), output }
-    private func bytes(_ name: String, sha256: String? = nil) throws -> Data {
-        let data = try Data(contentsOf: directory.appendingPathComponent(name))
-        if let sha256 {
-            let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            XCTAssertEqual(actual, sha256)
-            guard actual == sha256 else { throw Failure.output }
+    private enum Failure: Error, Equatable { case pthread, missingSymbol, native(Int32), output, missingArchive }
+
+    private func readOriginal(_ url: URL, count: Int, sha256: String) throws -> Data {
+        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true, info.fileSize == count else {
+            throw Failure.output
+        }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let data = try file.read(upToCount: count + 1) ?? Data()
+        guard data.count == count,
+              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == sha256 else {
+            throw Failure.output
         }
         return data
     }
-    private func checkpoint() throws -> Data {
-        try bytes("kagemusha-public-checkpoint49.norito", sha256: "38d2535a113c1c9aa2697d5eb4e7854fd295eb68a80347fcf9f9e50baa5e5ddb")
+
+    func testArchiveRequiresExactLengthAndDigest() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let sample = Data("synthetic archive input".utf8)
+        try sample.write(to: url, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let digest = SHA256.hash(data: sample).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(try readOriginal(url, count: sample.count, sha256: digest), sample)
+        XCTAssertThrowsError(try readOriginal(url, count: sample.count + 1, sha256: digest))
+        XCTAssertThrowsError(try readOriginal(url, count: sample.count, sha256: String(repeating: "0", count: 64)))
     }
+
     private typealias RequestFn = @convention(c) (UnsafePointer<UInt8>?, UInt, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<UInt>?) -> Int32
     private typealias FreeFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
 
@@ -73,6 +87,42 @@ final class KagemushaWalletNativePublicFinalityStackV1Tests: XCTestCase {
         guard status == 0 else { throw Failure.native(status) }
         guard let pointer, length > 0, length < 4096 else { throw Failure.output }
         return Data(bytes: pointer, count: Int(length))
+    }
+
+    func testMalformedCheckpointAndEmptyProofPageFromAtMost544KiBCaller() throws {
+        // Exercise both native entry points on the same worker without archived network data.
+        let malformed = Data(repeating: 0, count: 116_619)
+        var hash = Data(repeating: 0, count: 32)
+        hash[31] = 1
+        try onSmallCaller {
+            try KagemushaWalletNativeWorkerV1.perform(workClass: .foreground) {
+                XCTAssertGreaterThanOrEqual(pthread_get_stacksize_np(pthread_self()), 8 * 1024 * 1024)
+                XCTAssertThrowsError(try self.canonicalCheckpointRequest(malformed)) { error in
+                    XCTAssertEqual(error as? Failure, .native(-504))
+                }
+                XCTAssertThrowsError(try CommittedTransactionInclusionV1.verify(
+                    response: Data([0]), nativeFinalityProofChainJSON: Data("[]".utf8),
+                    networkId: NetworkId(literal: self.network), expectedChain: self.chain,
+                    trustedCheckpoint: malformed, transactionHash: hash
+                )) { error in
+                    XCTAssertEqual(error as? CommittedTransactionInclusionErrorV1, .nativeRejected(-508))
+                }
+            }
+        }
+    }
+
+    #if TAIRA_ARCHIVE_REPLAY
+    private func bytes(_ name: String, count: Int, sha256: String) throws -> Data {
+        guard let path = ProcessInfo.processInfo.environment["TAIRA_MIGRATION_INPUT_DIR"] else {
+            throw Failure.missingArchive
+        }
+        guard path.hasPrefix("/") else { throw Failure.output }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        return try readOriginal(directory.appendingPathComponent(name), count: count, sha256: sha256)
+    }
+
+    private func checkpoint() throws -> Data {
+        try bytes("kagemusha-public-checkpoint49.norito", count: 116619, sha256: "38d2535a113c1c9aa2697d5eb4e7854fd295eb68a80347fcf9f9e50baa5e5ddb")
     }
 
     func testActualCanonicalCheckpointCodecFromAtMost544KiBCaller() throws {
@@ -93,7 +143,7 @@ final class KagemushaWalletNativePublicFinalityStackV1Tests: XCTestCase {
 
     func testActualPublicProofChainRefusesMissingRowAndMutationsFromAtMost544KiBCaller() throws {
         let original = try checkpoint()
-        let page = try bytes("kagemusha-public-proof49-50-page.json", sha256: "c884a7af7743edf38a81ff9f6c6d60cff15625d11fd8300da2a9f8f32165eef9")
+        let page = try bytes("kagemusha-public-proof49-50-page.json", count: 105534, sha256: "c884a7af7743edf38a81ff9f6c6d60cff15625d11fd8300da2a9f8f32165eef9")
         var changed = try XCTUnwrap(JSONSerialization.jsonObject(with: page) as? [[String: Any]])
         var wire = try XCTUnwrap(changed[1]["block_wire"] as? [UInt8])
         guard !wire.isEmpty else { throw Failure.output }
@@ -118,4 +168,5 @@ final class KagemushaWalletNativePublicFinalityStackV1Tests: XCTestCase {
             }
         }
     }
+    #endif
 }

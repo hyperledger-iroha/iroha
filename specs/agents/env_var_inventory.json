@@ -1,7 +1,7 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "total_refs": 1452,
-  "unique_vars": 405,
+  "total_refs": 1483,
+  "unique_vars": 420,
   "variables": {
     "ACCOUNT_QR_PROOF_CLASSES": {
       "counts": {
@@ -331,7 +331,7 @@
     },
     "CARGO_BIN_EXE_koto": {
       "counts": {
-        "test": 12
+        "test": 13
       },
       "paths": [
         {
@@ -392,6 +392,11 @@
         {
           "context": "let result = Command::new(env!(\"CARGO_BIN_EXE_koto\"))",
           "path": "crates/kotodama_toolchain/tests/cli_smoke.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let output = Command::new(env!(\"CARGO_BIN_EXE_koto\"))",
+          "path": "crates/kotodama_toolchain/tests/review.rs",
           "scope": "test"
         }
       ]
@@ -532,10 +537,15 @@
     "CARGO_CFG_TARGET_OS": {
       "counts": {
         "build": 8,
-        "prod": 2,
+        "prod": 3,
         "tool": 2
       },
       "paths": [
+        {
+          "context": "if env::var(\"CARGO_CFG_TARGET_OS\").as_deref() != Ok(\"macos\")",
+          "path": "crates/build-support/macos_debug_link.rs",
+          "scope": "prod"
+        },
         {
           "context": "if std::env::var(\"CARGO_CFG_TARGET_OS\").as_deref() == Ok(\"ios\") {",
           "path": "crates/connect_norito_bridge/build.rs",
@@ -794,8 +804,8 @@
         "bench": 3,
         "build": 4,
         "example": 2,
-        "prod": 57,
-        "test": 648,
+        "prod": 56,
+        "test": 660,
         "tool": 9
       },
       "paths": [
@@ -1005,6 +1015,16 @@
           "scope": "test"
         },
         {
+          "context": "&Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha/examples/parliament_ballot_verify/governed.rs",
+          "scope": "test"
+        },
+        {
+          "context": "&Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha/examples/parliament_ballot_verify/governed.rs",
+          "scope": "test"
+        },
+        {
           "context": "let config_path = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/client.toml\");",
           "path": "crates/iroha/examples/parliament_ballot_wallet.rs",
           "scope": "test"
@@ -1070,33 +1090,18 @@
           "scope": "test"
         },
         {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history.rs",
+          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../iroha_config/tests/fixtures/base.toml\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-cut-run/network.rs",
           "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native.rs",
-          "scope": "prod"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native.rs",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/consent/tests.rs",
           "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/identities/tests.rs",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/contracts/carry/tests.rs",
           "scope": "test"
         },
         {
@@ -1111,16 +1116,6 @@
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/policy/staking.rs",
-          "scope": "prod"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/policy/staking.rs",
-          "scope": "prod"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/sccp/tests.rs",
           "scope": "test"
         },
@@ -1130,28 +1125,13 @@
           "scope": "test"
         },
         {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/readback.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/receipts.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let file = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-snapshot.rs",
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/state_rows/paths/tests.rs",
           "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "crates/iroha_adoption_import/src/sora2_claim/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(format!(",
-          "path": "crates/iroha_adoption_import/src/taira_parliament/publication.rs",
           "scope": "test"
         },
         {
@@ -1345,11 +1325,6 @@
           "scope": "test"
         },
         {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "path": "crates/iroha_cli/src/soracloud/tests/part_01.rs",
-          "scope": "test"
-        },
-        {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "crates/iroha_cli/src/soracloud/tests/revision.rs",
           "scope": "test"
@@ -1382,6 +1357,11 @@
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_cli/src/taira_public_reset_host.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_config/src/parameters/actual/tests.rs",
           "scope": "test"
         },
         {
@@ -1720,6 +1700,11 @@
           "scope": "test"
         },
         {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_core/src/runtime/tests/archived_foundation.rs",
+          "scope": "test"
+        },
+        {
           "context": "let source_root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"src\");",
           "path": "crates/iroha_core/src/smartcontracts/isi/asset/core_numeric_mutation_tests.rs",
           "scope": "test"
@@ -1748,11 +1733,6 @@
           "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sccp/fast_pause_v1.json\")",
           "path": "crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause/certification/reference_fixtures.rs",
           "scope": "prod"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_core/src/smartcontracts/isi/sccp/forgery/restoration/facts/taira/tests.rs",
-          "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
@@ -1865,6 +1845,16 @@
           "scope": "prod"
         },
         {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_core/src/state/authority_registry/storage_layout.rs",
+          "scope": "prod"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_core/src/state/authority_registry/storage_layout/installed.rs",
+          "scope": "prod"
+        },
+        {
           "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_core/src/state/block_proof_tests.rs",
           "scope": "test"
@@ -1895,6 +1885,11 @@
           "scope": "test"
         },
         {
+          "context": "let workspace = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha_core/src/sumeragi/node/taira_cut_refusal_tests.rs",
+          "scope": "test"
+        },
+        {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_core/src/sumeragi/node/tests/history_cutover_tests.rs",
           "scope": "test"
@@ -1917,6 +1912,11 @@
         {
           "context": "let mut path = std::path::PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_core/src/tx/sandbox_state_tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_core/tests/check_genesis_sig.rs",
           "scope": "test"
         },
         {
@@ -2220,6 +2220,31 @@
           "scope": "test"
         },
         {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_data_model/src/isi/installed_sccp/tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_data_model/src/isi/installed_settlement/tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_data_model/src/isi/installed_soracloud/tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_data_model/src/isi/layout_successors.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_data_model/src/isi/layout_successors.rs",
+          "scope": "test"
+        },
+        {
           "context": "let path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_data_model/src/kagemusha/enrollment_eligibility_v1/template.rs",
           "scope": "test"
@@ -2295,6 +2320,11 @@
           "scope": "test"
         },
         {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_data_model/src/sumeragi_finality/test_fixtures.rs",
+          "scope": "test"
+        },
+        {
           "context": "let root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_data_model/src/sumeragi_finality/test_fixtures.rs",
           "scope": "test"
@@ -2333,6 +2363,11 @@
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_data_model/src/testing/cancel_asset_lock.rs",
           "scope": "prod"
+        },
+        {
+          "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"Cargo.toml\");",
+          "path": "crates/iroha_data_model/src/tests/archive_fixture.rs",
+          "scope": "test"
         },
         {
           "context": "let root = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../fixtures/norito_rpc/\");",
@@ -3750,8 +3785,23 @@
           "scope": "test"
         },
         {
+          "context": "let reviewed = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/kotodama_toolchain/src/bin/koto/gas.rs",
+          "scope": "test"
+        },
+        {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/kotodama_toolchain/tests/cli_smoke.rs",
+          "scope": "test"
+        },
+        {
+          "context": "for entry in fs::read_dir(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/tests/review\")).unwrap() {",
+          "path": "crates/kotodama_toolchain/tests/review.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let lean = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../formal/lean\");",
+          "path": "crates/kotodama_toolchain/tests/review.rs",
           "scope": "test"
         },
         {
@@ -4045,6 +4095,11 @@
           "scope": "test"
         },
         {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "integration_tests/tests/native_game_sessions/stock/operator/keyed/validators.rs",
+          "scope": "test"
+        },
+        {
           "context": "let script = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "integration_tests/tests/native_game_sessions/stock/operator/rotation/homes.rs",
           "scope": "test"
@@ -4272,6 +4327,16 @@
         {
           "context": "let crate_dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
           "path": "tools/soranet-handshake-harness/tests/perf_gate.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(name);",
+          "path": "tools/soranet-relay/src/config/private_read.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let base = Path::new(env!(\"CARGO_MANIFEST_DIR\"));",
+          "path": "tools/soranet-relay/src/config_tests.rs",
           "scope": "test"
         },
         {
@@ -4865,6 +4930,18 @@
         }
       ]
     },
+    "DYLD_INSERT_LIBRARIES": {
+      "counts": {
+        "example": 1
+      },
+      "paths": [
+        {
+          "context": "|| std::env::var_os(\"DYLD_INSERT_LIBRARIES\").is_some();",
+          "path": "crates/iroha_parliament_ballot/examples/canonical_resource_probe/cli.rs",
+          "scope": "example"
+        }
+      ]
+    },
     "ENUM_BENCH_N": {
       "counts": {
         "bench": 1
@@ -5253,9 +5330,15 @@
     },
     "HOST": {
       "counts": {
-        "example": 1
+        "example": 1,
+        "prod": 1
       },
       "paths": [
+        {
+          "context": "|| env::var_os(\"HOST\") != env::var_os(\"TARGET\")",
+          "path": "crates/build-support/macos_debug_link.rs",
+          "scope": "prod"
+        },
         {
           "context": "let host = std::env::var(\"HOST\").unwrap_or_else(|_| \"127.0.0.1\".to_owned());",
           "path": "crates/iroha_p2p/examples/makoto_transport.rs",
@@ -5293,18 +5376,6 @@
         {
           "context": "let path = std::env::var_os(\"IROHA_ACCOUNT_SETTLEMENT_RESULT\")",
           "path": "integration_tests/tests/nexus/atomic_private_settlement_account_payment.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "IROHA_ALLOW_NET": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": ".or_else(|_| std::env::var(\"IROHA_ALLOW_NET\"))",
-          "path": "crates/izanami/src/chaos.rs",
           "scope": "test"
         }
       ]
@@ -5670,7 +5741,7 @@
       },
       "paths": [
         {
-          "context": "let genesis_path = std::env::var(\"IROHA_GENESIS_FILE\")",
+          "context": "std::env::var(\"IROHA_GENESIS_FILE\"),",
           "path": "crates/iroha_core/tests/check_genesis_sig.rs",
           "scope": "test"
         }
@@ -5682,7 +5753,7 @@
       },
       "paths": [
         {
-          "context": "let pub_key_str = std::env::var(\"IROHA_GENESIS_PUBLIC_KEY\").unwrap_or_else(|_| {",
+          "context": "std::env::var(\"IROHA_GENESIS_PUBLIC_KEY\"),",
           "path": "crates/iroha_core/tests/check_genesis_sig.rs",
           "scope": "test"
         }
@@ -6031,6 +6102,18 @@
         }
       ]
     },
+    "IROHA_PARLIAMENT_PUBLIC_REPLAY_DIR": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let archive = if let Some(path) = std::env::var_os(\"IROHA_PARLIAMENT_PUBLIC_REPLAY_DIR\") {",
+          "path": "integration_tests/tests/support/anonymous_ballot_corridor.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "IROHA_PAYMENT_SDK_FIXTURE_OUTPUT": {
       "counts": {
         "test": 1
@@ -6075,18 +6158,6 @@
         {
           "context": "let root = std::env::var_os(\"IROHA_PORT_LEASE_TEST_ROOT\")",
           "path": "crates/iroha_test_network/src/fslock_ports/port_lease.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "IROHA_PRINT_PREPARED_TRANSACTION_SIGNATURE_FIXTURE": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "if std::env::var_os(\"IROHA_PRINT_PREPARED_TRANSACTION_SIGNATURE_FIXTURE\").is_none() {",
-          "path": "crates/iroha_torii/src/routing.rs",
           "scope": "test"
         }
       ]
@@ -6293,78 +6364,6 @@
         {
           "context": "assert!(std::env::var_os(\"IROHA_RUNTIME_SIGNING_KEY\").is_none());",
           "path": "crates/iroha_release_bundle/src/bin/iroha_release_bundle/environment.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "IROHA_RUN_IGNORED": {
-      "counts": {
-        "test": 13
-      },
-      "paths": [
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/iroha_core/tests/check_genesis_sig.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/iroha_core/tests/zk_roots_get_cap.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/iroha_data_model/tests/model_derive_repro.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/iroha_data_model/tests/model_derive_repro.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/iroha_data_model/tests/model_derive_repro.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/iroha_data_model/tests/model_derive_repro.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/iroha_torii/tests/gov_protected_endpoints.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/iroha_torii/tests/gov_protected_endpoints_router.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/iroha_torii/tests/gov_read_endpoints_router.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/ivm/tests/beep_test.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/ivm/tests/zk_roots_and_vote_syscalls.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/ivm/tests/zk_roots_and_vote_syscalls.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "integration_tests/tests/pipeline_block_rejected.rs",
           "scope": "test"
         }
       ]
@@ -7114,18 +7113,6 @@
           "context": "std::env::var(\"IVM_FORCE_METAL_SELFTEST_FAIL\")",
           "path": "crates/ivm/src/vector.rs",
           "scope": "prod"
-        }
-      ]
-    },
-    "IZANAMI_ALLOW_NET": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "std::env::var(\"IZANAMI_ALLOW_NET\")",
-          "path": "crates/izanami/src/chaos.rs",
-          "scope": "test"
         }
       ]
     },
@@ -8560,6 +8547,18 @@
         }
       ]
     },
+    "OPT_LEVEL": {
+      "counts": {
+        "prod": 1
+      },
+      "paths": [
+        {
+          "context": "|| env::var(\"OPT_LEVEL\").as_deref() != Ok(\"0\")",
+          "path": "crates/build-support/macos_debug_link.rs",
+          "scope": "prod"
+        }
+      ]
+    },
     "OUT_DIR": {
       "counts": {
         "build": 5,
@@ -8656,10 +8655,15 @@
     },
     "PATH": {
       "counts": {
-        "prod": 2,
+        "prod": 4,
         "test": 7
       },
       "paths": [
+        {
+          "context": "let bash = std::env::var_os(\"PATH\")",
+          "path": "crates/iroha_cli/src/soracloud.rs",
+          "scope": "prod"
+        },
         {
           "context": ".chain(env::split_paths(&env::var_os(\"PATH\").unwrap_or_default())),",
           "path": "crates/iroha_deploy/src/sora_network/path_and_script_tests.rs",
@@ -8669,6 +8673,11 @@
           "context": ".env(\"PATH\", std::env::var_os(\"PATH\").unwrap())",
           "path": "crates/iroha_fs/src/build_input_command_tests.rs",
           "scope": "test"
+        },
+        {
+          "context": "assert!(std::env::var_os(\"PATH\").is_none());",
+          "path": "crates/iroha_fs/src/process_owner_probe.rs",
+          "scope": "prod"
         },
         {
           "context": "if env::var_os(\"PATH\").as_deref() != Some(OsStr::new(\"/usr/bin:/bin\")) {",
@@ -8782,9 +8791,15 @@
     "PROFILE": {
       "counts": {
         "build": 1,
+        "prod": 1,
         "test": 3
       },
       "paths": [
+        {
+          "context": "|| env::var(\"PROFILE\").as_deref() != Ok(\"debug\")",
+          "path": "crates/build-support/macos_debug_link.rs",
+          "scope": "prod"
+        },
         {
           "context": "if let Ok(profile) = std::env::var(\"PROFILE\") {",
           "path": "crates/iroha_test_network/src/lib.rs",
@@ -9003,6 +9018,18 @@
         }
       ]
     },
+    "RUSTC_LINKER": {
+      "counts": {
+        "prod": 1
+      },
+      "paths": [
+        {
+          "context": "|| env::var_os(\"RUSTC_LINKER\").is_some()",
+          "path": "crates/build-support/macos_debug_link.rs",
+          "scope": "prod"
+        }
+      ]
+    },
     "RUSTC_WORKSPACE_WRAPPER": {
       "counts": {
         "test": 1
@@ -9122,6 +9149,18 @@
           "context": "let path = std::env::var_os(\"SCCP_LIVE_REPLAY_FILE\").expect(\"set SCCP_LIVE_REPLAY_FILE\");",
           "path": "crates/iroha_sccp_rpc/tests/live_mainnet.rs",
           "scope": "test"
+        }
+      ]
+    },
+    "SITE_COUNTER_FILE": {
+      "counts": {
+        "example": 1
+      },
+      "paths": [
+        {
+          "context": "let instrumented = std::env::var_os(\"SITE_COUNTER_FILE\").is_some()",
+          "path": "crates/iroha_parliament_ballot/examples/canonical_resource_probe/cli.rs",
+          "scope": "example"
         }
       ]
     },
@@ -9333,6 +9372,54 @@
         {
           "context": "&& std::env::var_os(\"STOCK_KEYED_MIRROR_DIR\").is_some(),",
           "path": "integration_tests/tests/native_game_sessions/stock/operator/rotation/race.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "STOCK_LIVE_EXCHANGE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let path = std::env::var_os(\"STOCK_LIVE_EXCHANGE\")",
+          "path": "integration_tests/tests/native_game_sessions/stock/operator/keyed/live.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "STOCK_PRIVATE_COSTS": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let dir = std::env::var_os(\"STOCK_PRIVATE_COSTS\")",
+          "path": "integration_tests/tests/native_game_sessions/stock/operator/keyed/validator_audit.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "STOCK_PRIVATE_MODE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let mode = std::env::var(\"STOCK_PRIVATE_MODE\")?;",
+          "path": "integration_tests/tests/native_game_sessions/stock/operator/keyed/validators.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "STOCK_RECOVERY_FIXTURE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let path = std::env::var_os(\"STOCK_RECOVERY_FIXTURE\").expect(\"fixture path\");",
+          "path": "crates/iroha_wallet/src/stock_recovery.rs",
           "scope": "test"
         }
       ]
@@ -9566,7 +9653,8 @@
     "SystemRoot": {
       "counts": {
         "prod": 2,
-        "test": 1
+        "test": 1,
+        "tool": 1
       },
       "paths": [
         {
@@ -9583,6 +9671,96 @@
           "context": "if let Some(system_root) = std::env::var_os(\"SystemRoot\") {",
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "prod"
+        },
+        {
+          "context": "let shell = std::path::PathBuf::from(std::env::var_os(\"SystemRoot\").expect(\"Windows root\"))",
+          "path": "tools/soranet-relay/src/runtime/qualification/observe.rs",
+          "scope": "tool"
+        }
+      ]
+    },
+    "TAIRA_ADDRESS_TABLE": {
+      "counts": {
+        "test": 2
+      },
+      "paths": [
+        {
+          "context": "let ids = std::env::var(\"TAIRA_ADDRESS_TABLE\").expect(\"set TAIRA_ADDRESS_TABLE\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/asset_state/row_tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let table = std::env::var(\"TAIRA_ADDRESS_TABLE\").expect(\"set TAIRA_ADDRESS_TABLE\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/multisig_archive/rule_tests.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_CUT_HEIGHT": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let height: u64 = std::env::var(\"TAIRA_CUT_HEIGHT\").unwrap().parse().unwrap();",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/parliament/tests.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_CUT_SNAPSHOT": {
+      "counts": {
+        "test": 2
+      },
+      "paths": [
+        {
+          "context": "let folder = std::env::var(\"TAIRA_CUT_SNAPSHOT\").expect(\"set TAIRA_CUT_SNAPSHOT\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/parliament/tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let folder = std::env::var(\"TAIRA_CUT_SNAPSHOT\").expect(\"set TAIRA_CUT_SNAPSHOT\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/triggers/report/tests.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_CUT_WRITE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "if let Some(path) = env::var_os(\"TAIRA_CUT_WRITE\") {",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/convert/tests.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_MIGRATION_INPUT_DIR": {
+      "counts": {
+        "test": 4
+      },
+      "paths": [
+        {
+          "context": "std::env::var_os(\"TAIRA_MIGRATION_INPUT_DIR\")",
+          "path": "crates/iroha_adoption_import/src/bin/support/taira_genesis.rs",
+          "scope": "test"
+        },
+        {
+          "context": "std::env::var_os(\"TAIRA_MIGRATION_INPUT_DIR\").expect(\"private archive directory\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native.rs",
+          "scope": "test"
+        },
+        {
+          "context": "std::env::var_os(\"TAIRA_MIGRATION_INPUT_DIR\").expect(\"private archive directory\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/policy/staking.rs",
+          "scope": "test"
+        },
+        {
+          "context": "std::env::var_os(\"TAIRA_MIGRATION_INPUT_DIR\")",
+          "path": "crates/iroha_data_model/src/tests/archive_fixture.rs",
+          "scope": "test"
         }
       ]
     },
@@ -9651,6 +9829,69 @@
         }
       ]
     },
+    "TAIRA_REAL_ARCHIVE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let archive = std::env::var_os(\"TAIRA_REAL_ARCHIVE\").expect(\"TAIRA_REAL_ARCHIVE is not set\");",
+          "path": "crates/iroha_data_model/src/sumeragi_finality/taira_history/checkpoint_root/tests.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_REAL_HEIGHT": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let last_archived = std::env::var(\"TAIRA_REAL_HEIGHT\")",
+          "path": "crates/iroha_data_model/src/sumeragi_finality/taira_history/checkpoint_root/tests.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_REAL_SELECTION": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let path = std::env::var(\"TAIRA_REAL_SELECTION\").expect(\"set TAIRA_REAL_SELECTION\");",
+          "path": "crates/iroha_core/src/runtime/taira_migration/tests.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_REAL_STATE": {
+      "counts": {
+        "test": 4
+      },
+      "paths": [
+        {
+          "context": "let folder = std::env::var(\"TAIRA_REAL_STATE\").expect(\"set TAIRA_REAL_STATE\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/archived/tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let folder = std::env::var(\"TAIRA_REAL_STATE\").expect(\"set TAIRA_REAL_STATE\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/multisig_table/registry.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let folder = std::env::var(\"TAIRA_REAL_STATE\").expect(\"set TAIRA_REAL_STATE\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/multisig_table/tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let folder = std::env::var(\"TAIRA_REAL_STATE\").expect(\"set TAIRA_REAL_STATE\");",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/offline_money/tests.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "TAIRA_TESTNET_BEACON_FIXTURE_DIR": {
       "counts": {
         "test": 1
@@ -9666,10 +9907,15 @@
     "TARGET": {
       "counts": {
         "build": 2,
-        "prod": 1,
+        "prod": 2,
         "tool": 2
       },
       "paths": [
+        {
+          "context": "|| env::var_os(\"HOST\") != env::var_os(\"TARGET\")",
+          "path": "crates/build-support/macos_debug_link.rs",
+          "scope": "prod"
+        },
         {
           "context": "let target = env::var(\"TARGET\").unwrap_or_else(|_| \"unknown\".to_owned());",
           "path": "crates/build-support/src/lib.rs",
@@ -9840,11 +10086,16 @@
     },
     "TORII_HTTP_STACK_MODE": {
       "counts": {
-        "bench": 2
+        "bench": 3
       },
       "paths": [
         {
           "context": "std::env::var(\"TORII_HTTP_STACK_MODE\").as_deref(),",
+          "path": "crates/iroha_torii/benches/torii_http_stack.rs",
+          "scope": "bench"
+        },
+        {
+          "context": "if std::env::var(\"TORII_HTTP_STACK_MODE\").as_deref() == Ok(\"dump\") {",
           "path": "crates/iroha_torii/benches/torii_http_stack.rs",
           "scope": "bench"
         },
@@ -9873,6 +10124,18 @@
         {
           "context": "let filter = std::env::var(\"TORII_HTTP_STACK_PROBES\").unwrap_or_else(|_| \"tools/call\".into());",
           "path": "crates/iroha_torii/benches/torii_http_stack/mcp.rs",
+          "scope": "bench"
+        }
+      ]
+    },
+    "TORII_HTTP_STACK_SECONDS": {
+      "counts": {
+        "bench": 1
+      },
+      "paths": [
+        {
+          "context": "let seconds = match std::env::var(\"TORII_HTTP_STACK_SECONDS\") {",
+          "path": "crates/iroha_torii/benches/torii_http_stack.rs",
           "scope": "bench"
         }
       ]

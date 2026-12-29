@@ -88,6 +88,7 @@ pub(crate) fn state_at_a(store: &AdoptedTairaStore) -> Arc<State> {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_snapshot_at_or_below_a_is_not_restored() {
     let store = AdoptedTairaStore::new(2, 1);
     let network = store.archive.anchor().network_id();

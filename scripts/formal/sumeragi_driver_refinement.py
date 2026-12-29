@@ -231,6 +231,7 @@ _WIRING = {
     "restartReplayRange": (f"{NODE}/node.rs", None, "fn prepare_with_checkpoint_writer_inner("),
     "restartGenesis": (f"{NODE}/node.rs", None, "fn prepare_genesis("),
     "restartReplayState": (f"{NODE}/node.rs", None, "fn prepare_restored("),
+    "restartSnapshotAuthentication": (f"{NODE}/node.rs", None, "fn authenticate_startup_snapshot("),
     # An isolated replay must retain the copied lane root and a certified successor.
     "restartArchivedSuffix": (f"{NODE}/node.rs", "IsolatedSource", "fn admits_archived_suffix("),
     "restartCurrentIdentity": (f"{NODE}/node.rs", None, "fn restored_current_identity("),

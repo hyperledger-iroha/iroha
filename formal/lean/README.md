@@ -228,13 +228,8 @@ a changed head and a missing validator. Separate ISI models cover proposal creat
 Parliament instructions, child-root administrator thresholds and nonces, and permanent retirement.
 The SORA Parliament bootstrap schedule has its own one-use certificate and handler in the ISI catalog.
 The deployment check for this schedule includes the Taira ledger beginning with `2536`.
-For that ledger the certificate predicate assumes the exact chain, predecessor and proposer
-digest and either the published authorization and notice or the historical authorization
-and exact plan. For the historical schedule, `bootstrap_original_history` also requires the
-original plan identity, height 2,282 and the original parent, block, transaction intent and
-sole instruction digests. The host supplies these digests. The queue rejects the historical
-authorization even if all other checks pass. Later reads of the activated receipt
-require no original transaction context. The other Taira schedules have their own narrower
+For that ledger the certificate predicate assumes the exact chain, decision digest, predecessor,
+notice and proposer digest checked by Rust. The other Taira schedules have their own narrower
 deployment checks. Neither public genesis contains a candidate testing grant.
 An ordinary runtime proposer needs the explicit permission. The bootstrap exception admits only
 the operator named by a retained certificate whose exact change and notice match the activated
@@ -4034,11 +4029,15 @@ cargo test --locked -p iroha_payment --lib -- workflow::engine_tests:: workflow:
 
 ## Citizen referenda
 
-`Iroha.Isi.Governance.CitizenReferenda` models the governed addition `iroha.governance.referenda.v1`
+`Iroha.Isi.Governance.CitizenReferenda` models the two governed implementations
+`iroha.governance.referenda.v1` and `iroha.governance.referenda.keyless.v1`
 ([specification](../../specs/governance_pipeline.md#citizen-referenda)): the new instruction, and the `citizen` variants of the two
 rebound ballot instructions. Titles and questions are lists of Unicode scalar values. Selectors are opaque numbers with
 the two pure functions of the baseline ballots, the grammar and the typed-fingerprint shape. The model takes the
-selected addition and the network's voting policy from the state; it does not model how a root selects the addition.
+selected implementation, the network's voting policy and the derived protocol account IDs as inputs.
+Each implementation selects the asset before looking up its fixed decimal scale in the ledger.
+Creation fails if the selected definition is absent or lacks a fixed scale.
+The model leaves root selection and address derivation to the runtime.
 `CitizenBonds` adds the release of a bond and the change of an account's ID. A ballot of the citizen holds the bond until
 the stored status of its referendum is closed. The citizen's own referendum holds it until the executing height is past the
 window, whether or not the stored status was updated. `SignedBallot` models what happens to a signed ballot before it runs:
@@ -4052,7 +4051,9 @@ and how a recipe compiles is outside the model.
 | `authority`, `fresh` | Only a bonded citizen creates a referendum, and only for a selector that no referendum, election or lock uses. |
 | `words` | The title has one line of 1 to 160 bytes and the question 1 to 2,000 bytes. Neither has control, separator or text-direction characters, or a space or line break at either end. |
 | `window` | The start and the length lie within the published limits, and voting starts after the creating block. |
-| `voteable` | The selector passes every selector rule of a ballot, the policy is the network's at creation, and voting needs citizenship only. |
+| `voteable` | The selector passes every selector rule of a ballot, the policy is frozen at creation, and voting needs citizenship only. |
+| `original` | The original implementation freezes the configured voting asset, its scale and the original custody accounts. |
+| `keyless` | The keyless implementation freezes the citizenship asset and its scale, registers distinct controller-free protocol accounts for bond escrow and slash receipts, and preserves the voting thresholds, minimums and conviction rules. |
 | `live`, `creations_keep`, `one_open` | A proposer cannot create another referendum until the last voting height of the first is over, whatever ballots or creations by others come between. |
 | `UnregisterCitizen.releasable` | A bond is released only when no Parliament attempt retains the citizen, every referendum with its ballot is closed, and its own referendum is closed. |
 | `one_bond_one_referendum` | In every reachable state, two citizen referenda that are not closed have different proposers, and each proposer has a citizenship record. This also holds across releases and rekeys. |

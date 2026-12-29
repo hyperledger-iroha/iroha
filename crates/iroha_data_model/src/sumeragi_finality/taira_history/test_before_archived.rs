@@ -203,6 +203,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn a_walk_finds_a_schedule_only_for_exactly_the_named_block() {
         let walk = walk_to(2);
         let named = reseeded(certified(&walk));
@@ -227,6 +228,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn a_named_schedule_replaces_that_of_the_tip_and_nothing_else() {
         let walk = walk_to(2);
         let named = reseeded(certified(&walk));
@@ -250,6 +252,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn the_table_of_the_process_keeps_one_schedule_for_each_result() {
         // No block has this result, so no other test of this process sees the entry.
         let result = *b"no block has this result........";
@@ -276,6 +279,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn a_reader_with_its_own_window_gets_the_named_one_only_at_exactly_the_verified_block() {
         let before = walk_to(2);
         let edge = super::super::advance(&mut before.native.clone(), &proof(3)).unwrap();

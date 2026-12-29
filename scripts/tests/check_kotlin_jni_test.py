@@ -1176,8 +1176,6 @@ def test_swift_ships_no_old_kagemusha_surface():
         "Tests/IrohaSwiftTests/KagemushaWalletNativeWorkerV1Tests.swift",
         "Tests/IrohaSwiftTests/KagemushaWalletOutputV1Tests.swift",
         "Tests/IrohaSwiftTests/KagemushaWalletUnloadChargeReviewV1Tests.swift",
-        "Tests/IrohaSwiftTests/Fixtures/kagemusha-public-checkpoint49.norito",
-        "Tests/IrohaSwiftTests/Fixtures/kagemusha-public-proof49-50-page.json",
         "Sources/IrohaSwift/KagemushaWalletDeferredArchiveV1.swift",
         "Sources/IrohaSwift/KagemushaWalletExchangeLifetimeV1.swift",
         "Sources/IrohaSwift/KagemushaWalletExchangeV1.swift",

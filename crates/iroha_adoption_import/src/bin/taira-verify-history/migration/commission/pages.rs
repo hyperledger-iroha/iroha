@@ -190,7 +190,17 @@ fn operation_2(name: &'static str, local: &Path, package: &Package) -> (Page, Ch
     let target = target(&review, local);
     let chain = Chain::open(local, &package.release).unwrap();
     let carried = (review.carried, rows.lines);
-    let chosen = combine(local, &chain, review.source, carried, review.lanes, target).unwrap();
+    // In this synthetic State the accounts named in the rows come from the transactions.
+    let chosen = combine(
+        local,
+        &chain,
+        review.source,
+        carried,
+        review.lanes,
+        target,
+        BTreeSet::new(),
+    )
+    .unwrap();
     let request = chosen.choices.signing_bytes().unwrap();
     let text = explain(&chosen, &package.release, &request).unwrap();
     let mut page = Page::new(name, "release", "commission-request", request).with(text);

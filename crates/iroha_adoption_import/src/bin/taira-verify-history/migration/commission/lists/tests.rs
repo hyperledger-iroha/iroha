@@ -343,10 +343,16 @@ fn a_long_row_is_cut_on_the_page_and_complete_in_the_file() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_accounts_of_the_genesis_and_the_payers_are_known_and_nobody_else() {
     // The payer has its new ID in the transactions and its old address in the rows.
     let payer = AccountId::new(public_key(5));
-    let known = Known::new(BTreeSet::from([payer]), BTreeSet::new()).unwrap();
+    let inputs = PrivateDirectory::open(crate::archive_fixture::directory()).unwrap();
+    let known = Known::new(
+        genesis_keys(&inputs).unwrap(),
+        BTreeSet::from([payer]),
+        BTreeSet::new(),
+    );
     for validator in VALIDATORS {
         assert!(known.has(validator), "{validator}");
     }
