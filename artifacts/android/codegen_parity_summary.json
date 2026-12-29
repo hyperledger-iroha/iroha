@@ -1,0 +1,24 @@
+{
+  "status": "ok",
+  "instruction_manifest": {
+    "path": "target-codex/android_codegen/instruction_manifest.json",
+    "sha256": "405804a394ac2de5454b51c9d8a494cad0ff622e96765292a33c65bf6f0af1e7",
+    "entry_count": 113,
+    "expected_sha256": "405804a394ac2de5454b51c9d8a494cad0ff622e96765292a33c65bf6f0af1e7",
+    "expected_entry_count": 113
+  },
+  "builder_index": {
+    "path": "target-codex/android_codegen/builder_index.json",
+    "sha256": "2c1ccae9fa6ff98a8abaf9282ec0d7efee14550f223691ea90383d10ef2c47aa",
+    "entry_count": 113,
+    "expected_sha256": "2c1ccae9fa6ff98a8abaf9282ec0d7efee14550f223691ea90383d10ef2c47aa",
+    "expected_entry_count": 113
+  },
+  "errors": [],
+  "javascript_instruction_schema_map": {
+    "source_path": "javascript/iroha_js/src/norito.js",
+    "entry_count": 44,
+    "manifest_matched_entry_count": 38,
+    "derived_from_type_names": true
+  }
+}

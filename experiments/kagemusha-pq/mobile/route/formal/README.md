@@ -146,3 +146,53 @@ Rust. The mask identity checks that both original pads receive the
 weight of the first coefficient. For a fixed coefficient and a fixed
 second pad, each masked value has a unique first pad. This algebra
 alone does not prove hiding of the larger transcript.
+
+## Joint distribution of the masked words
+
+Run `./replay-packed.sh` with the same Lean version. It replays the
+[point model](../../point/formal) and checks the two-point interpolation
+lemmas from [the gap model](../../gap/formal). The optional argument is
+the path to the experiment's `mobile` directory.
+
+[Packed](Packed.lean) gives a bijection between the full coefficient
+tape and the shortened tape together with eight private extension words.
+For each shortened round the projection replaces the first word by the
+sum of the first and eighth words. This models the mask rule when the
+unmasked eighth coefficient is zero. The inverse subtracts the saved
+eighth word. The challenge policy pads each shortened row with a zero.
+The proof of `same_draws` permits the next challenge to depend on every
+earlier visible row.
+
+[Transcript](Transcript.lean) feeds only the zero-padded visible tape
+and the masked wires to the slot, weight, challenge and retention rules
+of the point reduction. The private table can still depend on the full
+pad assignment. The guarded challenges and a right inverse for the
+78-by-92 base-field map are hypotheses, as in
+[TerminalJoint](../../point/formal/TerminalJoint.lean).
+
+Let p denote the base-field order and let the extension have order p².
+The ideal experiment uses every assignment to the 346 outer and 92
+point mask words once at a common fixed prefix. The 112 coefficient,
+53 wire and 39 point messages occupy 204 extension words. For one
+retained transcript there are p¹⁶ choices of the omitted words and
+p¹⁴ inner mask assignments per choice. Thus p³⁰ of the p⁴³⁸ draws
+give that transcript. Rejected transcripts have count zero.
+
+[Boundary](Boundary.lean) also treats the possible disclosure of
+F and A at two admissible points. Each point must be nonbase, they
+must lie in distinct conjugacy classes and the weight polynomial must
+be nonzero at both. The data, weights and points may depend on the
+earlier sample. They must be fixed independently of eight further
+uniform base words used as two cubic pads. Exactly one of the p⁸
+pad assignments produces any specified four extension values.
+`Route.Transcript.distribution` therefore gives p³⁰ draws out of p⁴⁴⁶
+for each retained joint transcript before conditioning on release.
+The routed request itself omits these four values.
+
+These are conditional counts for the specified messages. They exclude
+the early and late seals, the routing coordinates and graph outputs,
+the statement and key, and any opening or recursive proof. The model
+does not derive independence after committing to the pads or sampling
+from the actual hash transcript. It proves neither end-to-end hiding
+nor authentication of a private tensor. Rust correspondence also
+requires the selector degree premise and the stated encoding maps.

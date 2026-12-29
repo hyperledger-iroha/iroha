@@ -16,6 +16,7 @@ and a local Lean 4.30.0 installation with leanchecker.
 ```sh
 umask 077
 bash mobile/route/formal/replay.sh
+bash mobile/route/formal/replay-packed.sh
 python3.12 -B mobile.py --route-study "$STAGE"
 cd "$STAGE/wallet"
 export RUST_MIN_STACK=33554432
@@ -133,3 +134,9 @@ including three Receives. It checks 21 changes per batch per Receive.
 The routing timer includes these negative checks. Each Receive
 compares four private tensor reads with the native calculation.
 The separate role of the ordinary verifier is unchanged.
+
+The [conditional mask count](formal/README.md#joint-distribution-of-the-masked-words)
+covers the 3,264 bytes of masked messages. It also considers what
+would be disclosed by four evaluation words in the earlier gap study.
+The count assumes uniform masks at a fixed prefix. The two seals and
+the routing coordinates are outside the count.
