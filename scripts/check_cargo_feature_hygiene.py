@@ -472,6 +472,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
  "quic",
  "sm-ffi-openssl",
  "state-commitment-prototypes",
+ "taira-cut",
  "test-network-parliament-signers",
  "test-network-private-settlement-evidence",
  "zk-proof-tags",
@@ -632,6 +633,8 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
 EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("integration_tests", "atomic-private-settlement-release", "iroha/test-network-private-settlement-evidence"),
     ("integration_tests", "fault_injection", "iroha_data_model/fault_injection"),
+    # Only the unpublished offline cut tool selects this source. Remove with the import.
+    ("iroha_adoption_import", "cut-run", "iroha_core/taira-cut"),
     ("iroha_musubi_service", "tls-native", "iroha/tls-native"),
     ("iroha_musubi_service", "tls-native-vendored", "iroha/tls-native-vendored"),
     ("iroha_musubi_service", "tls-rustls-webpki-roots", "iroha/tls-rustls-webpki-roots"),

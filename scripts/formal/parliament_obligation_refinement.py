@@ -15,6 +15,11 @@ DATA = "crates/iroha_data_model/src/runtime/obligation.rs"
 REGISTRY = "crates/iroha_core/src/runtime/obligations/registry.rs"
 CORE = "crates/iroha_core/src/runtime/obligations.rs"
 
+NATIVE = "crates/iroha_core/src/runtime/native_amx_capture.rs"
+FUNDING = "crates/iroha_core/src/runtime/native_amx_capture/funding.rs"
+RETAINED = "crates/iroha_core/src/sumeragi/amx/native/retained.rs"
+AMX = "crates/iroha_core/src/sumeragi/amx/mod.rs"
+
 # Complete tokens of each projected function (including the success and refusal continuations).
 # Once the registry returned a gap, stranded has already returned, so its remaining native
 # classes are safely summarized by their final answer on the no-gap path.
@@ -105,12 +110,126 @@ RULES = {
             }
             @other_obligations@
         }"""),
-    "context": (DATA, 'CompletionCaptureV1', 'pub fn execution_selection(', """
+    "context_entry": (DATA, 'CompletionCaptureV1', 'pub fn execution_selection(', """
         pub fn execution_selection(
                 &self,
                 current: &RootSelectionV1,
                 lookup: &impl DefinitionLookup,
             ) -> Result<RootSelectionV1, ObligationError> {
+                self.execution_selection_with(current, lookup, &mut OrdinaryStorage)
+            }"""),
+    "ordinary_storage": (DATA, None, 'impl ExecutionSelectionStorage for OrdinaryStorage', """
+        impl ExecutionSelectionStorage for OrdinaryStorage {
+            type Error = ObligationError;
+            fn begin(&mut self, _: usize) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn array<T>(&mut self, len: usize) -> Result<Vec<T>, Self::Error> {
+                Ok(Vec::with_capacity(len))
+            }
+        }"""),
+    "native_overflow": (FUNDING, None, 'fn overflow(', """
+        fn overflow() -> Error {
+            NativeAmxAdmissionError::from(AllocationRefusal::DemandOverflow).into()
+        }"""),
+    "native_start": (FUNDING, "impl Storage<'_>", 'fn start(', """
+        fn start(&mut self, arrays: usize, wires: usize) -> Result<(), Error> {
+                let count = arrays.checked_add(wires).ok_or_else(overflow)?;
+                self.charges = Some(Charges(
+                    ChargedBuffer::new(count, self.budget).map_err(NativeAmxAdmissionError::from)?,
+                ));
+                Ok(())
+            }"""),
+    "native_storage": (FUNDING, None, "impl ExecutionSelectionStorage for Storage<'_>", """
+        impl ExecutionSelectionStorage for Storage<'_> {
+            type Error = Error;
+
+            fn begin(&mut self, bindings: usize) -> Result<(), Error> {
+                self.start(4, bindings)
+            }
+
+            fn array<T>(&mut self, len: usize) -> Result<Vec<T>, Error> {
+                let layout = Layout::array::<T>(len).map_err(|_| overflow())?;
+                let charge = self
+                    .budget
+                    .try_reserve(layout)
+                    .map_err(NativeAmxAdmissionError::from)?
+                    .try_split(layout)
+                    .expect("reserved the exact layout");
+                let mut values = Vec::new();
+                values.try_reserve_exact(len).map_err(|_| {
+                    NativeAmxAdmissionError::from(ChargedBufferError::Allocator {
+                        requested_bytes: layout.size(),
+                    })
+                })?;
+                self.charges
+                    .as_mut()
+                    .expect("started before materialization")
+                    .0
+                    .push_reserved(charge);
+                Ok(values)
+            }
+        }"""),
+    "native_context": (FUNDING, None, 'pub(super) fn context(', """
+        pub(super) fn context(
+            canonical: &RootSelectionV1,
+            definitions: &impl DefinitionLookup,
+            capture: &CompletionCaptureV1,
+            budget: &AllocationBudget,
+        ) -> Result<Context, Error> {
+            let mut storage = Storage {
+                budget,
+                charges: None,
+            };
+            let selection = capture.execution_selection_with(canonical, definitions, &mut storage)?;
+            Ok(Context {
+                selection,
+                _charges: storage.finish(),
+            })
+        }"""),
+    "native_buffer_error": (RETAINED, None, 'impl From<ChargedBufferError> for GraphError', """
+        impl From<ChargedBufferError> for GraphError {
+            fn from(error: ChargedBufferError) -> Self {
+                match error {
+                    ChargedBufferError::Admission(error) => Self::Admission(error),
+                    ChargedBufferError::Allocator { requested_bytes } => Self::Allocator {
+                        bytes: requested_bytes,
+                    },
+                }
+            }
+        }"""),
+    "native_instruction": (NATIVE, 'Error', 'fn into_instruction(', """
+        fn into_instruction(self, tx: &mut StateTransaction<'_, '_>) -> InstructionError {
+                match self {
+                    Self::Rejected(error) => error,
+                    Self::Amx(error) => crate::sumeragi::amx::amx_error(&error, tx),
+                    Self::Graph(error) => {
+                        let failure = InstructionError::InvariantViolation(error.to_string().into());
+                        tx.arm_local_storage_refusal(crate::state::StateStorageAdmissionError::NativeAmx(
+                            error,
+                        ));
+                        failure
+                    }
+                }
+            }"""),
+    "native_finalizer": (AMX, None, 'impl From<crate::runtime::native_amx_capture::Error> for AmxWriteError', """
+        impl From<crate::runtime::native_amx_capture::Error> for AmxWriteError {
+            fn from(error: crate::runtime::native_amx_capture::Error) -> Self {
+                use crate::runtime::native_amx_capture::Error as CaptureError;
+                match error {
+                    CaptureError::Graph(original) => Self::Graph(original),
+                    CaptureError::Amx(original) => Self::Record(original),
+                    CaptureError::Rejected(error) => Self::Record(AmxError::Encoding(error.to_string())),
+                }
+            }
+        }"""),
+    "context": (DATA, 'CompletionCaptureV1', 'pub fn execution_selection_with<', """
+        pub fn execution_selection_with<S: ExecutionSelectionStorage>(
+                &self,
+                current: &RootSelectionV1,
+                lookup: &impl DefinitionLookup,
+                storage: &mut S,
+            ) -> Result<RootSelectionV1, S::Error> {
                 self.validate()?;
                 if (self.kernel, self.commitment_profile, self.services_profile)
                     != (
@@ -121,12 +240,41 @@ RULES = {
                 {
                     return Err(ObligationError::ExecutionContext(
                         "the kernel, commitment or execution services profile changed".into(),
-                    ));
+                    )
+                    .into());
                 }
                 let closure = self.closure(lookup)?;
-                let mut active = Vec::new();
-                let mut installed_storage = Vec::new();
-                let mut bindings = Vec::new();
+                let mut active_count = 0;
+                let mut storage_count = 0;
+                let mut binding_count = 0;
+                for id in &closure {
+                    match lookup
+                        .definition(id)
+                        .ok_or(ObligationError::Unpublished(*id))?
+                    {
+                        DefinitionDescriptorV1::Kernel(_)
+                        | DefinitionDescriptorV1::CommitmentProfile(_)
+                        | DefinitionDescriptorV1::ServicesProfile(_) => {}
+                        DefinitionDescriptorV1::Storage(_) => storage_count += 1,
+                        DefinitionDescriptorV1::Interface(_) => {
+                            active_count += 1;
+                            binding_count += 1;
+                        }
+                        _ => active_count += 1,
+                    }
+                }
+                let retained = || {
+                    current
+                        .restrictions
+                        .iter()
+                        .filter(|entry| closure.contains(&entry.definition))
+                };
+                storage.begin(binding_count)?;
+                let mut active = storage.array(active_count)?;
+                let mut installed_storage = storage.array(storage_count)?;
+                let mut bindings = storage.array(binding_count)?;
+                let mut restrictions = storage.array(retained().count())?;
+                restrictions.extend(retained().cloned());
                 for id in &closure {
                     let descriptor = lookup
                         .definition(id)
@@ -139,7 +287,8 @@ RULES = {
                             if current.installed_storage.binary_search(id).$storage_missing:ident() {
                                 return Err(ObligationError::ExecutionContext(format!(
                                     "captured storage {id} is no longer installed"
-                                )));
+                                ))
+                                .into());
                             }
                             installed_storage.push(*id);
                         }
@@ -147,15 +296,18 @@ RULES = {
                             if current.active.binary_search(id).$active_missing:ident() {
                                 return Err(ObligationError::ExecutionContext(format!(
                                     "captured definition {id} is no longer active"
-                                )));
+                                ))
+                                .into());
                             }
                             active.push(*id);
                             if let DefinitionDescriptorV1::Interface(interface) = descriptor {
                                 let implementation = self
                                     .implementation_for(&interface.wire_id, id, lookup)
                                     .ok_or_else(|| ObligationError::Unbound(interface.wire_id.clone()))?;
+                                let mut bytes = storage.array(interface.wire_id.len())?;
+                                bytes.extend_from_slice(interface.wire_id.as_bytes());
                                 bindings.push(BindingV1 {
-                                    wire_id: interface.wire_id.clone(),
+                                    wire_id: String::from_utf8(bytes).expect("copied a valid wire ID"),
                                     interface: *id,
                                     implementation,
                                 });
@@ -163,7 +315,7 @@ RULES = {
                         }
                     }
                 }
-                bindings.sort_by(|left, right| left.wire_id.cmp(&right.wire_id));
+                bindings.sort_unstable_by(|left, right| left.wire_id.cmp(&right.wire_id));
                 let selection = RootSelectionV1 {
                     kernel: self.kernel,
                     commitment_profile: self.commitment_profile,
@@ -171,12 +323,7 @@ RULES = {
                     installed_storage,
                     active,
                     bindings,
-                    restrictions: current
-                        .restrictions
-                        .iter()
-                        .filter(|entry| closure.contains(&entry.definition))
-                        .cloned()
-                        .collect(),
+                    restrictions,
                     completion_closures: Vec::new(),
                 };
                 selection
@@ -276,27 +423,33 @@ RULES = {
                 &self,
                 lookup: &impl DefinitionLookup,
             ) -> Result<BTreeSet<DefinitionId>, ObligationError> {
-                let mut pending: Vec<DefinitionId> =
-                    vec![self.kernel, self.commitment_profile, self.services_profile];
-                pending.extend(self.host_profiles.iter().copied());
-                pending.extend(self.default_implementation);
-                for bound in self.terminal.iter().chain(&self.nested) {
-                    pending.extend([bound.interface, bound.implementation]);
-                }
                 let mut closure = BTreeSet::new();
-                while let Some(definition) = pending.pop() {
-                    if !closure.insert(definition) {
-                        continue;
+                let mut pending = Vec::new();
+                let mut enqueue = |pending: &mut Vec<_>, id| {
+                    if closure.insert(id) {
+                        pending.push(id);
                     }
+                };
+                for id in [self.kernel, self.commitment_profile, self.services_profile]
+                    .into_iter()
+                    .chain(self.host_profiles.iter().copied())
+                    .chain(self.default_implementation)
+                    .chain(
+                        self.terminal
+                            .iter()
+                            .chain(&self.nested)
+                            .flat_map(|bound| [bound.interface, bound.implementation]),
+                    )
+                {
+                    enqueue(&mut pending, id);
+                }
+                while let Some(definition) = pending.pop() {
                     let descriptor = lookup
                         .definition(&definition)
                         .ok_or(ObligationError::Unpublished(definition))?;
-                    pending.extend(
-                        descriptor
-                            .typed_dependencies()
-                            .into_iter()
-                            .map(|(_, id)| id),
-                    );
+                    for (_, id) in descriptor.typed_dependencies() {
+                        enqueue(&mut pending, id);
+                    }
                 }
                 Ok(closure)
             }"""),
@@ -306,6 +459,8 @@ RULES = {
 def sources():
     for path, decl in (("crates/iroha_core/src/runtime.rs", "pub(crate) mod obligations;"),
                        (CORE, "pub(crate) mod registry;"),
+                       ("crates/iroha_core/src/runtime.rs", "pub(crate) mod native_amx_capture;"),
+                       (NATIVE, "mod funding;"),
                        ("crates/iroha_data_model/src/runtime/mod.rs", "pub mod obligation;")):
         _declaration(_source_code((ROOT / path).read_text()), decl, None, path)
     items = {}
@@ -360,8 +515,9 @@ def absent (g : Catalog) (c : Capture) (next : Selection) (id : Nat) : Bool :=
       | .interface _ => (Upgrade.Registered.bindingFor g c id).isNone
       | _ => false
 
-/-- The model's successful finite walk enumerates the Rust closure set. Rust's BTreeSet
-iterates in identity order. Use this same order when constructing the ephemeral selection. -/
+/-- Rust enqueues each newly discovered identity once and iterates the resulting set in
+identity order. The registry uses OrdinaryStorage, which supplies empty arrays for the counted
+selection. The native storage branch below also preserves local failure. -/
 def contextFor (g : Catalog) (c : Capture) (next : Selection) : Option Selection := do
   if !g.validCapture c || (c.kernel, c.commitment, c.services) !=
       (next.kernel, next.commitment, next.services) then none else
@@ -369,6 +525,26 @@ def contextFor (g : Catalog) (c : Capture) (next : Selection) : Option Selection
     if ids.mergeSort.any (absent g c next) then none else
       let selection := Upgrade.Registered.context g c next ids
       if g.closed selection then some selection else none
+
+/-- The original pool refusal carries its own release observation. The physical allocator
+reports only the requested layout size. The Rust source checks both conversions. -/
+inductive NativeAllocationFailure (Owner : Type) where
+  | admission (original : Owner)
+  | allocator (requestedBytes : Nat)
+
+/-- The observation comes from storage calls actually reached during this attempt, including
+bookkeeping. Local refusal precedes any protocol verdict. The projection assumes successful
+allocations have the requested capacities and does not model the allocator itself. -/
+def nativeContextFor {{Owner : Type}} (g : Catalog) (c : Capture) (next : Selection)
+    (observed : Option (NativeAllocationFailure Owner)) :
+    Except (NativeAllocationFailure Owner) (Option Selection) :=
+  match observed with
+  | some original => .error original
+  | none => .ok (contextFor g c next)
+
+theorem nativeContextFor_refused {{Owner : Type}} (g : Catalog) (c : Capture) (next : Selection)
+    (original : NativeAllocationFailure Owner) :
+    nativeContextFor g c next (some original) = .error original := rfl
 
 /-- `broken_by` projected to whether there is a reason to reject. Lookup and capture
 errors in either iteration also count as gaps in the registry. -/
@@ -391,8 +567,10 @@ def gap (g : Catalog) (c : Capture) (prev next : Selection) : Bool :=
     | none => true
     | some ids => ids.mergeSort.any (breaks g c prev ctx)
 
-/-- Earlier orderbook rejection and later native gap results are supplied at their
-Rust call sites. An empty census is necessary for the all-classes-empty fast path. -/
+/-- Earlier orderbook rejection and later native gaps are supplied at their Rust call sites.
+The latter include the conclusive AMX result after the cached census. The empty fast path
+requires all classes, including the separate AMX check, to be clear. Local failure is the
+support refusal in the activation projection and supplies no conclusive AMX gap. -/
 def stranded (g : Catalog) (prev next : Selection) (records : List Record) (now : Nat)
     (othersEmpty bookGap laterGap : Bool) : Bool :=
   let captures := census now records

@@ -663,6 +663,7 @@ fn fresh_proposal(
         height,
         view: 0,
         header: authorized.header().clone(),
+        exclusion: None,
         justify: None,
         parent_qc: if height == 2 {
             None

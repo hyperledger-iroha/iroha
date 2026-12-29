@@ -694,7 +694,7 @@ fn join_source(
     progress()?;
     let first = get(1)?;
     let (joined, mut digest) = match (start.0, source.kura.checkpoint_prefix_height()) {
-        (0, Some(height)) => (height, portable_join_start(source, height)?),
+        (0, Some(height)) => (height, portable_join_start(source, height, owner)?),
         _ => start,
     };
     if joined >= limits.to {
@@ -740,16 +740,17 @@ fn join_source(
 fn portable_join_start(
     source: &NativeFinalityProofSource<'_>,
     height: u64,
+    owner: &NativeFinalityProofBudget,
 ) -> Result<Hash, NativeFinalityProofIntervalError> {
     let unavailable = NativeFinalityProofIntervalError::Source { height };
-    let sealed = source
-        .kura
-        .walk_checkpoint_prefix_lookup(
+    let mut window = crate::kura::checkpoint_prefix::ProofWindow::new(owner.frames());
+    let sealed = window
+        .recheck(
+            source.kura,
             source.chain_id,
             *source.network,
             source.hashes.hash_count(),
             &|index| source.hashes.hash_at(index).copied(),
-            &mut |_| Ok(()),
         )
         .map_err(|error| match error {
             ExecutionAttemptError::Deferred(local) => {
@@ -758,9 +759,10 @@ fn portable_join_start(
             ExecutionAttemptError::Rejected(_) => {
                 NativeFinalityProofIntervalError::Source { height }
             }
-        })?
-        .filter(|sealed| sealed.checkpoint().header().height().get() == height)
-        .ok_or(unavailable)?;
+        })?;
+    if sealed.checkpoint().header().height().get() != height {
+        return Err(unavailable);
+    }
     Ok(portable_proof_source(&sealed))
 }
 

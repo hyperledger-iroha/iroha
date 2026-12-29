@@ -55,6 +55,8 @@ pub struct RecordedProposal {
     pub block_hash: Hash32,
     /// The TC that justified the view (`None` at view 0).
     pub justify: Option<TimeoutCert>,
+    /// Original exclusion witness, part of the proposal's signed attachment digest.
+    pub exclusion: Option<Box<TimeoutCert>>,
 }
 
 /// `(view, block_hash, result)` of the last Prepare vote reserved for signing.
@@ -113,6 +115,8 @@ pub struct SafetyRecord {
     pub lock: Option<Qc>,
     /// `high_tc` at write time.
     pub high_tc: Option<TimeoutCert>,
+    /// Newest verified TC whose high does not name the current TC high's block.
+    pub alternate_tc: Option<Box<TimeoutCert>>,
     /// First acknowledged local Prepare once a strictly later reservation replaces it.
     /// This is retransmission evidence only. The latest reservation governs signing.
     pub first_prepare: Option<(RecordedVote, Signature)>,
@@ -137,6 +141,7 @@ impl SafetyRecord {
             proposal_signature: None,
             prepare: None,
             prepare_signature: None,
+            alternate_tc: None,
             first_prepare: None,
             timeout: None,
             lock: None,
@@ -255,6 +260,7 @@ impl SafetyRecord {
                         crypto,
                         proposal.justify.as_ref(),
                         self.parent_commit_qc.as_ref(),
+                        proposal.exclusion.as_deref(),
                     ),
                 ),
                 signature,
@@ -268,7 +274,7 @@ impl SafetyRecord {
     // timeout carrying a QC above its view; a justify that is not for `view − 1` or whose
     // high-PQC names another proposal block) was not written
     // by an honest core, so it is treated as corrupt (halt) rather than trusted (Appendix E, E17).
-    fn check_consistency(&self) -> Result<(), RecordError> {
+    pub(crate) fn check_consistency(&self) -> Result<(), RecordError> {
         let prepare_qc_here = |qc: &Qc| {
             qc.kind == VoteKind::Prepare
                 && qc.height == self.height
@@ -282,38 +288,61 @@ impl SafetyRecord {
                 && tc.epoch == self.epoch
                 && message::check_tc(tc).is_ok()
         };
-        let valid = (self.prepare_signature.is_none() || self.prepare.is_some())
-            && (self.proposal_signature.is_none() || self.proposal.is_some())
-            && self.key.is_well_formed()
-            && self.parent_commit_qc.as_ref().is_none_or(|qc| {
-                qc.kind == VoteKind::Commit
-                    && qc.instance == self.instance
-                    && Some(qc.height) == self.height.checked_sub(1)
-                    && message::check_qc(qc).is_ok()
-            })
-            && self.lock.as_ref().is_none_or(prepare_qc_here)
-            && self.high_tc.as_ref().is_none_or(tc_here)
-            && self.timeout.as_ref().is_none_or(|timeout| {
-                timeout
-                    .high_pqc
-                    .as_ref()
-                    .is_none_or(|qc| prepare_qc_here(qc) && qc.view <= timeout.view)
-            })
-            && self.proposal.as_ref().is_none_or(|proposal| {
-                match (&proposal.justify, proposal.view.checked_sub(1)) {
-                    (None, None) => true,
-                    (Some(tc), Some(prev)) => {
-                        tc_here(tc)
-                            && tc.view == prev
-                            && (cfg!(sumeragi_mutation = "MS81")
-                                || tc
-                                    .high_pqc
-                                    .as_ref()
-                                    .is_none_or(|qc| qc.block_hash == proposal.block_hash))
+        let valid =
+            (self.prepare_signature.is_none() || self.prepare.is_some())
+                && (self.proposal_signature.is_none() || self.proposal.is_some())
+                && self.key.is_well_formed()
+                && self.parent_commit_qc.as_ref().is_none_or(|qc| {
+                    qc.kind == VoteKind::Commit
+                        && qc.instance == self.instance
+                        && Some(qc.height) == self.height.checked_sub(1)
+                        && message::check_qc(qc).is_ok()
+                })
+                && self.lock.as_ref().is_none_or(prepare_qc_here)
+                && self.high_tc.as_ref().is_none_or(tc_here)
+                && self.alternate_tc.as_deref().is_none_or(|other| {
+                    tc_here(other)
+                        && self.high_tc.as_ref().is_some_and(|tc| {
+                            other.view <= tc.view
+                                && tc.high_pqc.as_ref().is_some_and(|high| {
+                                    other
+                                        .high_pqc
+                                        .as_ref()
+                                        .is_none_or(|q| q.block_hash != high.block_hash)
+                                })
+                        })
+                })
+                && self.timeout.as_ref().is_none_or(|timeout| {
+                    timeout
+                        .high_pqc
+                        .as_ref()
+                        .is_none_or(|qc| prepare_qc_here(qc) && qc.view <= timeout.view)
+                })
+                && self.proposal.as_ref().is_none_or(|proposal| {
+                    match (&proposal.justify, proposal.view.checked_sub(1)) {
+                        (None, None) => proposal.exclusion.is_none(),
+                        (Some(tc), Some(prev)) => {
+                            tc_here(tc)
+                                && tc.view == prev
+                                && match proposal.exclusion.as_deref() {
+                                    Some(witness) => {
+                                        tc_here(witness)
+                                            && tc.permits_fresh_with(witness)
+                                            && tc.high_pqc.as_ref().is_some_and(|qc| {
+                                                qc.block_hash != proposal.block_hash
+                                            })
+                                    }
+                                    None => {
+                                        cfg!(sumeragi_mutation = "MS81")
+                                            || tc.high_pqc.as_ref().is_none_or(|qc| {
+                                                qc.block_hash == proposal.block_hash
+                                            })
+                                    }
+                                }
+                        }
+                        _ => false,
                     }
-                    _ => false,
-                }
-            });
+                });
         valid.then_some(()).ok_or(RecordError::Inconsistent)
     }
 
@@ -643,6 +672,7 @@ mod tests {
             proposal: Some(RecordedProposal {
                 view: 3,
                 block_hash: h(2),
+                exclusion: None,
                 justify: Some(justify),
             }),
             proposal_signature: None,
@@ -652,6 +682,7 @@ mod tests {
                 result: h(3),
             }),
             prepare_signature: None,
+            alternate_tc: None,
             first_prepare: None,
             timeout: Some(RecordedTimeout {
                 view: 4,
@@ -942,6 +973,7 @@ mod tests {
                 proposal: Some(RecordedProposal {
                     view: 0,
                     block_hash: h(2),
+                    exclusion: None,
                     justify: base.high_tc.clone(),
                 }),
                 ..base.clone()
@@ -950,6 +982,7 @@ mod tests {
                 proposal: Some(RecordedProposal {
                     view: 3,
                     block_hash: h(2),
+                    exclusion: None,
                     justify: None,
                 }),
                 ..base.clone()
@@ -958,6 +991,7 @@ mod tests {
                 proposal: Some(RecordedProposal {
                     view: 5,
                     block_hash: h(2),
+                    exclusion: None,
                     justify: base.high_tc.clone(),
                 }),
                 ..base.clone()
@@ -995,6 +1029,7 @@ mod tests {
             proposal: Some(RecordedProposal {
                 view: 0,
                 block_hash: h(2),
+                exclusion: None,
                 justify: None,
             }),
             parent_commit_qc: None,
@@ -1022,6 +1057,7 @@ mod tests {
             proposal: Some(RecordedProposal {
                 view: 4,
                 block_hash: h(2),
+                exclusion: None,
                 justify: Some(justify),
             }),
             proposal_signature: None,
@@ -1031,6 +1067,7 @@ mod tests {
                 result: h(3),
             }),
             prepare_signature: None,
+            alternate_tc: None,
             first_prepare: None,
             timeout: Some(RecordedTimeout {
                 view: 4,

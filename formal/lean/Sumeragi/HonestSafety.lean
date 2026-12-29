@@ -65,12 +65,19 @@ structure HonestTimeoutCert (H : History C) (w : Nat) where
     Signer.rank (reported p) ≤ w + 1
   checked : ∀ v x, high = some (v, x) → HonestPrepareQC H v x
 
+/-- Both TCs may have different signer sets. The witness preserves the
+same view bounds and block comparison as the full-history witness. -/
+def HonestOverride (H : History C) (e u b : Nat) : Prop :=
+  ∃ z ≤ e, u ≤ z ∧ ∃ a : HonestTimeoutCert H z,
+    a.high.map (fun q => q.2.blockHash) ≠ some b
+
 /-- `HonestRules` with honest-member certificates. -/
 structure HonestMemberRules (H : History C) : Prop where
   signing : ∀ p, C.Honest p → Signer.Follows (H.events p)
   learned : ∀ p, C.Honest p → ∀ t v x, H.events p t = .learn v x → HonestPrepareQC H v x
   justified : ∀ p, C.Honest p → ∀ t w x, H.events p t = .prepare (w+1) x →
-    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → x = y
+    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) →
+      x = y ∨ HonestOverride H w u y.blockHash
 
 def TimeoutCert.honest (tc : TimeoutCert H w) : HonestTimeoutCert H w where
   signers := tc.signers
@@ -84,13 +91,16 @@ def TimeoutCert.honest (tc : TimeoutCert H w) : HonestTimeoutCert H w where
     exact ⟨p, m, same, tc.bounded p m⟩
   checked v x high := HonestCertified.of_certified (tc.checked v x high)
 
-/-- The old rules imply the honest-member rules. -/
+/-- Restrict both the justification and any override to honest members. -/
 theorem HonestRules.honestMember (rules : HonestRules H) : HonestMemberRules H where
   signing := rules.signing
   learned p honest t v x ev := HonestCertified.of_certified (rules.learned p honest t v x ev)
   justified p honest t w x ev := by
     obtain ⟨tc, binds⟩ := rules.justified p honest t w x ev
-    exact ⟨tc.honest, binds⟩
+    refine ⟨tc.honest, fun u y high => ?_⟩
+    rcases binds u y high with eq | ⟨a, upper, lower, other⟩
+    · exact Or.inl eq
+    · exact Or.inr ⟨a.view, upper, lower, a.tc.honest, other⟩
 
 /-! ## Padding faulty histories -/
 
@@ -249,7 +259,7 @@ def HonestTimeoutCert.pad (tc : HonestTimeoutCert H w) : TimeoutCert (pad H) w w
       exact same
   checked v x high := certified_pad_iff.mpr (tc.checked v x high)
 
-/-- The honest-member rules give the old rules for the padded history. -/
+/-- Padding the two TCs keeps their original high attachments and views. -/
 theorem HonestMemberRules.pad (rules : HonestMemberRules H) : HonestRules (pad H) where
   signing p honest := by
     rw [pad_honest honest]
@@ -258,7 +268,10 @@ theorem HonestMemberRules.pad (rules : HonestMemberRules H) : HonestRules (pad H
     certified_pad_iff.mpr (rules.learned p honest t v x (by rw [pad_honest honest] at ev; exact ev))
   justified p honest t w x ev := by
     obtain ⟨tc, binds⟩ := rules.justified p honest t w x (by rw [pad_honest honest] at ev; exact ev)
-    exact ⟨tc.pad, binds⟩
+    refine ⟨tc.pad, fun u y high => ?_⟩
+    rcases binds u y high with eq | ⟨z, upper, lower, a, other⟩
+    · exact Or.inl eq
+    · exact Or.inr ⟨⟨z, a.pad⟩, upper, lower, other⟩
 
 /-- Agreement from the honest members of two CommitQCs at one height, across
 views. Faulty members' histories are arbitrary. -/

@@ -1,5 +1,9 @@
 //! Selected native AMX captures, shared-tracker cohorts and automatic deadline custody.
 
+mod funding;
+
+use std::collections::BTreeSet;
+
 use iroha_crypto::Hash;
 use iroha_data_model::{
     isi::{
@@ -7,11 +11,11 @@ use iroha_data_model::{
         wire_id_of,
     },
     runtime::{
-        definition::{DefinitionDescriptorV1, DefinitionLookup, RootSelectionV1},
+        definition::{DefinitionId, DefinitionLookup, RootSelectionV1, SelectionId},
         native_amx::{
             NativeAmxCaptureV1 as Record, NativeAmxKindV1 as Kind, SERVICE, SERVICE_CLOSURE,
         },
-        obligation::{CompletionCaptureV1, ObligationId},
+        obligation::{CompletionCaptureV1, ObligationError, ObligationId},
     },
     sumeragi_amx::{AmxGlobalEntryV1, AmxRecordV1, AmxVoteV1, NativeAmxParticipantStateV1},
 };
@@ -20,7 +24,7 @@ use mv::storage::StorageReadOnly as _;
 use super::{change_set::PublishedDefinitions, execution::NativeExecution, obligations::Step};
 use crate::state::{StateBlock, StateTransaction, WorldReadOnly, WorldTransaction};
 
-/// Execution preserves the original AMX codec refusal; restore/activation only report diagnostics.
+/// Keep the original AMX resource refusal through execution, activation and retirement.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
     /// A protocol invariant or selected-context mismatch.
@@ -29,15 +33,30 @@ pub(crate) enum Error {
     /// The original proof/codec error, including retained local resource custody.
     #[error(transparent)]
     Amx(iroha_data_model::sumeragi_amx::AmxError),
+    /// Local pool or physical allocator refusal while materializing a native context.
+    #[error(transparent)]
+    Graph(#[from] crate::sumeragi::amx::NativeAmxAdmissionError),
+}
+
+impl From<ObligationError> for Error {
+    fn from(error: ObligationError) -> Self {
+        refused(error)
+    }
 }
 impl Error {
-    /// Preserve the automatic finalizer's original codec refusal through its existing AMX boundary.
-    pub(crate) fn into_amx(self) -> iroha_data_model::sumeragi_amx::AmxError {
+    /// Only a completed protocol check can supply an activation or retirement verdict.
+    fn protocol_failure(self) -> Result<Self, crate::state::StateStorageAdmissionError> {
         match self {
-            Self::Amx(error) => error,
-            Self::Rejected(error) => {
-                iroha_data_model::sumeragi_amx::AmxError::Encoding(error.to_string())
-            }
+            Self::Graph(original) => Err(crate::state::StateStorageAdmissionError::NativeAmx(
+                original,
+            )),
+            Self::Amx(error) => match crate::sumeragi::amx::classified_decode_refusal(&error) {
+                Some(original) => Err(crate::state::StateStorageAdmissionError::AmxDecode(
+                    original,
+                )),
+                None => Ok(Self::Amx(error)),
+            },
+            invalid => Ok(invalid),
         }
     }
 
@@ -45,6 +64,13 @@ impl Error {
         match self {
             Self::Rejected(error) => error,
             Self::Amx(error) => crate::sumeragi::amx::amx_error(&error, tx),
+            Self::Graph(error) => {
+                let failure = InstructionError::InvariantViolation(error.to_string().into());
+                tx.arm_local_storage_refusal(crate::state::StateStorageAdmissionError::NativeAmx(
+                    error,
+                ));
+                failure
+            }
         }
     }
 }
@@ -81,13 +107,15 @@ fn hash_canonical(domain: &[u8], value: &impl norito::NoritoSerialize) -> Result
         }
         hash.map(Into::into).map_err(norito::Error::Io)
     })
-    .map_err(|error| {
-        if error.kind() != norito::core::DecodeAttemptErrorKind::Invalid {
-            Error::Amx(iroha_data_model::sumeragi_amx::AmxError::Resource(error))
-        } else {
-            refused(error)
-        }
-    })
+    .map_err(codec_error)
+}
+
+fn codec_error(error: norito::core::DecodeAttemptError) -> Error {
+    if error.kind() != norito::core::DecodeAttemptErrorKind::Invalid {
+        Error::Amx(iroha_data_model::sumeragi_amx::AmxError::Resource(error))
+    } else {
+        refused(error)
+    }
 }
 
 fn identity(kind: Kind, tx: [u8; 32]) -> Result<ObligationId, Error> {
@@ -219,51 +247,46 @@ fn participant_opening(
     ))
 }
 
-fn wires(kind: Kind) -> Vec<String> {
-    let values = match kind {
-        Kind::GlobalDecision => vec![
-            wire_id_of::<BeginAmxV1>(),
-            wire_id_of::<RelayAmxPreparedV1>(),
-            wire_id_of::<ExpireAmxV1>(),
-            wire_id_of::<RelayAmxHandoffV1>(),
-        ],
-        Kind::ParticipantSettlement(_) => vec![
-            wire_id_of::<PrepareAmxV1>(),
-            wire_id_of::<SettleAmxV1>(),
-            wire_id_of::<RelayGlobalAmxHandoffV1>(),
-        ],
-    };
-    let mut values: Vec<_> = values
-        .into_iter()
-        .map(|wire| wire.expect("AMX wire is registered").to_owned())
-        .collect();
-    values.sort();
+fn wires(kind: Kind) -> arrayvec::ArrayVec<&'static str, 4> {
+    let mut values = arrayvec::ArrayVec::new();
+    let registered = |wire: Option<&'static str>| wire.expect("AMX wire is registered");
+    match kind {
+        Kind::GlobalDecision => values.extend(
+            [
+                wire_id_of::<BeginAmxV1>(),
+                wire_id_of::<RelayAmxPreparedV1>(),
+                wire_id_of::<ExpireAmxV1>(),
+                wire_id_of::<RelayAmxHandoffV1>(),
+            ]
+            .map(registered),
+        ),
+        Kind::ParticipantSettlement(_) => values.extend(
+            [
+                wire_id_of::<PrepareAmxV1>(),
+                wire_id_of::<SettleAmxV1>(),
+                wire_id_of::<RelayGlobalAmxHandoffV1>(),
+            ]
+            .map(registered),
+        ),
+    }
+    values.sort_unstable();
     values
 }
 
-// Native AMX performs no contract calls. Exclude unrelated host roots before walking
-// dependencies, so they cannot change the default implementation or nested bindings.
 fn capture_native(
     canonical: &RootSelectionV1,
     definitions: &impl DefinitionLookup,
-    terminal: &[String],
+    terminal: &[&str],
     height: u64,
 ) -> Result<CompletionCaptureV1, Error> {
-    let mut selection = canonical.clone();
-    selection.active.retain(|id| {
-        !matches!(
-            definitions.definition(id),
-            Some(DefinitionDescriptorV1::HostProfile(_))
-        )
-    });
-    CompletionCaptureV1::capture(&selection, definitions, terminal, height).map_err(refused)
+    CompletionCaptureV1::capture_native(canonical, definitions, terminal, height).map_err(refused)
 }
 
 #[cfg(test)]
 mod capture_tests {
     use super::*;
     use iroha_data_model::runtime::definition::{
-        HostProfileDescriptorV1, RestrictionEntryV1, RestrictionV1,
+        DefinitionDescriptorV1, HostProfileDescriptorV1, RestrictionEntryV1, RestrictionV1,
     };
 
     #[test]
@@ -310,6 +333,120 @@ mod capture_tests {
     }
 
     #[test]
+    fn native_amx_context_and_operation_charge_every_layout_and_retry_in_the_same_pool() {
+        use crate::sumeragi::amx::{AmxWriteError, NativeAmxAdmissionError};
+        use iroha_allocation::{AllocationBudget, AllocationCharge, AllocationRefusal};
+        use std::mem::{size_of, size_of_val};
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let selection = &catalog.baseline;
+        let definitions = &catalog.definitions;
+        let capture =
+            capture_native(selection, definitions, &wires(Kind::GlobalDecision), 50).unwrap();
+        let canonical = capture.execution_selection(selection, definitions).unwrap();
+        let pool = AllocationBudget::new(64 << 20);
+        let admitted = funding::context(selection, definitions, &capture, &pool).unwrap();
+        assert_eq!(admitted.selection, canonical);
+        assert_eq!(
+            iroha_data_model::runtime::lifecycle::checked_selection_id_v1(&admitted.selection)
+                .unwrap(),
+            canonical.id().unwrap()
+        );
+        let selected_bytes = size_of_val(canonical.active.as_slice())
+            + size_of_val(canonical.installed_storage.as_slice())
+            + size_of_val(canonical.bindings.as_slice())
+            + size_of_val(canonical.restrictions.as_slice())
+            + canonical
+                .bindings
+                .iter()
+                .map(|entry| entry.wire_id.len())
+                .sum::<usize>()
+            + (4 + canonical.bindings.len()) * size_of::<AllocationCharge>();
+        assert_eq!(pool.reserved_bytes(), selected_bytes);
+        let operation = funding::operation(&capture, &pool).unwrap();
+        assert_eq!(operation.0, capture);
+        let operation_bytes = size_of_val(capture.host_profiles.as_slice())
+            + size_of_val(capture.terminal.as_slice())
+            + size_of_val(capture.nested.as_slice())
+            + capture
+                .terminal
+                .iter()
+                .chain(&capture.nested)
+                .map(|entry| entry.wire_id.len())
+                .sum::<usize>()
+            + (3 + capture.terminal.len() + capture.nested.len()) * size_of::<AllocationCharge>();
+        assert_eq!(pool.reserved_bytes(), selected_bytes + operation_bytes);
+        drop(operation);
+        pool.set_limit_bytes(selected_bytes + operation_bytes - 1);
+        let error = funding::operation(&capture, &pool).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Graph(NativeAmxAdmissionError::Admission(
+                AllocationRefusal::Capacity { .. }
+            ))
+        ));
+        assert_eq!(pool.reserved_bytes(), selected_bytes);
+        drop(admitted);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        pool.set_limit_bytes(selected_bytes);
+        let blocker = pool.try_reserve_bytes(1).unwrap();
+        let error = funding::context(selection, definitions, &capture, &pool).unwrap_err();
+        let AmxWriteError::Graph(NativeAmxAdmissionError::Admission(AllocationRefusal::Capacity {
+            release,
+            ..
+        })) = AmxWriteError::from(error)
+        else {
+            panic!("automatic deadline must preserve the local admission refusal")
+        };
+        assert!(pool.is_source_of(&release));
+        assert_eq!(pool.reserved_bytes(), 1);
+        drop(blocker);
+        let retry = funding::context(selection, definitions, &capture, &pool).unwrap();
+        assert_eq!(retry.selection, canonical);
+        drop(retry);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn native_amx_context_refusal_is_sticky_and_a_codec_failure_keeps_its_original_owner() {
+        use crate::sumeragi::amx::{AmxWriteError, NativeAmxAdmissionError};
+        let state = crate::state::State::new_for_testing(
+            crate::state::World::default(),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let header =
+            iroha_data_model::block::BlockHeader::new(std::num::NonZeroU64::MIN, None, None, 1, 0);
+        let mut block = state.block(header);
+        let mut tx = block.transaction();
+        let cause = NativeAmxAdmissionError::Allocator { bytes: 113 };
+        let _ = Error::Graph(cause.clone()).into_instruction(&mut tx);
+        assert_eq!(
+            tx.require_storage_admission(),
+            Err(crate::state::StateStorageAdmissionError::NativeAmx(cause))
+        );
+
+        let original = norito::core::classify_decode_attempt(|| {
+            Err::<(), _>(norito::Error::AllocationFailed { bytes: 37 })
+        })
+        .unwrap_err();
+        let owner = original.local_refusal().unwrap();
+        let AmxWriteError::Record(iroha_data_model::sumeragi_amx::AmxError::Resource(error)) =
+            AmxWriteError::from(codec_error(original))
+        else {
+            panic!("the canonical writer's original refusal was lost")
+        };
+        assert_eq!(error.local_refusal(), Some(owner.clone()));
+        let outcome = Error::Amx(iroha_data_model::sumeragi_amx::AmxError::Resource(error))
+            .protocol_failure()
+            .unwrap_err();
+        assert_eq!(
+            outcome,
+            crate::state::StateStorageAdmissionError::AmxDecode(owner)
+        );
+    }
+
+    #[test]
     fn native_amx_capture_excludes_host_roots_and_preserves_native_closure_and_restrictions() {
         let catalog = crate::runtime::release_catalog().unwrap();
         let network = iroha_data_model::NetworkId::from_genesis_hash(
@@ -348,17 +485,23 @@ mod capture_tests {
             wires(Kind::ParticipantSettlement(
                 iroha_model_base::topology::DataSpaceId::new(7),
             )),
-            vec![wire_id_of::<PrepareAmxV1>().unwrap().to_owned()],
+            [wire_id_of::<PrepareAmxV1>().unwrap()]
+                .into_iter()
+                .collect(),
         ] {
             let capture = capture_native(&selection, &definitions, &terminal, 50).unwrap();
             assert!(capture.host_profiles.is_empty());
+            let owned: Vec<_> = terminal.iter().map(|wire| (*wire).to_owned()).collect();
             let mut expected =
-                CompletionCaptureV1::capture(&selection, &definitions, &terminal, 50).unwrap();
+                CompletionCaptureV1::capture(&selection, &definitions, &owned, 50).unwrap();
             assert!(expected.host_profiles.contains(&profile_id));
             expected.host_profiles.clear();
             assert_eq!(capture, expected);
             assert!(capture.default_implementation.is_some());
-            assert_eq!(capture.terminal_effects().collect::<Vec<_>>(), terminal);
+            assert_eq!(
+                capture.terminal_effects().collect::<Vec<_>>(),
+                terminal.as_slice()
+            );
             // An unrelated restricted host cannot grant an exemption to a native terminal.
             let mut restricted = selection.clone();
             restricted.restrictions.push(RestrictionEntryV1 {
@@ -374,23 +517,23 @@ mod capture_tests {
 }
 
 fn context(
-    world: &impl WorldReadOnly,
-    canonical: &RootSelectionV1,
+    tx: &StateTransaction<'_, '_>,
     capture: &CompletionCaptureV1,
-) -> Result<RootSelectionV1, Error> {
-    capture
-        .execution_selection(
-            canonical,
-            &PublishedDefinitions(world.runtime_definitions()),
-        )
-        .map_err(refused)
+) -> Result<funding::Context, Error> {
+    funding::context(
+        tx.world.runtime_selection.canonical(),
+        &PublishedDefinitions(&tx.world.runtime_definitions),
+        capture,
+        tx.pipeline_ivm_prepared_cache.execution_budget(),
+    )
 }
 
 fn ensure_actual(
     tx: &StateTransaction<'_, '_>,
     capture: &CompletionCaptureV1,
-) -> Result<(), Error> {
-    let expected = context(&*tx.world, tx.world.runtime_selection.canonical(), capture)?;
+) -> Result<funding::Context, Error> {
+    let admitted = context(tx, capture)?;
+    let expected = &admitted.selection;
     let actual = tx.world.runtime_selection.get();
     if (
         actual.kernel,
@@ -408,17 +551,18 @@ fn ensure_actual(
     // Ordinary execution may also contain unrelated independent additions. Compare every
     // binding and retained definition of this exact capture; a sibling definition outside
     // its closure neither grants authority nor makes the original AMX operation unavailable.
-    if let Some(reason) = capture
-        .broken_by(
-            &expected,
-            actual,
-            &PublishedDefinitions(&tx.world.runtime_definitions),
-        )
-        .map_err(refused)?
+    if expected != actual
+        && let Some(reason) = capture
+            .broken_by(
+                expected,
+                actual,
+                &PublishedDefinitions(&tx.world.runtime_definitions),
+            )
+            .map_err(refused)?
     {
         return Err(refused(reason));
     }
-    Ok(())
+    Ok(admitted)
 }
 
 fn authoritative(world: &impl WorldReadOnly, kind: Kind, tx: [u8; 32]) -> Result<&Record, Error> {
@@ -511,11 +655,12 @@ fn new_capture(
         &wires(kind),
         tx.block_height(),
     )?;
-    ensure_actual(tx, &capture)?;
-    let expected = context(&*tx.world, canonical, &capture)?;
+    let expected = ensure_actual(tx, &capture)?;
     for (kind, other) in cohort {
         let retained = authoritative(&*tx.world, kind, other)?;
-        if context(&*tx.world, canonical, &retained.capture)? != expected {
+        if retained.capture != capture
+            && context(tx, &retained.capture)?.selection != expected.selection
+        {
             return Err(refused(
                 "new AMX work disagrees with a live shared-tracker cohort",
             ));
@@ -540,9 +685,7 @@ fn check_prepare_admission_checked(tx: &StateTransaction<'_, '_>) -> Result<(), 
     let capture = capture_native(
         tx.world.runtime_selection.canonical(),
         &PublishedDefinitions(&tx.world.runtime_definitions),
-        &[wire_id_of::<PrepareAmxV1>()
-            .expect("AMX creator is registered")
-            .into()],
+        &[wire_id_of::<PrepareAmxV1>().expect("AMX creator is registered")],
         tx.block_height(),
     )?;
     ensure_actual(tx, &capture)?;
@@ -604,7 +747,7 @@ fn guard_checked(
     if !enabled(tx.world.runtime_selection.canonical()).map_err(refused)? {
         return Ok(());
     }
-    ensure_actual(tx, &authoritative(&*tx.world, kind, transaction)?.capture)
+    ensure_actual(tx, &authoritative(&*tx.world, kind, transaction)?.capture).map(drop)
 }
 
 /// Exact release identity checked before any decision witness or monetary movement.
@@ -704,45 +847,62 @@ fn ordinary_instruction(
     let capture = capture_native(
         canonical,
         &PublishedDefinitions(&tx.world.runtime_definitions),
-        &[wire.to_owned()],
+        &[wire],
         tx.block_height(),
     )?;
-    ensure_actual(tx, &capture)
+    ensure_actual(tx, &capture).map(drop)
+}
+
+/// The already checked execution inputs and their original allocation owners.
+#[derive(Debug)]
+pub(crate) struct PreparedExecution {
+    /// The single agreed execution scope.
+    pub(crate) native: NativeExecution,
+    /// Selection and backing charges chosen together.
+    pub(crate) context: funding::Context,
+    /// Retain the operation arrays until the caller has exited the native scope.
+    pub(crate) operation_charges: funding::Charges,
 }
 
 /// Select a single context only after checking every authoritative member of a shared operation.
 fn prepare_execution_checked(
     tx: &StateTransaction<'_, '_>,
     instruction: &InstructionBox,
-) -> Result<Option<NativeExecution>, Error> {
+) -> Result<Option<PreparedExecution>, Error> {
     if !enabled(tx.world.runtime_selection.canonical()).map_err(refused)? {
         return Ok(None);
     }
-    let mut agreed = None;
+    let mut agreed: Option<(funding::Context, &CompletionCaptureV1)> = None;
     visit_operation_members(&*tx.world, instruction, |kind, transaction| {
         let record = authoritative(&*tx.world, kind, transaction)?;
-        let selected = context(
-            &*tx.world,
-            tx.world.runtime_selection.canonical(),
-            &record.capture,
-        )?;
-        if let Some((expected, _)) = &agreed {
-            if expected != &selected {
+        if let Some((expected, capture)) = &agreed {
+            if *capture != &record.capture
+                && expected.selection != context(tx, &record.capture)?.selection
+            {
                 return Err(refused(
                     "shared AMX operation has differing original contexts",
                 ));
             }
         } else {
-            agreed = Some((selected, record.capture.clone()));
+            agreed = Some((context(tx, &record.capture)?, &record.capture));
         }
         Ok(())
     })?;
-    if agreed.is_none() && is_amx_instruction(instruction) {
-        ordinary_instruction(tx, instruction)?;
-    }
-    Ok(agreed.map(|(_, capture)| NativeExecution {
-        capture,
-        step: Step::Complete,
+    let Some((context, original)) = agreed else {
+        if is_amx_instruction(instruction) {
+            ordinary_instruction(tx, instruction)?;
+        }
+        return Ok(None);
+    };
+    let (capture, operation_charges) =
+        funding::operation(original, tx.pipeline_ivm_prepared_cache.execution_budget())?;
+    Ok(Some(PreparedExecution {
+        native: NativeExecution {
+            capture,
+            step: Step::Complete,
+        },
+        context,
+        operation_charges,
     }))
 }
 
@@ -814,8 +974,13 @@ pub(crate) fn prepare_deadline(
         let capture = authoritative(world, Kind::GlobalDecision, entry.begin.tx)?;
         // No arbitrary member lends its scope to the batch: disabled/unretained definitions
         // refuse before the first witness, while the pinned service owns the fixed finalizer.
-        let retained = context(world, world.runtime_selection(), &capture.capture)?;
-        if retained.restrictions.iter().any(|entry| {
+        let retained = funding::context(
+            world.runtime_selection(),
+            &PublishedDefinitions(world.runtime_definitions()),
+            &capture.capture,
+            block.pipeline_ivm_prepared_cache.execution_budget(),
+        )?;
+        if retained.selection.restrictions.iter().any(|entry| {
             matches!(entry.restriction,
             iroha_data_model::runtime::definition::RestrictionV1::Disabled(from) if from <= height)
         }) {
@@ -833,6 +998,51 @@ pub(crate) fn validate_persistence(world: &impl WorldReadOnly) -> Result<(), Err
     if !enabled(world.runtime_selection()).map_err(refused)? {
         return Ok(());
     }
+    let published = PublishedDefinitions(world.runtime_definitions());
+    validate_owners(world, |capture| {
+        let selected = capture.execution_selection(world.runtime_selection(), &published)?;
+        iroha_data_model::runtime::lifecycle::checked_selection_id_v1(&selected)
+            .map_err(codec_error)
+    })
+}
+
+/// Retirement needs the union of original definitions, never an owned copy of every capture.
+/// A malformed inventory keeps the conservative predecessor pins. An unavailable allocation
+/// or codec budget must instead stop the attempt so that it cannot change last-use history.
+pub(super) fn retirement_pins(
+    world: &WorldTransaction<'_, '_>,
+) -> Result<Option<BTreeSet<DefinitionId>>, crate::state::StateStorageAdmissionError> {
+    if enabled(world.runtime_selection.canonical()).ok() != Some(true) {
+        return Ok(None);
+    }
+    let budget = world.sccp_committee_generations.allocation_budget();
+    let published = PublishedDefinitions(&world.runtime_definitions);
+    let mut pins = BTreeSet::new();
+    let checked = validate_owners(world, |capture| {
+        let selected = funding::context(
+            world.runtime_selection.canonical(),
+            &published,
+            capture,
+            budget,
+        )?;
+        let id = iroha_data_model::runtime::lifecycle::checked_selection_id_v1(&selected.selection)
+            .map_err(codec_error)?;
+        pins.extend(capture.closure(&published)?);
+        Ok(id)
+    });
+    match checked {
+        Ok(()) => Ok(Some(pins)),
+        Err(error) => {
+            let _malformed = error.protocol_failure()?;
+            Ok(None)
+        }
+    }
+}
+
+fn validate_owners(
+    world: &impl WorldReadOnly,
+    mut resolve: impl FnMut(&CompletionCaptureV1) -> Result<SelectionId, Error>,
+) -> Result<(), Error> {
     if live(world).count() != world.runtime_amx_captures().iter().count() {
         return Err(refused("AMX capture count differs from live owners"));
     }
@@ -841,11 +1051,19 @@ pub(crate) fn validate_persistence(world: &impl WorldReadOnly) -> Result<(), Err
     // a second selection for every participant. The local root has one tracker.
     let mut global_cohorts = [None; iroha_data_model::sumeragi_amx::MAX_AMX_DATASPACES];
     let mut participant_cohort = None;
+    let mut previous = None;
     for (kind, tx) in live(world) {
         let record = authoritative(world, kind, tx)?;
-        let context_id = context(world, world.runtime_selection(), &record.capture)?
-            .id()
-            .map_err(refused)?;
+        // Authority is checked for every owner. Identical captures resolved against this
+        // immutable World share the same closure and canonical selection identity.
+        let context_id = match previous {
+            Some((prior, id)) if prior == &record.capture => id,
+            _ => {
+                let id = resolve(&record.capture)?;
+                previous = Some((&record.capture, id));
+                id
+            }
+        };
         match kind {
             Kind::GlobalDecision => {
                 let global = world.sumeragi_amx();
@@ -913,7 +1131,41 @@ pub(crate) fn validate_persistence(world: &impl WorldReadOnly) -> Result<(), Err
     Ok(())
 }
 
-/// Activation and retirement never manufacture consent for earlier AMX work.
+/// Check each live original graph before a governed change can lapse or publish.
+/// Cache only equal captures in this immutable view. A shared tracker never substitutes
+/// one owner's opening for another. No cloned capture inventory crosses activations.
+pub(super) fn activation_lapse(
+    world: &WorldTransaction<'_, '_>,
+    before: &RootSelectionV1,
+    after: &RootSelectionV1,
+) -> Result<Option<String>, crate::state::StateStorageAdmissionError> {
+    match enabled(before) {
+        Ok(false) => return Ok(None),
+        Err(reason) => return Ok(Some(reason)),
+        Ok(true) => {}
+    }
+    let budget = world.sccp_committee_generations.allocation_budget();
+    let published = PublishedDefinitions(&world.runtime_definitions);
+    let checked = validate_owners(world, |capture| {
+        let id = {
+            let previous = funding::context(before, &published, capture, budget)?;
+            iroha_data_model::runtime::lifecycle::checked_selection_id_v1(&previous.selection)
+                .map_err(codec_error)?
+        };
+        let next = funding::context(after, &published, capture, budget)?;
+        if let Some(reason) = capture.broken_by(before, &next.selection, &published)? {
+            return Err(refused(reason));
+        }
+        Ok(id)
+    });
+    match checked {
+        Ok(()) => Ok(None),
+        Err(error) => Ok(Some(error.protocol_failure()?.to_string())),
+    }
+}
+
+/// Check service/table pairing and drain after the typed live-owner check above.
+/// No second codec attempt here can turn a local refusal into a lapse.
 pub(crate) fn check_transition(
     world: &impl WorldReadOnly,
     before: &RootSelectionV1,
@@ -921,9 +1173,6 @@ pub(crate) fn check_transition(
 ) -> Result<(), String> {
     let was = enabled(before)?;
     let next = enabled(after)?;
-    if was {
-        validate_persistence(world).map_err(|error| error.to_string())?;
-    }
     let catalog = super::release_catalog().map_err(|error| error.to_string())?;
     let storage = catalog
         .additions
@@ -959,10 +1208,10 @@ pub(crate) fn live_captures(world: &WorldTransaction<'_, '_>) -> Vec<(Completion
         return Vec::new();
     }
     let mut captures = std::collections::BTreeMap::new();
-    for (kind, tx) in live(world) {
-        if let Ok(record) = authoritative(world, kind, tx) {
-            *captures.entry(&record.capture).or_default() += 1;
-        }
+    // The caller just established the live-owner/table bijection in this immutable
+    // view. Re-encoding every opening here could lose a local refusal and drop a pin.
+    for (_, record) in world.runtime_amx_captures.iter() {
+        *captures.entry(&record.capture).or_default() += 1;
     }
     captures
         .into_iter()
@@ -1031,7 +1280,7 @@ pub(crate) fn prepare_completion(
 pub(crate) fn prepare_execution(
     tx: &mut StateTransaction<'_, '_>,
     instruction: &InstructionBox,
-) -> Result<Option<NativeExecution>, InstructionError> {
+) -> Result<Option<PreparedExecution>, InstructionError> {
     prepare_execution_checked(tx, instruction).map_err(|error| error.into_instruction(tx))
 }
 /// Guard every unresolved Yes before any update of the shared global tracker.

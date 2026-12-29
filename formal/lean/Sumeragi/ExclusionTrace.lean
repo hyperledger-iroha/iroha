@@ -11,8 +11,9 @@ use A, B and D with D reporting that old QC. C can check the TC without
 signing it. An exact ABC statement at zero supplies the override for every
 such high. ABC then prepare and commit a distinct block at view n.
 
-These examples concern signature histories for the proposed rule only.
-Issuance, delivery and durable installation are inputs. The release calculation
+The same history also satisfies the two-TC rule without a separate ballot.
+The original view-zero TC supplies the witness. The calculation with
+separate statements assumes issuance, delivery and durable installation. It
 keeps the old high pinned and assumes no additional driver pins. It does not
 model storage, retrieval, restart, bytes or any guarantee of eventual progress.
 -/
@@ -240,15 +241,38 @@ theorem highRequired (pos : 0 < e) (tc : TimeoutCert (H n true) e) :
   all_goals simp at h
   simp [none, ← h.2, rank] at upper
 
-/-- This override changes the proposal actually signed. The original rule
-would demand the TC high, whose PrepareQC view is at most one. -/
-theorem needsOverride (enough : 2 ≤ n) : ¬ HonestRules (H n true) := by
+/-- For every positive-view high in this history the signed view-zero TC
+with empty high is itself a sufficient witness. No new signatures are used. -/
+theorem timeoutRules : HonestRules (H n true) where
+  signing := (valid (n := n) (resume := true)).signing
+  learned := (valid (n := n) (resume := true)).learned
+  justified p honest t e x prep := by
+    have d : p ≠ 3 := by simpa [Committee.Honest, c] using honest
+    have lt : e < n := by
+      simp [H, d, localEvent] at prep
+      repeat' split at prep
+      all_goals simp at prep <;> omega
+    let first := plain (n := n) (e := 0) (resume := true) (by omega) (by simp)
+    by_cases pos : 0 < e
+    · refine ⟨nested lt pos, fun u a high => ?_⟩
+      cases high
+      exact Or.inr ⟨⟨0, first⟩, Nat.zero_le _, Nat.le_refl _, by simp [TimeoutExclusion.Evidence.block, first, plain]⟩
+    · exact ⟨plain lt (by simp [pos]), fun _ _ h => by cases h⟩
+
+/-- Restrict positive-view proposals to following the TC high unconditionally. -/
+def AlwaysFollows (h : History c) : Prop :=
+  ∀ p, c.Honest p → ∀ t e x, h.events p t = .prepare (e+1) x →
+    ∃ tc : TimeoutCert h e, ∀ u a, tc.high = some (u, a) → x = a
+
+/-- This override changes the proposal actually signed. Without a witness
+the value would have to match the TC high, whose view is at most one. -/
+theorem needsOverride (enough : 2 ≤ n) : ¬ AlwaysFollows (H n true) := by
   intro original
   have prep : (H n true).events 0 4 = .prepare 2 (value 2) := by
     by_cases two : n = 2
     · subst n; rfl
     · exact (atEven (p:=0) (resume:=true) (show 2 < n by omega))
-  obtain ⟨tc, same⟩ := original.justified 0 rfl 4 1 _ prep
+  obtain ⟨tc, same⟩ := original 0 rfl 4 1 _ prep
   have present := highRequired (by decide) tc
   obtain ⟨p, hp, eq⟩ := tc.attained
   have bound := Nat.le_trans (Nat.le_of_eq eq) (tc.bounded p hp)
@@ -292,14 +316,14 @@ theorem pinnedPrefix (e : Nat) : remaining (e+1) (some e) = [0] := by
 /-- At least two pressure views force a real override at view 2. Every
 prefix leaves at most the one pinned block in this release calculation. -/
 theorem productive (enough : 2 ≤ n) :
-    Rules (H n true) (votes n true) ∧ ¬ HonestRules (H n true) ∧
+    Rules (H n true) (votes n true) ∧ HonestRules (H n true) ∧ ¬ AlwaysFollows (H n true) ∧
     PrepareQC (H n true) 0 (value 0) ∧
     (∀ e < n, Certificate c (votes n true) e ∧ remaining (e+1) (some e) = [0]) ∧
     (∃ tc : TimeoutCert (H n true) 1, tc.high = some (0,value 0) ∧
       Certificate c (votes n true) 0 ∧ value 2 ≠ value 0) ∧
     CommitQC (H n true) n (value n) := by
   have pos : 0 < n := by omega
-  exact ⟨valid, needsOverride enough, hidden pos, fun e lt => ⟨supplied lt, pinnedPrefix e⟩,
+  exact ⟨valid, timeoutRules, needsOverride enough, hidden pos, fun e lt => ⟨supplied lt, pinnedPrefix e⟩,
     ⟨nested enough (by decide), rfl, supplied pos, by decide⟩, terminalCommit⟩
 
 /-- No issuer is required by the safety predicates. The silent execution

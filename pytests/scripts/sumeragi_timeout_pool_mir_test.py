@@ -104,8 +104,8 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     (RESTORE_BUILD, "build_timeout(copy _6, move _3, move _4, move _5)",
      "build_timeout(copy _6, move _3, move _4, const Option::<Qc>::None)"),
     # The restored timeout is inserted without the `same_height(h0)` filter.
-    (RESTORE, "_126 = timeout::<impl Core>::timeout_insert(copy _1, copy _125)",
-     "_126 = timeout::<impl Core>::timeout_insert(copy _1, copy _40)"),
+    (RESTORE, "_129 = timeout::<impl Core>::timeout_insert(copy _1, copy _128)",
+     "_129 = timeout::<impl Core>::timeout_insert(copy _1, copy _40)"),
     (RESTORE_SAME, "_0 = Core::same_height(copy _4, move _3)", "_0 = Core::same_height(copy _4, const 0_u64)"),
     # The reset pool is not of committee size.
     (ENTER, "from_elem::<std::option::Option<TimeoutVote>>(move _58, move _59)",
@@ -115,7 +115,7 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     # `on_verified_tc` advances from the TC's height instead of its view.
     (VERIFIED_TC, "_6 = copy (_2.3: u64);", "_6 = copy (_2.2: u64);"),
     # A new caller of `on_verified_tc` (from `on_tc`, entered as a justify TC).
-    (ON_TC, "on_verified_tc(copy _1, move _18, const false)", "on_verified_tc(copy _1, move _18, const true)"),
+    (ON_TC, "on_verified_tc(copy _1, move _28, const false)", "on_verified_tc(copy _1, move _28, const true)"),
     # The own insertion pools a different value (reviewed by `sumeragi_signing_mir.py`).
     (SIGN_TIMEOUT, "timeout_insert(copy _1, move _62)", "timeout_insert(copy _1, move _61)"),
     # A changed formation (reviewed by `sumeragi_form_tc_mir.py`).
@@ -143,9 +143,9 @@ def test_new_writer_fails_the_inventory(gate, reducer_mir):
 
 
 def test_new_caller_fails_the_inventory(gate, reducer_mir):
-    mutated = replace_in_item(reducer_mir, ON_TC, "on_verified_tc(copy _1, move _18, const false)",
-                              "timeout_insert(copy _1, move _18)")
-    assert "on_tc bb9 | move _18" in gate.insert_callers(mutated)
+    mutated = replace_in_item(reducer_mir, ON_TC, "on_verified_tc(copy _1, move _28, const false)",
+                              "timeout_insert(copy _1, move _28)")
+    assert "on_tc bb16 | move _28" in gate.insert_callers(mutated)
 
 
 @pytest.mark.parametrize(("header", "old", "new"), [

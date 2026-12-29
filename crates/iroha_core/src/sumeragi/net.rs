@@ -1071,6 +1071,7 @@ mod tests {
                         height,
                         view,
                         header: manifest.header,
+                        exclusion: None,
                         justify: None,
                         parent_qc: rng.random::<bool>().then(|| qc(rng, instance)),
                         sig: sig(rng),

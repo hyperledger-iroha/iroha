@@ -59,6 +59,24 @@ def _guarded_document(package: str) -> dict:
     return FEATURE_HYGIENE._load_toml(_manifest_path(package))
 
 
+def test_core_model_fixtures_stay_on_the_dev_edge_and_adoption_cut_is_opt_in() -> None:
+    core = _guarded_document("iroha_core")
+    assert "iroha_data_model/test-fixtures" not in core["features"]["iroha-core-tests"]
+    assert "test-fixtures" not in core["dependencies"]["iroha_data_model"]["features"]
+    assert "test-fixtures" in core["dev-dependencies"]["iroha_data_model"]["features"]
+    assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
+    assert core["features"]["taira-cut"] == []
+    adoption = _guarded_document("iroha_adoption_import")
+    assert not adoption["package"]["publish"]
+    assert "iroha_core/taira-cut" in adoption["features"]["cut-run"]
+    assert [
+        (package, feature) for package, feature, target in
+        FEATURE_HYGIENE.EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS
+        if target == "iroha_core/taira-cut"
+    ] == [("iroha_adoption_import", "cut-run")]
+    assert "cut-run" not in adoption["features"].get("default", [])
+
+
 def test_payment_workflow_fixtures_do_not_enable_model_certificate_fixtures() -> None:
     manifest = _guarded_document("iroha_payment")
     assert manifest["features"]["test-fixtures"] == ["dep:rustix"]

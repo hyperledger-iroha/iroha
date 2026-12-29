@@ -11,10 +11,9 @@ PrepareQC) on the fresh path. `SentDerived` replaces them:
 * `keyed` by `store : StoreReach s.hash blocks`: the `Core.blocks` the decision read is
   reachable from `Core::blank` through the compiled store edits
   (`CompiledBuildState.storeReach_keyed`);
-* `gate` by a reachable build state `st` (`CompiledBuildState.Reach`) in which
-  `on_control_witness_built` calls `request_authoring` (`witnessCalls`), with
-  `request_authoring`'s view and `Core.high_tc` read from `st` (`view`, `high`;
-  translator frame check) (`CompiledBuildState.gate_of_reach`).
+* `gate` by the final reservation check (`authored_gate`). The ordinary fresh
+  branch requires an empty high. `AcceptedDerived.fresh` carries the other
+  branch with its independently checked contrary TC.
 
 `SentDerived.sent` gives `Sent`, so every theorem over `Sent` applies. The variants
 `own_rule_derived`, `own_held_derived`, `own_justified_derived`,
@@ -65,7 +64,7 @@ theorem SentDerived.sent {P : TcHead → Prop} {s : SendIn} (sent : SentDerived 
   | authored a j stored d taken origin b o decided blocked body justify frame st reach w calls view high
       source =>
     exact .authored a j stored d taken origin b o decided blocked body justify frame
-      (gate_of_reach reach calls view high) source
+      (authored_gate stored taken decided) source
   | resend r me decided frame store rule =>
     exact .resend r me decided frame (storeReach_keyed store) rule
 
@@ -96,23 +95,31 @@ theorem own_justified_derived {s : SendIn} (sent : SentDerived (SoundHead H) s) 
 
 /-- `Accepted` with the own case over `SentDerived`. -/
 inductive AcceptedDerived (D : Digests H) (Q : QcContract C H) (T : TcContract C H Q) : Held → Prop where
-  /-- A received proposal: the hypotheses of `CompiledJustify.justified`. -/
+  /-- A received proposal: the hypotheses of `CompiledJustify.justified_general`. -/
   | received {p : ProposalIn} {h : Held} (acc : onProposalAccepts p = some h) (t : Tc)
       (head : p.justify = some t.head) (c : Cache) (covered : Covered (Good D) c) (i : TcCall)
       (digest : i.digest = D.digest (.tc t))
       (high : i.high = t.head.high.map (fun q => D.digest (.qc q)))
       (full : i.full = true → T.ok t = true) (withHigh : i.withHigh = true → T.okHigh t = true)
-      (observed : (verifyTcCached i c).1 = p.verified) (core : p.height = D.height) : AcceptedDerived D Q T h
+      (observed : (verifyTcCached i c).1 = p.verified) (core : p.height = D.height)
+      (witness : WitnessCall D T p (verifyTcCached i c).2) : AcceptedDerived D Q T h
   /-- An own proposal: `SentDerived` with sound sources. -/
   | own {s : SendIn} (sent : SentDerived (SoundHead H) s) {v : UInt64} {j : Option TcHead} {bh : Nat}
       (acc : (sendProposal s).accepts = some (v, j, bh)) : AcceptedDerived D Q T (accept v j bh)
 
+  /-- A fresh override, authenticated for both original and repeat sends. -/
+  | fresh {s : SendIn} {v : UInt64} {tc : TcHead} {a : Exclusion} {bh : Nat}
+      (sent : OverrideSent H v tc a)
+      (acc : (sendProposal s).accepts = some (v, some tc, bh)) :
+      AcceptedDerived D Q T (accept v (required (some tc) (some a)) bh)
+
 theorem AcceptedDerived.accepted {D : Digests H} {Q : QcContract C H} {T : TcContract C H Q} {h : Held}
     (a : AcceptedDerived D Q T h) : Accepted D Q T h := by
   cases a with
-  | received acc t head c covered i digest high full withHigh observed core =>
-    exact .received acc t head c covered i digest high full withHigh observed core
+  | received acc t head c covered i digest high full withHigh observed core witness =>
+    exact .received acc t head c covered i digest high full withHigh observed core witness
   | own sent acc => exact .own sent.sent acc
+  | fresh sent acc => exact .fresh sent acc
 
 /-- **Justified, received or own**, with `keyed` and `gate` derived. -/
 theorem prepare_justified_derived {D : Digests H} {Q : QcContract C H} {T : TcContract C H Q} {h : Held}
@@ -120,7 +127,7 @@ theorem prepare_justified_derived {D : Digests H} {Q : QcContract C H} {T : TcCo
     {pi : CompiledSigningProgram.PrepareInput} {me : Nat} {cv : PrepareReservation.Vote}
     (chosen : CompiledSigningProgram.preparePrefix pi = some (me, cv)) {lock : Option QC}
     (held : pi.proposal = some (h.view, h.bh)) (certified : pi.certified = certifiedResults (some h) lock) :
-    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → cv.value = y :=
+    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → cv.value = y ∨ HonestOverride H w u y.blockHash :=
   prepare_justified a.accepted view chosen held certified
 
 /-- **`HonestMemberRules.justified` for one Prepare event**, with `keyed` and `gate` derived. -/
@@ -130,7 +137,7 @@ theorem justified_event_derived {D : Digests H} {Q : QcContract C H} {T : TcCont
     (chosen : CompiledSigningProgram.preparePrefix pi = some (me, cv)) {lock : Option QC}
     (held : pi.proposal = some (h.view, h.bh)) (certified : pi.certified = certifiedResults (some h) lock)
     (value : cv.value = x) {p t : Nat} (ev : H.events p t = .prepare (w + 1) x) :
-    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → x = y :=
+    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → x = y ∨ HonestOverride H w u y.blockHash :=
   justified_event a.accepted view chosen held certified value ev
 
 /-! ## Four validators: a fresh build at view 1 -/
@@ -204,7 +211,7 @@ theorem s4_highTc : s4.highTc = (some tN).map Tc.head := rfl
 
 /-- `on_payload_authored(0, body 40)` for the template `request_authoring` stored at view 1. -/
 def d2 : AuthoredIn := ⟨false, some OwnProposalWitness.me, true, false, false, some 0, 0,
-  some (some tN.head), false, 5, 5, 1, 1, false, false, false, true, false, 0, 40⟩
+  some (some tN.head), false, 5, 5, 1, 1, false, false, false, true, false, 0, 40, none⟩
 
 def b2 : BlockIn := ⟨some OwnProposalWitness.me, 40, some tN.head, fun x => x, 1, true⟩
 
@@ -233,8 +240,7 @@ theorem pi2_prepares : CompiledSigningProgram.preparePrefix pi2 = some (0, ⟨1,
 fresh block is justified, with `keyed` not needed and `gate` derived from the build run. -/
 theorem fresh_justified :
     ∃ tc : HonestTimeoutCert H2 0, ∀ u y, tc.high = some (u, y) → (⟨40, 41⟩ : Value) = y :=
-  justified_event_derived (D := D2) (Q := Q2) (T := T2) (.own send2_sent send2_accepts) (w := 0) rfl
-    pi2_prepares (lock := none) rfl rfl rfl (p := 1) (t := 1) rfl
+  own_justified_derived send2_sent send2_accepts (w := 0) rfl pi2_prepares (lock := none) rfl rfl
 
 /-- The re-proposal path of `OwnProposalWitness` with `keyed` derived: block 7's body `70` is
 put by `on_body` under `70 / 10`. -/
@@ -259,9 +265,8 @@ theorem s1_sent_derived : SentDerived (SoundHead OwnProposalWitness.H1) OwnPropo
 
 theorem leader_justified_derived :
     ∃ tc : HonestTimeoutCert OwnProposalWitness.H1 0, ∀ u y, tc.high = some (u, y) → (⟨7, 8⟩ : Value) = y :=
-  justified_event_derived (D := OwnProposalWitness.D1) (Q := OwnProposalWitness.Q1) (T := OwnProposalWitness.T1)
-    (.own s1_sent_derived OwnProposalWitness.s1_accepts) (w := 0) rfl OwnProposalWitness.pi1_prepares
-    (lock := none) rfl rfl rfl (p := 1) (t := 2) rfl
+  own_justified_derived s1_sent_derived OwnProposalWitness.s1_accepts (w := 0) rfl
+    OwnProposalWitness.pi1_prepares (lock := none) rfl rfl
 
 end Witness
 

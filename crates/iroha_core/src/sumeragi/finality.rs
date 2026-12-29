@@ -609,8 +609,19 @@ fn attestation_proofs(
         CertifiedChain::new(view).map_err(|error| Error::GenesisFinalityProof(error.into()))?;
     let (genesis_decision, genesis) =
         attestation_genesis_proof(&proof_chain).map_err(Error::GenesisFinalityProof)?;
+    let checkpoint = view.kura().checkpoint_prefix_height();
     let (tip, admission) = if height == 1 {
         (genesis.clone(), RetainedAdmission::CompleteWalk)
+    } else if checkpoint
+        .is_some_and(|cut| height <= cut.saturating_add(1) || norito::core::decode_limits_active())
+    {
+        // The first native block has no full parent. Its original quorum and signed
+        // availability must join the sealed prefix, even with an attached producer.
+        (
+            complete_attestation_proof(view, &proof_chain, height, genesis_decision)
+                .map_err(Error::FinalityProof)?,
+            RetainedAdmission::CompleteWalk,
+        )
     } else if height > joint_height(&proof_chain) && !norito::core::decode_limits_active() {
         let admission = view
             .kura()
@@ -618,7 +629,7 @@ fn attestation_proofs(
             .admit(view, height, &genesis_decision)
             .map_err(Error::FinalityProof)?;
         let tip = if admission == RetainedAdmission::CompleteWalk {
-            current_execution_proof(&proof_chain, height, genesis_decision)
+            complete_attestation_proof(view, &proof_chain, height, genesis_decision)
                 .map_err(Error::FinalityProof)?
         } else {
             // The retained authority's producer authenticated every frame below the
@@ -692,6 +703,33 @@ fn attestation_genesis_proof<V: StateReadOnly>(
     };
     let proof = proof_from_certified(native_genesis, 1)?;
     Ok((decision, proof))
+}
+
+// A portable prefix authenticates ancestry through H but lends no body for the
+// reverse execution walk. Join the certified suffix to this exact State publication.
+#[inline(never)]
+fn complete_attestation_proof<V: StateReadOnly>(
+    view: &V,
+    chain: &CertifiedChain<'_, V>,
+    height: u64,
+    genesis: GenesisDecision,
+) -> Result<SumeragiFinalityProof, ProofError> {
+    if view.kura().checkpoint_prefix_height().is_none() {
+        return current_execution_proof(chain, height, genesis);
+    }
+    let certified = chain.certified_portable_attestation(
+        height,
+        (genesis.block_hash, genesis.core_hash, genesis.result),
+    )?;
+    let identity = crate::state::AuthenticatedExecutionIdentity::of(certified.committed());
+    if view
+        .native_execution_tip()
+        .map(crate::state::AuthenticatedExecutionIdentity::tip)
+        != Some(identity)
+    {
+        return Err(ChainReadError::Discontinuous { height }.into());
+    }
+    proof_from_certified(certified, height)
 }
 
 // Current statements retain every native ancestry read, but need not independently

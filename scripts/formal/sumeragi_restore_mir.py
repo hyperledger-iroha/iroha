@@ -185,12 +185,14 @@ LEAN_FIELD = {
     "SafetyRecord": {"instance": ("instanceId", "Nat"), "epoch": ("epoch", "Nat"), "key": ("key", "Nat"),
                      "height": ("height", "u64"), "parent_commit_qc": ("parentCommitQc", "Opt:Qc"),
                      "proposal": ("proposal", "Opt:RecordedProposal"), "timeout": ("timeout", "Opt:RecordedTimeout"),
-                     "lock": ("lock", "Opt:Qc"), "high_tc": ("highTc", "Opt:TimeoutCert")},
+                     "lock": ("lock", "Opt:Qc"), "high_tc": ("highTc", "Opt:TimeoutCert"),
+                     "alternate_tc": ("alternateTc", "Opt:TimeoutCert")},
     "Qc": {"kind": ("kind", "VoteKind"), "height": ("height", "u64"), "view": ("view", "u64"),
            "block_hash": ("blockHash", "Nat"), "result": ("result", "Nat")},
     "TimeoutCert": {"height": ("height", "u64"), "view": ("view", "u64")},
     "RecordedTimeout": {"view": ("view", "u64"), "high_pqc": ("highPqc", "Opt:Qc")},
-    "RecordedProposal": {"view": ("view", "u64"), "justify": ("justify", "Opt:TimeoutCert")},
+    "RecordedProposal": {"view": ("view", "u64"), "justify": ("justify", "Opt:TimeoutCert"),
+                         "exclusion": ("exclusion", "Opt:TimeoutCert")},
 }
 TYPE_OF_RUST = {"safety::SafetyRecord": "SafetyRecord", "SafetyRecord": "SafetyRecord", "message::Qc": "Qc",
                 "Qc": "Qc", "message::TimeoutCert": "TimeoutCert", "TimeoutCert": "TimeoutCert",
@@ -583,6 +585,15 @@ class Walk:
         if n in ("<std::vec::Vec<u8> as Deref>::deref", "<std::vec::Vec<std::option::Option<SafetyRecord>> as Deref>::deref",
                  "<std::vec::Vec<machine::LocalKey> as Deref>::deref", "<std::vec::Vec<machine::LocalKey> as DerefMut>::deref_mut"):
             return a[0], effects
+        if n == "SafetyRecord::check_consistency":
+            require(self.name == "record_round_certificates_verify" and a[0].t == "SafetyRecord", a)
+            return V(f"core.consistent {wrap(a[0].e)}", "Consistency"), effects
+        if n == "std::result::Result::<(), safety::RecordError>::is_err":
+            require(a[0].t == "Consistency", a)
+            return V(f"!{wrap(a[0].e)}", "bool"), effects
+        if n == "std::option::Option::<Box<TimeoutCert>>::as_deref":
+            require(a[0].t == "Opt:TimeoutCert", a)
+            return a[0], effects
         if n == "SafetyRecord::decode":
             require(a[0].t == "Crypto", a)
             return V(f"decode {wrap(a[1].e)}", "Decoded"), effects
@@ -594,7 +605,7 @@ class Walk:
             require(a[0].t == "Qc", a)
             q = wrap(a[0].e)
             return V(f"({q}.blockHash, {q}.result)", "pair"), effects
-        if m := re.fullmatch(r"std::option::Option::<(&?\w+)>::(is_some|is_none)", n):
+        if m := re.fullmatch(r"std::option::Option::<(&?\w+|Box<TimeoutCert>)>::(is_some|is_none)", n):
             require(a[0].t.startswith("Opt:") or a[0].t == "OptHalt", a)
             return V(f"{wrap(a[0].e)}.{'isSome' if m[2] == 'is_some' else 'isNone'}", "bool"), effects
         if m := re.fullmatch(r"std::option::Option::<(\w+)>::as_ref", n):
@@ -635,6 +646,25 @@ class Walk:
             x = self.fresh("x")
             body = self.closure_body(a[1], [V(x, m[1])])
             return V(f"{wrap(a[0].e)}.filterMap (fun {x} => {body})", "List:" + m[2]), effects
+        pair = "std::iter::Chain<std::option::Iter<'_, TimeoutCert>, std::option::IntoIter<&TimeoutCert>>"
+        proposal = "std::option::Iter<'_, RecordedProposal>"
+        extra = "FlatMap<" + proposal + ", " + pair + ", {closure}>"
+        if n == "<std::option::Iter<'_, TimeoutCert> as Iterator>::chain::<std::option::Option<&TimeoutCert>>":
+            require([x.t for x in a] == ["List:TimeoutCert", "Opt:TimeoutCert"], a)
+            return V(f"{wrap(a[0].e)} ++ {wrap(a[1].e)}.toList", a[0].t), effects
+        if n == "<" + proposal + " as Iterator>::flat_map::<" + pair + ", {closure}>":
+            require([x.t for x in a] == ["List:RecordedProposal", "closure"], a)
+            x = self.fresh("x")
+            body = self.closure_body(a[1], [V(x, "RecordedProposal")])
+            return V(f"{wrap(a[0].e)}.flatMap (fun {x} => {body})", "List:TimeoutCert"), effects
+        if n == "<" + pair + " as Iterator>::chain::<" + extra + ">":
+            require([x.t for x in a] == ["List:TimeoutCert", "List:TimeoutCert"], a)
+            return V(f"{wrap(a[0].e)} ++ {wrap(a[1].e)}", a[0].t), effects
+        if n == "<std::iter::Chain<" + pair + ", " + extra + "> as Iterator>::all::<{closure}>":
+            require([x.t for x in a] == ["List:TimeoutCert", "closure"], a)
+            x = self.fresh("c")
+            body = self.closure_body(a[1], [V(x, "TimeoutCert")])
+            return V(f"{wrap(a[0].e)}.all (fun {x} => {body})", "bool"), effects
         if m := re.fullmatch(r"<std::option::Iter<'_, (\w+)> as Iterator>::chain::<.+>", n):
             require(a[0].t == "List:" + m[1] and a[1].t == a[0].t, a)
             return V(f"{wrap(a[0].e)} ++ {wrap(a[1].e)}", a[0].t), effects
@@ -1141,6 +1171,7 @@ structure Tc where
 structure RecordedProposal where
   view : UInt64
   justify : Option Tc
+  exclusion : Option Tc
   deriving DecidableEq, Repr
 
 structure RecordedTimeout where
@@ -1160,6 +1191,7 @@ structure Record (σ : Type) where
   timeout : Option RecordedTimeout
   lock : Option Qc
   highTc : Option Tc
+  alternateTc : Option Tc
   signing : σ
   deriving DecidableEq, Repr
 
@@ -1215,6 +1247,8 @@ structure CoreView (σ : Type) where
   verifyTc : Cfg → Tc → Bool
   prepareSigOk : Record σ → Bool
   proposalSigOk : Record σ → Bool
+  /-- The result of repeating `SafetyRecord::check_consistency` on this record. -/
+  consistent : Record σ → Bool
 
 /-- `u64::checked_add`. -/
 def checkedAdd (a b : UInt64) : Option UInt64 :=

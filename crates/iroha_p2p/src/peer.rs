@@ -8113,7 +8113,7 @@ pub mod message {
         /// Unlike `peer`, payload mapping through a trusted relay never rewrites
         /// this identity. It is therefore the stable key for source-isolated
         /// queue, byte, and rate ownership.
-        authenticated_via: PeerId,
+        authenticated_via: Arc<PeerId>,
         /// Exact authenticated transport tenure that delivered the frame.
         /// Synthetic producers leave this unset.
         pub(crate) connection_id: Option<ConnectionId>,
@@ -8133,7 +8133,7 @@ pub mod message {
     /// and any attached authenticated-source queue credit.
     pub struct PeerMessageRetentionGuard {
         retention: Option<PeerMessageRetention>,
-        authenticated_via: PeerId,
+        authenticated_via: Arc<PeerId>,
         _source_credit: Option<AuthenticatedSourceCreditGuard>,
         _delivery_drain: Option<InboundDeliveryDrainGuard>,
     }
@@ -8148,7 +8148,7 @@ pub mod message {
         /// Construct an unretained message for synthetic producers and tests.
         #[must_use]
         pub fn new(peer: Peer, payload: T, payload_bytes: usize) -> Self {
-            let authenticated_via = peer.id().clone();
+            let authenticated_via = Arc::new(peer.id().clone());
             Self {
                 peer,
                 payload,
@@ -8168,7 +8168,7 @@ pub mod message {
             payload_bytes: usize,
             connection_id: ConnectionId,
         ) -> Self {
-            let authenticated_via = peer.id().clone();
+            let authenticated_via = Arc::new(peer.id().clone());
             Self {
                 peer,
                 payload,
@@ -8191,7 +8191,7 @@ pub mod message {
             let byte_lease = budget
                 .try_reserve(payload_bytes, false)
                 .expect("test dispatch retention must fit its supplied budget");
-            let authenticated_via = peer.id().clone();
+            let authenticated_via = Arc::new(peer.id().clone());
             Self {
                 peer,
                 payload,
@@ -8252,7 +8252,7 @@ pub mod message {
             {
                 return Err(route);
             }
-            self.authenticated_via = route.authenticated_via().clone();
+            self.authenticated_via = Arc::new(route.authenticated_via().clone());
             self.reply_route = Some(route);
             Ok(())
         }
@@ -8294,7 +8294,7 @@ pub mod message {
             } = self;
             (
                 peer,
-                authenticated_via.clone(),
+                authenticated_via.as_ref().clone(),
                 payload,
                 payload_bytes,
                 reply_route,
@@ -8308,12 +8308,12 @@ pub mod message {
         }
         pub(super) fn from_receive_grant(
             peer: Peer,
+            authenticated_via: Arc<PeerId>,
             payload: T,
             payload_bytes: usize,
             connection_id: ConnectionId,
             retention: receive_credit::GrantRetention,
         ) -> Self {
-            let authenticated_via = peer.id().clone();
             Self {
                 peer,
                 payload,
@@ -8334,7 +8334,7 @@ pub mod message {
             connection_id: ConnectionId,
             frame: InboundFrameRetention,
         ) -> Self {
-            let authenticated_via = peer.id().clone();
+            let authenticated_via = Arc::new(peer.id().clone());
             Self {
                 peer,
                 payload,
@@ -8437,7 +8437,7 @@ pub mod message {
                 peer: self.peer.clone(),
                 payload: self.payload.clone(),
                 payload_bytes: self.payload_bytes,
-                authenticated_via: self.authenticated_via.clone(),
+                authenticated_via: Arc::clone(&self.authenticated_via),
                 connection_id: self.connection_id,
                 reply_route: self.reply_route.clone(),
                 retention,

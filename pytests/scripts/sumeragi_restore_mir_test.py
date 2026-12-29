@@ -62,6 +62,11 @@ def test_check_flag_accepts_and_rejects(gate, mir, tmp_path, monkeypatch):
     (RESTART + r"restore\(", "saturating_add(copy _58, const 1_u64)", "saturating_add(copy _58, const 2_u64)"),
     # The late-entry flag.
     (RESTART + r"restore\(", "enter_height(copy _1, move _93, const true)", "enter_height(copy _1, move _93, const false)"),
+    # Missing the repeated record check or visiting the high twice would leave an alternate unchecked.
+    (RESTART + r"record_round_certificates_verify\(", "switchInt(move _18) -> [0: bb17, otherwise: bb16]",
+     "switchInt(move _18) -> [0: bb17, otherwise: bb17]"),
+    (RESTART + r"record_round_certificates_verify\(", "_26 = &((*_2).12:", "_26 = &((*_2).11:"),
+    (RESTART + r"record_round_certificates_verify::\{closure#3\}\(", "_6 = &((*_2).3:", "_6 = &((*_2).2:"),
     # Two signature checks in the other order.
     (RESTART + r"record_round_certificates_verify\(",
      "_3 = SafetyRecord::prepare_signature_verifies(copy _2, copy _4)",

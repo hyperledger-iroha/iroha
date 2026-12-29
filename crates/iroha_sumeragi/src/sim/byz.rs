@@ -281,6 +281,7 @@ pub fn relabel(msg: &WireMessage, id: Hash32) -> WireMessage {
             p.proposal.instance = id;
             p.proposal.header.instance = id;
             p.proposal.justify = p.proposal.justify.as_ref().map(|t| tc(t, id));
+            p.proposal.exclusion = p.proposal.exclusion.as_deref().map(|t| Box::new(tc(t, id)));
             p.proposal.parent_qc = p.proposal.parent_qc.as_ref().map(|q| qc(q, id));
             WireMessage::Proposal(Box::new(p))
         }
@@ -422,6 +423,7 @@ impl World {
                     height: header.height,
                     view,
                     header,
+                    exclusion: None,
                     justify,
                     parent_qc,
                     sig: Signature([0; SIGNATURE_LEN]),

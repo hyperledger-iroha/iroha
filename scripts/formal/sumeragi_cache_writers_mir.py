@@ -72,6 +72,8 @@ CALLS = [
     ("sync.rs::process_sync_buffer", "verify_qc_cached"),
     ("timeout.rs::on_timeout", "verify_qc_cached"),
     ("timeout.rs::timeout_insert", "try_form_tc"),
+    # Older or tied candidate for the alternate, then a new high.
+    ("timeout.rs::on_tc", "verify_tc_cached"),
     ("timeout.rs::on_tc", "verify_tc_cached"),
     ("votes.rs::pool_insert", "try_form_qc"),
     ("votes.rs::try_form_qc", "cache_cert_qc"),

@@ -69,6 +69,14 @@ fn serve(replies: Vec<Reply>, token: bool) -> (String, std::thread::JoinHandle<(
             let mut body = vec![0; len];
             socket.read_exact(&mut body).unwrap();
             assert_eq!(headers["accept-encoding"], "identity");
+            assert_eq!(
+                headers["accept"],
+                if reply.path == "/v1/runtime/checkpoint/range" {
+                    "application/octet-stream, application/json"
+                } else {
+                    "application/json"
+                }
+            );
             assert_eq!(headers.contains_key("x-api-token"), token);
             if token {
                 assert_eq!(headers["x-api-token"], "test-checkpoint-token");
@@ -224,16 +232,48 @@ fn checkpoint_http_receiver_bounds_metadata_and_exact_ranges() {
         ));
         server.join().unwrap();
     }
-    for (extent, body, io_error) in [
-        (Some(4), b"xx".to_vec(), true),
-        (Some(5), b"extra".to_vec(), false),
-        (None, b"extra".to_vec(), false),
+    for (content_type, status, extent, body, io_error) in [
+        (
+            "application/octet-stream",
+            "200 OK",
+            Some(4),
+            b"xx".to_vec(),
+            true,
+        ),
+        (
+            "application/octet-stream",
+            "200 OK",
+            Some(5),
+            b"extra".to_vec(),
+            false,
+        ),
+        (
+            "application/octet-stream",
+            "200 OK",
+            None,
+            b"extra".to_vec(),
+            false,
+        ),
+        (
+            "application/json",
+            "200 OK",
+            Some(4),
+            b"null".to_vec(),
+            false,
+        ),
+        (
+            "application/json",
+            "406 Not Acceptable",
+            Some(4),
+            b"null".to_vec(),
+            false,
+        ),
     ] {
         let (endpoint, server) = serve(
             vec![Reply {
                 path: "/v1/runtime/checkpoint/range",
-                content_type: "application/octet-stream",
-                status: "200 OK",
+                content_type,
+                status,
                 extent,
                 body,
             }],
@@ -350,6 +390,197 @@ fn checkpoint_receive_api_token_requires_private_bounded_custody() {
         .unwrap();
     assert!(read_api_token(&private.path().join("oversized")).is_err());
     assert!(read_api_token(Path::new("relative-token")).is_err());
+}
+
+#[test]
+fn checkpoint_receive_restarts_four_fresh_writers_with_independent_keys() {
+    use super::super::tests::store_config;
+    use iroha_core::{
+        snapshot::transfer::export_checkpoint,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig, fixture_keys},
+    };
+
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let directory = tempfile::tempdir().unwrap();
+            let package = directory.path().join("export");
+            let mut config = store_config(directory.path());
+            let mut world = World::new();
+            iroha_core::runtime::keyed_state::install_for_test(&mut world);
+            let mut genesis = TestChainConfig::new(world, 1_000);
+            genesis.clock_bootstrap_in_genesis = true;
+            genesis.chain_id = config.common.chain.clone();
+            genesis.pipeline = config.pipeline.clone();
+            genesis.nexus = Some(config.nexus.clone());
+            genesis.governance = Some(config.gov.clone());
+            genesis.crypto = Some(config.crypto.clone());
+            genesis.zk = Some(config.zk.clone());
+            genesis.fraud_monitoring = config.fraud_monitoring.clone();
+            config.genesis.public_key = genesis.genesis_key.public_key().clone();
+            let mut chain = CertifiedTestChain::start(genesis).unwrap();
+            config.genesis.expected_hash = chain.genesis().hash();
+            let network = NetworkId::from_genesis_hash(config.genesis.expected_hash);
+            let mut sender = config.snapshot.clone();
+            sender.merkle_chunk_size_bytes = NonZeroUsize::new(1024).unwrap();
+            let donor = signer();
+            chain.commit(Vec::new());
+            chain
+                .retain_snapshot_for_transfer_test(&sender, &donor)
+                .unwrap();
+            chain.commit(Vec::new());
+            let manifest = export_checkpoint(
+                Arc::clone(chain.state()),
+                &sender,
+                &config.kura,
+                donor.public_key(),
+                2,
+                &package,
+            )
+            .unwrap();
+            drop(chain);
+            drop(donor);
+            let policy = &config.torii.runtime_checkpoint;
+            let limits = TransferLimits {
+                max_artifacts: policy.max_artifacts,
+                max_total_bytes: policy.max_total_bytes,
+                max_artifact_bytes: policy.max_artifact_bytes,
+                chunk_bytes: policy.chunk_bytes,
+            };
+            let budget = AllocationBudget::new(policy.source_memory_bytes.get());
+            let mut source = transport::ExportedCheckpoint::open(
+                &package,
+                &config.common.chain,
+                network,
+                limits,
+                &budget,
+            )
+            .unwrap();
+            let descriptor = source.descriptor().unwrap();
+            let validators = fixture_keys();
+            assert_eq!(validators.len(), 4);
+            for (index, key) in validators.into_iter().enumerate() {
+                let output = directory.path().join(format!("receiver-{index}"));
+                let received = transport::receive_checkpoint(
+                    &mut source,
+                    &descriptor,
+                    &config.common.chain,
+                    network,
+                    limits,
+                    &budget,
+                    &output,
+                )
+                .unwrap();
+                let mut local = config.clone();
+                local.common.key_pair = key.clone();
+                local.common.peer = iroha_model_base::peer::Peer::new(
+                    config.common.peer.address().clone(),
+                    key.public_key().clone(),
+                );
+                local.snapshot.mode = SnapshotMode::ReadWrite;
+                local.snapshot.verification_public_key = None;
+                local.snapshot.signing_private_key = None;
+                local.snapshot.merkle_chunk_size_bytes = NonZeroUsize::new(2048 << index).unwrap();
+                local.pipeline.workers = index + 1;
+                local.pipeline.stateless_cache_cap = 32 << index;
+                local.gov.debug_trace_pipeline = !config.gov.debug_trace_pipeline;
+                local.nexus.storage.budget_enforce_interval_blocks = 23 + index as u64;
+                let signing_key = snapshot_signing_key(&local).unwrap();
+                if index == 0 {
+                    // An authenticated transfer never overrides independently supplied
+                    // network policy. Even an intact donor signature cannot authorize drift.
+                    let mut gov = local.clone();
+                    gov.gov.window_span += 1;
+                    let mut oracle = local.clone();
+                    oracle.oracle.history_depth =
+                        NonZeroUsize::new(local.oracle.history_depth.get() + 1).unwrap();
+                    let mut nexus = local.clone();
+                    nexus.nexus.axt.max_clock_skew_ms += 1;
+                    for mismatch in [&gov, &oracle, &nexus] {
+                        let error = prepare_received_snapshot(
+                            mismatch,
+                            &output,
+                            &received,
+                            Some(&signing_key),
+                        )
+                        .err()
+                        .expect("the cold State must detect the changed network policy");
+                        let rendered = format!("{error:?}");
+                        assert!(
+                            rendered.contains("keyed State restored at height 2"),
+                            "{rendered}"
+                        );
+                        assert!(rendered.contains("governance, oracle, Nexus"), "{rendered}");
+                        assert!(!output.join("snapshots/generations").exists());
+                        received.revalidate().unwrap();
+                    }
+                    // A refused original read cannot authorize an installation. Retrying the same
+                    // sealed package with a funded pool needs no transfer or publisher secret.
+                    let mut constrained = local.clone();
+                    constrained.snapshot.max_read_buffer_bytes = NonZeroUsize::MIN;
+                    assert!(
+                        prepare_received_snapshot(
+                            &constrained,
+                            &output,
+                            &received,
+                            Some(&signing_key),
+                        )
+                        .is_err()
+                    );
+                    assert!(!output.join("snapshots/generations").exists());
+                    received.revalidate().unwrap();
+                    let mut reader = config.clone();
+                    reader.snapshot.mode = SnapshotMode::Readonly;
+                    let readonly =
+                        prepare_received_snapshot(&reader, &output, &received, None).unwrap();
+                    assert_eq!(
+                        readonly.restart_verification_key,
+                        manifest.snapshot_verification_key
+                    );
+                    assert_eq!(readonly.restart_merkle_chunk_size_bytes, 1024);
+                    assert!(!output.join("snapshots/generations").exists());
+                }
+                let report =
+                    prepare_received_snapshot(&local, &output, &received, Some(&signing_key))
+                        .unwrap();
+                assert_eq!(
+                    report.transfer.snapshot_verification_key,
+                    manifest.snapshot_verification_key
+                );
+                assert_eq!(&report.restart_verification_key, key.public_key());
+                assert_ne!(
+                    report.restart_verification_key,
+                    manifest.snapshot_verification_key
+                );
+                assert_eq!(report.restart_merkle_chunk_size_bytes, 2048 << index);
+                assert_eq!(report.replay.start.height, 2);
+                assert_eq!(report.replay.replayed_to, 3);
+                assert_eq!(report.replay.outcome, OUTCOME_MATCHED);
+                norito::json::to_json(&report).unwrap();
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
+#[test]
+fn checkpoint_receive_checks_local_restart_configuration_before_delivery() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::super::tests::store_config(directory.path());
+    let output = directory.path().join("receiver");
+    for (mode, reason) in [
+        (SnapshotMode::Disabled, "require snapshot restoration"),
+        (SnapshotMode::ReadWrite, "signing key does not match"),
+    ] {
+        config.snapshot.mode = mode;
+        config.snapshot.signing_private_key = None;
+        config.snapshot.verification_public_key = Some(signer().public_key().clone());
+        let error = run_runtime_checkpoint_receive(&config, "invalid", None, &output, None)
+            .expect_err("a non-startable receiver must refuse before contacting the source");
+        assert!(format!("{error:?}").contains(reason), "{error:?}");
+        assert!(!output.exists());
+    }
 }
 
 #[test]

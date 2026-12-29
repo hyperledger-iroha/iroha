@@ -1809,6 +1809,7 @@ fn the_live_record_is_read_only_behind_a_hand_over_for_exactly_a() {
     let proposal = RecordedProposal {
         view: 0,
         block_hash: Hash32([5; 32]),
+        exclusion: None,
         justify: None,
     };
     for (height, proposal) in [(TIP + 1, Some(proposal)), (TIP + 2, None)] {

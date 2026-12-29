@@ -1,13 +1,13 @@
 import Sumeragi.ExclusionTrace
 
 /-!
-A lower bound for §15 Q2 under the current §7.4 and §7.5 rules.
+A lower bound for §15 Q2 when every delayed high must remain retrievable.
 
 Work at one height of the four-member committee from ExclusionTrace. In n
 attempts only A and B prepare. A, B and C sign empty-high timeouts. The silent
 history has no PrepareQC. For any earlier k, D can instead have signed exactly
 that Prepare and reveal it through a timeout at n. The honest events before
-the disclosure are identical for every k. No proposed exclusion rule is used.
+the disclosure are identical for every k. The bound assumes a body is required even when another TC could exclude the high.
 
 The counting result concerns a common recovery inventory of complete bodies at
 that cut. It assumes no independent source of subsequently missing bodies.

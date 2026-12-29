@@ -102,7 +102,7 @@ theorem rules : HonestRules history where
       | 0 | 1 | 2 | 3 | 4 | 5 | 6 | _+7 =>
         simp [roundEvent] at event
         all_goals obtain ⟨rfl, rfl⟩ := event
-        all_goals exact ⟨tc, fun u y eq => by cases eq; rfl⟩
+        all_goals exact ⟨tc, fun u y eq => Or.inl (by cases eq; rfl)⟩
     · simp [history, active] at event
 
 /-- Signature identity of key `key` on its view-`view` Commit. -/

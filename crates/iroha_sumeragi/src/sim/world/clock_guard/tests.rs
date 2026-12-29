@@ -495,7 +495,7 @@ fn clock_guard_fresh_proposal_waits_after_authored_queue_backstep() {
     let header = original.header();
     assert_eq!((header.height, header.origin_view), (1, 0));
     let hash = original.hash(&world.hasher);
-    let digest = crate::preimage::att_digest(&world.hasher, None, None);
+    let digest = crate::preimage::att_digest(&world.hasher, None, None, None);
     let preimage = crate::preimage::prop_preimage(
         &header.instance,
         &header.epoch,

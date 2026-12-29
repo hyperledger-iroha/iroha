@@ -33,8 +33,28 @@ impl State {
         &self,
     ) -> Result<bool, WorldStateVerificationError> {
         use WorldStateVerificationError as Error;
-        let Some(claim) = self.keyed_versions.lock().restored_claim() else {
+        let Some((claim, cut)) = self.verified_restored_keyed_cut()? else {
             return Ok(false);
+        };
+        let mut versions = self.keyed_versions.lock();
+        // Publication cannot have run on a State without a version at its tip.
+        if versions.restored_claim() != Some(claim) {
+            return Err(Error::Capture(
+                "restored keyed State claim changed during authentication".into(),
+            ));
+        }
+        drop(versions.install(Some(cut)));
+        Ok(true)
+    }
+
+    /// A fresh portable store must authenticate the complete snapshot before creating any
+    /// lane instances. This check leaves the claim intact for independent node preparation.
+    pub(in crate::state) fn verified_restored_keyed_cut(
+        &self,
+    ) -> Result<Option<(RestoredKeyedClaim, KeyedCut)>, WorldStateVerificationError> {
+        use WorldStateVerificationError as Error;
+        let Some(claim) = self.keyed_versions.lock().restored_claim() else {
+            return Ok(None);
         };
         let view = self.view();
         if view.native_execution_tip() != Some(claim.tip)
@@ -57,22 +77,17 @@ impl State {
                 captured,
             });
         }
-        let mut versions = self.keyed_versions.lock();
-        // Publication cannot have run on a State without a version at its tip.
-        if versions.restored_claim() != Some(claim) {
-            return Err(Error::Capture(
-                "restored keyed State claim changed during authentication".into(),
-            ));
-        }
-        drop(versions.install(Some(KeyedCut {
-            tip: claim.tip,
-            execution: None,
-            published,
-            schema,
-            replay_sessions,
-            public_stock: None,
-        })));
-        Ok(true)
+        Ok(Some((
+            claim,
+            KeyedCut {
+                tip: claim.tip,
+                execution: None,
+                published,
+                schema,
+                replay_sessions,
+                public_stock: None,
+            },
+        )))
     }
 
     /// Recheck the durable source at the point where a claim can acquire publication

@@ -258,6 +258,7 @@ impl Core {
             timeouts: vec![None; n],
             high_pqc: None,
             high_tc: None,
+            alternate_tc: None,
             cert_cache: CertCache::default(),
             reported: BTreeSet::new(),
             blocks: BTreeMap::new(),
@@ -300,6 +301,7 @@ impl Core {
         #[cfg(not(sumeragi_mutation = "MS30"))]
         self.high_pqc.clone_from(&record.lock);
         self.high_tc.clone_from(&record.high_tc);
+        self.alternate_tc.clone_from(&record.alternate_tc);
         self.timeout_view = record.timeout_view();
         if view > self.view {
             self.view = view;
@@ -461,12 +463,19 @@ impl Core {
                 .iter()
                 .filter_map(|timeout| timeout.high_pqc.as_ref()),
         );
-        let mut tcs = record.high_tc.iter().chain(
-            record
-                .proposal
-                .iter()
-                .filter_map(|proposal| proposal.justify.as_ref()),
-        );
+        if record.check_consistency().is_err() {
+            return false;
+        }
+        let mut tcs = record
+            .high_tc
+            .iter()
+            .chain(record.alternate_tc.as_deref())
+            .chain(
+                record
+                    .proposal
+                    .iter()
+                    .flat_map(|p| p.justify.iter().chain(p.exclusion.as_deref())),
+            );
         qcs.all(|qc| {
             self.config(qc.height).is_some_and(|config| {
                 config.epoch.contains(qc.height) && self.verifier(config).verify_qc(qc).is_ok()
@@ -485,6 +494,7 @@ impl Core {
         cfg!(sumeragi_mutation = "MS64")
             || record.lock.is_some()
             || record.high_tc.is_some()
+            || record.alternate_tc.is_some()
             || record
                 .timeout
                 .as_ref()

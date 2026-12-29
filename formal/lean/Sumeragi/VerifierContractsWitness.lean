@@ -226,12 +226,12 @@ def resultId : Nat := value.result
 
 /-- A re-proposal of `rawQc`'s block at view 4 justified by the TC. -/
 noncomputable def prop : CompiledJustifyProgram.ProposalIn :=
-  ⟨4, some t.head, bhId, true, false, 5, true, true, false, 4, none, none, none⟩
+  ⟨4, some t.head, bhId, true, false, 5, true, true, false, 4, none, none, none, none⟩
 
 theorem head_t : t.head = ⟨5, 3, true, some (toQC rawQc)⟩ := rfl
 
 theorem prop_eq : prop = ⟨4, some ⟨5, 3, true, some (toQC rawQc)⟩, bhId, true, false, 5, true, true, false, 4,
-    none, none, none⟩ := rfl
+    none, none, none, none⟩ := rfl
 
 theorem prop_accepted : CompiledJustifyProgram.onProposalAccepts prop = some ⟨4, bhId, some resultId⟩ := by
   rw [prop_eq]
@@ -259,7 +259,7 @@ theorem call_accepts : (CompiledCertCacheProgram.verifyTcCached call cache).1 = 
 at view 3 binding its value. -/
 theorem justified_witness :
     ∃ tc : HonestTimeoutCert H 3, ∀ u y, tc.high = some (u, y) → (⟨bhId, resultId⟩ : Value) = y :=
-  VerifierContracts.justified S T (D := D) (cv := ⟨4, ⟨bhId, resultId⟩⟩) (lock := none) prop_accepted rfl
+  VerifierContracts.justified S T (D := D) (cv := ⟨4, ⟨bhId, resultId⟩⟩) (p := prop) (lock := none) rfl prop_accepted rfl
     pi_prepares rfl rfl rfl (CompiledCertCache.covered_reset _ _ _) rfl rfl
     (fun _ => @decide_eq_true _ (Classical.propDecidable _) tc_accepted) (fun h => by cases h)
     call_accepts rfl

@@ -1487,8 +1487,17 @@ pub(crate) fn enforce_decode_field_length(length: u64) -> Result<(), Error> {
     check_decode_field_length(length)?;
     reserve_decode_allocation_u64(length)
 }
+/// Check a field's length against all active decode scopes without charging storage.
+///
+/// This supports rechecking an already authenticated field while reading its original
+/// bytes in bounded windows. The caller still accounts for logical source bytes and
+/// any physical backing separately.
+///
+/// # Errors
+/// Returns the original layer's field-length error if its bound is exceeded.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn check_decode_field_length(length: u64) -> Result<(), Error> {
+pub fn check_decode_field_length(length: u64) -> Result<(), Error> {
     if length <= budget_scope::tightest_limits().field_bytes {
         return Ok(());
     }

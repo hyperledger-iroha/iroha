@@ -82,12 +82,10 @@ use crate::sumeragi::metrics::{InstanceMetrics, MetricsInstance};
 
 use crate::{
     EventsSender, IrohaNetwork,
+    kura::Kura,
     queue::Queue,
     state::{State, StateReadOnly, WorldReadOnly},
 };
-
-#[cfg(test)]
-use crate::kura::Kura;
 
 /// Where the instance keeps its files, and the operator's startup choices.
 #[derive(Clone, Debug)]
@@ -116,7 +114,7 @@ pub struct PrepareInputs {
     pub state: Arc<State>,
     /// Pipeline and state events.
     pub events: EventsSender,
-    /// The signed genesis block of a fresh chain (ignored when Kura already holds genesis).
+    /// Supplied signed genesis, which must match the original when Kura holds one.
     pub genesis: Option<SignedBlock>,
     /// The genesis account.
     pub genesis_account: AccountId,
@@ -155,7 +153,7 @@ pub struct NodeInputs<N> {
     pub net: Arc<N>,
     /// The node's consensus key pair (BLS normal).
     pub key_pair: KeyPair,
-    /// The signed genesis block of a fresh chain (ignored when Kura already holds genesis).
+    /// Supplied signed genesis, which must match the original when Kura holds one.
     pub genesis: Option<SignedBlock>,
     /// The genesis account.
     pub genesis_account: AccountId,
@@ -707,6 +705,25 @@ fn prepare_with_checkpoint_writer_inner(
     inputs: PrepareInputs,
     mut checkpoint_writer: Option<&mut crate::snapshot::SnapshotMaker>,
 ) -> Result<Prepared, NodeError> {
+    // Sparse recovery has no earlier bodies to fall back to. Pin the published suffix
+    // before consuming the snapshot claim, then check it again before startup succeeds.
+    fn durable_suffix_tip(kura: &Kura) -> Result<Option<u64>, String> {
+        if kura.checkpoint_prefix_height().is_none() {
+            return Ok(None);
+        }
+        let durable = kura
+            .exact_durable_blocks_count()
+            .map_err(|e| e.to_string())?;
+        let logical = kura.blocks_count();
+        if logical != durable {
+            return Err(format!(
+                "portable checkpoint suffix height {logical} differs from durable height {durable}"
+            ));
+        }
+        u64::try_from(durable).map(Some).map_err(|e| e.to_string())
+    }
+
+    let suffix_tip = durable_suffix_tip(inputs.state.kura()).map_err(NodeError::Input)?;
     let restored = startup::applied_height(&inputs.state);
     if let Some(boundary) = inputs.state.kura().history_boundary()
         && restored < boundary.height
@@ -815,6 +832,15 @@ fn prepare_with_checkpoint_writer_inner(
                 "Strict startup replay progress"
             );
         }
+    }
+    if let Some(expected) = suffix_tip
+        && (stored != expected
+            || startup::applied_height(state) != expected
+            || durable_suffix_tip(state.kura()).map_err(NodeError::Input)? != Some(expected))
+    {
+        return Err(NodeError::Input(format!(
+            "portable checkpoint replay did not reach the original durable tip {expected}"
+        )));
     }
     let phase_started = std::time::Instant::now();
     prepared
@@ -1077,20 +1103,33 @@ fn restored_current_identity(inputs: &PrepareInputs) -> Result<StartupIdentity, 
     let (instance, root_scope) = root_identity(&block, &chain_id).map_err(node_policy_error)?;
     // The consensus schedule keeps only the slots around its tip; the genesis epoch comes from
     // the same signed genesis authority that genesis execution checks its schedule against.
-    let (signed_epoch, _) = super::epoch::authenticated_genesis(&block)
-        .map_err(|error| {
-            match crate::execution_attempt::genesis_read_attempt_error(error, |error| {
-                error.to_string()
-            }) {
-                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
-                    NodeError::Input(error)
-                }
-                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                    NodeError::Deferred(reason)
-                }
+    let authenticated = super::epoch::authenticated_genesis(&block).map_err(|error| {
+        match crate::execution_attempt::genesis_read_attempt_error(error, |error| error.to_string())
+        {
+            crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                NodeError::Input(error)
             }
-        })?
-        .into_parts();
+            crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                NodeError::Deferred(reason)
+            }
+        }
+    })?;
+    // The restored executor takes these inputs from its caller. A valid portable prefix
+    // authenticates its own genesis, but cannot select another authority or consensus mode
+    // for this node. Use the same original signed source even after committee rotation.
+    if authenticated.network_id() != *inputs.state.network_id_ref()
+        || ConsensusMode::from(authenticated.metadata().mode) != inputs.consensus_mode
+        || block
+            .external_transactions()
+            .next()
+            .is_none_or(|transaction| transaction.authority() != &inputs.genesis_account)
+    {
+        return Err(NodeError::Input(
+            "restored State differs from the pinned genesis network, authority or consensus mode"
+                .into(),
+        ));
+    }
+    let (signed_epoch, _) = authenticated.into_parts();
     let genesis_epoch = schedule::core_epoch(&signed_epoch)
         .map_err(|error| NodeError::Input(error.to_string()))?
         .id;
@@ -1118,6 +1157,12 @@ fn prepare_restored(
     ),
     NodeError,
 > {
+    // Check the independently selected identity before consuming the snapshot claim or
+    // recording a history boundary. The Taira archive instead needs its authenticated
+    // adoption anchor from the complete restored State below.
+    let current_identity = (!inputs.state.kura().has_taira_archive())
+        .then(|| restored_current_identity(&inputs))
+        .transpose()?;
     // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
     // configuration installed, rebuild its complete selected schema and require the parent
     // State root that the certified successor of its tip binds, before anything is built
@@ -1127,7 +1172,7 @@ fn prepare_restored(
         .state
         .authenticate_restored_keyed_state()
         .map_err(|reason| state_root_error(height, reason))?;
-    if inputs.state.kura().has_taira_archive() && !authenticated {
+    if current_identity.is_none() && !authenticated {
         return Err(NodeError::Input(
             "Taira adoption requires a freshly authenticated keyed snapshot".into(),
         ));
@@ -1161,7 +1206,9 @@ fn prepare_restored(
             .record_history_boundary(&boundary)
             .map_err(|error| NodeError::Input(error.to_string()))?;
     }
-    let identity = if inputs.state.kura().has_taira_archive() {
+    let identity = if let Some(identity) = current_identity {
+        identity
+    } else {
         let origin = inputs.state.kura().taira_origin().ok_or_else(|| {
             NodeError::Input("Taira restoration requires its commissioned foundation".into())
         })?;
@@ -1185,8 +1232,6 @@ fn prepare_restored(
             ));
         }
         restored_taira_identity(&inputs, height, origin)?
-    } else {
-        restored_current_identity(&inputs)?
     };
     let applied = inputs
         .state

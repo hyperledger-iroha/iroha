@@ -577,7 +577,7 @@ fn recover_first_after_uneven_prefix(distinct: bool) {
 }
 
 /// Size the fresh share from the first two solo Prepare bodies on each machine.
-fn disjoint_prefix(heal: u64) -> (impl Fn() -> Scenario, [u64; 4]) {
+pub(super) fn disjoint_prefix(heal: u64) -> (impl Fn() -> Scenario, [u64; 4]) {
     use crate::sumeragi::body_record::record_len;
 
     let scenario = move || {
@@ -1221,5 +1221,82 @@ fn f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum() {
             .map(|body| record_len(body).unwrap())
             .sum::<u64>();
         assert!(used <= w.machines[m].profile.body_capacity.unwrap());
+    }
+}
+
+/// F40, seed 0. Each validator prepared two distinct bodies in isolation.
+/// The same full stores must recover after restart without a common replay
+/// quorum, a capacity increase or an application-generated empty block.
+#[test]
+fn f40_disjoint_full_stores_progress_without_new_capacity() {
+    use super::super::custody::{RESERVE_RECORDS, record_bound};
+    use super::sim_host::REFUSED_BODIES;
+    use crate::sumeragi::body_record::record_len;
+
+    const HEAL: u64 = 176_000;
+    let (scenario, shares) = disjoint_prefix(HEAL);
+    let mut sc = scenario();
+    let reserve = (RESERVE_RECORDS + 1) * record_bound(u64::from(sc.params.max_block_bytes));
+    sc.duration = HEAL + 360_000;
+    for (m, share) in shares.into_iter().enumerate() {
+        let mut profile = sc.profile(m);
+        profile.body_capacity = Some(reserve + share);
+        sc.set_profile(m, profile);
+    }
+    let mut w = World::new(sc);
+    w.run_until(HEAL - 6_001);
+    w.run_until(HEAL - 1);
+    assert!(w.failure.is_none(), "{:?}", w.failure);
+    assert!(w.oracle.refs[0].is_empty());
+    let mut original = std::collections::BTreeSet::new();
+    for (m, r) in w.replicas.iter().enumerate() {
+        let record = &r.records.values().next().unwrap().record;
+        assert!(record.lock.is_none());
+        assert!(record.prepare_signature.is_some());
+        for vote in [
+            record.first_prepare.as_ref().unwrap().0,
+            record.prepare.unwrap(),
+        ] {
+            assert!(original.insert(vote.block_hash));
+            assert!(r.bodies.contains_key(&vote.block_hash));
+        }
+        assert_eq!(
+            shares[m],
+            r.bodies
+                .values()
+                .map(|b| record_len(b).unwrap())
+                .sum::<u64>()
+        );
+    }
+    for m in 0..4 {
+        w.crash(m);
+    }
+    w.run_until(HEAL + 299);
+    REFUSED_BODIES.set(Some(Default::default()));
+    for m in 0..4 {
+        w.restart(m);
+    }
+    for step in 1..360 {
+        w.run_until(HEAL + step * 1_000);
+        if !w.oracle.refs[0].is_empty() || w.failure.is_some() {
+            break;
+        }
+    }
+    let refused = REFUSED_BODIES.take().unwrap();
+    assert!(w.failure.is_none(), "{:?}", w.failure);
+    assert!(!refused.is_empty());
+    let first = w.oracle.refs[0]
+        .get(&1)
+        .expect("fixed-capacity stores must make progress");
+    assert!(!original.contains(&first.bh));
+    assert!(w.stats.released_bodies > 0);
+    w.run().unwrap();
+    assert_eq!(w.stats.capacity_refusals, 0);
+    for (m, r) in w.replicas.iter().enumerate() {
+        assert_eq!(
+            w.machines[m].profile.body_capacity,
+            Some(reserve + shares[m])
+        );
+        assert!(r.applied.0 >= 3, "seat {m} did not resume");
     }
 }

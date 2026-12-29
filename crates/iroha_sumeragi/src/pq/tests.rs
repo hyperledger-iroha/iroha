@@ -948,14 +948,16 @@ fn hybrid_leader_binds_paired_attachments_and_original_author_manifest() {
     };
     use iroha_allocation::AllocationBudget;
 
-    // Fresh proposals can carry a TC with no lock. A high PrepareQC
-    // instead requires a reproposal of the original author's block.
-    for (n, height, view, reproposal) in [
-        (4, 1, 0u64, false),
-        (4, 5, 0, false),
-        (4, 5, 1, false),
-        (4, 5, 1, true),
-        (31, 5, 1, true),
+    // A high PrepareQC requires reproposal unless an authenticated exclusion
+    // TC justifies a fresh block. Exercise that TC both with and without a high.
+    for (n, height, view, reproposal, witness_high) in [
+        (4, 1, 0u64, false, None),
+        (4, 5, 0, false, None),
+        (4, 5, 1, false, None),
+        (4, 5, 1, true, None),
+        (31, 5, 1, true, None),
+        (4, 5, 3, false, Some(false)),
+        (31, 5, 3, false, Some(true)),
     ] {
         let world = World::new(n);
         let validators = &world.validators;
@@ -1051,22 +1053,53 @@ fn hybrid_leader_binds_paired_attachments_and_original_author_manifest() {
             prev.verify_qc(parent.as_ref().unwrap(), parent_list.as_ref().unwrap())
                 .unwrap()
         });
-        let high = validators.qc(VoteKind::Prepare, &I, height, 0, &bh, &h(7), &seats);
+        let carries_high = reproposal || witness_high.is_some();
+        let high_view = u64::from(witness_high.is_some());
+        let high_block = if reproposal { bh } else { h(8) };
+        let high = validators.qc(
+            VoteKind::Prepare,
+            &I,
+            height,
+            high_view,
+            &high_block,
+            &h(7),
+            &seats,
+        );
         let nested = world.qc_list(&high, &seats);
         let tc = (view != 0).then(|| {
             let entries = seats
                 .iter()
-                .map(|&seat| (seat, reproposal.then(|| high.clone())))
+                .map(|&seat| (seat, carries_high.then(|| high.clone())))
                 .collect::<Vec<_>>();
-            validators.tc(&I, height, 0, &entries)
+            validators.tc(&I, height, view - 1, &entries)
         });
-        let tc_list = tc
-            .as_ref()
-            .map(|tc| world.tc_list(tc, &seats, &vec![reproposal.then_some(0); seats.len()]));
+        let tc_list = tc.as_ref().map(|tc| {
+            world.tc_list(
+                tc,
+                &seats,
+                &vec![carries_high.then_some(high_view); seats.len()],
+            )
+        });
         let tc_digest = tc.as_ref().map(|tc| {
             current
-                .verify_tc(tc, tc_list.as_ref().unwrap(), reproposal.then_some(&nested))
+                .verify_tc(
+                    tc,
+                    tc_list.as_ref().unwrap(),
+                    carries_high.then_some(&nested),
+                )
                 .unwrap()
+        });
+        let witness = witness_high.map(|with_high| {
+            let other = with_high
+                .then(|| validators.qc(VoteKind::Prepare, &I, height, 0, &h(9), &h(10), &seats));
+            let entries = seats
+                .iter()
+                .map(|&seat| (seat, other.clone()))
+                .collect::<Vec<_>>();
+            let witness = validators.tc(&I, height, 1, &entries);
+            let list = world.tc_list(&witness, &seats, &vec![with_high.then_some(0); seats.len()]);
+            let high_list = other.as_ref().map(|qc| world.qc_list(qc, &seats));
+            (witness, list, high_list)
         });
         let mut frame = b"sumeragi/attach".to_vec();
         for digest in [tc_digest, parent_digest] {
@@ -1075,11 +1108,17 @@ fn hybrid_leader_binds_paired_attachments_and_original_author_manifest() {
                 frame.extend_from_slice(digest.as_bytes());
             }
         }
+        if let Some((tc, list, high)) = &witness {
+            let digest = current.verify_tc(tc, list, high.as_ref()).unwrap();
+            frame.push(1);
+            frame.extend_from_slice(digest.as_bytes());
+        }
         let ad = crypto.hash(&frame);
         let mut message = ProposalMessage {
             proposal: validators.proposal(leader, &I, height, view, header.clone(), tc, parent),
             availability: body.availability().clone(),
         };
+        message.proposal.exclusion = witness.as_ref().map(|(tc, _, _)| Box::new(tc.clone()));
         let classical = message.proposal.sig.clone();
         let classic_pq = world.pq(leader, &message.proposal.signing_preimage(crypto));
         let msg = preimage::prop_preimage(&I, &config.epoch.id, height, view, &bh, &ad);
@@ -1089,7 +1128,9 @@ fn hybrid_leader_binds_paired_attachments_and_original_author_manifest() {
             manifest: &manifest,
             parent_qc: parent_list.as_ref(),
             justify: tc_list.as_ref(),
-            high: reproposal.then_some(&nested),
+            high: carries_high.then_some(&nested),
+            exclusion: witness.as_ref().map(|(_, list, _)| list),
+            exclusion_high: witness.as_ref().and_then(|(_, _, high)| high.as_ref()),
         };
         assert_eq!(
             current.verify_proposal(authority, &message, evidence, &paired, &budget),
@@ -1169,11 +1210,47 @@ fn hybrid_leader_binds_paired_attachments_and_original_author_manifest() {
             Err(HybridError::Pq(_))
         ));
         let mut wrong = evidence;
-        wrong.high = (!reproposal).then_some(&nested);
+        wrong.high = (!carries_high).then_some(&nested);
         assert_eq!(
             current.verify_proposal(authority, &message, wrong, &paired, &budget),
             Err(HybridError::Attachments)
         );
+        for wrong in [
+            HybridProposalEvidence {
+                exclusion: witness.is_none().then_some(&nested),
+                ..evidence
+            },
+            HybridProposalEvidence {
+                exclusion_high: evidence.exclusion_high.is_none().then_some(&nested),
+                ..evidence
+            },
+        ] {
+            assert_eq!(
+                current.verify_proposal(authority, &message, wrong, &paired, &budget),
+                Err(HybridError::Attachments)
+            );
+            assert!(sign(&request, &owner, wrong).is_err());
+        }
+        if witness.is_some() {
+            let mut wrong = evidence;
+            wrong.exclusion = evidence.justify;
+            assert!(
+                current
+                    .verify_proposal(authority, &message, wrong, &paired, &budget)
+                    .is_err()
+            );
+            assert!(sign(&request, &owner, wrong).is_err());
+            if evidence.exclusion_high.is_some() {
+                let mut wrong = evidence;
+                wrong.exclusion_high = evidence.high;
+                assert!(
+                    current
+                        .verify_proposal(authority, &message, wrong, &paired, &budget)
+                        .is_err()
+                );
+                assert!(sign(&request, &owner, wrong).is_err());
+            }
+        }
         if reproposal {
             assert_ne!(author, leader);
             assert!(check_manifest(&world.pq(leader, &subject), &budget).is_err());

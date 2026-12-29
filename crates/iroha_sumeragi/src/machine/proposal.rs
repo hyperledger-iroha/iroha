@@ -146,6 +146,11 @@ impl Core {
             && let Some(tc) = &p.justify
         {
             self.on_verified_tc(tc.clone(), true);
+            if self.height == p.height
+                && let Some(witness) = p.exclusion.as_deref()
+            {
+                self.remember_alternate(witness);
+            }
         }
         defect
     }
@@ -207,11 +212,7 @@ impl Core {
         bh: Hash32,
         ad: Hash32,
     ) {
-        let q = p
-            .justify
-            .as_ref()
-            .and_then(|tc| tc.high_pqc.as_ref())
-            .filter(|_| p.view > 0 && !NO_TC_RULE);
+        let q = p.required_high().filter(|_| p.view > 0 && !NO_TC_RULE);
         let expected = q.map(|q| q.result);
         let sources = (!self.blocks.contains_key(&bh)).then(|| {
             // SPEC: besides §6.2 step 8's sources, ask the transport relay (Appendix E, E27).
