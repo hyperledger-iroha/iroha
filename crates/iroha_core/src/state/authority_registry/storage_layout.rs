@@ -100,6 +100,13 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         >,
     },
     ChangedSincePin {
+        // The successor proposal record also admits the economic mandate at tag 10.
+        name: "iroha_data_model::parliament_types::ProposalKind",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::governance::types::ProposalKind,
+        >,
+    },
+    ChangedSincePin {
         // An observation names the process and configuration generations it reports.
         name: "iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1",
         reached_by: iroha_schema::MetaMap::contains_key::<

@@ -479,6 +479,7 @@ jobs:
           for case_name in "${cases[@]}"; do
             test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
           done
+      - *install_pinned_lean
       - name: Replay Oracle schedule golden
         shell: bash
         run: |
@@ -494,6 +495,7 @@ jobs:
           for case_name in "${cases[@]}"; do
             test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
           done
+          (cd formal/lean && lake build --wfail Kotodama.NativeQueue)
           expected="$RUNNER_TEMP/oracle-native.lean.txt"
           observed="$RUNNER_TEMP/oracle-native.rust.txt"
           (cd formal/lean && lake env lean --run tools/KotodamaNativeQueue.lean) > "$expected"
@@ -595,7 +597,6 @@ jobs:
           runtime::change_set::tests::block_start_lapses_a_change_set_without_every_validator
           runtime::change_set::tests::block_start_stops_a_release_that_cannot_execute_the_successor
           runtime::change_set::tests::block_start_stops_a_release_that_cannot_install_the_successor_storage
-      - *install_pinned_lean
       - name: Replay node timeout persistence, quorum formation, certified application and Kura storage
         run: python3 -B scripts/formal/sumeragi_driver_replay.py
       - name: Check Kura commit-marker sync recovery

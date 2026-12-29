@@ -54,8 +54,8 @@ pub(crate) struct Lane {
 
 impl Lane {
     pub fn incarnation_prefix(&self) -> String {
-        let [a, b, c, d, e, f, ..] = self.incarnation;
-        format!("{a:02x}{b:02x}{c:02x}{d:02x}{e:02x}{f:02x}…")
+        let [first, second, third, fourth, fifth, sixth, ..] = self.incarnation;
+        format!("{first:02x}{second:02x}{third:02x}{fourth:02x}{fifth:02x}{sixth:02x}…")
     }
 
     /// The runner starts a member or observer at the global *applied* height.
@@ -424,6 +424,13 @@ mod tests {
             "2 signers observed / 3 needed · below threshold"
         );
         assert_eq!(short.warning, Some("Below threshold"));
+    }
+
+    #[test]
+    fn incarnation_prefix_shows_only_six_bytes_in_padded_lowercase_hex() {
+        let mut lane = Lane::default();
+        lane.incarnation[..7].copy_from_slice(&[0, 1, 0x0a, 0xbc, 0xde, 0xff, 0x42]);
+        assert_eq!(lane.incarnation_prefix(), "00010abcdeff…");
     }
 
     #[test]

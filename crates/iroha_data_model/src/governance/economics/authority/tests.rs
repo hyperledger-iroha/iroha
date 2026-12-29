@@ -40,6 +40,23 @@ fn grant() -> EconomicProposalV1 {
 }
 
 #[test]
+fn economic_mandate_requires_the_successor_parliament_layout() {
+    use crate::isi::{governance::CreateParliamentGovernanceAttemptV1, layout_successors::LAYOUTS};
+
+    let instruction = CreateParliamentGovernanceAttemptV1 {
+        proposal: ProposalKind::EconomicMandate(Box::new(grant())),
+        attempt_sequence: 0,
+    };
+    let pair = LAYOUTS
+        .iter()
+        .find(|pair| pair.installed == CreateParliamentGovernanceAttemptV1::WIRE_ID)
+        .expect("Parliament attempt layout pair");
+    let frame = norito::encode_canonical(&instruction).unwrap();
+    pair.validate(pair.successor, &frame).unwrap();
+    assert!(pair.validate(pair.installed, &frame).is_err());
+}
+
+#[test]
 fn c5_every_stage_changes_the_effect_but_competes_on_the_same_head() {
     let first = grant();
     assert_eq!(first.checked_mandate().unwrap(), sample_mandate());
