@@ -74,14 +74,32 @@ class NoritoBridgeArchiveTests(unittest.TestCase):
         )
 
     def test_archive_limits_remain_explicit_and_bounded(self) -> None:
-        self.assertEqual(archive_owner.MAX_ARCHIVE_BYTES, 1024 * 1024 * 1024)
+        self.assertEqual(archive_owner.MAX_ARCHIVE_BYTES, 1280 * 1024 * 1024)
         self.assertEqual(archive_owner.MAX_ENTRY_BYTES, 512 * 1024 * 1024)
-        self.assertEqual(archive_owner.MAX_TOTAL_UNCOMPRESSED_BYTES, 1024 * 1024 * 1024)
+        self.assertEqual(archive_owner.MAX_TOTAL_UNCOMPRESSED_BYTES, 1280 * 1024 * 1024)
         self.assertEqual(archive_owner.MAX_ARCHIVE_ENTRIES, 4096)
         self.assertEqual(archive_owner.MAX_MANIFEST_BYTES, 64 * 1024)
 
     def test_valid_stored_archive_returns_original_bytes(self) -> None:
         self.assertEqual(self.bounded(), self.archive.read_bytes())
+
+    def test_five_slice_archive_crosses_read_chunks_without_changing_bytes(self) -> None:
+        self.write_archive([
+            (f"NoritoBridge.xcframework/{platform}/libNoritoBridge.a", b"x" * size)
+            for platform, size in (("ios-arm64", 256), ("ios-arm64_x86_64-simulator", 512),
+                                   ("macos-arm64_x86_64", 512))
+        ])
+        with mock.patch.object(archive_owner, "CHUNK_SIZE", 97):
+            self.assertEqual(self.bounded(), self.archive.read_bytes())
+
+    def test_archive_growing_past_the_limit_is_refused_during_read(self) -> None:
+        size = self.archive.stat().st_size
+        with mock.patch.object(archive_owner, "MAX_ARCHIVE_BYTES", size), \
+             mock.patch.object(archive_owner.os, "read", side_effect=[b"x" * size, b"y", b""]), \
+             mock.patch.object(archive_owner.zipfile, "ZipFile") as unpack:
+            with self.assertRaisesRegex(archive_owner.ArchiveValidationError, "byte limit"):
+                self.bounded()
+        unpack.assert_not_called()
 
     def test_archive_byte_budget_accepts_boundary_and_rejects_one_byte_over(self) -> None:
         payload = self.archive.read_bytes()

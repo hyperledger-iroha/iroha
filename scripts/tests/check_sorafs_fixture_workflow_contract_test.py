@@ -785,7 +785,7 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
         "IROHA_JS_NATIVE_BUILD_PROFILE=release npm run build:native"
         in parity_runner
     )
-    assert 'mktemp -d "${TMPDIR:-/tmp}/iroha-sorafs-js-native-target.XXXXXX"' in parity_runner
+    assert 'mktemp -d "${native_tmp}/iroha-sorafs-js-native-target.XXXXXX"' in parity_runner
     assert "native_cargo=\"$(rustup which cargo)\"" in parity_runner
     assert "native_rustc=\"$(rustup which rustc)\"" in parity_runner
     assert "native_rustdoc=\"$(rustup which rustdoc)\"" in parity_runner
@@ -931,6 +931,11 @@ def test_sdk_parity_suite_reports_any_failing_command(
         'line="${0##*/} $*"\n'
         'printf "%s\\n" "$line" >>"$COMMAND_LOG"\n'
         'if [[ -n "$FAILING_COMMAND" && "$line" == *"$FAILING_COMMAND"* ]]; then exit 9; fi\n'
+        'if [[ "$line" == "npm run build:native" ]]; then\n'
+        '  [[ -z "${CARGO_PROFILE_DEV_DEBUG+x}" && -z "${RUSTC_BOOTSTRAP+x}" ]] || exit 81\n'
+        '  [[ "$CARGO_TARGET_DIR" == "$(cd "$CARGO_TARGET_DIR" && pwd -P)" ]] || exit 82\n'
+        '  [[ "$IROHA_JS_NATIVE_BUILD_PROFILE" == release ]] || exit 83\n'
+        'fi\n'
         'if [[ "$1" == which ]]; then echo "/toolchain/$2"; fi\n'
     )
     for tool in ("swift", "npm", "node", "rustup"):
@@ -964,6 +969,9 @@ def test_sdk_parity_suite_reports_any_failing_command(
             "GENERATED_AT": "2026-01-01T00:00:00Z",
             "COMMAND_LOG": str(log),
             "FAILING_COMMAND": failing or "",
+            "CARGO_PROFILE_DEV_DEBUG": "0",
+            "RUSTC_BOOTSTRAP": "1",
+            "TMPDIR": f"{root}/",
         },
         capture_output=True,
         text=True,

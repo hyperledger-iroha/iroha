@@ -362,8 +362,10 @@ object KagemushaWalletAndroidStorageV1 {
             Os.open(path.path, flags, mode)
 
         override fun closeOnExecEnabled(descriptor: FileDescriptor): Boolean {
-            if (Build.VERSION.SDK_INT < 30) error("fcntlInt requires API 30")
-            return Os.fcntlInt(descriptor, OsConstants.F_GETFD, 0) and OsConstants.FD_CLOEXEC != 0
+            if (Build.VERSION.SDK_INT >= 30) {
+                return Os.fcntlInt(descriptor, OsConstants.F_GETFD, 0) and OsConstants.FD_CLOEXEC != 0
+            }
+            error("fcntlInt requires API 30")
         }
         override fun close(descriptor: FileDescriptor) = Os.close(descriptor)
     }

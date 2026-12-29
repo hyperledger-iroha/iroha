@@ -101,6 +101,26 @@ impl Progress {
         )
     }
 
+    fn batch_plan(
+        view: &impl StateReadOnly,
+        remaining: u64,
+        read_only: bool,
+        live_steps: NonZeroU16,
+    ) -> io::Result<(NonZeroU16, u64)> {
+        // Strict recovery has no live retry loop. Give each already-applied
+        // height its own deadline, including short prefixes below the live
+        // batch size. A deadline or a refusal still terminates the replay.
+        if read_only
+            || (remaining > 1
+                && view.kura().exact_durable_blocks_count().map_err(refused)?
+                    > view.block_hashes().len())
+        {
+            Ok((NonZeroU16::MIN, remaining))
+        } else {
+            Ok((live_steps, 1))
+        }
+    }
+
     fn advance_in_batches(
         &mut self,
         view: &impl StateReadOnly,
@@ -115,16 +135,7 @@ impl Progress {
         // boundary, with no authenticated cursor prefix. Strict replay has
         // already appended the successor and has no live retry loop. Complete
         // the applied prefix only, never the unapplied durable suffix.
-        let batches = (target - self.through).div_ceil(u64::from(steps.get()));
-        let limit = if batches > 1
-            && (read_only
-                || view.kura().exact_durable_blocks_count().map_err(refused)?
-                    > view.block_hashes().len())
-        {
-            batches
-        } else {
-            1
-        };
+        let (steps, limit) = Self::batch_plan(view, target - self.through, read_only, steps)?;
         let budget = view.execution_budget();
         let height = NonZeroU64::new(target).ok_or_else(unavailable)?;
         // For a non-genesis target Ok(None) consumes a full batch, including
@@ -527,18 +538,15 @@ mod tests {
             let view = state.view();
             assert_eq!(view.block_hashes().len(), 3);
             assert_eq!(view.kura().exact_durable_blocks_count().unwrap(), 4);
-            // One height per batch exercises the cold snapshot path with
-            // genuine certificates and without constructing 65 blocks.
-            assert!(
-                cursor
-                    .advance_in_batches(&view, 4, false, NonZeroU16::MIN)
-                    .is_err()
+            // A short cold prefix still gets one deadline per height.
+            let live_steps = NonZeroU16::new(64).unwrap();
+            assert_eq!(
+                Progress::batch_plan(&view, 3, false, live_steps).unwrap(),
+                (NonZeroU16::MIN, 3)
             );
+            assert!(cursor.advance(&view, 4, false).is_err());
             assert_eq!(cursor.through, 0);
-            let receipt = cursor
-                .advance_in_batches(&view, 3, false, NonZeroU16::MIN)
-                .unwrap()
-                .unwrap();
+            let receipt = cursor.advance(&view, 3, false).unwrap().unwrap();
             assert_eq!(receipt.block().height(), 3);
             assert_eq!(
                 receipt.native_block().block_hash(),
@@ -560,6 +568,15 @@ mod tests {
         chain.commit_at(20_000, Vec::new());
         let view = chain.state().view();
         let mut live = Progress::new();
+        let live_steps = NonZeroU16::new(64).unwrap();
+        assert_eq!(
+            Progress::batch_plan(&view, 2, false, live_steps).unwrap(),
+            (live_steps, 1)
+        );
+        assert_eq!(
+            Progress::batch_plan(&view, 2, true, live_steps).unwrap(),
+            (NonZeroU16::MIN, 2)
+        );
         assert!(matches!(
             live.advance_in_batches(&view, 2, false, NonZeroU16::MIN),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock
