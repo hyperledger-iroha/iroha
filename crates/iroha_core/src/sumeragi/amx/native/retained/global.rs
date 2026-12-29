@@ -283,7 +283,7 @@ impl fmt::Debug for RetainedGlobalAmx {
 }
 impl PartialEq for RetainedGlobalAmx {
     fn eq(&self, other: &Self) -> bool {
-        self.deref() == other.deref()
+        **self == **other
     }
 }
 impl Eq for RetainedGlobalAmx {}

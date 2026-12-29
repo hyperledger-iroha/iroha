@@ -59,6 +59,7 @@ fn operator_bound_proposal_references_account(
         | ProposalKind::SorafsProviderGovernance(_)
         | ProposalKind::MusubiRegistryGovernance(_)
         | ProposalKind::ContractEmergencyHold(_)
+        | ProposalKind::EconomicMandate(_)
         | ProposalKind::GlobalDataTriggerPermissionGovernance(_) => false,
     }
 }

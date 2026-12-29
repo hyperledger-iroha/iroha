@@ -153,7 +153,16 @@ theorem world_production_support {A : Type} {cut network heights structural} {w 
     w.supportedKind a = true ∧ (w.terminal a = true ∨ w.productionSupport = true) := by
   simp only [validateWorldCut, Bool.and_eq_true] at pass
   have checked := List.all_eq_true.mp pass.1.1.1.1.1.1.1.1.2 (key, a) mem
-  simpa [prod] using checked
+  simp only [Bool.and_eq_true] at checked
+  simpa [prod] using checked.2
+
+/-- A successful cut cannot disregard the retained economic mandate gate. -/
+theorem world_economic_admission {A : Type} {cut network heights structural} {w : WorldChecks A}
+    {attempts key a} (pass : validateWorldCut cut network heights structural w attempts = true)
+    (mem : (key, a) ∈ attempts) : w.economicAdmission network attempts a = true := by
+  simp only [validateWorldCut, Bool.and_eq_true] at pass
+  have checked := List.all_eq_true.mp pass.1.1.1.1.1.1.1.1.2 (key, a) mem
+  exact (Bool.and_eq_true _ _ |>.mp checked).1
 
 /-- Successful restoration checks the obligations of the installed family, the SCCP
 proposal join and enactment receipts against exactly the attempts admitted at this cut.

@@ -261,6 +261,8 @@ isi "iroha.instruction.v1::game::AdvanceGameDeadlineV1" where
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn frontier_commitments",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn advance_stock_state_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn terminal(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn drive_batch(",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn open_window",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn input_window",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn checkpoint_window",

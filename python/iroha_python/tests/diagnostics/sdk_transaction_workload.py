@@ -14,13 +14,12 @@ required to execute this diagnostic; a Python executable pin alone is not enough
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 from contextlib import nullcontext
 from dataclasses import dataclass
-import os
 from pathlib import Path
-import sys
 from typing import Any, Callable
-
 
 TRANSACTIONS = 128
 CHAIN_DISCRIMINANT = 753
@@ -60,6 +59,8 @@ def _fixture() -> _Fixture:
     # Existing public fixtures: transaction_account_context_test.py uses these
     # two 32-byte keys, this NetworkId, the selected prefix and this instruction.
     import json
+
+    import iroha_python.crypto as crypto
     from iroha_python import (
         Ed25519KeyPair,
         Instruction,
@@ -67,7 +68,6 @@ def _fixture() -> _Fixture:
         TransactionConfig,
         TransactionDraft,
     )
-    import iroha_python.crypto as crypto
 
     key = Ed25519KeyPair.from_private_key(bytes([0x51]) * 32)
     wrong_key = Ed25519KeyPair.from_private_key(bytes([0x52]) * 32)

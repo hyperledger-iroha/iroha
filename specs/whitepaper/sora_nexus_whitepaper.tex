@@ -5741,10 +5741,10 @@ Block~4 hashes cannot recur in block~5. Replacing block~4 checks heights~1 throu
 
 \textbf{Which effect reaches the verifier?}
 Only calls 2 and 5 move funds, so leaf~1 identifies call~5.
-The 164-byte D7 manifest commits to both leaves and their ordered digest.
-Recovery checks each effect tape.
+The 164-byte D7 manifest binds the ordered leaves. Recovery recomputes
+the effect digest in each leaf.
 \texttt{BundleSelection} gives caller and ledger the same leaf and effect number.
-\texttt{CheckedPayment.witness} verifies both updates.
+\texttt{CheckedPayment.witness} checks both updates.
 
 \textbf{Whose permission counts?}
 Reveal sorting preserves the transfer's index.

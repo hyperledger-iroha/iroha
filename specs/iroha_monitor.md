@@ -1,7 +1,8 @@
 # Iroha Monitor
 
-Iroha Monitor opens directly on the dashboard. With no endpoints it runs a
-four-peer simulation marked **DEMO**. Use **LIVE** mode to compare Torii
+Iroha Monitor opens directly on the dashboard with Etenraku playing. Press
+`m` to pause or resume, or start with `--no-audio`. With no endpoints it runs
+a four-peer simulation marked **DEMO**. Use **LIVE** mode to compare Torii
 endpoints on the same network.
 
 ```sh
@@ -14,6 +15,10 @@ The default refresh is 800 ms. Set `--interval` in milliseconds, with a
 per frame. The first frame waits for initial polls within a bounded deadline.
 Headless output stops after 240 frames by default. Use `--headless-max-frames 1`
 for a single observation or `--headless-max-frames 0` for continuous output.
+For a single consensus instance, the headless summary compares signers at
+the highest fresh reported round and view. Each peer lists its own round,
+the Sumeragi lane count and the progress of each lane. A failed read shows
+the reason and leaves other observations intact.
 
 ## Reading the dashboard
 
@@ -34,11 +39,29 @@ for a single observation or `--headless-max-frames 0` for continuous output.
   rejection percentage, queue depth, in-flight work, limits and commit times.
   Rates use per-peer counter changes over up to 60 seconds of uninterrupted
   observations. Catch-up can increase the observed rate. Sample p95 uses one
-  commit time per distinct observed height, so skipped blocks are absent.\n  Taller terminals also chart queue depth, approvals between samples and\n  commit times by observed height.
+  commit time per distinct observed height, so skipped blocks are absent.
+  Torii measures from block creation to this peer's commit. A peer applying
+  an older block after restart can therefore report a large commit time.
+  Taller terminals also chart queue depth, approvals between samples and
+  commit times by observed height.
 - **4 Data spaces** groups each peer's reported routes by data space, then
   lane. It pairs backlog and scheduler usage with the corresponding lane's
-  certified and merged heights. A catalog entry alone establishes neither
-  an independent data space root nor local lane participation.
+  local round, certified tip and applied height. **Merged** counts lane
+  blocks included by the global chain. **Last merge at global** identifies
+  the global block that advanced that frontier. It stays blank (—) until the
+  first merge. **Rescued** counts transactions the global chain executed
+  directly for that lane since the last advance. A catalog entry alone
+  establishes neither an independent data space root nor local participation.
+
+Lane 0 is the global route. The local instance count covers only reported
+Sumeragi lane instances. A fixed lane starts after the peer applies the
+global block at `active_from`. Earlier records are pending. At activation
+the monitor allows five seconds for the instance to publish its first round
+before flagging continued absence. An instance already missing when first
+observed beyond its activation height needs attention immediately.
+When the global round is unavailable the monitor leaves activation unknown.
+An observer can run a healthy instance without signing. Closing records
+remain visible until retirement. See [the lane lifecycle](sumeragi_lanes.md).
 
 Press Tab to cycle views. Arrow keys or `n` and `p` select peers. Use `s` to
 cycle sorts, `f` for issues only, `/` to search and Enter to apply. Use `x` to
@@ -59,8 +82,14 @@ queue reduction.
 a reachable service without usable status. `DOWN` indicates a transport
 failure. Optional `/metrics` access restrictions leave ledger health intact.
 A dash means unavailable. Fees use the reported decimal scale or display
-raw units when scale is unknown. Requests have a two-second deadline, a
-128 KiB cap per status or lane response and a 512 KiB metrics cap.
+raw units when scale is unknown. Requests have a two-second deadline.
+If public `/status` returns HTTP 503 with a single `status_state_busy`
+reject code, the monitor retries once if Torii's `Retry-After` delay in
+seconds fits within that deadline. An absent header means a 50 ms delay.
+An ambiguous or unsupported delay skips the retry. Other reads wait for
+the next scheduled poll.
+Each status response is capped at 128 KiB, metrics at 512 KiB and the
+unpaginated list of Sumeragi lane records and local rounds at 16 MiB.
 
 Direct Torii access to `/v1/sumeragi/status` and `/v1/sumeragi/lanes` requires
 operator authorization. For an authorized operator on the attached network,
@@ -70,14 +99,34 @@ Only the two Sumeragi GET requests carry fresh operator signatures.
 These requests do not follow redirects. Without credentials the monitor can
 read an authorized service that already exposes these observations. The
 dashboard reports denied access separately and retains public status data.
+If either requested signed read fails, the peer needs attention even while
+its public status is fresh. Public heights still contribute to the observed
+tip. Keep the attach list on one network because a missing round prevents
+the monitor from comparing that peer's consensus instance. Torii deployments
+that also require an API token need that access arranged separately.
+
+For a running four-peer Kagami localnet using the default API ports, set
+`NET` to its generated directory and run this check in Bash or Zsh.
+
+```bash
+iroha_monitor --attach http://127.0.0.1:{8080..8083} \
+  --committee-size 4 --network-id "$(cat "$NET/genesis.expected_hash")" \
+  --operator-private-key-file "$NET/runtime/operator-signer.key" \
+  --headless-max-frames 1 </dev/null
+```
+
+Once synchronized, expect `Fresh 4/4` and matching committed and applied
+heights on each peer. `Sumeragi lanes 0` means the peer returned an empty
+list. The Data spaces page can still show the configured default route
+from `/status`. Omit both signing arguments to check the access denial.
 
 ## Etenraku background music
 
-Run `cargo run -p iroha_monitor -- --spawn-lite --bgm` in an interactive terminal
-to hear the ensemble while the dashboard updates. Use `--intro` for the same
-music with the animated banner, or `--intro --no-audio` for the banner alone.
-The monitor starts quietly without either option. Redirected input or output
-and demo snapshots skip playback.
+Interactive dashboards play music by default. The footer shows the current
+state on every page. Press `m` to pause and resume from the same point, or to
+start playback after launching with `--no-audio`. During search, `m` enters
+text. Use `--intro` to add the animated banner. Headless runs and demo snapshots
+never open an audio device.
 
 On macOS, Windows and default Linux builds, the monitor renders the MIDI note
 events in `etenraku.rs` directly into a 48 kHz stereo device callback. It needs
@@ -85,12 +134,13 @@ no player, soundfont or temporary audio file. The ryūteki opens the piece,
 the hichiriki slide between pitches, and the shō sustains common pipes across
 chord changes. Koto, biwa, kakko, taiko and shōkō complete the arrangement.
 The 48-beat score loops with its natural releases until the monitor exits.
-If the device cannot start, monitoring continues silently.
+If the device cannot start, monitoring continues silently. Press `m` to retry.
 
 Linux builds with `--no-default-features` omit device output. Enable
 `linux-builtin-synth` to include it. The explicit `--intro --midi-player <cmd>`
 override passes the exported score or a supplied `--midi-file <path>` to that
 command. The external player controls its own timbres and playback duration.
+With this override, `m` stops or restarts the player.
 
 ## Validation and snapshots
 

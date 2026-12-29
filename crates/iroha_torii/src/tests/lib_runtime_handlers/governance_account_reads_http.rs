@@ -1515,6 +1515,8 @@ mod governance_account_reads_http {
             for (index, blocker) in blockers.iter().enumerate() {
                 let code = ["OPEN_REFERENDUM_PROPOSAL", "OPEN_REFERENDUM_BALLOT"][index.min(1)];
                 assert_eq!(blocker["code"].as_str(), Some(code), "{index}");
+                assert!(rows(blocker, "pending_pulse_slots").is_empty());
+                assert!(blocker["pulse_remedy"].is_null());
             }
             assert_eq!(release["blockers_truncated"].as_bool(), Some(truncated));
             assert_eq!(release["releasable"].as_bool(), Some(false));

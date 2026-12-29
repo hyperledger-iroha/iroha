@@ -3,19 +3,12 @@
 from __future__ import annotations
 
 import gzip
-import sys
-from pathlib import Path
 from typing import Optional
 
 import pytest
 import requests
+from iroha_torii_client.client import _read_bounded_response_body
 from sumeragi_exact_json_test_support import StubResponse
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-from iroha_torii_client.client import _read_bounded_response_body  # noqa: E402
 
 MAXIMUM_BYTES = 64 * 1024
 

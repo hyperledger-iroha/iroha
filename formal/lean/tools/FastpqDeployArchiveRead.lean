@@ -177,7 +177,8 @@ theorem markedHashes (ok : recover c lim file = some r) {t : Tape}
     SourceAdmission.marked e.authority = true ∧ SourceAdmission.marked e.purpose = true := by
   have all := (decoded.mp (accepted.mp ok).parse).2.2.1
   have good := List.all_eq_true.mp all t member
-  exact Bool.and_eq_true.mp (List.all_eq_true.mp good e effect)
+  unfold marked at good
+  simpa only [Bool.and_eq_true] using List.all_eq_true.mp good e effect
 
 theorem selected (ok : recover c lim file = some r) {i : Nat} {l : Leaf}
     (hit : r.leaves[i]? = some l) :

@@ -1,7 +1,9 @@
 """Wrapper forwarding/refusal tests only; native Core tests own proof verification."""
 import json
 from types import SimpleNamespace
+
 import pytest
+
 import iroha_python.crypto as crypto
 
 
@@ -12,7 +14,8 @@ def values():
 
 
 def test_public_checkpoint_wrapper_preserves_independent_pins(monkeypatch):
-    supplied=values(); seen=[]
+    supplied = values()
+    seen = []
     metadata=dict(network_id=supplied["expected_network_id"].literal,chain_id=supplied["expected_chain"],
                   genesis_sha256=supplied["expected_genesis_sha256"].hex(),root_scope="Global",height=2,
                   proof_count=2,block_hash="a"*64,context_id="b"*64)
@@ -39,29 +42,44 @@ def test_public_checkpoint_wrapper_preserves_independent_pins(monkeypatch):
 def test_public_checkpoint_wrapper_rejects_before_native(monkeypatch,field,value):
     def unexpected(*args,**kwargs): raise AssertionError("native must not be entered")
     monkeypatch.setattr(crypto,"_crypto",SimpleNamespace(authenticate_public_finality_checkpoint_v1=unexpected))
-    arguments=values();arguments[field]=value
+    arguments = values()
+    arguments[field] = value
     with pytest.raises((TypeError,ValueError)):
         crypto.authenticate_public_finality_checkpoint_v1(**arguments)
 
 
 def test_public_checkpoint_wrapper_does_not_reclassify_native_refusal(monkeypatch):
-    class NativeRefusal(Exception): pass
-    refusal=NativeRefusal("original bounded decode refused");refusal.kind="decode_resource";refusal.phase="proof_decode"
+    class NativeRefusal(Exception):
+        pass
+    refusal = NativeRefusal("original bounded decode refused")
+    refusal.kind = "decode_resource"
+    refusal.phase = "proof_decode"
     def refused(*args,**kwargs): raise refusal
     monkeypatch.setattr(crypto,"_crypto",SimpleNamespace(authenticate_public_finality_checkpoint_v1=refused))
-    with pytest.raises(NativeRefusal) as seen:crypto.authenticate_public_finality_checkpoint_v1(**values())
+    with pytest.raises(NativeRefusal) as seen:
+        crypto.authenticate_public_finality_checkpoint_v1(**values())
     assert seen.value is refusal
 
 
 def test_public_checkpoint_wrapper_refuses_mutable_or_wrong_context_result(monkeypatch):
     for output in [("{}",bytearray(b"checkpoint"),"[{}]"),("{}",b"checkpoint","[{}]"),["{}",b"checkpoint","[{}]"]]:
-        monkeypatch.setattr(crypto,"_crypto",SimpleNamespace(authenticate_public_finality_checkpoint_v1=lambda *args,**kwargs:output))
-        with pytest.raises(RuntimeError):crypto.authenticate_public_finality_checkpoint_v1(**values())
+        monkeypatch.setattr(
+            crypto,
+            "_crypto",
+            SimpleNamespace(
+                authenticate_public_finality_checkpoint_v1=(
+                    lambda *args, _output=output, **kwargs: _output
+                )
+            ),
+        )
+        with pytest.raises(RuntimeError):
+            crypto.authenticate_public_finality_checkpoint_v1(**values())
 
 
 def test_public_checkpoint_exception_is_public_and_native():
-    import iroha_python
     from iroha_native import load_crypto_extension
+
+    import iroha_python
     assert iroha_python.PublicFinalityReadError is crypto.PublicFinalityReadError
     assert crypto.PublicFinalityReadError is load_crypto_extension().PublicFinalityReadError
 
@@ -79,7 +97,8 @@ def page_output(arguments):
 
 
 def test_public_checkpoint_page_wrapper_forwards_exact_selected_bytes(monkeypatch):
-    supplied=page_values(); seen=[]
+    supplied = page_values()
+    seen = []
     def stub(checkpoint, proof_wires, **pins):
         seen.append((checkpoint, proof_wires, pins))
         return page_output(supplied)
@@ -101,23 +120,29 @@ def test_public_checkpoint_page_wrapper_forwards_exact_selected_bytes(monkeypatc
 def test_public_checkpoint_page_wrapper_rejects_before_native(monkeypatch,field,value):
     def unexpected(*args,**kwargs): raise AssertionError("native must not be entered")
     monkeypatch.setattr(crypto,"_crypto",SimpleNamespace(advance_public_finality_checkpoint_v1=unexpected))
-    arguments=page_values(); arguments[field]=value
-    with pytest.raises((TypeError,ValueError)): crypto.advance_public_finality_checkpoint_v1(**arguments)
+    arguments = page_values()
+    arguments[field] = value
+    with pytest.raises((TypeError,ValueError)):
+        crypto.advance_public_finality_checkpoint_v1(**arguments)
 
 
 @pytest.mark.parametrize("key,value", [("height",4),("anchor_height",1),("anchor_height",True),
     ("proof_count",True),("root_scope","Dataspace"),("chain_id","foreign"),("context_id","F"*64)])
 def test_public_checkpoint_page_wrapper_refuses_wrong_native_context(monkeypatch,key,value):
-    args=page_values(); metadata,checkpoint,tip=page_output(args)
-    metadata=json.loads(metadata);metadata[key]=value
+    args = page_values()
+    metadata, checkpoint, tip = page_output(args)
+    metadata = json.loads(metadata)
+    metadata[key] = value
     monkeypatch.setattr(crypto,"_crypto",SimpleNamespace(advance_public_finality_checkpoint_v1=
         lambda *a,**kw:(json.dumps(metadata),checkpoint,tip)))
-    with pytest.raises(RuntimeError):crypto.advance_public_finality_checkpoint_v1(**args)
+    with pytest.raises(RuntimeError):
+        crypto.advance_public_finality_checkpoint_v1(**args)
 
 
 def test_public_checkpoint_page_wrapper_preserves_original_refusal(monkeypatch):
     refusal=RuntimeError("original native decoder refusal")
     def refused(*a,**kw):raise refusal
     monkeypatch.setattr(crypto,"_crypto",SimpleNamespace(advance_public_finality_checkpoint_v1=refused))
-    with pytest.raises(RuntimeError) as seen:crypto.advance_public_finality_checkpoint_v1(**page_values())
+    with pytest.raises(RuntimeError) as seen:
+        crypto.advance_public_finality_checkpoint_v1(**page_values())
     assert seen.value is refusal

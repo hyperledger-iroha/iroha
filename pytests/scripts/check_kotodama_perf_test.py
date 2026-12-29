@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import runpy
@@ -54,10 +55,32 @@ EXPECTED_SOURCE_BOUND_BENCHMARKS = (
 
 
 def write_estimate(path: Path, median: float) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"median": {"point_estimate": median}}), encoding="utf-8"
-    )
+    name = path.parents[1].name
+    step = 2 if path.parent.name == "base" else 3
+    record = {
+        "benchmark.json": {
+            "group_id": name,
+            "function_id": None,
+            "value_str": None,
+            "full_id": name,
+            "directory_name": name,
+        },
+        "sample.json": {
+            "sampling_mode": "Flat",
+            "iters": [step] * 100,
+            "times": [median * step] * 100,
+        },
+        "estimates.json": {"median": {"point_estimate": median}},
+        "tukey.json": [median] * 4,
+    }
+    # Model Criterion's named snapshot in addition to its current output.
+    destinations = [path.parent]
+    if path.parent.name == "new":
+        destinations.append(path.parents[1] / "candidate")
+    for folder in destinations:
+        folder.mkdir(parents=True, exist_ok=True)
+        for filename, payload in record.items():
+            (folder / filename).write_text(json.dumps(payload), encoding="utf-8")
 
 
 def populate(root: Path, sample: str, multiplier: float = 1.0) -> None:
@@ -102,6 +125,93 @@ class KotodamaPerfGateTests(unittest.TestCase):
 
         populate(self.root, "new", 1.051)
         self.assertEqual(self.run_gate(), 1)
+
+    def test_boundaries_reject_the_next_representable_slowdown(self) -> None:
+        for threshold, allowed in ((0.05, 105.0), (0.0, 100.0)):
+            with self.subTest(threshold=threshold):
+                PERF.enforce([PERF.Comparison("bench", 100.0, allowed)], threshold)
+                slower = math.nextafter(allowed, math.inf)
+                with self.assertRaises(PERF.GateError):
+                    PERF.enforce([PERF.Comparison("bench", 100.0, slower)], threshold)
+        with self.assertRaises(PERF.GateError):
+            PERF.enforce_list_sugar({
+                PERF.LIST_SUGAR_BENCHMARK: math.nextafter(100.0, math.inf),
+                PERF.LIST_MANUAL_BENCHMARK: 100.0,
+            })
+
+    def test_gate_binds_raw_samples_and_saved_candidate(self) -> None:
+        populate(self.root, "base")
+        populate(self.root, "new")
+        name = PERF.REGRESSION_BENCHMARKS[0]
+        damaged = {
+            "sample.json": b'{"sampling_mode":"Flat","iters":[1],"times":[1]}',
+            "benchmark.json": b'{"full_id":"another_workload"}',
+            "tukey.json": b'[0,3,2,4]',
+            "estimates.json": b'{"median":{"point_estimate":9999,"point_estimate":1000}}',
+        }
+        for slot in ("base", "new", "candidate"):
+            for filename, value in damaged.items():
+                path = self.root / name / slot / filename
+                old = path.read_bytes()
+                with self.subTest(slot=slot, filename=filename):
+                    try:
+                        path.write_bytes(value)
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(self.run_gate(), 1)
+                    finally:
+                        path.write_bytes(old)
+        for slot in ("candidate", "new"):
+            path = self.root / name / slot / "sample.json"
+            sample = json.loads(path.read_bytes())
+            sample["times"] = [9999] * 100
+            path.write_text(json.dumps(sample))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.run_gate(), 1)
+
+    def test_gate_rejects_equivalent_replacement_between_check_and_receipt(self) -> None:
+        populate(self.root, "base")
+        populate(self.root, "new")
+        report = self.root / "report.json"
+        revision = "c" * 40
+
+        def replace_samples(*_args: object) -> tuple[str, str]:
+            # Preserve both reported medians and the copy equality. Only the
+            # actual measured bytes and thus the evidence digest change.
+            for slot in ("candidate", "new"):
+                path = self.root / PERF.REGRESSION_BENCHMARKS[0] / slot / "estimates.json"
+                with path.open("ab") as stream:
+                    stream.write(b" ")
+            return revision, PERF.CANDIDATE_CARGO_LOCK_SHA256
+
+        with (
+            mock.patch.object(PERF, "validate_baseline_provenance"),
+            mock.patch.object(PERF, "validate_candidate_provenance",
+                              side_effect=replace_samples) as checked,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = PERF.main([
+                "--criterion-dir", str(self.root),
+                "--baseline-root", str(self.root / "baseline"),
+                "--candidate-root", str(self.root / "current"),
+                "--expected-candidate-commit", revision,
+                "--json-output", str(report),
+            ])
+        checked.assert_called_once()
+        self.assertEqual(rc, 1)
+        self.assertFalse(report.exists())
+
+    def test_criterion_estimates_reject_ambiguous_numbers(self) -> None:
+        path = self.root / "estimates.json"
+        for data in (
+            b'{"median":{"point_estimate":1,"point_estimate":2}}',
+            b'{"median":{"point_estimate":2},"other":NaN}',
+            b'{"median":{"point_estimate":' + b'9' * 400 + b'}}',
+            b'{"median":{"point_estimate":1},"other":"\xff"}',
+        ):
+            with self.subTest(data=data):
+                path.write_bytes(data)
+                with self.assertRaises(PERF.GateError):
+                    PERF.read_criterion_median(path)
 
     def test_gate_fails_closed_on_missing_or_invalid_samples(self) -> None:
         populate(self.root, "base")
@@ -1400,6 +1510,19 @@ class KotodamaPerfGateTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(result.stdout.strip(), revision)
+
+    def test_workflow_exercises_both_raw_measurement_readers(self) -> None:
+        workflow = (ROOT / ".github/workflows/kotodama_perf.yml").read_text()
+        paths, jobs = workflow.split("\njobs:\n", 1)
+        block = jobs.split("      - name: Test regression checker\n", 1)[1].split(
+            "      - name:", 1
+        )[0]
+        self.assertIn('      - "scripts/criterion_evidence.py"', paths)
+        for gate in ("check_kotodama_perf", "check_numeric_v1_calibration"):
+            self.assertIn(f'      - "scripts/{gate}.py"', paths)
+            self.assertIn(f'      - "pytests/scripts/{gate}_test.py"', paths)
+            self.assertIn(f"          python3 pytests/scripts/{gate}_test.py\n", block)
+        self.assertNotIn("continue-on-error:", block)
 
     def test_lock_and_fixture_checks_cover_unfiltered_prs_and_main_pushes(self) -> None:
         lock_check = (

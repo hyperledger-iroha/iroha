@@ -135,6 +135,19 @@ RULES = {
         attempt
             .validate_restored_height_v1(height)
             .map_err(|error| Invalid(format!("anonymous Parliament attempt {id:?}: {error}")))?;
+        if let ProposalKind::EconomicMandate(proposal) = attempt.proposal() {
+            crate::governance::economic_authority::validate_retained(
+                cut, network_id, attempt, proposal,
+            )
+            .map_err(|error| match error {
+                crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                    AnonymousTablesRestoreError::Authority(original)
+                }
+                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                    Invalid(format!("economic attempt {id:?}: {error}"))
+                }
+            })?;
+        }
         if attempt.purpose().is_production() {
             if !crate::governance::parliament_anonymous::supports_production_effect(
                 attempt.proposal(),
@@ -502,6 +515,8 @@ structure WorldChecks (A : Type) where
   terminal : A → Bool
   production : A → Bool
   supportedKind : A → Bool
+  /-- Mandatory retained-motion, qualification, recusal and predecessor check for economic attempts. -/
+  economicAdmission : Nat → List (Nat × A) → A → Bool
   /-- Selected G3 owner and unrestricted production handlers on this cut. -/
   productionSupport : Bool
   /-- The retry validator observes the exact predecessor in the same immutable map. -/
@@ -562,8 +577,8 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   let accepted := attempts.flatMap (fun pair => w.accepted pair.2)
   tablesAdmitted w attempts &&
-    (attempts.all fun pair => !w.production pair.2 ||
-      (w.supportedKind pair.2 && (w.terminal pair.2 || w.productionSupport))) &&
+    (attempts.all fun pair => w.economicAdmission network attempts pair.2 &&
+      (!w.production pair.2 || (w.supportedKind pair.2 && (w.terminal pair.2 || w.productionSupport)))) &&
     decide (w.due.length ≤ 16) &&
     (attempts.all fun (key, a) => let st := heights a
       key == st.id && validate cut st.facts st.results st.certificate) &&

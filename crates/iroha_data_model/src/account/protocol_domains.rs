@@ -41,6 +41,11 @@ pub const ESCROW_CUSTODY: ProtocolDomain = ProtocolDomain::new(
     b"iroha-native-asset-escrow-v1",
     "iroha_core smartcontracts/isi/escrow.rs",
 );
+/// Existing funds and protection committed to a single economic facility.
+pub const PRODUCER_FINANCE: ProtocolDomain = ProtocolDomain::new(
+    b"iroha:parliament:producer-finance:v1",
+    "iroha_data_model governance/economics.rs",
+);
 /// VPN lease custody.
 pub const VPN_LEASE_CUSTODY: ProtocolDomain = ProtocolDomain::new(
     b"iroha-soranet-vpn-lease-v1",
@@ -117,6 +122,7 @@ pub const ALL: &[ProtocolDomain] = &[
     ESCROW_CUSTODY,
     VPN_LEASE_CUSTODY,
     KAIGI_USAGE_CUSTODY,
+    PRODUCER_FINANCE,
     BOND_VAULT,
     PROFILE_PROTOCOL_CUSTODY,
     PROFILE_KEYLESS_ROLE,

@@ -920,6 +920,7 @@ fn proposal_kind(kind: &ProposalKind) -> &'static str {
         ProposalKind::SorafsProviderGovernance(_) => "SORAFS_PROVIDER_GOVERNANCE",
         ProposalKind::ContractLifecycleGovernance(_) => "CONTRACT_LIFECYCLE_GOVERNANCE",
         ProposalKind::ContractEmergencyHold(_) => "CONTRACT_EMERGENCY_HOLD",
+        ProposalKind::EconomicMandate(_) => "ECONOMIC_MANDATE",
         ProposalKind::GlobalDataTriggerPermissionGovernance(_) => {
             "GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE"
         }
@@ -1002,6 +1003,10 @@ pub struct BondBlockerV1 {
     pub referendum_id: Option<String>,
     /// Attempt that refers to the caller.
     pub governance_attempt_id: Option<GovernanceAttemptId>,
+    /// Exact heights for which this caller is still a retained candidate.
+    pub pending_pulse_slots: Vec<String>,
+    /// No expiry or slot substitution is active under the original rule.
+    pub pulse_remedy: Option<&'static str>,
 }
 
 /// GET `/v1/gov/citizenship/release` — whether `caller` can take the citizenship bond back.
@@ -1037,22 +1042,45 @@ pub fn citizenship_release(
                     code: "OPEN_REFERENDUM_PROPOSAL",
                     referendum_id: Some(id),
                     governance_attempt_id: None,
+                    pending_pulse_slots: Vec::new(),
+                    pulse_remedy: None,
                 },
                 CitizenshipBondBlockerV1::OpenReferendumBallot(id) => BondBlockerV1 {
                     code: "OPEN_REFERENDUM_BALLOT",
                     referendum_id: Some(id),
                     governance_attempt_id: None,
+                    pending_pulse_slots: Vec::new(),
+                    pulse_remedy: None,
                 },
                 CitizenshipBondBlockerV1::ParliamentAttempt(id) => BondBlockerV1 {
                     code: "PARLIAMENT_ATTEMPT",
                     referendum_id: None,
                     governance_attempt_id: Some(id),
+                    pending_pulse_slots: Vec::new(),
+                    pulse_remedy: None,
                 },
-                CitizenshipBondBlockerV1::AnonymousParliamentAttempt(id) => BondBlockerV1 {
-                    code: "ANONYMOUS_PARLIAMENT_ATTEMPT",
-                    referendum_id: None,
-                    governance_attempt_id: Some(id),
-                },
+                CitizenshipBondBlockerV1::AnonymousParliamentAttempt(id) => {
+                    let slots = world
+                        .parliament_anonymous_attempts()
+                        .get(&id)
+                        .filter(|attempt| attempt.attempt().id == id)
+                        .map(|attempt| {
+                            iroha_core::governance::economic_participation::holds::pending_slots(
+                                attempt, caller,
+                            )
+                        })
+                        .unwrap_or_default();
+                    BondBlockerV1 {
+                        code: "ANONYMOUS_PARLIAMENT_ATTEMPT",
+                        referendum_id: None,
+                        governance_attempt_id: Some(id),
+                        pulse_remedy: (!slots.is_empty()).then_some("WAIT_FOR_EXACT_PULSE"),
+                        pending_pulse_slots: slots
+                            .into_iter()
+                            .map(|slot| slot.to_string())
+                            .collect(),
+                    }
+                }
             })
             .collect(),
         blockers_truncated,

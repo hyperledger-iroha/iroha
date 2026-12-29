@@ -194,7 +194,7 @@ impl CampaignAttempt {
             campaign: self.campaign.clone(),
             ordinal: self.ordinal,
             case: case.into(),
-            workload: "disposable_loopback_parent4_child4_tls".into(),
+            workload: "disposable_loopback_parent4_child4_http".into(),
             host_os_observed: std::env::consts::OS.into(),
             host_arch_observed: std::env::consts::ARCH.into(),
             driver_sha256: Some(self.driver.clone()),
@@ -340,6 +340,12 @@ fn timed_failures_candidate_changes_and_later_verification_remain_distinct() {
     let mut failed = attempt.start("disposable_loopback_attachment").unwrap();
     failed.command_finished(false);
     assert!(failed.verified().is_err());
+    assert_eq!(
+        read("disposable_loopback_attachment")
+            .get("workload")
+            .and_then(Value::as_str),
+        Some("disposable_loopback_parent4_child4_http")
+    );
     assert_eq!(
         read("disposable_loopback_attachment")
             .get("outcome")

@@ -399,7 +399,7 @@ fn all_open(source: &Source<'_>) -> Checked<()> {
 /// an additional file, a store tip that differs from the State's cursor, a merge that does not
 /// match, a closing lane, a store of an unknown lane, and an incarnation that cannot be
 /// described.
-pub(super) fn derive(source: &Source<'_>, stores: &Path) -> Checked<Vec<(Row, Vec<Frame>)>> {
+fn derive(source: &Source<'_>, stores: &Path) -> Checked<Vec<(Row, Vec<Frame>)>> {
     all_open(source)?;
     let mut rows = Vec::new();
     let mut expected = BTreeSet::new();

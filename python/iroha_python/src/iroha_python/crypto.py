@@ -30,10 +30,22 @@ _crypto = load_crypto_extension()
 # This public exception is provided by the matching native extension. A stale
 # extension cannot supply this API; do not substitute a Python fallback class.
 PublicFinalityReadError = _crypto.PublicFinalityReadError
-IronwoodStateSchemaV1 = _crypto.IronwoodStateSchemaV1
 VerifiedIronwoodWorldReplayContextV1 = _crypto.VerifiedIronwoodWorldReplayContextV1
 verify_ironwood_world_replay_v1 = _crypto.verify_ironwood_world_replay_v1
-StateProofSchemaV1 = _crypto.StateProofSchemaV1
+
+if TYPE_CHECKING:
+    class IronwoodStateSchemaV1:
+        """Checked Ironwood schema exposed by the native binding."""
+
+        def __init__(self, schema_bundle: bytes, expected_schema_hash_hex: str) -> None: ...
+
+    class StateProofSchemaV1:
+        """Checked state proof schema exposed by the native binding."""
+
+        def __init__(self, schema_bundle: bytes, expected_schema_hash_hex: str) -> None: ...
+else:
+    IronwoodStateSchemaV1 = _crypto.IronwoodStateSchemaV1
+    StateProofSchemaV1 = _crypto.StateProofSchemaV1
 
 # Exact genesis-derived transaction domain. Construction is closed in the
 # native boundary so ordinary signing APIs cannot reinterpret labels or bare

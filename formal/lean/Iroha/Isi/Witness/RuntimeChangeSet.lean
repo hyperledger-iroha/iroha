@@ -101,6 +101,18 @@ def armed (kind : Activation) : World State :=
 theorem ironwood_succeeds :
     (scheduleIronwood crypto [] ⟨1⟩ certificate).succeeds (armed .timeIronwood) = true := by decide +kernel
 
+/-- A plan that requires the projected engine passes at genesis only. Child schedules
+use the engine already committed, including when the height is one. -/
+theorem projected_engine_for_ironwood_and_child :
+    let planned := {crypto with projects := fun rule _ _ _ => rule == .met}
+    let accepts := fun (height : Nat) =>
+      let w := armed .timeIronwood
+      (scheduleIronwood planned [] ⟨1⟩ certificate).succeeds {w with fam := {w.fam with height}}
+    accepts 1 = true ∧ accepts 2 = false ∧
+      (scheduleChild planned keys [] ⟨1⟩ (cert (.cancel 0)) (childSet 8) []).succeeds
+        (authorizing ⟨emptyLedger, emptyAuthz, {baseState with height := 1}⟩) = false := by
+  decide +kernel
+
 witness "iroha.runtime.taira_time_ironwood.schedule.v1" := ironwood_succeeds
 
 theorem readScope_succeeds :

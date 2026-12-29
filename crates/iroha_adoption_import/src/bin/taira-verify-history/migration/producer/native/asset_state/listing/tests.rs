@@ -100,10 +100,8 @@ fn the_list_has_the_contract_and_its_owner_beside_each_unread_row() {
     let addresses = Addresses::new();
     let read = |world: &Parts<'_>| {
         archived(&Old {
-            state: &state,
             world,
             addresses: &addresses,
-            height: 12,
             settled: &settled,
         })
     };

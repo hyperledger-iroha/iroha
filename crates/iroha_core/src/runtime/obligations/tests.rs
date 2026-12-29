@@ -27,7 +27,6 @@ use iroha_data_model::{
     },
 };
 use iroha_primitives::numeric::Quantity;
-use mv::storage::StorageReadOnly as _;
 
 use super::*;
 use crate::runtime::{ReleaseCatalog, release_catalog};

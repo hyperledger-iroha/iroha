@@ -303,6 +303,7 @@ capture_world_table_once!(
     citizen_referendum_proposers,
     "world.citizen_referendum_proposers"
 );
+capture_world_table_once!(capture_economic_records_once, economic_records, "world.economic_records");
 capture_world_table_once!(capture_sccp_risk_once, sccp_risk, "world.sccp_risk");
 capture_world_table_once!(
     capture_sccp_release_at_once,
@@ -1063,6 +1064,7 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_kaigi_deposits_once::MATERIALIZER,
     capture_citizen_referenda_once::MATERIALIZER,
     capture_citizen_referendum_proposers_once::MATERIALIZER,
+    capture_economic_records_once::MATERIALIZER,
     capture_sccp_risk_once::MATERIALIZER,
     capture_sccp_release_at_once::MATERIALIZER,
     capture_priced_settlement_bundles_once::MATERIALIZER,
@@ -1565,6 +1567,7 @@ mod tests {
             "world.kaigi_deposits",
             "world.citizen_referenda",
             "world.citizen_referendum_proposers",
+            "world.economic_records",
             "world.sccp_risk",
             "world.sccp_release_at",
             "world.priced_settlement_bundles",

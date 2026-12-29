@@ -87,7 +87,7 @@ impl Replica {
     fn start(work: &Work<'_>, mut peer: Peer, nonce: u64) -> Result<Self> {
         let source = work.source;
         ensure!(
-            peer.len() == 0
+            peer.is_empty()
                 && peer.record.prepare.is_none()
                 && peer.record.proposal.is_none()
                 && peer.record.lock.is_none(),

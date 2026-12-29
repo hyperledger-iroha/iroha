@@ -32,11 +32,11 @@ from .kaigi import (
     _u64,
 )
 from .kaigi_private import (
+    _SECRET_BYTES,
     _invalid_statement,
     _KaigiSecretV1,
     _native,
     _network,
-    _SECRET_BYTES,
 )
 from .numeric_v1 import KotodamaQuantity, NumericV1Codec, _encode_twos_complement
 

@@ -653,6 +653,7 @@ mod tests {
         "iroha.game_partition.reserve_import.v1",
         "iroha.game_partition.seed.v1",
         crate::isi::citizen_referendum::CreateCitizenReferendumV1::WIRE_ID,
+        crate::isi::producer_finance::ExecuteEconomicOperationV1::WIRE_ID,
         crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1::WIRE_ID,
         crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID,
         crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1::WIRE_ID,

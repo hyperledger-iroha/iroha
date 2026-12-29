@@ -383,7 +383,7 @@ pub(super) fn targets(
 pub(super) fn only_before(ordered: bool, found: Result<()>) -> Result<()> {
     match found {
         Err(error) if ordered => {
-            eprintln!(
+            diagnostic!(
                 "WARNING: {error}. The order was given, so this seat goes on. Cure this before \
                  `finish`, or earlier if a block does not come."
             );

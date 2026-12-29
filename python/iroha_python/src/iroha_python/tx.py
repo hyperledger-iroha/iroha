@@ -35,8 +35,8 @@ from .crypto import (
     TransactionExecutableEntry,
     _is_native_crypto_instance,
     _normalize_lane_privacy_attachment,
-    _require_network_id,
     _require_chain_discriminant,
+    _require_network_id,
     build_signed_transaction,
 )
 from .settlement import SettlementLeg, SettlementPlan

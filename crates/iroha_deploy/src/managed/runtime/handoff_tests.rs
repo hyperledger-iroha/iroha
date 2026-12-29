@@ -51,6 +51,28 @@ fn child_command(directory: &PrivateDirectory, owner: &File, mode: &str) -> Comm
     command
 }
 
+/// Reap the bounded worker even on a failed observation, then propagate the original panic.
+fn observe_child(mut child: Child, observe: impl FnOnce() + std::panic::UnwindSafe) {
+    let observed = std::panic::catch_unwind(observe);
+    let closed = child.wait();
+    if let Err(payload) = observed {
+        std::panic::resume_unwind(payload);
+    }
+    assert!(closed.unwrap().success());
+}
+
+#[test]
+#[should_panic(expected = "handoff observation failed")]
+fn reaping_the_worker_preserves_the_observation_panic() {
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", CHILD])
+        .env_remove("IROHA_TEST_HANDOFF_DIRECTORY")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    observe_child(child, || panic!("handoff observation failed"));
+}
+
 #[test]
 fn inherited_worker_child() {
     let Some(path) = std::env::var_os("IROHA_TEST_HANDOFF_DIRECTORY") else {
@@ -138,11 +160,11 @@ fn inherited_runtime_owner_fences_delayed_admission_and_retires_only_the_old_ses
         b"original bytes"
     );
     assert_eq!(FileIdentity::of(&owner).unwrap(), original);
-    let mut child = child_command(&directory, &owner, "adopt").spawn().unwrap();
+    let child = child_command(&directory, &owner, "adopt").spawn().unwrap();
     drop(owner);
     // Observe a real loaded child which deliberately has not adopted its stdin yet. The
     // inherited object, rather than a child PID guess or a session record, fences this window.
-    let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    observe_child(child, || {
         wait_record(&directory, "loaded");
         assert!(matches!(
             store::acquire(&directory, "runtime.lock", "handoff"),
@@ -165,12 +187,7 @@ fn inherited_runtime_owner_fences_delayed_admission_and_retires_only_the_old_ses
         directory
             .write_atomic("finish", b"1", PublishMode::CreateNew)
             .unwrap();
-    }));
-    // Every spawned child is waited even if an observation fails; its own handshake bound
-    // provides ordinary exit, never a signal or a guessed-PID cleanup.
-    let closed = child.wait().unwrap();
-    observed.unwrap();
-    assert!(closed.success());
+    });
     let retry = store::acquire(&directory, "runtime.lock", "handoff").unwrap();
     assert_eq!(FileIdentity::of(&retry).unwrap(), original);
     drop(operation);
@@ -252,10 +269,10 @@ fn delayed_worker_refuses_the_original_expired_budget_and_closes_starting_withou
     command
         .env("IROHA_TEST_HANDOFF_STORE", store.root())
         .env("IROHA_TEST_HANDOFF_DEADLINE", deadline.to_string());
-    let mut child = command.spawn().unwrap();
+    let child = command.spawn().unwrap();
     drop(command);
     drop(owner);
-    let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    observe_child(child, || {
         wait_record(&directory, "loaded");
         assert!(matches!(
             store::acquire(&directory, "runtime.lock", "local"),
@@ -267,12 +284,9 @@ fn delayed_worker_refuses_the_original_expired_budget_and_closes_starting_withou
         directory
             .write_atomic("go", b"1", PublishMode::CreateNew)
             .unwrap();
-    }));
-    let closed = child.wait().unwrap();
-    observed.unwrap();
-    assert!(closed.success());
-    let log_bytes = directory.read("handoff-child.log", MAX_METADATA).unwrap();
-    let log = std::str::from_utf8(&log_bytes).unwrap();
+    });
+    let bytes = directory.read("handoff-child.log", MAX_METADATA).unwrap();
+    let log = std::str::from_utf8(&bytes).unwrap();
     let elapsed = log
         .split_once("managed_startup component=worker phase=generation_validated elapsed_us=")
         .expect("worker timed generation validation before checking the inherited deadline")
@@ -369,18 +383,15 @@ fn admitted_worker_closes_native_program_failure_without_creating_a_session_or_p
     command
         .env("IROHA_TEST_HANDOFF_STORE", store.root())
         .env("IROHA_TEST_HANDOFF_DEADLINE", deadline.to_string());
-    let mut child = command.spawn().unwrap();
+    let child = command.spawn().unwrap();
     drop(command);
     drop(owner);
-    let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    observe_child(child, || {
         wait_record(&directory, "loaded");
         directory
             .write_atomic("go", b"1", PublishMode::CreateNew)
             .unwrap();
-    }));
-    let closed = child.wait().unwrap();
-    observed.unwrap();
-    assert!(closed.success());
+    });
     let status: ManagedStatus = decode(&directory.read(STATUS, MAX_METADATA).unwrap()).unwrap();
     assert_eq!(status.context, prepared.context);
     assert_eq!(status.phase, ManagedPhase::Failed);

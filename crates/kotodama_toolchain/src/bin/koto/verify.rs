@@ -9,7 +9,10 @@ use super::{
 use clap::{Args, ValueEnum};
 use kotodama_lang::{
     compiler::CompilerOptions,
-    driver::{BuildDriver, atomic_write_if_changed, discover_source_link_request},
+    driver::{
+        BuildDriver, atomic_write_if_changed, conflicts_with_output_names,
+        discover_source_link_request, normalize_output_path,
+    },
     linker::SourceContractArtifact,
     session::CompilerSession,
     verify::{ObligationStatus, VerificationOptions, VerificationReport},
@@ -240,7 +243,7 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
         include_images(&mut document, &report, imports)?;
     }
     if let Some(directory) = &emit_lean {
-        write_lean(directory, &report)?;
+        write_lean(directory, &report, report_path.as_deref())?;
     }
     let mut lean_version = None;
     if let Some(project) = &lean {
@@ -367,15 +370,35 @@ fn include_images(
     Ok(())
 }
 
-/// One Lean file per function: its name and text.
-fn lean_files(report: &VerificationReport) -> Vec<(String, String)> {
+/// Assemble one file per unit. Validate every report row before any
+/// file is written or Lake runs. Lean checks the generated terms.
+fn lean_files(report: &VerificationReport) -> Result<Vec<(String, String)>, KotoError> {
     let mut files = Vec::new();
-    for unit in &report.units {
-        let theorems: Vec<&String> = unit
-            .obligations
-            .iter()
-            .filter_map(|obligation| obligation.lean.as_ref())
-            .collect();
+    let mut names = std::collections::BTreeSet::new();
+    for (index, unit) in report.units.iter().enumerate() {
+        let mut theorems = Vec::new();
+        for goal in &unit.obligations {
+            match (goal.status, &goal.certificate, goal.lean.as_deref()) {
+                (ObligationStatus::Proved, Some(summary), Some(text))
+                    if summary.nodes > 0 && !text.trim().is_empty() =>
+                {
+                    theorems.push(text);
+                }
+                (
+                    ObligationStatus::Unknown
+                    | ObligationStatus::Refuted
+                    | ObligationStatus::Unsupported,
+                    None,
+                    None,
+                ) => {}
+                _ => {
+                    return Err(KotoError::Internal(format!(
+                        "missing or inconsistent Lean export for {}",
+                        goal.id
+                    )));
+                }
+            }
+        }
         if theorems.is_empty() {
             continue;
         }
@@ -389,17 +412,58 @@ fn lean_files(report: &VerificationReport) -> Vec<(String, String)> {
         } else {
             ""
         };
-        let name: String = format!("{}_{}{part}", report.subject, unit.name)
+        let mut name: String = format!("{}_{}{part}", report.subject, unit.name)
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
+        // ASCII folding covers every sanitized character on case-insensitive
+        // filesystems. Reserve a disjoint prefix so a source name cannot claim
+        // an indexed name. Report positions distinguish even identical units.
+        let key = name.to_ascii_lowercase();
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+            || name.len() > 250
+            || key.starts_with("kotounit_")
+            || !names.insert(key)
+        {
+            // Leave room for the prefix, a usize in decimal and the extension.
+            name.truncate(200);
+            name = format!("KotoUnit_{index}_{name}");
+        }
         files.push((format!("{name}.lean"), text));
     }
-    files
+    Ok(files)
 }
 
-fn write_lean(directory: &Path, report: &VerificationReport) -> Result<(), KotoError> {
-    for (name, text) in lean_files(report) {
+fn write_lean(
+    directory: &Path,
+    report: &VerificationReport,
+    report_path: Option<&Path>,
+) -> Result<(), KotoError> {
+    let files = lean_files(report)?;
+    // The JSON report is published last. Reject aliases before the first
+    // export so that neither a proof nor a prior file can be overwritten.
+    if let Some(path) = report_path {
+        let resolve = |path: &Path| {
+            normalize_output_path(path).map_err(|error| build_error(DiagnosticFormat::Human, error))
+        };
+        let output = resolve(path)?;
+        let root = resolve(directory)?;
+        let names = files.iter().map(|(name, _)| name.as_str());
+        if names.clone().any(|name| {
+            root.join(name)
+                .as_os_str()
+                .eq_ignore_ascii_case(output.as_os_str())
+        }) || (!files.is_empty()
+            && conflicts_with_output_names(directory, names, path)
+                .map_err(|error| KotoError::Io(format!("compare proof outputs: {error}")))?)
+        {
+            return Err(KotoError::Usage(format!(
+                "`--report` would overwrite a Lean export at `{}`",
+                path.display()
+            )));
+        }
+    }
+    for (name, text) in files {
         write(&directory.join(name), &text)?;
     }
     Ok(())
@@ -443,7 +507,8 @@ fn lean_batches(body: &str, target: usize) -> Vec<&str> {
 
 /// Check every exported certificate with the project's pinned Lean.
 fn check_with_lean(project: &Path, report: &VerificationReport) -> Result<&'static str, KotoError> {
-    if !report.obligations().any(|(_, item)| item.lean.is_some()) {
+    let files = lean_files(report)?;
+    if files.is_empty() {
         return Ok("not_run");
     }
     let lake = |arguments: &[&std::ffi::OsStr]| {
@@ -463,7 +528,7 @@ fn check_with_lean(project: &Path, report: &VerificationReport) -> Result<&'stat
     }
     let directory = tempfile_directory()?;
     let mut status = "checked";
-    for (name, text) in lean_files(report) {
+    for (name, text) in files {
         let path = directory.join(name);
         let header = kotodama_lang::verify::LEAN_HEADER;
         let body = text
@@ -632,6 +697,283 @@ mod tests {
             .expect("the source checks")
     }
 
+    fn lean_example() -> VerificationReport {
+        let report = CompilerSession::default()
+            .verify(
+                CompileRequest {
+                    source: "seiyaku Gate { view fn zero() authorize(anyone) -> int ensures(result == 0) { 0 } }",
+                    source_name: Some("gate.ko"),
+                },
+                &VerificationOptions {
+                    bytecode: true,
+                    emit_lean: true,
+                    ..VerificationOptions::default()
+                },
+            )
+            .expect("the source checks");
+        assert!(report.is_proved());
+        report
+    }
+
+    fn rejected_export(report: &VerificationReport) {
+        let directory = tempfile_directory().unwrap();
+        let outcome = write_lean(&directory, report, None);
+        let empty = directory.read_dir().unwrap().next().is_none();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(
+            matches!(outcome, Err(KotoError::Internal(_))),
+            "{outcome:?}"
+        );
+        assert!(empty, "no files before the complete inventory is checked");
+    }
+
+    #[test]
+    fn lean_report_checks_directory_and_filename_aliases_on_the_output_volume() {
+        let root = tempfile_directory().unwrap();
+        // Discover the volume's behavior without assuming an OS, locale, or
+        // normalization policy. Remove the probe before checking missing paths.
+        let aliases = |name: &str, other: &str| {
+            std::fs::create_dir(root.join(name)).unwrap();
+            let same = root.join(other).is_dir();
+            std::fs::remove_dir(root.join(name)).unwrap();
+            same
+        };
+        let mut report = lean_example();
+        report.subject = "Koto".to_owned();
+        let cases = [
+            ("Café", "CAFÉ", "Koto_zero.lean", aliases("Café", "CAFÉ")),
+            (
+                "Café",
+                "Cafe\u{301}",
+                "Koto_zero_bytecode.lean",
+                aliases("Café", "Cafe\u{301}"),
+            ),
+            (
+                "proofs",
+                "proofs",
+                "\u{212a}oto_zero.lean",
+                aliases("Koto_zero.lean", "\u{212a}oto_zero.lean"),
+            ),
+            ("Café", "Cafés", "Koto_zero.lean", false),
+            ("proofs", "proofs", "検証.json", false),
+        ];
+        for (index, (lean, parent, name, collision)) in cases.into_iter().enumerate() {
+            let base = root.join(index.to_string());
+            let directory = base.join(lean);
+            let output = base.join(parent).join(name);
+            let result = write_lean(&directory, &report, Some(&output));
+            if collision {
+                assert!(
+                    matches!(result, Err(KotoError::Usage(_))),
+                    "{output:?}: {result:?}"
+                );
+                assert!(!directory.exists() || directory.read_dir().unwrap().next().is_none());
+            } else {
+                result.unwrap();
+                assert_eq!(directory.read_dir().unwrap().count(), 2);
+                assert!(!output.exists());
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lean_report_cannot_replace_an_export() {
+        let root = tempfile_directory().unwrap();
+        let source = root.join("gate.ko");
+        std::fs::write(
+            &source,
+            "seiyaku Gate { view fn zero() authorize(anyone) -> int ensures(result == 0) { 0 } }",
+        )
+        .unwrap();
+        let directory = root.join("proofs");
+        let check = |output: &Path| {
+            let cli = crate::Cli::try_parse_from([
+                "koto".as_ref(),
+                "verify".as_ref(),
+                "--bytecode".as_ref(),
+                "--emit-lean".as_ref(),
+                directory.as_os_str(),
+                "--report".as_ref(),
+                output.as_os_str(),
+                source.as_os_str(),
+            ])
+            .unwrap();
+            let crate::KotoCommand::Verify(args) = cli.command else {
+                unreachable!()
+            };
+            run(args)
+        };
+
+        // Preflight every name, including the last export and absent directories.
+        let output = directory.join("Gate_zero_bytecode.lean");
+        let result = check(&output);
+        assert!(matches!(result, Err(KotoError::Usage(_))), "{result:?}");
+        assert!(!directory.exists());
+        std::fs::create_dir(&directory).unwrap();
+        let sentinel = directory.join("Gate_zero.lean");
+        std::fs::write(&sentinel, b"keep").unwrap();
+        for name in [
+            "Gate_zero.lean",
+            "gATE_Zero.LEAN",
+            "GATE_ZERO_BYTECODE.lean",
+        ] {
+            let result = check(&directory.join(".").join(name));
+            assert!(matches!(result, Err(KotoError::Usage(_))), "{result:?}");
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+            assert_eq!(directory.read_dir().unwrap().count(), 1);
+        }
+
+        let report = directory.join("proof.json");
+        check(&report).unwrap();
+        assert!(json::from_slice::<Value>(&std::fs::read(&report).unwrap()).is_ok());
+        for file in [&sentinel, &output] {
+            assert!(std::fs::read_to_string(file).unwrap().contains("theorem "));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lean_requires_a_term_for_every_proved_goal() {
+        let report = lean_example();
+        let mut lost = report.clone();
+        for unit in &mut lost.units {
+            for goal in &mut unit.obligations {
+                goal.lean = None;
+            }
+        }
+        assert!(lost.is_proved());
+        assert!(matches!(
+            check_with_lean(Path::new("."), &lost),
+            Err(KotoError::Internal(_))
+        ));
+        for kind in ["view", "bytecode"] {
+            let mut partial = report.clone();
+            let index = partial.units.iter().position(|u| u.kind == kind).unwrap();
+            for text in [None, Some(""), Some("  \n"), Some(" \t\u{2003}")] {
+                partial.units[index].obligations[0].lean = text.map(str::to_owned);
+                rejected_export(&partial);
+            }
+            let mut missing = report.clone();
+            missing.units[index].obligations[0]
+                .certificate
+                .as_mut()
+                .unwrap()
+                .nodes = 0;
+            rejected_export(&missing);
+            missing.units[index].obligations[0].certificate = None;
+            rejected_export(&missing);
+        }
+    }
+
+    #[test]
+    fn lean_exports_only_certified_goals_of_partial_reports() {
+        let report = lean_example();
+        let index = report.units.iter().position(|u| u.kind == "view").unwrap();
+        for status in [
+            ObligationStatus::Refuted,
+            ObligationStatus::Unknown,
+            ObligationStatus::Unsupported,
+        ] {
+            let mut partial = report.clone();
+            partial.units[index].obligations[0].status = status;
+            assert!(!partial.is_proved());
+            rejected_export(&partial);
+            partial.units[index].obligations[0].certificate = None;
+            rejected_export(&partial);
+            partial.units[index].obligations[0].lean = None;
+            let directory = tempfile_directory().unwrap();
+            let outcome = write_lean(&directory, &partial, None);
+            let count = directory.read_dir().unwrap().count();
+            let bytecode = directory.join("Gate_zero_bytecode.lean").is_file();
+            std::fs::remove_dir_all(&directory).unwrap();
+            outcome.unwrap();
+            assert_eq!(count, 1);
+            assert!(bytecode);
+        }
+    }
+
+    #[test]
+    fn lean_source_and_bytecode_with_the_same_stem_both_survive() {
+        let report = CompilerSession::default()
+            .verify(
+                CompileRequest {
+                    source: r"seiyaku Gate {
+    view fn value_a() authorize(anyone) -> int
+        ensures(result == 7)
+    {
+        7
+    }
+
+    view fn value_a_bytecode() authorize(anyone) -> int
+        ensures(result == 8)
+    {
+        8
+    }
+}
+",
+                    source_name: Some("collision.ko"),
+                },
+                &VerificationOptions {
+                    bytecode: true,
+                    emit_lean: true,
+                    ..VerificationOptions::default()
+                },
+            )
+            .expect("the source checks");
+        assert!(report.is_proved());
+        let files = lean_files(&report).unwrap();
+        assert_eq!(files.len(), 4);
+        let directory = tempfile_directory().unwrap();
+        let outcome = write_lean(&directory, &report, None);
+        let count = directory.read_dir().unwrap().count();
+        let intact = files.iter().all(|(name, text)| {
+            std::fs::read_to_string(directory.join(name)).is_ok_and(|bytes| bytes == *text)
+        });
+        std::fs::remove_dir_all(&directory).unwrap();
+        outcome.unwrap();
+        assert_eq!(count, 4);
+        assert!(intact, "a theorem file was overwritten");
+    }
+
+    #[test]
+    fn lean_names_are_unique_after_sanitization_and_case_folding() {
+        let mut report = lean_example();
+        let sample = report
+            .units
+            .iter()
+            .find(|u| u.kind == "view")
+            .unwrap()
+            .clone();
+        // Exercise the allocator even for names outside the source grammar.
+        report.units.clear();
+        for name in ["a", "A", "a", "a/b", "a_b", "a-b", "a.b", "a:b", "aλb"] {
+            let mut unit = sample.clone();
+            unit.name = name.to_owned();
+            report.units.push(unit);
+        }
+        for subject in [
+            "Gate".to_owned(),
+            "KotoUnit".to_owned(),
+            "kotounit".to_owned(),
+            "3_gate".to_owned(),
+            "契約".to_owned(),
+            "G".repeat(300),
+        ] {
+            report.subject = subject;
+            let files = lean_files(&report).unwrap();
+            assert_eq!(files, lean_files(&report).unwrap());
+            assert_eq!(files.len(), report.units.len());
+            let mut seen = std::collections::BTreeSet::new();
+            for (name, _) in files {
+                let stem = name.strip_suffix(".lean").unwrap();
+                assert!(name.len() <= 255 && stem.starts_with(|c: char| c.is_ascii_alphabetic()));
+                assert!(stem.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+                assert!(seen.insert(stem.to_ascii_lowercase()), "{name}");
+            }
+        }
+    }
+
     #[test]
     fn lean_replay_partitions_only_between_complete_exports() {
         let report = CompilerSession::default()
@@ -647,7 +989,7 @@ mod tests {
                 },
             )
             .expect("bytecode comparison");
-        let files = lean_files(&report);
+        let files = lean_files(&report).unwrap();
         let text = &files
             .iter()
             .find(|(name, _)| name.ends_with("_bytecode.lean"))
@@ -1174,6 +1516,7 @@ mod tests {
             )
             .expect("the source checks");
         let names: Vec<String> = lean_files(&report)
+            .unwrap()
             .into_iter()
             .map(|(name, _)| name)
             .collect();

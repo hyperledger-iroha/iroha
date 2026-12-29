@@ -20,7 +20,7 @@ correspondence. A successful transfer alone cannot authenticate a record. -/
 -- Rust: crates/iroha_core/src/query/native_context_archive/fastpq_source/read/decode.rs::pub(super) fn take_complete(
 -- Rust: crates/iroha_core/src/query/native_context_archive/fastpq_source/read.rs::pub(crate) fn poll(
 -- Rust: crates/iroha_core/src/query/native_context_archive/fastpq_source/read.rs::fn verify_record(
--- Rust: crates/iroha_core/src/fastpq/lane/source.rs::fn prepare_owned(
+-- Rust: crates/iroha_core/src/fastpq/lane/source.rs::fn prepare_owned<'a>(
 namespace Fastpq.Security.DeployCustody
 open DeployResult (Image)
 open DeployContext (read64 encode)

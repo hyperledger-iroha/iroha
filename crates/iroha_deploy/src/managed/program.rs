@@ -35,24 +35,22 @@ pub(super) struct NativeProgram {
 
 impl NativeProgram {
     /// Two independent, whole-executable reads. Keep both native owners through the
-    /// join and preserve launcher-first error precedence, even if the daemon finishes
-    /// first. A thread allocation failure falls back to the same checks in order.
+    /// join and return the launcher's error first when both checks fail. A panic
+    /// propagates whether the daemon check runs on a worker or on the caller.
     pub(super) fn admit_pair(
         launcher: impl FnOnce() -> Result<Self>,
         daemon: impl Fn() -> Result<Self> + Sync,
     ) -> Result<(Self, Self)> {
         std::thread::scope(|scope| {
-            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, &daemon) else {
-                let first = launcher();
-                let second = daemon();
-                return Ok((first?, second?));
-            };
+            let worker = std::thread::Builder::new().spawn_scoped(scope, &daemon);
             let first = launcher();
-            let second = worker.join();
-            Ok((
-                first?,
-                second.map_err(|_| invalid("daemon program admission failed"))??,
-            ))
+            let second = match worker {
+                Ok(worker) => worker
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+                Err(_) => daemon(),
+            };
+            Ok((first?, second?))
         })
     }
 
@@ -436,6 +434,15 @@ mod tests {
         let mut changed = daemon;
         changed.blake3.clear();
         assert!(check(&changed).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "daemon admission invariant")]
+    fn paired_admission_propagates_daemon_panic_even_when_launcher_refuses() {
+        let _ = NativeProgram::admit_pair(
+            || Err(invalid("launcher refused").into()),
+            || panic!("daemon admission invariant"),
+        );
     }
 
     fn assert_unprepared(store: &super::super::ManagedStore) {

@@ -526,10 +526,7 @@ mod tests {
             else {
                 panic!("a ready post must win before I/O");
             };
-            assert_eq!(
-                next.message.as_ref().unwrap().admission_class(),
-                Class::SCHEDULE[rank]
-            );
+            assert_eq!(next.message.admission_class(), Class::SCHEDULE[rank]);
             assert_eq!(cursor, (rank + 1) % Class::SCHEDULE.len());
             assert_eq!(receivers[Class::Payload.index()].len(), 1);
         }
@@ -651,7 +648,7 @@ mod tests {
             let next = next_post(&mut receivers, [true; Class::COUNT], &mut cursor)
                 .await
                 .unwrap();
-            assert_eq!(next.message.as_ref().unwrap().admission_class(), class);
+            assert_eq!(next.message.admission_class(), class);
         }
         assert_eq!(cursor, 0);
     }
@@ -744,7 +741,7 @@ mod tests {
             let value = next_post(&mut receivers, eligible, &mut cursor)
                 .await
                 .unwrap();
-            observed.push(value.message.as_ref().unwrap().admission_class());
+            observed.push(value.message.admission_class());
         }
         let mut expected: Vec<_> = Class::ALL
             .into_iter()
@@ -769,9 +766,7 @@ mod tests {
             let value = next_post(&mut receivers, eligible, &mut cursor)
                 .await
                 .unwrap();
-            assert!(
-                matches!(value.message.as_ref(), Some(Fixture::Payload(actual)) if *actual == ordinal)
-            );
+            assert!(matches!(value.message, Fixture::Payload(actual) if actual == ordinal));
         }
         assert!(
             next_post(&mut receivers, eligible, &mut cursor)

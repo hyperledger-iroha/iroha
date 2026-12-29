@@ -13,14 +13,16 @@ use iroha_data_model::{
         SignedStockCheckpointV1, game_custody_account_v1, game_message_hash_v1,
         game_roster_hash_v1, replay_game_dispute_root_v1,
     },
-    sumeragi_finality::{keyed_state::KeyedStateTreeV1, test_fixtures::NativeFinalityFixture},
+    sumeragi_finality::{
+        keyed_state::KeyedStateTreeV1, pq::PqChallengeV1, test_fixtures::NativeFinalityFixture,
+    },
     transaction::{FeePaymentIntent, TransactionBuilder},
 };
 use iroha_model_base::domain::DomainId;
 
 /// First seed of the execution keys. From 100, a committee of 31 would reuse
 /// the native fixture's validator keys. This range is free at every size.
-pub(super) const EXECUTION_SEED: u8 = 32;
+const EXECUTION_SEED: u8 = 32;
 
 pub(super) fn key(seed: u8) -> KeyPair {
     let mut material = vec![seed ^ 0x80; 32];
@@ -176,19 +178,26 @@ pub(super) fn pq_verifier(
     verifier
 }
 
+pub(super) fn finality_votes(challenge: &PqChallengeV1) -> Vec<(u8, Signature)> {
+    (0..challenge.quorum())
+        .map(|slot| {
+            let index = u8::try_from(slot).unwrap();
+            let signer = key(EXECUTION_SEED + index);
+            assert_eq!(signer.public_key(), &challenge.keys()[slot]);
+            (
+                index,
+                Signature::new(signer.private_key(), challenge.message()),
+            )
+        })
+        .collect()
+}
+
 pub(super) fn advance(
     verifier: &mut SumeragiPqVerifierV1,
     proof: &SumeragiFinalityProof,
 ) -> Vec<(u8, Signature)> {
     let challenge = verifier.challenge(proof, None).unwrap();
-    let votes = (0..challenge.quorum() as u8)
-        .map(|i| {
-            (
-                i,
-                Signature::new(key(EXECUTION_SEED + i).private_key(), challenge.message()),
-            )
-        })
-        .collect::<Vec<_>>();
+    let votes = finality_votes(&challenge);
     verifier.verify(proof, None, &votes).unwrap();
     votes
 }

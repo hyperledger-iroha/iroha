@@ -36,7 +36,7 @@ fn lane() -> Lane {
         },
         state: LaneState::Active,
         frames: 9,
-        tip: tip.clone(),
+        tip,
         cursor: Some(tip),
         last_merge: 0,
         unexecuted: Unexecuted {
@@ -1028,7 +1028,7 @@ fn every_value_of_a_lane_changes_the_text() {
         |row| row.state = LaneState::Retired(5901),
     ];
     for (index, change) in changes.into_iter().enumerate() {
-        let mut row = empty.clone();
+        let mut row = empty;
         change(&mut row);
         assert_ne!(lanes::lines(&[row]), text, "{index}");
     }
