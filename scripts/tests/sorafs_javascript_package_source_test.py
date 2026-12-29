@@ -92,7 +92,10 @@ def test_connect_browser_export_selects_the_public_transport_and_journal_facade(
     export = json.loads(rows["package.json"].content)["exports"]["./connect-browser"]
     assert export == {"import": "./dist/public/connect.browser.js", "types": "./connect.browser.d.ts"}
     assert rows["connect.browser.d.ts"].content is sources["connect.browser.d.ts"]
-    for module in ("public/connect.browser.js", "connect.browser.js", "connectQueueJournal.js", "connectJournalRecord.js"):
+    for module in (
+        "public/connect.browser.js", "connect.browser.js", "connectQueueJournal.js",
+        "connectQueueSession.js", "connectJournalRecord.js",
+    ):
         assert rows["dist/" + module].content is sources["src/" + module]
     changed = dict(sources)
     changed["package.json"] = sources["package.json"].replace(
