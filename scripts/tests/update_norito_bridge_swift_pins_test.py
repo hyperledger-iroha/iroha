@@ -303,6 +303,7 @@ def validate(
         *arguments: str,
         artifact: Path | None = None,
         environment: dict[str, str] | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
@@ -321,6 +322,7 @@ def validate(
             capture_output=True,
             text=True,
             env=environment,
+            pass_fds=pass_fds,
         )
 
     def test_check_and_external_output_are_the_only_supported_modes(self) -> None:
@@ -568,6 +570,36 @@ def validate(
         self.assertTrue(swapped)
         self.assertEqual(output.read_bytes(), competitor)
         self.assertEqual(retained.read_bytes(), projected)
+
+    def test_package_projection_borrows_only_the_authenticated_source_lock(self) -> None:
+        preimage = self.loader.read_bytes()
+        output = self.output_root / "prospective.swift"
+        path = self.artifact / ".NoritoBridge.publish.lockfile"
+        with path.open("w+b") as lock, (self.output_root / "other").open("w+b") as other:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fd = lock.fileno()
+            arguments = (
+                "--output", str(output),
+                "--expected-preimage-sha256", hashlib.sha256(preimage).hexdigest(),
+            )
+            for value in ("", "0", "2", f"0{fd}", "2147483648", str(other.fileno())):
+                with self.subTest(value=value):
+                    rejected = self.run_owner(
+                        *arguments, f"--artifact-lock-fd={value}",
+                        pass_fds=(fd, other.fileno()),
+                    )
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("artifact publication lock", rejected.stderr)
+                    self.assertFalse(output.exists())
+            result = self.run_owner(
+                *arguments, f"--artifact-lock-fd={fd}", pass_fds=(fd,),
+                environment={**os.environ, "PIN_OWNER_TEST_ASSERT_LOCK_HELD": "1"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.loader.read_bytes(), preimage)
+            self.assertNotEqual(output.read_bytes(), preimage)
+            with path.open("r+b") as competitor, self.assertRaises(BlockingIOError):
+                fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_artifact_lock_and_repository_provenance_are_mandatory(self) -> None:
         lock_path = self.artifact / ".NoritoBridge.publish.lockfile"

@@ -1569,8 +1569,16 @@ def test_validate_release_automation_rejects_removed_contract_markers(
             "    continue-on-error: true\n    runs-on: ubuntu-latest\n",
         ),
         (
-            "        run: cargo fetch --locked\n",
-            "        run: cargo fetch --locked || true\n",
+            "        run: cargo fetch --locked\n"
+            "      - name: Run exact Python 3.12 native ABI reference parity\n",
+            "        run: cargo fetch --locked || true\n"
+            "      - name: Run exact Python 3.12 native ABI reference parity\n",
+        ),
+        (
+            "        run: cargo fetch --locked\n"
+            "      - name: Build and authenticate the exact-ABI Kotlin bridge\n",
+            "        run: cargo fetch --locked || true\n"
+            "      - name: Build and authenticate the exact-ABI Kotlin bridge\n",
         ),
     ],
 )

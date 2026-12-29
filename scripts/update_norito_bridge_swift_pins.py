@@ -125,8 +125,26 @@ def _canonical_external_directory(
 
 
 @contextlib.contextmanager
-def _artifact_lock(artifact_dir: Path) -> Iterator[ArtifactLock]:
+def _artifact_lock(
+    artifact_dir: Path, inherited_fd: str | None = None,
+) -> Iterator[ArtifactLock]:
     lock_path = artifact_dir / PUBLISH_LOCK_NAME
+    if inherited_fd is not None:
+        # Reopening the source lock would contend with the package owner.
+        # Authenticate its open file description and leave its lifetime to it.
+        if (
+            not 1 <= len(inherited_fd) <= 10
+            or not inherited_fd.isascii()
+            or not inherited_fd.isdecimal()
+            or inherited_fd.startswith("0")
+            or not 3 <= int(inherited_fd) <= 2**31 - 1
+        ):
+            raise PinOwnerError("invalid artifact publication lock descriptor")
+        guard = ArtifactLock(lock_path, int(inherited_fd))
+        guard.assert_held()
+        yield guard
+        return
+
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     directory_flags |= getattr(os, "O_NOFOLLOW", 0)
     directory_descriptor = os.open(artifact_dir, directory_flags)
@@ -441,6 +459,10 @@ def main() -> int:
         "--expected-preimage-sha256",
         help="required repository-loader preimage for --output",
     )
+    parser.add_argument(
+        "--artifact-lock-fd",
+        help="borrow the package owner's authenticated Apple source lock descriptor",
+    )
     arguments = parser.parse_args()
     try:
         root = _canonical_root(arguments.root)
@@ -471,7 +493,7 @@ def main() -> int:
                 raise PinOwnerError(
                     "Swift pin target preimage differs from --expected-preimage-sha256"
                 )
-        with _artifact_lock(artifact_dir) as artifact_lock:
+        with _artifact_lock(artifact_dir, arguments.artifact_lock_fd) as artifact_lock:
             projected = _project(
                 root,
                 artifact_dir,
