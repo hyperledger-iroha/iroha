@@ -19,6 +19,14 @@ def verifyBytesChecks (s : State) (key : Artifact) (b : Bytes) : Checks :=
    (v.hash == key.hash, .verification),
    (existing.all (· == b), .policy), (existing.isSome || !inUse s key, .policy)]
 
+/-- Byte checks pass for a paired-host artifact only while source receipts are active. -/
+theorem verifyBytes_paired_receipts {s : State} {k : Artifact} {b : Bytes}
+    (distinct : s.runtime.DistinctHosts)
+    (paired : s.verify.advertisedHash b = some (s.runtime.abiHash .axtPair))
+    (h : (verifyBytesChecks s k b).all Prod.fst) : s.runtime.receipts = true := by
+  simp only [verifyBytesChecks, List.all_cons, Bool.and_eq_true] at h
+  exact State.admit_paired_receipts distinct h.2.2.2.1 paired
+
 def storeBytes (s : State) (key : Artifact) (b : Bytes) : State :=
   {s with code := if (s.code key).isSome then s.code else put s.code key (some b)}
 
@@ -56,6 +64,15 @@ theorem preserves_execution_marker (who k b w t) (h : (exec who k b).run w = .ok
   obtain ⟨_,rfl⟩ := (ok_iff ..).mp h
   rfl
 
+/-- A contract for the paired host is registered only on a root with active source receipts. -/
+theorem paired_requires_receipts (who k b w t) (h : (exec who k b).run w = .ok ((),t))
+    (distinct : w.fam.runtime.DistinctHosts)
+    (paired : w.fam.verify.advertisedHash b = some (w.fam.runtime.abiHash .axtPair)) :
+    w.fam.runtime.receipts = true := by
+  have hc := ((ok_iff ..).mp h).1
+  simp only [checks, List.all_cons, Bool.and_eq_true] at hc
+  exact verifyBytes_paired_receipts distinct paired hc.2
+
 isi "iroha.instruction.v1::smart_contract_code::RegisterSmartContractBytes" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::RegisterSmartContractBytes",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_artifact_creation_authority(",
@@ -64,6 +81,12 @@ isi "iroha.instruction.v1::smart_contract_code::RegisterSmartContractBytes" wher
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_artifact(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn activates(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn is_selected(",
+    "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_selected(",
+    "crates/ivm_abi/src/profile.rs::pub const IMPLEMENTED:",
+    "crates/ivm_abi/src/profile.rs::pub fn of_abi_hash(",
+    "crates/ivm_abi/src/profile.rs::pub fn declared(",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub fn selected(",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub(super) fn selected_in(",
     "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
     "crates/ivm_artifact_admission/src/lib.rs::fn verify_contract_artifact_owned("]
@@ -71,7 +94,7 @@ isi "iroha.instruction.v1::smart_contract_code::RegisterSmartContractBytes" wher
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  invariant := [existing_bytes_immutable, preserves_execution_marker]
+  invariant := [existing_bytes_immutable, preserves_execution_marker, paired_requires_receipts]
 
 end RegisterBytes
 
