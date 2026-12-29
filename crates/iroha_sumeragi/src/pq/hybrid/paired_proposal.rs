@@ -27,7 +27,7 @@ pub struct HybridProposalAuthority<'a> {
     pub demoted: &'a [ValidatorIndex],
 }
 
-/// The four possible ML-DSA attachments of an ordinary paired proposal.
+/// The ML-DSA attachments of a paired proposal.
 /// All optional lists must correspond one-to-one with the classical objects.
 #[derive(Clone, Copy)]
 pub struct HybridProposalEvidence<'a> {
@@ -35,8 +35,12 @@ pub struct HybridProposalEvidence<'a> {
     pub manifest: &'a PqSignature,
     /// Ordered timeout list, required after view zero.
     pub justify: Option<&'a PqSignatures>,
-    /// Ordered list for the exact high PrepareQC, when carried.
+    /// Ordered list for the justification's high PrepareQC, when carried.
     pub high: Option<&'a PqSignatures>,
+    /// Ordered timeout list of the exclusion certificate, when carried.
+    pub exclusion: Option<&'a PqSignatures>,
+    /// Ordered list for the exclusion certificate's own high PrepareQC.
+    pub exclusion_high: Option<&'a PqSignatures>,
     /// Ordered list for the parent CommitQC.
     pub parent_qc: Option<&'a PqSignatures>,
 }
@@ -110,7 +114,7 @@ impl HybridVerifier<'_> {
         Ok(manifest.block_hash())
     }
 
-    /// Check a proposal together with the paired TC, nested high PrepareQC,
+    /// Check a proposal together with both paired TCs, their nested high PrepareQCs,
     /// parent CommitQC and signed RS16 table. Return the block and attachment
     /// digests only after verifying both leader signatures on that exact pair.
     ///
@@ -200,6 +204,12 @@ impl HybridVerifier<'_> {
                 .and_then(|tc| tc.high_pqc.as_ref())
                 .is_some()
                 != evidence.high.is_some()
+            || p.exclusion.is_some() != evidence.exclusion.is_some()
+            || p.exclusion
+                .as_ref()
+                .and_then(|tc| tc.high_pqc.as_ref())
+                .is_some()
+                != evidence.exclusion_high.is_some()
         {
             return Err(HybridError::Attachments);
         }
@@ -214,13 +224,23 @@ impl HybridVerifier<'_> {
             return Err(HybridError::Proposal(reason));
         }
         let mut justify = None;
+        let mut exclusion = None;
         if let Some(reason) = p.justify_defect(self.height, |tc| {
-            justify = evidence
-                .justify
-                .and_then(|list| self.verify_tc(tc, list, evidence.high).ok());
-            justify.is_some()
+            // The shared shape check visits the justification first and the optional
+            // exclusion second. Each must verify both of its own signature lists.
+            let (list, high, digest) = if justify.is_none() {
+                (evidence.justify, evidence.high, &mut justify)
+            } else {
+                (evidence.exclusion, evidence.exclusion_high, &mut exclusion)
+            };
+            *digest = list.and_then(|list| self.verify_tc(tc, list, high).ok());
+            digest.is_some()
         }) {
             return Err(HybridError::Proposal(reason));
+        }
+        if justify.is_some() != p.justify.is_some() || exclusion.is_some() != p.exclusion.is_some()
+        {
+            return Err(HybridError::Attachments);
         }
         let bh =
             self.verify_manifest(&p.header, &message.availability, evidence.manifest, budget)?;
@@ -235,11 +255,12 @@ impl HybridVerifier<'_> {
         ) {
             return Err(HybridError::Proposal(reason));
         }
-        let mut frame = Vec::with_capacity(preimage::TAG_ATT.len() + 66);
-        frame.extend_from_slice(preimage::TAG_ATT);
-        preimage::opt_digest(&mut frame, justify.as_ref());
-        preimage::opt_digest(&mut frame, parent.as_ref());
-        let ad = self.crypto.hash(&frame);
+        let ad = preimage::attachment_hash(
+            self.crypto,
+            justify.as_ref(),
+            parent.as_ref(),
+            exclusion.as_ref(),
+        );
         let leader = topology.leader(p.view);
         Ok((bh, ad, leader))
     }

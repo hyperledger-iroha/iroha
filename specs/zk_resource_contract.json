@@ -29884,6 +29884,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs",
+        "reason": "The retained AMX snapshot reader sizes its stack buffer to the longest valid enum tag, retain_and_cancel. It still matches the decoded tag against the exact model variants and rejects unknown tags. The buffer adds no independent limit on proof bytes, snapshot payloads or transaction admission.",
+        "symbols": [
+          "MAX_TAG_BYTES"
+        ],
+        "exprs": {
+          "MAX_TAG_BYTES": "\"retain_and_cancel\".len()"
+        }
+      },
+      {
         "reason": "The minimum batch size selects parallel preparation of the same external entrypoint identities. A shorter batch follows the ordered commitment validator directly. The gate, accepted input count and parent checks are unchanged.",
         "files": [
           {
@@ -35999,6 +36009,51 @@
           ]
         },
         {
+          "reason": "Each snapshot Merkle leaf requires 64 hexadecimal characters for its SHA-256 digest. The recipient rejects a sidecar too short to encode the payload's leaves before decoding them. The separate snapshot size limit still applies.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/snapshot/transfer/transport.rs",
+              "sites": {
+                "leaves > original.artifact.length / 64": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A Kaigi stream identifier must fit the 62-bit QUIC stream number space. This comparison validates the signed circuit binding and does not size a proof or allocate stream data.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/soranet/kaigi_route.rs",
+              "sites": {
+                "id < (1 << 62)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Catalog construction identifies fewer than eight descriptors serially and caps its local parallel pool at six workers. Both paths compute the same ordered identifiers and first error. Neither threshold limits the admitted descriptors or proof work.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+              "sites": {
+                "descriptors.len() < 8": 1,
+                "std::thread::available_parallelism().ok()?.get().min(6)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The Ironwood proposal must follow the signing-key activation at height 3720. This comparison enforces the order of governed selections and places no limit on work or payload size.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/ironwood/parliament.rs",
+              "sites": {
+                "height <= 3720": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "A voting upgrade selects an election at E, prepares at E+1 and activates at E+2. The checks prevent overlapping orders and premature activation. They govern election timing.",
           "files": [
             {
@@ -36190,17 +36245,6 @@
               "path": "crates/iroha_core/src/sumeragi/node/taira_cut.rs",
               "sites": {
                 "height > self.archived.height() + 2": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The Ironwood Parliament proposal must follow the predecessor's account signing-key activation at height 3720. This comparison enforces the order of governed upgrades and bounds no size, count or work.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/runtime/ironwood/parliament.rs",
-              "sites": {
-                "height <= 3720": 1
               }
             }
           ]

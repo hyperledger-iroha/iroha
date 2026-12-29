@@ -228,8 +228,13 @@ a changed head and a missing validator. Separate ISI models cover proposal creat
 Parliament instructions, child-root administrator thresholds and nonces, and permanent retirement.
 The SORA Parliament bootstrap schedule has its own one-use certificate and handler in the ISI catalog.
 The deployment check for this schedule includes the Taira ledger beginning with `2536`.
-For that ledger the certificate predicate assumes the exact chain, decision digest, predecessor,
-notice and proposer digest checked by Rust. The other Taira schedules have their own narrower
+For that ledger the certificate predicate assumes the exact chain, predecessor and proposer
+digest and either the published authorization and notice or the historical authorization
+and exact plan. For the historical schedule, `bootstrap_original_history` also requires the
+original plan identity, height 2,282 and the original parent, block, transaction intent and
+sole instruction digests. The host supplies these digests. The queue rejects the historical
+authorization even if all other checks pass. Later reads of the activated receipt
+require no original transaction context. The other Taira schedules have their own narrower
 deployment checks. Neither public genesis contains a candidate testing grant.
 An ordinary runtime proposer needs the explicit permission. The bootstrap exception admits only
 the operator named by a retained certificate whose exact change and notice match the activated
@@ -349,11 +354,14 @@ pytest -q pytests/scripts/sumeragi_contract_test.py pytests/scripts/sumeragi_rep
 
 | Theorem | Result |
 | --- | --- |
-| `preparedAfterCommit`, `agreement` | For a fixed instance, epoch and height, every PrepareQC at or above a CommitQC's view certifies the same block hash and result. Any two CommitQCs agree, in either arrival order. |
-| `HonestSafety.honestAgreement`, `HonestRules.honestMember` | Two CommitQCs known only from their honest members agree under the signing rules stated for honest members (`HonestMemberRules`). A learned PrepareQC and the TC that justifies a positive-view Prepare are required only of their honest members. The bound on the TC's highest reported view holds over every signer, as `verify_tc_inner` and `max_hq` check it. `HonestRules` implies these rules. The proof gives the faulty keys every event and reuses `agreement`. |
+| `preparedAfterCommit`, `agreement` | A positive-view Prepare binds the preceding TC high unless a second verified TC permits a fresh proposal. Induction at both high views proves that every PrepareQC at or above a CommitQC's view certifies the same block hash and result. Any two CommitQCs in the same context agree, in either arrival order. |
+| `honestAgreement`, `HonestRules.honestMember` | Two CommitQCs known only from their honest members agree under the signing rules stated for honest members (`HonestMemberRules`). For a learned PrepareQC, the preceding TC and any exclusion TC, only honest members must have recorded the corresponding events. The bound on the TC's highest reported view holds over every signer, as `verify_tc_inner` and `max_hq` check it. `HonestRules` implies these rules. The proof gives the faulty keys every event and reuses `agreement`. |
 | `VoteOrigin.Witness.separates`, `RouteOrigin.Witness.separates` | Take a verifier that accepts every valid signature and a faulty key that signs two values. The idealised premise that every accepted signature was logged fails for every recorded log. The honest-key origin premise holds, and the two certificates agree. |
 | `HybridOrigin.routeOrigin_of_pq`, `HybridOrigin.Witness.separates` | A certificate that carries a BLS aggregate and one ML-DSA signature per signer in signer order meets the aggregate origin premise when ML-DSA meets the individual one, whatever the BLS half accepts. In the witness, the BLS half is a complete forger and the receiver reaches a forged certificate of an honest key over a value that key never signed. The BLS premise fails, the ML-DSA premise holds, and two checked hybrid CommitQCs over keys 0, 1, 2 and 1, 2, 3 are authenticated and agree. |
 | `BodyRetention.committedRetained`, `committedHeldByQuorum`, `liveCommittedHolder`, `releaseNeedsHigherLock` | At an unapplied height, every honest commit-view Prepare signer with a verified durable lock and a signing-view bound covering its vote is ineligible for the lock-superseded release (§7.4 body durability). Under the availability model's `PrepareGate`, any live quorum contains such an honest signer that durably held the body at signature exposure. Applying the result after restart requires the same view bound at the new decision. Continued retrieval depends on intact storage and available service. |
+| `TimeoutExclusion.freshExcludesCommit`, `ExclusionTrace.timeoutRules`, `needsOverride` | If the preceding TC names a high at view `u`, an authenticated TC between `u` and the preceding view inclusive, with no high or a different block hash, excludes any commit through that preceding view. Both certificates belong to the same instance, epoch, height and committee. The four-member trace requires an override at view two. Its empty-high TC at view zero supplies the witness without additional votes. |
+| `TimeoutExclusion.Record.beforePressure`, `driverRelease`, `clearPrefix`, `committedRetained` | Given the pressure threshold for this height, a verified durable TC and 64-bit bounds, filtering signing views covered by the TC before the lock test is equivalent to the two release branches. Before the threshold only the lock rule applies. Once reached, all unpinned bodies with known signing bounds through the TC are reclaimable. Unknown views stay protected. With tracking and checked locks, honest commit-view Prepare signers retain the committed body at that decision. |
+| `TimeoutExclusion.Pair.afterInsertions`, `Pair.relay`, `recover`, `progress` | Two retained TCs preserve coverage for all blocks under arbitrary insertion and delivery order. A delayed high has a protected signer, an override, or a responder with a higher lock. Progress requires one synchronized eligible turn, a high covering the responders' locks when present, evidence delivery, service of retained bodies, work that fits after reclamation and the existing timing and voting hypotheses of `Liveness.Run`. This result does not prove convergence to that turn, file durability or the native implementation. |
 | `Durability.historyFollows`, `Durability.visibleHasSource` | Every reachable history of the persist-before-send model satisfies the honest voting guards. Each visible signature traces to its original durable reservation, including across retransmission and intact restart. |
 | `Chain.prefixAgreement`, `Chain.commitValidity` | Ledgers from one anchor agree through their common length, including when the agreed prefix selects new validators. Every commit has a nonempty hash-bound payload, extends its agreed parent, carries the deterministic execution result and traces back to a proposal signed by its origin leader. |
 | `ChainGrowth.reachesHeight`, `ChainGrowth.reachesBy`, `ChainGrowth.agreesWithLedger` | For any finite stretch of serviced heights, every current online member installs each certified block. The agreed prefix selects each next committee. With height bound `B` and handoff bound `H`, `k ≥ 1` blocks settle within `k × B + (k − 1) × H` from readiness. Other certified ledgers agree throughout their common prefix. |
@@ -379,7 +387,7 @@ not derived from them:
 Secrecy, unpredictability, erasure and the hardness behind the commitments are outside the model.
 
 `sumeragi_contract.py` compares Rust only with the models in its `MODELS` table, whose Rust digests
-are in `sumeragi_anchors.json`. The table lists 115 of the 329 modules under `Sumeragi/`. Lean checks
+are in `sumeragi_anchors.json`. The table lists 116 of the 330 modules under `Sumeragi/`. Lean checks
 the proofs of all of them, because the imports of `Sumeragi.lean` reach every module. The table
 `UNREGISTERED` in the same script gives the reason for each of the other 214, and `--check` fails if a
 module is in neither table or in both, or if an entry has no file.
@@ -392,7 +400,7 @@ module is in neither table or in both, or if an entry has no file.
 | generated program | 45 | A translator writes the file from compiler output, and its `--check` compares the two. |
 | witness or fixture | 42 | Closed instances, controls, readers of replay transcripts and the axiom audit. |
 | composition of registered modules | 13 | Every statement is about definitions of registered, compared or generated modules. |
-| design only | 5 | `Exclusion`, `ExclusionFormation`, `ExclusionRecovery` and `ExclusionTrace` describe the exclusion rule proposed in [§15 Q2](../../specs/sumeragi.md), which the node does not implement. `RetentionLowerBound` is a lower bound on body retention under the current rules. |
+| design only | 5 | `Exclusion`, `ExclusionFormation`, `ExclusionRecovery` and `ExclusionTrace` model a separate quorum statement, distinct from the two ordinary TCs in `TimeoutExclusion`. `RetentionLowerBound` bounds retention when every later timeout high must be honored without an override. |
 | rule without its own Rust pin | 73 | The module defines, interprets or assumes a Rust rule, and **no script compares that rule with Rust**. |
 
 The 73 modules of the last kind are proved in Lean, and nothing more. If the Rust code that such a
@@ -438,6 +446,17 @@ needed, then run `python3 scripts/formal/sumeragi_contract.py --refresh`. Full C
 
 ### Rust rule correspondence
 
+The two-TC agreement theorem uses `HonestRules.justified` and its honest-member
+form. `VerifierContracts.exclusion_sound` derives the override from two sound
+TCs and the projected view and block comparisons. `exclusion_justified` supplies
+those TCs from two ordinary compiled verifier calls using the same settings.
+The received-proposal projection checks both verifier calls. A leader rechecks
+the actual alternate at reservation. The high-following and exclusion paths
+have separate proofs. The translated comparisons, verified heads in a common
+history, cache observations and exact attachment handoff remain explicit.
+The retention proof assumes authenticated durable records and ordered writes.
+It does not prove that the network delivers a missing witness on time.
+
 `python3 -B scripts/formal/sumeragi_reducer_refinement.py --check` compiles the
 production `iroha_sumeragi` library and regenerates Lean programs from the
 pinned compiler's mid-level intermediate representation (MIR). Both library
@@ -454,7 +473,8 @@ debug assertions enabled.
 | `enter_height`, `select_keys` and `take_restore` | The ready-slot entry tests epoch membership and predecessor application. On a normal late entry it writes the new height, view zero and configuration before restore. A successful BlockApplied callback supplies the height assertion bound. The target committee must fit the checked cache allocation. See `CompiledEnter.outcome_eq` and `callback_eq`. |
 | `prune_probe`, `select_signer` and `restore_round` | The compiled selection, consistency scan and selected-record take determine the next call. The fresh receiver proof preserves the instance and identifies its updated topology, stage, key and awaiting projections. A matching signing record reinstates its lock and advances the view at the restore checkpoint. Subsequent descendant calls can alter the receiver and append actions in the order of `restoreOps`. See `CompiledEnter.select_eq`, `receiver`, `restore_effects` and `receiver_restored`. |
 | `Core::restore`, `read_record`, `RestartPlan::classify` and `restore_round`'s restoration writes | A corrupt or R5-inconsistent record halts the Core with no signing-state write and no height entry. Otherwise every local key's abstention floor, anchoring flag and restore record are the compiled classification of its record against the tip after any R5 recommit (R2, R3, R4, R6), and `enter_height(t + 1, true)` runs once, last. `restore_round` installs the record, its lock and timeout fence, and the recorded own Prepare only when its signature is retained; all of this precedes the first post-restart signing call. The restored state matches the durable prefix of the pre-crash history, so every post-restart trace extends one following history. The raw stream with unacknowledged reservations does not match, so for a restarted key the signing rule is read over the durable history. The restored lock was learned before the crash and is verified at restart. Persist-before-send and the record handed to `Core::new` are driver and store premises (`DriverInterface`); the driver is not compiled. See `CompiledRestore.classified`, `halt_only`, `enter_last`, `RestartSigning.restore_from_entry`, `crossCrash`, `Raw.raw_entry_fails`, `restoredLockHonest` and `RestartSigningWitness.restartInstance`. |
-| `SafetyRecord::check_consistency`, `decode`'s tail, and the producers of a restored record | `check_consistency` returns `Ok` exactly when its conjunction holds: signatures only with their messages, a well-formed key, a CommitQC parent at `height - 1`, a Prepare lock of the record's height, instance and epoch, the same for the QC the recorded timeout carries with `qc.view <= timeout.view`, a high TC and a proposal justification of the record's height, instance and epoch, and the proposal rule (no TC at view 0; a TC of `view - 1` whose PrepareQC names the block). `message::check_qc`, `check_tc` and `is_well_formed` stay named opaque checks. `decode` returns only such records, so every record `Core::restore` reads and stores in `LocalKey.restore`, and the one `take_restore` hands to `restore_round`, passed it; that no other producer exists is the translator's whole-MIR call and writer inventory, not a Lean theorem. For a record the compiled `decode` returned and `record_matches_tip` accepted, this gives the carried-QC premise of the restored timeout's pool step, the resend rule of a recorded proposal, the restore case of `highTc_sound` and the kind and height observations of `restoredLockHonest`. Each consumer still takes a per-certificate observation that the restore-time verifier call on that certificate is the compiled `verify_qc` or `verify_tc_inner` (`QcBridge`, `TcBridge`); the resend rule also takes the observation that `Core.safety.proposal` at resend time is still the restored record's, and the rebuilt timeout's height is reduced to `build_timeout` reading `Core.height`, which is not joined here. A record whose timeout carries a QC above its view is `Inconsistent`. See `CompiledRecordCheck.checkConsistency_ok_iff`, `decode_ok`, `restoreDecode_consistent`, `restore_setRestore`, `takeRestore_slots`, `RestoredRecordRules.recordCarried`, `restoredStep`, `resendRecorded_rule`, `restoredHighTcWrite`, `restoredLockSound` and `RestoredRecordRulesWitness.finding2_inconsistent`. |
+| `SafetyRecord::check_consistency`, `decode`'s tail, and the producers of a restored record | `CompiledRecordCheck.checkConsistency_ok_iff` characterizes the key and signature checks, parent CommitQC, lock, timeout and round certificates. The timeout's QC cannot exceed its view. The latest, alternate, justification and exclusion TCs must match the record's height, instance and epoch. An alternate may be older than the latest high QC, but it must disagree with that high and be no newer than its TC. A recorded proposal at view zero has neither attachment. At a later view it follows the preceding TC's high when present, unless it proposes a different block with a covering exclusion. See `RestoredRecordRulesWitness.excluded4_ok`, `oldExclusion_rejected` and `finding2_inconsistent`. The key, certificate format, envelope and signature checks remain observations. The translator inventories the callers and writers that supply `LocalKey.restore`. See `decode_ok`, `restoreDecode_consistent`, `restore_setRestore` and `takeRestore_slots`. |
+| `record_round_certificates_verify`, `record_matches_tip` and resending a restored proposal | A decoded record that passes the tip check supplies the carried QC, lock shape, latest TC, alternate and original proposal attachments. The round verifier repeats the consistency check and verifies the round certificates. Each certificate needs its own `QcBridge` or `TcBridge` observation, even when two TCs share height and view. The resend assumes the read still refers to the restored record. The MIR template checks that `send_proposal` receives `recorded.exclusion`. The Lean read projection omits that field, so the signed attachment handoff remains an observation. `CAccepted.resendRestored` follows the original high in the absence of an exclusion. `CAccepted.restoredFresh` uses the original signed exclusion independently of the current alternate. See `RestoredRecordRules.recordCarried`, `restoredStep`, `restoredLockSound`, `restoredHighTcWrite`, `restoredAlternate`, `resendRecorded_rule`, `restoredExclusion` and `CompiledRules.CAccepted.accepted`. |
 | `on_vote`, `pool_insert` and `try_form_qc` | A receiver that starts from an empty pool and processes the delivered votes forms a certificate from exactly a quorum of shares. The signer bitmap sets exactly those members' bits with correct padding, and the shares are aggregated in signer order. A receiver that does not sign keeps its vote custody through the compiled stage raise. When the receiver signs while the certificate forms (the stage raise can run `try_prepare` and `try_commit`), this interface does not apply; the next row covers it. See `CompiledPool.stableFormation`, `tryFormExact`, `formedBytes`, `raiseCustody` and `Witness.successorCounterexample`. |
 | Callers of `commit_height` and `install_commit` | The translator collects every function on a call chain from `Core::handle` or `Core::new` to `commit_height` or `install_commit`, accepting only direct calls from `Core` methods, and records the `via` and the QC argument at each of the eight call sites. That table's completeness is a check on the MIR, not a Lean theorem. Each site is a route of `RouteInstall.Route` or one of the local formation entries (own cast, retry, restored share) that `CompiledFormationRoutes.LocalRoute` covers. The compiled `on_qc`, sync loop and restart recommit paths, with the compiled `commit_height`, give the hypotheses of the matching route constructor. The verifier's verdict, the certificate-cache history for these routes and the restart candidate are derived in the next row, which lists what remains assumed. See `CompiledIntake.complete`, `formation_entries`, `wire`, `buffered`, `restored`, `route` and `Witness.wireSyncAgreement`. |
 | Writers of `cert_cache`, and the verifier behind the compiled intakes | The translator requires the certificate cache translator's site inventory. It then checks: every reference to a cache writer (`verify_qc_cached`, `verify_tc_cached`, `cache_cert_qc`, `try_form_qc`, `try_form_tc`, `restore_round`, `enter_height`) is a direct call from a reviewed caller; `enter_height`'s reset lies on every path to `restore_round`; the templates of `Core::config` and `Core::verifier`; and no statement writes a whole `Core`. The compiled `verify_qc_cached` over the compiled `verify_qc` is `Validator.cached` of the projected `Core` reads and cache, and a miss that returned true ran the aggregate verification. The sync and restore verifier calls are `RouteCertificate.verify`. After the reset, every compiled insertion keeps a cache history: verified QCs are `checked` or `outside`, TC digests are `timeout`, a fresh high PrepareQC is verified by `verify_tc`, and `restore_round` caches only certificates that `record_matches_tip` verified at this start, so a later cache hit never installs a certificate this node has not verified since it started. QCs formed from own, retried or restored shares have no `VoteOrigin.Formation`; the extended history `CacheHistory'` covers them, and the restated intakes (`Intake'`) still use the unextended one. `recommit_candidate` over the compiled record scan gives the restore `candidate`. What remains assumed: the digest bindings, the committee schedule, the reached aggregate calls and the projections of the values read; that the cache changes between resets only by the modelled run is the two translators' inventories, not a Lean theorem. See `CompiledIntakeCache.verdict`, `seen`, `trust`, `admits_tc`, `restore_verified`, `candidate_eq`, `route'`, `agreement'` and `CompiledIntakeCacheWitness.agree`. |
@@ -462,12 +482,12 @@ debug assertions enabled.
 | `on_vote`'s verification and the node's own shares at a local formation | A share that the compiled `on_vote` passes to `pool_insert` is at `Core.height`, valid for the receiver's configuration, and its verification ran: the translator reads the guards on the path to the `verify_vote` call and to the insert, and fails on any other path. The node's own share counts by its signing event: under the signing log derived from the histories, the vote `record_vote` returns is logged once the key's history has its event, which the run proves (the stretch's own event for a new Prepare reservation or a Commit, an earlier release otherwise), with the signature observed at that index. Only the returned signature matters: the signer's answer to a question `record_vote` does not ask is not constrained. A Prepare cache hit reuses the signature the record retains; that it is the signature of the reservation's event is a premise. `FormationReentry`'s own step still asks every retained signature to be logged for the call's fields, which no honest log satisfies at a Commit cast whose record holds the matching Prepare reservation (`retained_commit_refuted`). A four-validator receiver forms a PrepareQC from its own share and two verified shares, and the certificate is sound. See `CompiledOnVote.remote`, `VotePoolShares.logged_of_event`, `recordVote_trim`, `released_event`, `FormationReentry.Step.own'`, `Step.ownPrepare'`, `Step.remote'`, `CompiledRules.FormedQc.ofCompiled`, `VotePoolSharesWitness.sound` and `VotePoolShares.retained_commit_refuted`. |
 | `try_prepare`, `try_commit`, `sign_timeout`, `record_vote` and `build_timeout` | For one key at one height, a fresh Prepare signature, a Commit signature on the current lock and a fresh Timeout signature each satisfy the honest signing guards and update the safety record as the signer model does. The record snapshot is queued for persistence before the vote is routed or pooled. A chain of such calls extends an honest signing history. Each step assumes that the safety record at the call matches the history so far. A Timeout retry sends the lock report it reserved, even when the lock has changed since. `record_vote` alone does not check the lock for a Commit; its caller `try_commit` does. The whole-trace and restart rows below extend this. See `CompiledSigning.follows`, `originalStep`, `timeoutRetry_changedLock` and `uncheckedCommit_counterexample`. |
 | Signer writes reachable from `Core::handle` before the next `enter_height` | For one key at one height, any finite sequence of the compiled writes to the signing state extends an honest signing history: `try_prepare`, `try_commit`, `sign_timeout`, the lock store in `on_qc`, `persist`, the proposal writes and `advance_to`. The start state must match the history so far; a fresh height entry with a clean record does. An event sits where its reservation is written. A cached retry, a retry through a Timeout reservation and a first signature after a refusal add no event. Every vote or timeout handed to `route` or `broadcast` has an event with the same view, value and reported lock at or before its release. The lock store only raises the lock. The translator computes the call graph of `Core::handle` and fails unless every function that writes the tracked state is one of the modelled eight; that frame is checked on the MIR and is not a Lean theorem. Two Core invariants are premises in this row and derived in the next: the lock view does not exceed a fresh Timeout's view, and a resent message is the round's stored copy. See `CompiledSigningTrace.follows`, `released_seen`, `locked`, `store_observation` and `Instance.fourValidators`. |
-| Writers of `Core.view`, `high_pqc` and `awaiting`; the six `sign_timeout` call sites; `raise_stage`, `retransmit_tick` and `rebroadcast` | `high_pqc.view ≤ Core.view` holds after a compiled fresh height entry and is kept by every step that changes the view or the lock, and every `sign_timeout` call site passes a view at least the current one, so the whole-trace signing theorem needs no bound premise on a Timeout. After a compiled fresh entry with no restored record due, the signing state is the clean one the trace theorem starts from. Every vote that `raise_stage` or `retransmit_tick` routes and every Timeout that `rebroadcast` sends is the copy stored in `Core.mine`. The translators fail closed on an unlisted writer, call site or caller, and check on the MIR that no `sign_timeout` can run between `on_qc`'s lock store and the advance that follows it. Two premises remain on the timeout-certificate route: the attached certificate's view does not exceed the certificate's (the verifier contract of the rows below) and `tc.view + 1 < 2^64`. `VStep.verifiedTc` needs the second: `tc_overflow` shows that a lock step at view `u64::MAX` without an advance breaks the invariant. The compiled `on_verified_tc` drops a certificate of view `u64::MAX` before any effect (spec §6.7 rule 1): it stores no `high_tc` and runs no lock step, so a compiled call is a `VStep` without the premise (`CompiledVerifiedTc.effects_overflow`, `TcOverflow.compiled_noRaise`, `compiled_vstep_any`, `TcOverflowWitness.dropped_vstep`; `python3 -B scripts/formal/sumeragi_verified_tc_mir.py --check`). The whole-trace theorems below still state it as a premise. The restored entry is the next row's. See `CompiledViewInvariant.site_ge`, `timeout_bounded`, `project`, `follows'`, `fresh_follows`, `SigningTraceEntry.entry_matches`, `CompiledResend.raise_held`, `retransmit_held`, `rebroadcast_held` and `SigningTraceInvariantsWitness.fourValidators`. |
+| Writers of `Core.view`, `high_pqc` and `awaiting`; the six `sign_timeout` call sites; `raise_stage`, `retransmit_tick` and `rebroadcast` | `high_pqc.view ≤ Core.view` holds after a compiled fresh height entry and is kept by every step that changes the view or the lock, and every `sign_timeout` call site passes a view at least the current one, so the whole-trace signing theorem needs no bound premise on a Timeout. After a compiled fresh entry with no restored record due, the signing state is the clean one the trace theorem starts from. Every vote that `raise_stage` or `retransmit_tick` routes and every Timeout that `rebroadcast` sends is the copy stored in `Core.mine`. The translators fail closed on an unlisted writer, call site or caller, and check on the MIR that no `sign_timeout` can run between `on_qc`'s lock store and the advance that follows it. Two premises remain on the timeout-certificate route: the attached certificate's view does not exceed the certificate's (the verifier contract of the rows below) and `tc.view + 1 < 2^64`. `VStep.verifiedTc` needs the second: `tc_overflow` shows that a lock step at view `u64::MAX` without an advance breaks the invariant. The compiled `on_verified_tc` drops a certificate of view `u64::MAX` before any effect (spec `6.7 rule 1): it stores no `high_tc` and runs no lock step, so a compiled call is a `VStep` without the premise (`CompiledVerifiedTc.effects_overflow`, `TcOverflow.compiled_noRaise`, `compiled_vstep_any`, `TcOverflowWitness.dropped_vstep`; `python3 -B scripts/formal/sumeragi_verified_tc_mir.py --check`). The whole-trace theorems below still state it as a premise. The restored entry is the next row's. See `CompiledViewInvariant.site_ge`, `timeout_bounded`, `project`, `follows'`, `fresh_follows`, `SigningTraceEntry.entry_matches`, `CompiledResend.raise_held`, `retransmit_held`, `rebroadcast_held` and `SigningTraceInvariantsWitness.fourValidators`. |
 | `restore_round`'s view write, `record_vote` re-sign and `build_timeout` rebuild | After a restart inside a height the restored lock's view never exceeds the restored view, for every record and every prior view: `resume_view` is a maximum that includes the lock view and the view write only raises the view. So the whole-trace signing theorem applies from a restored entry with no bound premise: every post-restart trace extends the durable pre-crash prefix to one history that follows the signer rule. The re-sent recorded Prepare takes `record_vote`'s cached branch: at the call the record is installed, the phase is Prepare and the candidate is the kept reservation at the restored view, because `restore_round` runs at view zero. The rebuilt Timeout carries the recorded view and certificate and is requested with the original's preimage arguments, except possibly the key slot. The two generated programs read one record: that identification is checked by the translator, not proved, and the record still has to summarise the durable prefix (`RestartSigning.Summarises`, a store premise). The calls `restore_round` makes after the restoration writes (`propose`, `pool_insert`, `timeout_insert`, `try_commit`) are mapped to trace steps, not compiled at that call site. See `CompiledRestoreView.restored_inv`, `restore_vote`, `rebuilt_built`, `rebuilt_preimage`, `RestoredViewInvariant.restored_follows`, `entered_restored_follows` and `RestoredViewInvariantWitness.fourValidators`. |
 | `on_qc` (PrepareQC arm), `on_timeout`, `on_tc`, `verify_qc_cached` and `verify_tc_cached` | When `on_qc`'s own body replaces the lock, the certificate is a PrepareQC of the current height, the Core is not awaiting, the new lock's view is strictly above the old one, and on the wire route the cached verifier returned true. The rule is about that store, not the whole call: `try_commit` after the store can enter the next height, which clears the lock. A true result from either cached verifier is a cache hit or a verifier call that returned `Ok`; after the `enter_height` reset a hit traces to an earlier guarded insert in the same height, including the `restore_round` inserts and a TC's high PrepareQC. With the verifier contracts below, a lock store on the wire, timeout, TC or formed route gives the honest-member PrepareQC that `HonestMemberRules.learned` asks for; the cache may also hold certificates of other heights, and the stored QC's height is the call's `Core.height` by the compiled height check (that this is the run's height is an observation). See `CompiledLearn.lock_rule`, `timeout_learned`, `onTc_enters`, `CompiledCertCache.verifyQc_true`, `verifyQc_accepted`, `covered_run` and `CompiledJustify.learned`. |
-| `on_proposal`, `check_justify`, `accept_proposal` and `justify_defect` | A Prepare at view `w + 1` for a proposal that `on_proposal` accepted came with a timeout certificate for view `w` that `verify_tc_cached` accepted, and when that certificate carries a PrepareQC the signed value is that certificate's value. With the verifier contracts this is `HonestMemberRules.justified` for that Prepare. The contracts `QcContract` and `TcContract` state what `Verifier::verify_qc` and `verify_tc_inner` check (exact quorum, reported views bounded by the view, the attached certificate is the highest reported and is a verified PrepareQC); they are premises in this row and are derived from the compiled verifier two rows below, leaving a timeout-signature origin premise, digest binding with the digest's commitment to the height, and the observation that `on_proposal` ran at the run's height (the certificate's height then follows from `justify_defect`). The leader's Prepare for its own proposal is the next row. See `CompiledJustify.accepted`, `justified_value`, `TcContract.sound`, `justified` and `Example.justified_example`. |
-| `propose`, `try_repropose`, `request_authoring`, `on_payload_authored`, `propose_block`, `send_proposal` and `resend_recorded_proposal` | Every `accept_proposal(None, ..)` the compiled leader path reaches obeys the view-change rule: at view zero the proposal carries no timeout certificate, and at view `w + 1` it carries one for view `w` read from `Core.high_tc`, whose PrepareQC, when present, names the proposed block. Every writer of `Core.high_tc` in the MIR stores a certificate that is sound in the sense of the previous row or `None`. With that, a Prepare for a received or an own proposal has the shape of `HonestMemberRules.justified`. Two facts these theorems need are proved in the next row: bodies are stored under their hash, and, for a freshly built block, the certificate read at `request_authoring` carries no PrepareQC (`authoring_ignores_lock` shows the function alone does not enforce the second). A restored record's proposal obeys the rule by the compiled `check_consistency` (`RestoredRecordRules.resendRecorded_rule`). See `CompiledOwnProposal.own_rule`, `own_view_zero`, `OwnProposalJustified.highTc_sound`, `own_justified`, `prepare_justified` and `OwnProposalWitness.leader_justified`. |
-| `request_build`, `build_tick`, `wait_for_work`, `on_payload_built`, `on_control_witness_built`, `on_payload_ready`, `reset_view`, `advance_to`, `on_verified_tc`, `enter_height`, `restore_round`, `put_body`, `on_body` and `prune_bodies` | The leader's build state machine and the block store. In every state reached from `Core::blank` or a height entry through the compiled writers of `Core.view`, `Core.build`, `Core.fresh_build` and `Core.high_tc`, a busy build above view zero has a `high_tc` that is either the certificate of `view − 1` without a PrepareQC or a certificate of a view at least `view` (`CompiledBuildState.reach_inv`; the second case arises while the Core awaits a height entry and stores a higher certificate without advancing). So a fresh block is authored above view zero only when the previous view's certificate reports no lock (`gate_of_reach`). Both insertions into `Core.blocks` recompute the key with `AvailableBody::hash`, so every reachable store keeps bodies under their hash (`storeReach_keyed`). No writer moves the wake time of a wait for work (`step_waiting`), so the wait after a deferred authoring is over after the first tick at or after `now` plus the smaller of `payload_retry_interval` and `LocalParams.build_timeout` (`deferred_wait_bounded` with that interval; the translator reads the wake time, that saturating sum, from the deferral branch of `on_payload_authored`, and delivery of the tick is assumed). This bounds the wait only; it says nothing about what the new request returns. `OwnProposalGate.SentDerived`, `own_justified_derived` and `prepare_justified_derived` restate the previous row's results with a reachable build state and store in place of those two premises. `restore_round` writes `Core.view` without `reset_view`; its only call site resets first, and the translator rejects a second call site. That executions are sequences of these steps is the translator's writer inventory, not a Lean theorem. `python3 scripts/formal/sumeragi_build_state_mir.py --check`. |
+| `on_proposal`, `check_justify`, `accept_proposal` and `justify_defect` | At view `w + 1`, a Prepare for an accepted proposal has a verified TC for view `w`. Without an exclusion, the value follows that TC’s high if present. With an exclusion, the second TC must match the context, cover the high QC’s view, be no newer than the preceding TC, and have an absent or different high block. `CompiledJustify.WitnessCall` observes the second verifier against the cache returned by the first. `justified_general` derives the disjunction in `HonestMemberRules.justified` using cache coverage, digest binding, the Core height and the verifier contracts. These contracts are derived below under the signature origin and verifier observations. See `CompiledJustify.accepted`, `justified_value`, `exclusionChecked`, `TcContract.sound`, `Example.justified_example` and `Example.fresh4_accepted`. |
+| `propose`, `try_repropose`, `request_authoring`, `on_payload_authored`, `propose_block`, `send_proposal` and `resend_recorded_proposal` | At view zero there is no TC. In later views the plain branch binds the preceding TC's high when present (`CompiledOwnProposal.own_rule`). On a fresh override, `authoredAttachments` checks the contrary slot at reservation. `authored_override_sent` and `override_justified` use the two sound heads and establish the honest override. The local admission and execution path receives no expected result from the previous high. The original signature commits to both attachments. The MIR inventories cover callers, writes and clones. The frame and verifier observations are assumptions of the projection. |
+| `request_build`, `retry_excluded_high`, `build_tick`, `wait_for_work`, `on_payload_built`, `on_control_witness_built`, `on_payload_ready`, `reset_view`, `advance_to`, `on_verified_tc`, `enter_height`, `restore_round`, `put_body`, `on_body` and `prune_bodies` | Only round entry and a qualified retry can start a build from idle (`CompiledBuildState.busy_created`). At a positive view, the previous timeout certificate either has no high PrepareQC or permits an exclusion. A newer certificate can replace it while the Core awaits height entry (`reach_inv`, `gate_of_reach`). The retry requires a pending re-proposal, an idle builder, the elapsed fetch delay, the requested hash and a contrary timeout certificate (`retry_allowed`). Authoring checks the current alternate again before proposing. The build proof treats certificate contents as observations and leaves authentication to the verifier. Both insertions into `Core.blocks` recompute the body hash (`storeReach_keyed`). A deferred authoring wait keeps its original wake time (`step_waiting`) and ends on the first delivered tick at or after the deadline (`deferred_wait_bounded`). The deadline adds the smaller of `payload_retry_interval` and `LocalParams.build_timeout` to the current time with saturation. The new request's outcome remains open. The translator checks the writer inventory and that the only caller of `restore_round` resets the view first. Run `python3 scripts/formal/sumeragi_build_state_mir.py --check`. |
 | `Verifier::verify_qc`, `key`, `verify_commit_qc`, `verify_tc_inner`, `verify_tc`, `verify_tc_with_verified_high_qc`, `TimeoutCert::max_hq`, `form_tc`, `try_form_tc` and `verify_timeout` | `verify_qc` returns `Ok` exactly when the instance, epoch and epoch context match, the bitmap is well formed, it selects exactly a quorum of committee keys, and the backend accepted the aggregate over those keys and the vote preimage of the certificate's fields (the kind is bound through the preimage); for a committee of at most 1024 that is the model verifier of the certificate's packet. An `Ok` from `verify_tc_inner` gives an exact quorum of strictly increasing signer indices in range, reported views bounded by the certificate's view, an attached certificate present exactly when a view is reported, of Prepare kind and of the certificate's height at the highest reported view, and, with `check_high_qc`, accepted by `verify_qc`. From these the two contracts of the rows above are built (`VerifierContracts.qcContract`, `tcContract`), so `learned` and `justified` hold with no verifier hypothesis. A certificate that `try_form_tc` forms from a pool reached by the compiled writers of `Core.timeouts` (`on_timeout`, `sign_timeout` and `restore_round`, from the fresh pool of `enter_height` or `Core::blank`) is sound in the same sense, and every certificate that reaches `on_verified_tc` (from `on_tc`, `check_justify` or `try_form_tc`, the only callers) has its attached QC at a view not above its own. The pool property is stated over reachable pools because `on_timeout` does not re-run `verify_qc` on a carried QC that equals the lock or is in the certificate cache (`CompiledTimeoutPoolWitness.gate_not_pooled`); those routes rest on the lock's and the cache's soundness. What remains is stated in `QcSetting` and `TcSetting`: the verifier and committee of each height, the backend's verdicts as observations, the two signature-origin premises (aggregate vote signatures and timeout signatures), the single timeout-signature origin premise for a formed certificate, that logged signings are history events, the premises of the timeout pool's writer steps (`CompiledTimeoutPool.PoolStep`: the lock's soundness and the cache's height at `on_timeout`'s carried-QC test, the own and restored timeouts' carried QCs, and the restored timeout's durable origin), that `tc.view + 1` does not overflow, and the bytes of `tmo_preimage`, whose encoder is not compiled. See `CompiledVerifier.verifyQc_ok_iff`, `verifyQc_ok_iff_route`, `CompiledTcVerifier.quorum`, `bounded`, `upper`, `attained`, `highKind`, `highOk`, `VerifierContracts.learned`, `justified`, `tc_sound`, `CompiledFormTc.formed`, `CompiledTimeoutPool.formedReach`, `reach_ok`, `TcRouteBound.verifiedTc_sound`, `verifiedTc_formed`, `VerifierContractsWitness.learned_witness`, `justified_witness`, `CompiledFormTcWitness.formed_sound` and `CompiledTimeoutPoolWitness.formed_step`. |
 | `HonestMemberRules` from the compiled runs, the callers of `Core::sign`, and the writers of the vote pool | If every honest key's history is the stream of a compiled run at one height (for every `N`, an evidenced trace from a compiled entry agrees with it below `N`), the three honest-member rules hold: the key follows the signer rule, every learn event has an honest-member PrepareQC, and every Prepare above view zero has an honest-member timeout certificate of the view below whose PrepareQC, if any, carries the same value. The entry is the compiled fresh entry, the compiled restored entry after a crash of such a run (restarts nest; the events before the crash use that run's own evidence), or a general entry with the premises of `follows'`. Each learn stretch carries its `on_qc` call and route, each Prepare stretch its held proposal; the evidence is recovered from an event index. The two generated programs for `on_qc` agree on every input. Certificate soundness inside the evidence (cache, entered and formed TCs, pool steps, the lock and timeout reservations) is derived by one induction; the timeout pool is the compiled `Reach`, a TC route's view bound is derived, and the lock's kind comes from the storing `on_qc` call or the restored record. A safety record that the compiled `decode` returned and `record_matches_tip` accepted supplies, with the verifier's `Ok` on each certificate, the restored lock, the restored reservation and rebuilt timeout (whose height is the compiled `build_timeout` result's), the restored `high_tc`, the resent proposal's justification, and `restore_round`'s cache insertions, including the record's parent CommitQC of the height below. Pool custody at a local QC formation is derived from the fresh vote pool of `enter_height` through `FormationReentry` steps. Every top-level agreement theorem is restated with the compiled history in place of the rules. The signing logs are defined from the histories, so `recorded` and `timeoutRecorded` hold by construction and the three signature-origin premises are stated against those logs: an accepted, reached signature under an honest committee key has its vote or timeout event in that key's history. This is the weakest origin premise any recorded log allows (`voteLog_largest`); it combines unforgeability with the statement that an honest key signs a `TAG_SIG` vote or timeout preimage only at a compiled site that writes the event. Two translators support that and the pool inventory, and no Lean hypothesis cites either: one fails unless `Core::sign` is called exactly from `answer_probe`, `send_proposal`, `build_timeout` and `record_vote`, and `Signer`'s signing methods exactly from the listed sites, with distinct kind bytes after `TAG_SIG`; the other fails unless `Core.votes` is written only by `enter_height` (a fresh `Pools::new`), `advance_to` (the removal-only `retain_views`) and `pool_insert`, called from `restore_round`, `on_vote` and `cast_vote`. Key use outside `iroha_sumeragi` and overrides of `sign_prepare` or `sign_proposal` are not covered. The certificate cache may hold certificates of any height (the parent CommitQC that `check_parent` and `restore_round` insert, a QC seen during sync): only a certificate of the run's height must be sound, and a hit on one of the run's height is sound because the cache digest commits to the certificate's height (`Qc::digest` and `TimeoutCert::digest` hash the height after distinct tags). The height of each lookup comes from a compiled guard (`on_qc`'s, `verify_tc_cached`'s, `check_justify`'s and `on_timeout`'s height checks, and `verify_tc_inner`'s check of the attached QC's height) or is the observation that the call ran at the run's height. Still premises: digest binding and the digest's commitment to the height, that each cached lookup ran at the run's height, the bytes of `tmo_preimage` as a setting of `Base` (`TmoEncoder.TmoBase.toBase` supplies the compiled encoder), `tc.view + 1` not overflowing, the link between a verified TC and the trace's `on_qc` input, the own timeout step's `selected`, `asPooled` and the lock's view bound, and the restored timeout's `asPooled` and durable origin, as premises of `Ev` (each derived at a construction site from the compiled value flow and the run's position by `TimeoutPoolLinks.poolOwn'`, `recordedOwn'` and `poolRestored'`), that own and remote shares entering the vote pool were logged or verified (`FreshLogged`, `RetainedLogged`, `Remote`; derived at a construction site by `FormationReentry.Step.own'`, `Step.remote'` and `CompiledRules.FormedQc.ofCompiled`, except that a Prepare cache hit's retained signature is the one of its reservation's event), and the per-certificate observations of the restored-record row. One instance enters through the restored entry after a pre-crash run from the fresh entry, with the record whose evidence the restart witness builds. See `CompiledRules.rules`, `voteLog_recorded`, `timeoutLog_recorded`, `Ev.sound`, `CLock.sound`, `CLock.kind`, `FormedQc.held`, `toLock_changed`, `CompiledSafety.agreement`, `CompiledSignSitesProgram.coreSignSites`, `CompiledVotePoolWritersProgram.mutations`, `CompiledRulesWitness.run_witness`, `CompiledRulesWitness.hit_sound`, `CompiledRulesRestartWitness.cache_restored` and `CompiledRulesRestoredWitness.run_restored`. |
 | `sign_timeout`, `build_timeout`, `timeout_insert` and `restore_round`'s value flow into the timeout pool | The carried QC `sign_timeout` passes to `build_timeout` is the same-view reservation's QC, else the lock (`selected`); the vote `timeout_insert` receives is `build_timeout`'s result unchanged, with `Core.height`, the requested view, the carried QC and the member index (`asPooled`); `restore_round` inserts `build_timeout(me, t.view, t.high_pqc)` of the record's timeout only after `same_height(h0)`. At a `sign_timeout(w)` call that a trace step models, whose argument and lock read are the trace state's (observations), the lock's view is at most `w` (`Inv`, `site_ge`). A restored timeout's event is in the durable prefix of the key's history when the key restarted through `Entry.restored` on that record. The signing program's carried candidate is the projection of the compiled carried QC. See `CompiledTimeoutLink.ownCarried_selected`, `own_pooled`, `restored_pooled`, `TimeoutAtV.lockView`, `restored_durable`, `own_step`, `own_recorded`, `TimeoutPoolLinks.carry_proj`, `TimeoutAt.lockView`, `RestartRead.toDurable`, `poolOwn'`, `recordedOwn'`, `poolRestored'` and `TimeoutPoolLinksWitness.pool_own'`, `pool_restored'`. |
@@ -754,8 +774,8 @@ compares the list with `formal/lean/sumeragi_profile_sites.json`, where each
 site has a verdict with a class and its Lean theorems in
 `formal/lean/Sumeragi`. A verdict that rests on a MIR shape (that two
 lengths are the same vector's, that operands are constants, which programs
-read an item) is re-established at each of its sites. The table lists 216
-sites in 768 items read by the 40 reducer programs and 2 sites in 14
+read an item) is re-established at each of its sites. The table lists 220
+sites in 800 items read by the 40 reducer programs and 2 sites in 14
 `iroha_core` items read by the node translators, and no site is without a
 verdict. After that work:
 
@@ -872,7 +892,7 @@ packets. A due tick and pending local events have priority. The bounds count tur
 that actually reach ingress. The bulk-service counter saturates at `u32::MAX`, so a non-empty ingress always serves a message (`VoteIngress.pop_some`) and a due bulk turn serves bulk (`VoteIngress.bulkServed`).
 
 Between the instance guard (`intakeGuard`) and round dispatch, `on_message` runs the own-history
-check SR46 (`machine::history`, spec §12.5), which no Lean model translates. The signing-trace
+check SR46 (`machine::history`, spec `12.5), which no Lean model translates. The signing-trace
 frame check walks it and finds no write to the signing state. It looks only at signatures of the
 receiver's signing key that the receiver's safety record does not cover, and verifies the first
 one a message claims. If it verifies, the instance halts. Otherwise the message is a forgery and is
@@ -884,11 +904,11 @@ in `sumeragi_anchors.json` pins its three calls to the check before status, sync
 dispatch. The native driver's `feedbackLoop` source check places the contradiction guard before
 the next poll. The reviewed anchors cover the key binding, marker creation and sync, and key
 check at startup. The driver theorem assumes live input turns. Refusal durability and the
-crash boundary in §7.4 rule 6 have filesystem tests and remain outside the Lean proof.
+crash boundary in `7.4 rule 6 have filesystem tests and remain outside the Lean proof.
 
 The driver's reviewed Rust anchors also bind lane creation and eligibility, the startup
 height captured before live reconciliation, and the serialized decision to initialize a
-missing record (§7.4 rule 2, HC839). The log and file provenance are driver premises.
+missing record (`7.4 rule 2, HC839). The log and file provenance are driver premises.
 The compiled restart proof starts with the supplied record state. A missing record takes
 R2. Native tests check which state the driver supplies after a log restore.
 
@@ -1375,7 +1395,7 @@ signed data space roots lie outside these multilane theorems. [Multilane protoco
 ### Signed RS16 payload availability (DA/RBC)
 
 The broadcast under verification is the signed `PayloadManifest` / `PayloadChunk`
-path in §12.8. Each receiver starts from an independently selected block hash and
+path in `12.8. Each receiver starts from an independently selected block hash and
 height configuration. Its first delivery event is the local issuance of
 `AvailableBody`. A durable body write and consensus certification are later events.
 The results below use the namespace `Sumeragi.Availability`.
@@ -2858,6 +2878,274 @@ ISI model for the signer, source, recipient and amount in that same
 transaction. It needs successful replay and agreement at both allocated
 paths. All witnesses then use one plan and one pair of holdings.
 
+[DirectTransfer](tools/FastpqDirectTransfer.lean) proves that an absent
+contract context or absent swap debit preserves the signer's entire
+transfer program, including refusal when the source check fails.
+[TransferDispatch](tools/FastpqTransferDispatch.lean) reads fields four
+and nine of the signed payload. It recovers the same single transfer
+with no attachments. On the registered Initial path, the ordinary
+caller supplies neither a contract context nor a signed swap debit.
+For any values of the remaining snapshots, `TransferDispatch.bound`
+joins that call to the recorded plan, final world, four AIR leaves
+and the two public roots. The paths meet at the same root within each
+witness. The enclosing payment check authenticates the payload. The
+host selects the executor and the registered handler.
+
+[DispatchMir](tools/FastpqDispatchMir.lean) interprets the two direct
+instruction adapters. It tracks local initialization, copies and moves.
+[InitialPermission](tools/FastpqInitialPermission.lean) checks the owner
+first. A non-owner must have an account before the executor checks the
+holding and then the asset definition. A missing account propagates a
+lookup error even when a role record exists.
+[InitialGate](tools/FastpqInitialGate.lean) follows blocks 295 through 312
+of the Initial executor. Its return path preserves the caller. The model
+stops at return from the authorized call, permission refusal, a lookup
+error or the first edge to cleanup. It leaves cleanup itself to the runtime.
+
+[DispatchFeeMir](tools/FastpqDispatchFeeMir.lean) follows the signed
+transaction through `ExecutionFeeInput::new`, both calls to `transaction()`,
+validation and the Initial executor. On the singleton path, the meter
+reads the same transaction that supplied the authority and original
+instruction slice. The first item and its index agree with the closure
+borrow. The replay checks 35 rows of local assignments and calls across
+nine Core MIR items.
+
+[DispatchOrigin](tools/FastpqDispatchOrigin.lean) classifies an instruction
+at the call in the meter. The signed singleton supplies the address in X2,
+zero in X3 and the direct-body flag in X4. A direct origin requires a
+journal or a seal, a direct body, no executing callback and the original
+slot address. The network entrypoint, call and transaction hashes must
+match the signed entrypoint digest. The entrypoint index need only be
+present. The instruction index must fit in a `u32`.
+A copy at another address retains a derived origin. Batch indexing counts
+contract calls, even though those positions have no instruction pointer.
+The MIR proof takes typed transaction and state reads as inputs.
+
+[DispatchScope](tools/FastpqDispatchScope.lean) interprets the 31 MIR
+blocks of `with_trigger_lifecycle_origin`, including its own cleanup
+blocks. With no journal, the callback runs directly, even if a previous
+transfer left a seal. With a journal, the scope installs the supplied
+origin, calls the callback once and restores the previous origin in
+whatever journal remains. The callback may change the origin, replace
+the journal or transfer it out. Both success and validation error
+return normally.
+
+On a caught panic, restoration precedes refusal. The scope marks any
+existing seal as violated, replaces a missing failure or an output limit
+with a refusal, and preserves an earlier allocation failure or refusal.
+It resumes unwinding with the same payload. The cleanup blocks skip
+values already moved. `helperPaths` separately checks the live values
+to drop if a helper itself unwinds, including termination if a destructor
+panics during cleanup.
+
+The payment runner compares Lean's adapter instructions and Initial gate
+edges with the retained tables. With Core MIR it also checks all 31
+lifecycle blocks, including the unwind target of `resume_unwind`. For a
+fresh comparison against the full Core library, run from the repository root.
+
+```sh
+work=$(mktemp -d)
+(
+  cd formal/lean
+  mkdir -p .lake/build/lib/lean
+  lake env lean --root=tools -o .lake/build/lib/lean/FastpqDispatchScope.olean tools/FastpqDispatchScope.lean
+  lake env lean tools/FastpqDispatchScopeReplay.lean > "$work/scope.txt"
+)
+CARGO_INCREMENTAL=0 python3.12 -B scripts/formal/sumeragi_reducer_mir.py --emit iroha_core "$work/core.mir"
+python3.12 -B scripts/formal/fastpq_transfer_dispatch_mir.py --mir "$work/core.mir" \
+  --lean formal/lean/tools/FastpqDispatchMir.txt --gate formal/lean/tools/FastpqInitialGate.txt \
+  --scope "$work/scope.txt"
+python3.12 -B scripts/formal/fastpq_dispatch_origin.py --mir "$work/core.mir" --extract "$work/dispatch-origin.mir"
+python3.12 -B scripts/formal/fastpq_dispatch_fee_mir.py --mir "$work/core.mir" --extract "$work/dispatch-fee.mir"
+FASTPQ_TEST_CORE_MIR="$work/core.mir" python3.12 -B -m pytest -q pytests/scripts/fastpq_{transfer_dispatch_mir,dispatch_origin,dispatch_fee_mir}_test.py
+cargo test --locked -p iroha_core --lib trigger_lifecycle::
+```
+
+Set `FASTPQ_DISPATCH_MIR`, `FASTPQ_DISPATCH_ORIGIN_MIR` and
+`FASTPQ_DISPATCH_FEE_MIR` to `$work/core.mir` for the payment runner.
+The last two also accept the corresponding extracted selections.
+The origin replay checks the 34-block selector against Lean's control
+projection and another 18 blocks in the derived selector and three
+closures. The fee replay compares the rows emitted by
+[DispatchFeeMirReplay](tools/FastpqDispatchFeeMirReplay.lean) with Core's
+local operands. The checks pin the MIR items by hash. Intervening call
+effects and the mapping from MIR locals to live addresses remain open.
+
+<a id="metered-instruction-dispatch"></a>
+
+[DispatchNative](tools/FastpqDispatchNative.lean) executes both arm64
+adapters at their Core object offsets. Fifteen instructions reach the
+policy call. If the four entry references denote the Initial executor,
+transaction, signer and signed transfer, the projected program produces
+the recorded final world. On normal resumption with the saved stack
+words intact, five instructions restore the caller's frame, stack and
+return address. The memory model uses a separate 240-byte stack window.
+The adapter proof assumes valid references. The policy body and its
+unwind edges are outside the retained adapter instructions.
+
+[DispatchBorrow](tools/FastpqDispatchBorrow.lean) tracks the Initial
+executor clone, the loan of the transaction overlay and the signer and
+instruction borrowed from the signed payload.
+[DispatchIterator](tools/FastpqDispatchIterator.lean) constructs the
+arm64 iterator for a one-element slice. The first call yields index zero
+and the original pointer. A second call on the advanced cursor reports
+exhaustion. [DispatchCapture](tools/FastpqDispatchCapture.lean) follows
+the meter's saved arguments and packs the closure on the live item path.
+
+[DispatchConstructor](tools/FastpqDispatchConstructor.lean) models the
+arm64 fee constructor, its `Cell` and `OnceCell` initializers and the
+transaction accessor in byte memory. The first word of the 80-byte
+fee input holds the transaction pointer. Three `memcpy` calls use the
+byte-copy model below. [DispatchFee.capture](tools/FastpqDispatchFee.lean)
+follows the fee input from X3 through the meter's spill and reload.
+It reads the transaction pointer into SP+816, just beyond the scratch
+word at SP+812. The origin call loads that pointer into X1. The model
+requires valid storage and preservation of the private slots across
+omitted instructions.
+
+[DispatchFootprint.preserved](tools/FastpqDispatchFootprint.lean)
+proves that the constructor and its helpers leave every byte outside
+the 288-byte stack region and the 80-byte output buffer unchanged.
+[PlanStorage.captured_witness](../fastpq_ark/PlanStorage.lean) uses
+that result to carry the journal through construction. The initial
+world pointer, journal tag and 12-byte origin must lie outside these
+two regions.
+
+[DispatchOriginWords](tools/FastpqDispatchOriginWords.lean) records
+the Core instructions for origin selection and journal access.
+[DispatchOriginLayout](tools/FastpqDispatchOriginLayout.lean) relates
+the 12-byte arm64 value to its Rust variant. Tag 0 carries a direct item
+index at offset 4. For tag 1, the word at offset 4 indicates whether
+offset 8 holds a callback index. Tag 2 stores the invocation policy in
+byte 1 and its callback index at offset 4. Padding is unconstrained.
+
+[DispatchDecision](tools/FastpqDispatchDecision.lean) checks the eight
+conditional branches against the typed selector and follows both early
+returns. [DispatchSelect](tools/FastpqDispatchSelect.lean) constructs
+the derived origin, preserving an enclosing callback index. It follows
+`u32::try_from` and both branches of `Result::map_or`. An index above
+`u32::MAX` returns the derived value.
+[DispatchProvenance](tools/FastpqDispatchProvenance.lean) follows the
+selected result into the buffer at meter SP+6452 passed in X8. The
+meter copies eight bytes and then four bytes to SP+9360 and passes
+that address in X1 to the lifecycle scope.
+
+[DispatchJournal](tools/FastpqDispatchJournal.lean) derives the getter's
+tag byte from the journal's representation. A first word of 2 at the
+journal address means the journal is absent. The getter then returns
+tag 255 and the scope calls the callback directly. A seal alone can
+enable the origin selector without taking the wrapped branch. With a
+journal, the scope saves the previous origin and installs the selected
+one. It reloads the world pointer after the callback and restores the
+saved value in the current journal, even if the callback replaced it.
+If the journal has left the transaction, the setter leaves memory intact.
+
+[DispatchCopy](tools/FastpqDispatchCopy.lean) proves that sequential
+byte copies between disjoint ranges preserve each little-endian word.
+[DispatchPacket](tools/FastpqDispatchPacket.lean) applies this to the
+40-byte closure and its 48-byte wrapper with the State pointer.
+[DispatchLifecycle](tools/FastpqDispatchLifecycle.lean) recovers the
+same arguments on both branches of the origin tag.
+[DispatchCaller](tools/FastpqDispatchCaller.lean) tests the custody slot.
+An absent attachment enters the direct adapter. A present attachment
+stops the proof at the other branch.
+[DispatchHandoff](tools/FastpqDispatchHandoff.lean) resolves the four
+references at entry. X8 carries the indirect result buffer. Normal
+return preserves X0 and X1 through the three modeled frames.
+
+On the wrapped branch, [DispatchUnwind](tools/FastpqDispatchUnwind.lean)
+and [DispatchTransit](tools/FastpqDispatchTransit.lean) follow the five
+48-byte copies from the input of `catch_unwind` to the callback thunk.
+The thunk recovers the 40-byte closure and loads the State pointer from
+the sixth word. [DispatchPages](tools/FastpqDispatchPages.lean) proves
+how an `ADRP`/`ADD` pair encodes a callback address. `DispatchTransit`
+applies this to `do_call` and `do_catch` and checks both indirect
+`BLR` sites in `__rust_try`.
+
+[DispatchResult](tools/FastpqDispatchResult.lean) follows six copies of
+the 120-byte result back to the lifecycle frame on normal return.
+After the origin setter returns, [DispatchOutcome](tools/FastpqDispatchOutcome.lean)
+checks the first word. If it differs from the reserved panic value
+`2^64 - 2`, two further copies deliver all 120 bytes to the meter's
+result buffer. This establishes byte preservation across eight copies,
+including for a returned validation error. The inner Rust result layout
+and initialization still require a separate proof.
+
+[DispatchResume.connected](tools/FastpqDispatchResume.lean) follows the
+same policy call through the adapters and closure to the selected return
+path. On the direct path, the policy writes into the meter's own buffer.
+Two signed jumps reach the shared epilogue. On the wrapped path, the
+proof uses the copy addresses produced by the native instruction windows.
+For a normal result with a nonreserved first word, both paths preserve
+every byte from the buffer passed in X8 and restore the meter's stack
+and frame pointers and return address.
+
+[DispatchPanic](tools/FastpqDispatchPanic.lean) starts when the host
+unwinder restores the `__rust_try` frame and supplies the exception in
+X0. If the cleanup import returns two payload words, the catch path sets
+the panic marker and saves both words. The lifecycle branch recovers
+them before refusal. The native proof identifies the `panic_cannot_unwind`
+call site if cleanup itself unwinds. Exception delivery, cleanup library
+behavior, payload ownership and the native refusal and resume routines
+remain external.
+
+[DispatchMeter.verified](tools/FastpqDispatchMeter.lean) joins these
+results to the singleton path. The signed fields establish one instruction
+and no attachments. X5 carries the count and X7 encodes absent custody
+as zero. Both branches preserve the spilled custody word and deliver
+the same references for any 12-byte origin result and tag byte.
+`DispatchProvenance` specializes this result to the selected origin and
+the getter's tag. The native proofs assume that the predicate calls
+return the typed results, that the incoming registers follow the Core
+ABI and that the state layout and borrows are valid. They require
+separate stack storage, preserved private slots across intervening
+calls, normal helper returns and the specified effects of `memcpy`.
+
+[DispatchLink](tools/FastpqDispatchLink.lean) relates the two arm64
+branch decoders. [DispatchSites](tools/FastpqDispatchSites.lean)
+collects all 56 direct calls in the retained windows, including 20
+`memcpy` sites.
+[DispatchImage.image](tools/FastpqDispatchImage.lean) gives the exact
+conditions for installing these calls and both callback address pairs
+in one text image. The placed instructions and targets must fit the
+64-bit address space and meet the alignment and signed displacement
+bounds. Calls sharing a word must agree on their target. No `BL` can
+share a word with either `ADRP` or `ADD`. For fixed prior text and symbol
+addresses the result is unique and preserves every other word.
+The example places one `ADRP` and its `ADD` on opposite sides of a page
+boundary. Symbol resolution, veneers, the original text and the loaded
+node's executable mappings remain open.
+
+The payment runner compares 67 windows containing 910 arm64 words
+against the adapter, caller, iterator and unwind records. The caller
+check covers 51 windows and 616 words. Of these, 31 windows and 335
+words cover origin selection and journal access. The unwind records
+include two indirect calls and four `PAGE21`/`PAGEOFF12`
+relocations. The object replay uses test placements for unlinked symbols.
+Run the retained checks from the repository root.
+
+```sh
+python3.12 -B scripts/formal/fastpq_dispatch_native.py --check
+python3.12 -B scripts/formal/fastpq_dispatch_caller.py --check
+python3.12 -B scripts/formal/fastpq_dispatch_iterator.py --check
+python3.12 -B scripts/formal/fastpq_dispatch_unwind.py --check
+python3.12 -B -m pytest -q pytests/scripts/fastpq_dispatch_{native,caller,iterator,unwind,sites}_test.py
+```
+
+For the original object records, export `FASTPQ_DISPATCH_RLIB` and
+`FASTPQ_DISPATCH_ITERATOR_RLIB` as the absolute paths of the pinned arm64
+`iroha_core` and `iroha_data_model` development archives, respectively.
+The payment runner and tests use these variables. The iterator checker
+requires both archives to match the Core calls to the data model symbols.
+
+```sh
+python3.12 -B scripts/formal/fastpq_dispatch_native.py --check --rlib "$FASTPQ_DISPATCH_RLIB"
+python3.12 -B scripts/formal/fastpq_dispatch_caller.py --check --rlib "$FASTPQ_DISPATCH_RLIB"
+python3.12 -B scripts/formal/fastpq_dispatch_unwind.py --check --rlib "$FASTPQ_DISPATCH_RLIB"
+python3.12 -B scripts/formal/fastpq_dispatch_iterator.py --check \
+  --rlib "$FASTPQ_DISPATCH_ITERATOR_RLIB" --core-rlib "$FASTPQ_DISPATCH_RLIB"
+```
+
 [PlanPayment.principal](tools/FastpqPlanPayment.lean) derives those
 replay and lookup facts for a successfully materialized transfer. The
 producer decodes the signed fields, runs the registered transfer in the
@@ -3071,15 +3359,36 @@ the input overlay and every modeled iterator instruction preserve the
 bytes and permissions, including the rebased pointers. This result uses
 the two reserved slots and a caller that resumes through register updates.
 
-[BundleProcessLoop](tools/FastpqBundleProcessLoop.lean) follows the
-execution-effect loop with the caller image and provider in one process.
-Given a full reservation and separate input storage, Lean finds space
-for the provider and scratch region outside the 826 pages. Each iteration
-uses the memory left by the descriptor lookup. [BundleProcess](tools/FastpqBundleProcess.lean)
-reads the frame, limits, branch and verifier wrapper from that map. The
-loop recovers the ordered roots and work total for both binding orders.
-The caller between instruction windows and the verifier body still use
-their modeled semantics.
+[BundleProcessLoop](tools/FastpqBundleProcessLoop.lean) places the provider
+and local storage outside the 826-page caller image. The input storage is
+separate. [BundleWindows](tools/FastpqBundleWindows.lean) loads 138 instructions
+in eight caller blocks from that image. [BundleTrace](tools/FastpqBundleTrace.lean)
+uses the null descriptor to stop before borrowing the next frame. On a live
+iteration [BundleHandoff](tools/FastpqBundleHandoff.lean) reconstructs the
+ordinal, descriptor, slice address, length and allocation ceiling from two
+register returns and a read of the current process. The byte copies in
+[BundleLimits](tools/FastpqBundleLimits.lean) check source and destination
+access for the relation and the nine limits on a normalized stack.
+
+After a successful work update, [BundleRootBytes](tools/FastpqBundleRootBytes.lean)
+identifies the row commitment with the 32 bytes starting at offset 41 of
+that child's Norito frame. [BundleRootImage](tools/FastpqBundleRootImage.lean)
+fetches the caller and getter from the same image. Starting with the typed
+child result, [BundleRootCall](tools/FastpqBundleRootCall.lean) follows two
+16-byte transfers to the argument of the external push stub.
+[BundleRootStore](tools/FastpqBundleRootStore.lean) models a push within the
+allocated capacity. It reads a 24-byte header, writes the element and
+increments the length. [BundleRootVector](tools/FastpqBundleRootVector.lean)
+proves that the initialized prefix contains the exact input commitments in
+order for either binding order. The vector holds at most 128 commitments.
+
+The proof constructs disjoint storage and uses the modeled allocator result,
+the push contract, the successful batch continuation and the typed verifier
+body. The iterator's local cursor and normalized caller positions still need
+a common host frame. Run `FastpqBundleWindowTests.lean` and
+`FastpqBundleRootTests.lean` with the payment imports. Setting
+`FASTPQ_TEST_BUNDLE` to the retained Mach-O file adds a byte comparison
+against that file.
 
 [FundedRows](tools/FastpqFundedRows.lean) connects the two sorts in
 `funded_preparation.rs`. The first assigns one index per distinct key.
@@ -3120,7 +3429,7 @@ decoder ignores the seven padding bytes. Pointer provenance, physical
 allocation and release, unwinding, the compiled sort and the machine
 instructions for these reads and writes remain open.
 
-The standalone payment runner builds the four ledger tools with the
+The standalone payment runner builds the nine ledger tools with the
 Iroha sources in the checkout or the supplied `FASTPQ_LEDGER_PROJECT`.
 The [joint proof](../fastpq_ark/PlanBounds.lean) imports the same handler
 into the soundness experiment. In `PlanBounds.captured` the handler and

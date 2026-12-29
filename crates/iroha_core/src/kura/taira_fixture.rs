@@ -34,6 +34,7 @@ const PUBLIC_ORIGINALS: [&[u8]; 3] = [
 pub(crate) struct ArchiveFixture {
     _home: tempfile::TempDir,
     root: PrivateDirectory,
+    // Only the local archive mutation tests need the staging handle after setup.
     #[cfg(test)]
     staged: PrivateDirectory,
     origin: TairaOriginV1,

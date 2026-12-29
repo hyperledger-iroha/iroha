@@ -101,7 +101,7 @@ LAYOUTS = {
     "HeightConfig": {"epoch": 0, "committee": 1, "params": 2},
 }
 # The fields of `Core` the programs read, by index.
-CORE_FIELDS = {"crypto": 1, "height": 20, "cfg": 22, "timeouts": 55, "high_tc": 57, "cert_cache": 58}
+CORE_FIELDS = {"crypto": 1, "height": 20, "cfg": 22, "timeouts": 55, "high_tc": 57, "alternate_tc": 58, "cert_cache": 59}
 
 OPERATORS = {
     # name: (program, pattern with one group, allowed operators)

@@ -18,7 +18,7 @@ from the unoptimized dev-profile MIR of `iroha_sumeragi`:
 * the view write of `advance_to` (bb0-bb2), the advance test that follows the
   lock step of `on_qc` (bb37-bb42), and the advance of `on_verified_tc` (its
   `checked_add` overflow exit, bb0-bb3, and from its `on_qc(tc.high_pqc, Tc)` call,
-  bb10-bb25), with their comparisons;
+  bb29-bb44), with their comparisons;
 * the windows in which the invariant can be broken (between the lock store and
   the advance): every `Core` call in them reaches no `sign_timeout`, no writer
   of the view, the lock or `awaiting`, and no `on_qc`/`on_verified_tc`;
@@ -64,9 +64,9 @@ def require(test, detail):
 
 LAYOUT = {
     "Core": {"awaiting": 19, "height": 20, "view": 21, "safety": 32, "timeout_view": 33,
-             "mine": 40, "high_pqc": 56, "high_tc": 57},
+             "mine": 40, "high_pqc": 56, "high_tc": 57, "alternate_tc": 58},
     "Qc": {"view": 4, "block_hash": 5},
-    "SafetyRecord": {"first_prepare": 12},
+    "SafetyRecord": {"alternate_tc": 12, "first_prepare": 13},
     "TimeoutCert": {"view": 3, "high_pqc": 6},
     "Mine": {"prepare": 1, "commit": 2, "timeout": 3},
 }
@@ -321,7 +321,7 @@ LEARN = """
 41 _79 = copy ((*_1).21: u64); | _78 = REL(copy _27, move _79); | switchInt(move _78) -> [0: bb43, otherwise: bb42];
 42 _80 = timeout::<impl Core>::advance_to(copy _1, copy _27, const false) -> [return: bb94, unwind: bb85];
 43 switchInt(copy _68) -> [0: bb47, otherwise: bb44];
-44 _82 = &((*_1).60: std::collections::BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>); | _83 = &_28; | _81 = BTreeMap::<Hash32, AvailableBody>::contains_key::<Hash32>(move _82, copy _83) -> [return: bb45, unwind: bb85];
+44 _82 = &((*_1).61: std::collections::BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>); | _83 = &_28; | _81 = BTreeMap::<Hash32, AvailableBody>::contains_key::<Hash32>(move _82, copy _83) -> [return: bb45, unwind: bb85];
 45 switchInt(move _81) -> [0: bb46, otherwise: bb47];
 46 _85 = copy ((*_1).20: u64); | _120 = const false; | _86 = move _32; | _84 = machine::sync::<impl Core>::want(copy _1, copy _28, move _85, move _86) -> [return: bb95, unwind: bb85];
 47 _88 = &_3; | _89 = const machine::votes::<impl machine::Core>::on_qc::promoted[1]; | _87 = <PqcVia as PartialEq>::eq(move _88, move _89) -> [return: bb48, unwind: bb85];
@@ -331,35 +331,63 @@ LEARN = """
 95 goto -> bb47;
 """
 
-# on_verified_tc: the overflow exit of checked_add(tc.view, 1) (bb0-bb3), then from the on_qc call
-# on the TC's high_pqc to advance_to(tc.view + 1, true) (bb10-bb36). The high-TC write
-# (bb4-bb8) is pinned by sumeragi_verified_tc_mir.py and the learn template.
+# The first checked_add guards all effects, including witness retention. On a finite
+# next view the TC update rejoins bb29 before the lock step at bb31. The high-TC
+# selection and the witness update are also checked by sumeragi_verified_tc_mir.py.
 VERIFIED_TC = """
-0 _44 = const false; | _45 = const false; | _44 = const true; | _6 = copy (_2.3: u64); | _5 = core::num::<impl u64>::checked_add(move _6, const 1_u64) -> [return: bb1, unwind: bb33];
-1 _7 = discriminant(_5); | switchInt(move _7) -> [1: bb2, 0: bb3, otherwise: bb34];
-2 _4 = copy ((_5 as Some).0: u64); | _10 = &((*_1).57: std::option::Option<message::TimeoutCert>); | _9 = std::option::Option::<TimeoutCert>::as_ref(move _10) -> [return: bb4, unwind: bb33];
-3 drop(_2) -> [return: bb27, unwind continue];
-10 _17 = &(_2.6: std::option::Option<message::Qc>); | _16 = <std::option::Option<Qc> as Clone>::clone(move _17) -> [return: bb11, unwind: bb33];
-11 _18 = discriminant(_16); | switchInt(move _18) -> [1: bb12, 0: bb13, otherwise: bb34];
-12 _19 = move ((_16 as Some).0: message::Qc); | _21 = PqcVia::Tc; | _20 = votes::<impl Core>::on_qc(copy _1, copy _19, move _21) -> [return: bb35, unwind: bb33];
-13 _23 = copy (_2.3: u64); | _24 = copy ((*_1).21: u64); | _22 = REL(move _23, move _24); | switchInt(move _22) -> [0: bb26, otherwise: bb14];
-14 _25 = copy ((*_1).19: bool); | switchInt(move _25) -> [0: bb15, otherwise: bb26];
-15 _27 = &((*_1).23: topology::Topology); | _26 = Topology::leader(move _27, copy _4) -> [return: bb16, unwind: bb33];
-16 _30 = std::option::Option::<u32>::Some(copy _26); | _29 = &_30; | _33 = &(*_1); | _32 = Core::my_index(move _33) -> [return: bb17, unwind: bb33];
-17 _31 = &_32; | _28 = <std::option::Option<u32> as PartialEq>::ne(move _29, move _31) -> [return: bb18, unwind: bb33];
-18 switchInt(move _28) -> [0: bb25, otherwise: bb19];
-19 switchInt(copy _3) -> [0: bb20, otherwise: bb25];
-20 _35 = &(*_1); | _34 = Core::member_key(move _35, copy _26) -> [return: bb21, unwind: bb33];
-21 _36 = discriminant(_34); | switchInt(move _36) -> [1: bb22, 0: bb25, otherwise: bb34];
-22 _37 = move ((_34 as Some).0: types::PublicKey); | _45 = const true; | _39 = move _37; | _44 = const false; | _42 = move _2; | _41 = Box::<TimeoutCert>::new(move _42) -> [return: bb23, unwind: bb31];
-23 _40 = WireMessage::Tc(move _41); | _45 = const false; | _38 = Core::send(copy _1, move _39, move _40) -> [return: bb24, unwind: bb31];
-24 _45 = const false; | goto -> bb25;
-25 _43 = timeout::<impl Core>::advance_to(copy _1, copy _4, const true) -> [return: bb36, unwind: bb33];
-26 switchInt(copy _44) -> [0: bb27, otherwise: bb29];
-27 return;
-29 drop(_2) -> [return: bb27, unwind continue];
-35 goto -> bb13;
-36 goto -> bb26;
+0 _66 = const false; | _64 = const false; | _67 = const false; | _65 = const false; | _66 = const true; | _6 = copy (_2.3: u64); | _5 = core::num::<impl u64>::checked_add(move _6, const 1_u64) -> [return: bb1, unwind: bb60];
+1 _7 = discriminant(_5); | switchInt(move _7) -> [1: bb2, 0: bb3, otherwise: bb61];
+2 _4 = copy ((_5 as Some).0: u64); | _10 = &((*_1).57: std::option::Option<message::TimeoutCert>); | _9 = std::option::Option::<TimeoutCert>::as_ref(move _10) -> [return: bb4, unwind: bb60];
+3 drop(_2) -> [return: bb46, unwind continue];
+4 _12 = &(_2.3: u64); | _11 = {closure@crates/iroha_sumeragi/src/machine/timeout.rs:264:45: 264:48} { tc: move _12 }; | _8 = std::option::Option::<&TimeoutCert>::is_none_or::<{closure@crates/iroha_sumeragi/src/machine/timeout.rs:264:45: 264:48}>(move _9, move _11) -> [return: bb5, unwind: bb60];
+5 switchInt(move _8) -> [0: bb28, otherwise: bb6];
+6 _14 = &mut ((*_1).57: std::option::Option<message::TimeoutCert>); | _16 = &_2; | _15 = <TimeoutCert as Clone>::clone(move _16) -> [return: bb7, unwind: bb60];
+7 _13 = std::option::Option::<TimeoutCert>::replace(move _14, move _15) -> [return: bb8, unwind: bb60];
+8 _65 = const true; | _18 = &(_2.6: std::option::Option<message::Qc>); | _17 = std::option::Option::<Qc>::is_none(move _18) -> [return: bb9, unwind: bb58];
+9 switchInt(move _17) -> [0: bb13, otherwise: bb10];
+10 _19 = std::option::Option::<Box<TimeoutCert>>::None; | drop(((*_1).58: std::option::Option<std::boxed::Box<message::TimeoutCert>>)) -> [return: bb11, unwind: bb12];
+11 ((*_1).58: std::option::Option<std::boxed::Box<message::TimeoutCert>>) = move _19; | goto -> bb26;
+13 _20 = discriminant(_13); | switchInt(move _20) -> [1: bb14, 0: bb26, otherwise: bb61];
+14 _65 = const false; | _64 = const true; | _21 = move ((_13 as Some).0: message::TimeoutCert); | _26 = &(_21.6: std::option::Option<message::Qc>); | _25 = std::option::Option::<Qc>::as_ref(move _26) -> [return: bb15, unwind: bb55];
+15 _24 = std::option::Option::<&Qc>::map::<Hash32, {closure@crates/iroha_sumeragi/src/machine/timeout.rs:271:46: 271:49}>(move _25, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/timeout.rs:271:46: 271:49}) -> [return: bb16, unwind: bb55];
+16 _23 = &_24; | _30 = &(_2.6: std::option::Option<message::Qc>); | _29 = std::option::Option::<Qc>::as_ref(move _30) -> [return: bb17, unwind: bb55];
+17 _28 = std::option::Option::<&Qc>::map::<Hash32, {closure@crates/iroha_sumeragi/src/machine/timeout.rs:272:49: 272:52}>(move _29, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/timeout.rs:272:49: 272:52}) -> [return: bb18, unwind: bb55];
+18 _27 = &_28; | _22 = <std::option::Option<Hash32> as PartialEq>::ne(move _23, move _27) -> [return: bb19, unwind: bb55];
+19 switchInt(move _22) -> [0: bb24, otherwise: bb20];
+20 _64 = const false; | _33 = move _21; | _32 = Box::<TimeoutCert>::new(move _33) -> [return: bb21, unwind: bb55];
+21 _31 = std::option::Option::<Box<TimeoutCert>>::Some(move _32); | drop(((*_1).58: std::option::Option<std::boxed::Box<message::TimeoutCert>>)) -> [return: bb22, unwind: bb23];
+22 ((*_1).58: std::option::Option<std::boxed::Box<message::TimeoutCert>>) = move _31; | goto -> bb24;
+24 switchInt(copy _64) -> [0: bb25, otherwise: bb48];
+25 _64 = const false; | goto -> bb26;
+26 _68 = discriminant(_13); | switchInt(move _68) -> [1: bb49, 0: bb27, otherwise: bb61];
+27 _65 = const false; | goto -> bb29;
+28 _35 = &_2; | _34 = timeout::<impl Core>::remember_alternate(copy _1, copy _35) -> [return: bb62, unwind: bb60];
+29 _37 = &(_2.6: std::option::Option<message::Qc>); | _36 = <std::option::Option<Qc> as Clone>::clone(move _37) -> [return: bb30, unwind: bb60];
+30 _38 = discriminant(_36); | switchInt(move _38) -> [1: bb31, 0: bb32, otherwise: bb61];
+31 _39 = move ((_36 as Some).0: message::Qc); | _41 = PqcVia::Tc; | _40 = votes::<impl Core>::on_qc(copy _1, copy _39, move _41) -> [return: bb63, unwind: bb60];
+32 _43 = copy (_2.3: u64); | _44 = copy ((*_1).21: u64); | _42 = REL(move _43, move _44); | switchInt(move _42) -> [0: bb45, otherwise: bb33];
+33 _45 = copy ((*_1).19: bool); | switchInt(move _45) -> [0: bb34, otherwise: bb45];
+34 _47 = &((*_1).23: topology::Topology); | _46 = Topology::leader(move _47, copy _4) -> [return: bb35, unwind: bb60];
+35 _50 = std::option::Option::<u32>::Some(copy _46); | _49 = &_50; | _53 = &(*_1); | _52 = Core::my_index(move _53) -> [return: bb36, unwind: bb60];
+36 _51 = &_52; | _48 = <std::option::Option<u32> as PartialEq>::ne(move _49, move _51) -> [return: bb37, unwind: bb60];
+37 switchInt(move _48) -> [0: bb44, otherwise: bb38];
+38 switchInt(copy _3) -> [0: bb39, otherwise: bb44];
+39 _55 = &(*_1); | _54 = Core::member_key(move _55, copy _46) -> [return: bb40, unwind: bb60];
+40 _56 = discriminant(_54); | switchInt(move _56) -> [1: bb41, 0: bb44, otherwise: bb61];
+41 _57 = move ((_54 as Some).0: types::PublicKey); | _67 = const true; | _59 = move _57; | _66 = const false; | _62 = move _2; | _61 = Box::<TimeoutCert>::new(move _62) -> [return: bb42, unwind: bb53];
+42 _60 = WireMessage::Tc(move _61); | _67 = const false; | _58 = Core::send(copy _1, move _59, move _60) -> [return: bb43, unwind: bb53];
+43 _67 = const false; | goto -> bb44;
+44 _63 = timeout::<impl Core>::advance_to(copy _1, copy _4, const true) -> [return: bb64, unwind: bb60];
+45 switchInt(copy _66) -> [0: bb46, otherwise: bb51];
+46 return;
+48 drop(_21) -> [return: bb25, unwind: bb58];
+49 switchInt(copy _65) -> [0: bb27, otherwise: bb50];
+50 drop(((_13 as Some).0: message::TimeoutCert)) -> [return: bb27, unwind: bb60];
+51 drop(_2) -> [return: bb46, unwind continue];
+61 unreachable;
+62 goto -> bb29;
+63 goto -> bb32;
+64 goto -> bb45;
 """
 
 # Normal blocks of on_qc's TC-route return (bb48 -> bb69 -> return; bb90 is `unreachable`).
@@ -426,16 +454,18 @@ def windows(mir):
             require(trace._call(row) is None, f"on_qc TC-route return bb{bb}: {row}")
 
     tc = _blocks(mir, "on_verified_tc")
-    require(sorted(b for b, (clean, _) in tc.items() if not clean)
-            == [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-                25, 26, 27, 29, 34, 35, 36], "on_verified_tc normal blocks")
+    require({b for b, (clean, _) in tc.items() if not clean}
+            == {int(row.split(" ", 1)[0]) for row in VERIFIED_TC.strip().splitlines()},
+            "on_verified_tc normal blocks")
     tc_rel = _match("on_verified_tc", tc, VERIFIED_TC)
+    # The older/equal TC path may store a witness, never advance or sign.
+    hazard_free(mir, "remember_alternate")
     for f in TC_WINDOW:
         hazard_free(mir, f)
 
     advance = _blocks(mir, "advance_to")
     adv_rel = _match("advance_to", advance, ADVANCE)
-    return {"advance": adv_rel[0], "learn": learn[41], "tc": tc_rel[13],
+    return {"advance": adv_rel[0], "learn": learn[41], "tc": tc_rel[32],
             "lockGuard": relations}
 
 
@@ -462,7 +492,7 @@ def routes(mir):
     require(found == ROUTES, f"on_qc routes {found}")
     tc = [(f, bb) for f, (_, blocks, _) in graph(mir).items() for bb, (clean, rows) in blocks.items()
           for r in rows if re.search(r"\bPqcVia::Tc\b", r)]
-    require(tc == [("on_verified_tc", 12)], f"PqcVia::Tc constructions {tc}")
+    require(tc == [("on_verified_tc", 31)], f"PqcVia::Tc constructions {tc}")
     return found
 
 
@@ -567,14 +597,15 @@ def sites(mir):
 # Fresh entry: select_keys' safety write, SafetyRecord::fresh, and enter_height's frame
 
 FRESH_FIELDS = {"prepare": "prepare", "prepare_signature": "signature", "lock": "lock",
-                "timeout": "timeout", "high_tc": "highTc", "first_prepare": "firstPrepare"}
+                "timeout": "timeout", "high_tc": "highTc", "alternate_tc": "alternateTc",
+                "first_prepare": "firstPrepare"}
 
 SELECT_SAFETY = """
 19 _28 = std::option::Option::<Me>::None; | ((*_1).31: std::option::Option<machine::Me>) = move _28; | _29 = std::option::Option::<SafetyRecord>::None; | drop(((*_1).32: std::option::Option<safety::SafetyRecord>)) -> [return: bb20, unwind: bb21];
 20 ((*_1).32: std::option::Option<safety::SafetyRecord>) = move _29; | _32 = copy ((*_1).20: u64); | _31 = LocalFault::KeyConflict { height: move _32 }; | _30 = Core::local_fault(copy _1, move _31) -> [return: bb22, unwind: bb36];
-26 _40 = copy _26; | ((*_1).31: std::option::Option<machine::Me>) = move _40; | _44 = copy _26; | _43 = std::option::Option::<Me>::filter::<{closure@crates/iroha_sumeragi/src/machine/round.rs:372:21: 372:25}>(move _44, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/round.rs:372:21: 372:25}) -> [return: bb27, unwind: bb36];
-27 _46 = &((*_1).6: std::vec::Vec<machine::LocalKey>); | _45 = {closure@crates/iroha_sumeragi/src/machine/round.rs:373:23: 373:27} { self: move _46 }; | _42 = std::option::Option::<Me>::and_then::<&machine::LocalKey, {closure@crates/iroha_sumeragi/src/machine/round.rs:373:23: 373:27}>(move _43, move _45) -> [return: bb28, unwind: bb36];
-28 _41 = std::option::Option::<&machine::LocalKey>::map::<types::PublicKey, {closure@crates/iroha_sumeragi/src/machine/round.rs:374:18: 374:23}>(move _42, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/round.rs:374:18: 374:23}) -> [return: bb29, unwind: bb36];
+26 _40 = copy _26; | ((*_1).31: std::option::Option<machine::Me>) = move _40; | _44 = copy _26; | _43 = std::option::Option::<Me>::filter::<{closure@crates/iroha_sumeragi/src/machine/round.rs:373:21: 373:25}>(move _44, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/round.rs:373:21: 373:25}) -> [return: bb27, unwind: bb36];
+27 _46 = &((*_1).6: std::vec::Vec<machine::LocalKey>); | _45 = {closure@crates/iroha_sumeragi/src/machine/round.rs:374:23: 374:27} { self: move _46 }; | _42 = std::option::Option::<Me>::and_then::<&machine::LocalKey, {closure@crates/iroha_sumeragi/src/machine/round.rs:374:23: 374:27}>(move _43, move _45) -> [return: bb28, unwind: bb36];
+28 _41 = std::option::Option::<&machine::LocalKey>::map::<types::PublicKey, {closure@crates/iroha_sumeragi/src/machine/round.rs:375:18: 375:23}>(move _42, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/round.rs:375:18: 375:23}) -> [return: bb29, unwind: bb36];
 30 drop(((*_1).32: std::option::Option<safety::SafetyRecord>)) -> [return: bb31, unwind: bb32];
 31 ((*_1).32: std::option::Option<safety::SafetyRecord>) = move _47; | drop(_9) -> [return: bb33, unwind: bb37];
 """
@@ -598,7 +629,7 @@ ENTRY_WRITES = [
 ]
 ENTRY_VALUES = [
     (23, "_47 = std::option::Option::<u64>::None;"),
-    (24, "_49 = <Mine as Default>::default() -> [return: bb26, unwind: bb88];"),
+    (24, "_49 = <Mine as Default>::default() -> [return: bb26, unwind: bb90];"),
     (37, "_61 = std::option::Option::<Qc>::None;"),
 ]
 SIGNER_WRITERS = {"try_prepare", "record_vote", "sign_timeout", "persist", "propose_block",
@@ -622,8 +653,8 @@ def fresh_entry(mir):
     stores = [(clean, row) for clean, code in body.values() for row in code
               if row.startswith("((*_2).") and " = " in row]
     # A non-Copy signature makes the assignment drop the previous value.
-    # Both the normal and unwind paths write the same new pair to field 12.
-    target = "((*_2).12: std::option::Option<(safety::RecordedVote, types::signatures::IndividualWire)>) = move _53;"
+    # Both the normal and unwind paths write the same new pair to field 13.
+    target = "((*_2).13: std::option::Option<(safety::RecordedVote, types::signatures::IndividualWire)>) = move _53;"
     require(sorted(stores) == [(False, target), (True, target)],
             "replay dispatch destination")
     blocks = _blocks(mir, "select_keys")
@@ -653,7 +684,7 @@ def fresh_entry(mir):
     require(rows[-1] == "return;", "SafetyRecord::fresh return")
     agg = [r for r in rows if r.startswith("_0 = SafetyRecord { ")]
     require(len(agg) == 1, "SafetyRecord::fresh aggregate")
-    empty = re.compile(r"(_\d+) = std::option::Option::<(?:\w+|\(RecordedVote, IndividualWire\))>::None;")
+    empty = re.compile(r"(_\d+) = std::option::Option::<(?:\w+|Box<TimeoutCert>|\(RecordedVote, IndividualWire\))>::None;")
     nones = {m[1] for r in rows if (m := empty.fullmatch(r))}
     operands = dict(re.findall(r"(\w+): (?:move|copy) (_\d+)", agg[0]))
     image = {}
@@ -753,7 +784,7 @@ Both the store (bb33–bb35, then `prune_bodies`) and the keep exit (bb32) reach
 def learnAdvances (exit : LockExit) (via : PqcVia) (c view : View) : Bool :=
   (exit == .store || exit == .keep) && via != .tc && {_cmp(rel['learn'], 'c', 'view')}
 
-/-- `on_verified_tc` (bb0–bb3, then after its `on_qc(tc.high_pqc, Tc)` call, bb13–bb25): the view
+/-- `on_verified_tc` (bb0–bb3, then after its `on_qc(tc.high_pqc, Tc)` call, bb32–bb44): the view
 it passes to `advance_to(_, true)`, if it calls it. `checked_add(tc.view, 1)` fails at `u64::MAX`,
 where the call returns before any other effect. -/
 def tcNext (t view : View) (awaiting : Bool) : Option View :=

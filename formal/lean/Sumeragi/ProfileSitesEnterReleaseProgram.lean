@@ -27,7 +27,7 @@ inductive Op where
   deriving DecidableEq, Repr
 
 def entryOps (sameParent hasTopology halted hasRestore : Bool) : List Op :=
-  ((if sameParent then ([.write "hint" "currentHint", .write "awaiting" "false", .write "height" "target", .write "view" "0", .call "reset_view", .write "late_entry" "late", .write "timeout_view" "none", .write "proposal" "none", .write "mine" "defaultMine", .call "clear_control_received", .call "clear_answered", .write "votes" "emptyPools", .write "timeouts" "emptyTimeouts", .write "high_pqc" "none", .write "high_tc" "none", .call "clear_exec", .call "reset_cert_cache", .call "clear_reported", .write "cfg" "config"] ++ (if hasTopology then ([.write "topo" "newTopo", .write "rnd" "initialRound", .call "update_t_max", .call "retain_configs", .call "prune_probe", .call "select_keys", .call "prune_bodies", .call "take_restore"] ++ (if halted then [] else ((if hasRestore then [.call "restore_round"] else [.call "propose"])))) else ([.write "rnd" "initialRound", .call "update_t_max", .call "retain_configs", .call "prune_probe", .call "select_keys", .call "prune_bodies", .call "take_restore"] ++ (if halted then [] else ((if hasRestore then [.call "restore_round"] else [.call "propose"])))))) else ([.write "hint" "reconstructedHint", .write "awaiting" "false", .write "height" "target", .write "view" "0", .call "reset_view", .write "late_entry" "late", .write "timeout_view" "none", .write "proposal" "none", .write "mine" "defaultMine", .call "clear_control_received", .call "clear_answered", .write "votes" "emptyPools", .write "timeouts" "emptyTimeouts", .write "high_pqc" "none", .write "high_tc" "none", .call "clear_exec", .call "reset_cert_cache", .call "clear_reported", .write "cfg" "config"] ++ (if hasTopology then ([.write "topo" "newTopo", .write "rnd" "initialRound", .call "update_t_max", .call "retain_configs", .call "prune_probe", .call "select_keys", .call "prune_bodies", .call "take_restore"] ++ (if halted then [] else ((if hasRestore then [.call "restore_round"] else [.call "propose"])))) else ([.write "rnd" "initialRound", .call "update_t_max", .call "retain_configs", .call "prune_probe", .call "select_keys", .call "prune_bodies", .call "take_restore"] ++ (if halted then [] else ((if hasRestore then [.call "restore_round"] else [.call "propose"]))))))))
+  ((if sameParent then ([.write "hint" "currentHint", .write "awaiting" "false", .write "height" "target", .write "view" "0", .call "reset_view", .write "late_entry" "late", .write "timeout_view" "none", .write "proposal" "none", .write "mine" "defaultMine", .call "clear_control_received", .call "clear_answered", .write "votes" "emptyPools", .write "timeouts" "emptyTimeouts", .write "high_pqc" "none", .write "high_tc" "none", .write "alternate_tc" "none", .call "clear_exec", .call "reset_cert_cache", .call "clear_reported", .write "cfg" "config"] ++ (if hasTopology then ([.write "topo" "newTopo", .write "rnd" "initialRound", .call "update_t_max", .call "retain_configs", .call "prune_probe", .call "select_keys", .call "prune_bodies", .call "take_restore"] ++ (if halted then [] else ((if hasRestore then [.call "restore_round"] else [.call "propose"])))) else ([.write "rnd" "initialRound", .call "update_t_max", .call "retain_configs", .call "prune_probe", .call "select_keys", .call "prune_bodies", .call "take_restore"] ++ (if halted then [] else ((if hasRestore then [.call "restore_round"] else [.call "propose"])))))) else ([.write "hint" "reconstructedHint", .write "awaiting" "false", .write "height" "target", .write "view" "0", .call "reset_view", .write "late_entry" "late", .write "timeout_view" "none", .write "proposal" "none", .write "mine" "defaultMine", .call "clear_control_received", .call "clear_answered", .write "votes" "emptyPools", .write "timeouts" "emptyTimeouts", .write "high_pqc" "none", .write "high_tc" "none", .write "alternate_tc" "none", .call "clear_exec", .call "reset_cert_cache", .call "clear_reported", .write "cfg" "config"] ++ (if hasTopology then ([.write "topo" "newTopo", .write "rnd" "initialRound", .call "update_t_max", .call "retain_configs", .call "prune_probe", .call "select_keys", .call "prune_bodies", .call "take_restore"] ++ (if halted then [] else ((if hasRestore then [.call "restore_round"] else [.call "propose"])))) else ([.write "rnd" "initialRound", .call "update_t_max", .call "retain_configs", .call "prune_probe", .call "select_keys", .call "prune_bodies", .call "take_restore"] ++ (if halted then [] else ((if hasRestore then [.call "restore_round"] else [.call "propose"]))))))))
 
 
 structure Record where
@@ -207,51 +207,53 @@ def restoreCheckpointWith (r : RestoreSignals) (stageTail : List Op) : List Op :
   let s4 : List Op := [.call "resume_view"]
   let s5 : List Op := [.write "high_pqc" "record.lock"]
   let s6 : List Op := [.write "high_tc" "record.high_tc"]
-  let s7 : List Op := [.call "timeout_view"]
-  let s8 : List Op := [.write "timeout_view" "timeoutView"]
-  let s9 : List Op := [.write "view" "resumed"]
-  let s10 : List Op := [.call "round"]
-  let s11 : List Op := s9 ++ s10
-  let s12 : List Op := [.write "rnd" "round"]
-  let s13 : List Op := [.write "stage" "core.hint"]
-  let s74 : List Op := s13 ++ stageTail
-  let s75 : List Op := s12 ++ s74
-  let s76 : List Op := s11 ++ s75
-  let s77 : List Op := if (decide (resolved > r.oldView)) then s76 else s74
-  let s78 : List Op := s8 ++ s77
-  let s79 : List Op := s7 ++ s78
-  let s80 : List Op := s6 ++ s79
-  let s81 : List Op := s5 ++ s80
-  let s82 : List Op := s4 ++ s81
-  let s83 : List Op := s3 ++ s82
-  let s84 : List Op := s2 ++ s83
-  let s85 : List Op := if r.highTc.isSome then s84 else s82
-  let s86 : List Op := if r.signer then s85 else []
-  let s87 : List Op := s1 ++ s86
-  let s88 : List Op := [.call "halt_inconsistent"]
-  let s89 : List Op := if r.«matches» then s87 else s88
-  let s90 : List Op := s0 ++ s89
-  let s91 : List Op := [.call "cache_parent"]
-  let s92 : List Op := s91 ++ s85
-  let s93 : List Op := if r.signer then s92 else []
-  let s94 : List Op := s1 ++ s93
-  let s95 : List Op := if r.«matches» then s94 else s88
-  let s96 : List Op := s0 ++ s95
-  let s97 : List Op := [.call "cache_lock"]
-  let s98 : List Op := s97 ++ s85
-  let s99 : List Op := if r.signer then s98 else []
-  let s100 : List Op := s1 ++ s99
-  let s101 : List Op := if r.«matches» then s100 else s88
-  let s102 : List Op := s0 ++ s101
-  let s103 : List Op := s97 ++ s92
-  let s104 : List Op := if r.signer then s103 else []
-  let s105 : List Op := s1 ++ s104
-  let s106 : List Op := if r.«matches» then s105 else s88
-  let s107 : List Op := s0 ++ s106
-  let s108 : List Op := if r.parentQC then s107 else s102
-  let s109 : List Op := if r.parentQC then s96 else s90
-  let s110 : List Op := if r.lock.isSome then s108 else s109
-  s110
+  let s7 : List Op := [.write "alternate_tc" "record.alternate_tc"]
+  let s8 : List Op := [.call "timeout_view"]
+  let s9 : List Op := [.write "timeout_view" "timeoutView"]
+  let s10 : List Op := [.write "view" "resumed"]
+  let s11 : List Op := [.call "round"]
+  let s12 : List Op := s10 ++ s11
+  let s13 : List Op := [.write "rnd" "round"]
+  let s14 : List Op := [.write "stage" "core.hint"]
+  let s75 : List Op := s14 ++ stageTail
+  let s76 : List Op := s13 ++ s75
+  let s77 : List Op := s12 ++ s76
+  let s78 : List Op := if (decide (resolved > r.oldView)) then s77 else s75
+  let s79 : List Op := s9 ++ s78
+  let s80 : List Op := s8 ++ s79
+  let s81 : List Op := s7 ++ s80
+  let s82 : List Op := s6 ++ s81
+  let s83 : List Op := s5 ++ s82
+  let s84 : List Op := s4 ++ s83
+  let s85 : List Op := s3 ++ s84
+  let s86 : List Op := s2 ++ s85
+  let s87 : List Op := if r.highTc.isSome then s86 else s84
+  let s88 : List Op := if r.signer then s87 else []
+  let s89 : List Op := s1 ++ s88
+  let s90 : List Op := [.call "halt_inconsistent"]
+  let s91 : List Op := if r.«matches» then s89 else s90
+  let s92 : List Op := s0 ++ s91
+  let s93 : List Op := [.call "cache_parent"]
+  let s94 : List Op := s93 ++ s87
+  let s95 : List Op := if r.signer then s94 else []
+  let s96 : List Op := s1 ++ s95
+  let s97 : List Op := if r.«matches» then s96 else s90
+  let s98 : List Op := s0 ++ s97
+  let s99 : List Op := [.call "cache_lock"]
+  let s100 : List Op := s99 ++ s87
+  let s101 : List Op := if r.signer then s100 else []
+  let s102 : List Op := s1 ++ s101
+  let s103 : List Op := if r.«matches» then s102 else s90
+  let s104 : List Op := s0 ++ s103
+  let s105 : List Op := s99 ++ s94
+  let s106 : List Op := if r.signer then s105 else []
+  let s107 : List Op := s1 ++ s106
+  let s108 : List Op := if r.«matches» then s107 else s90
+  let s109 : List Op := s0 ++ s108
+  let s110 : List Op := if r.parentQC then s109 else s104
+  let s111 : List Op := if r.parentQC then s98 else s92
+  let s112 : List Op := if r.lock.isSome then s110 else s111
+  s112
 
 /-- Normal-return prefix ending at the stage-hint write or an earlier return. -/
 def restoreCheckpointOps (r : RestoreSignals) := restoreCheckpointWith r []
@@ -259,67 +261,67 @@ def restoreCheckpointOps (r : RestoreSignals) := restoreCheckpointWith r []
 /-- Compiled continuation, with distinct same-height responses at the three call sites. -/
 def restoreRemainder (r : RestoreSignals) : List Op :=
   let resolved := resumeView r.proposal r.prepare r.timeout r.lock r.highTc
-  let s10 : List Op := [.call "round"]
-  let s14 : List Op := [.write "t_pqc" "some(core.now)"]
-  let s15 : List Op := s14 ++ s10
-  let s16 : List Op := [.call "bitmap_ones"]
-  let s18 : List Op := [.call "any_signer_in_set_b"]
-  let s19 : List Op := [.write "stage" "max(stage,1)"]
-  let s20 : List Op := [.call "build_timeout"]
-  let s21 : List Op := if r.timeout.isSome then s20 else []
-  let s22 : List Op := [.write "safety" "some(record)"]
-  let s23 : List Op := [.write "mine.timeout" "builtTimeout"]
-  let s24 : List Op := s22 ++ s23
-  let s25 : List Op := [.call "record_vote"]
-  let s26 : List Op := [.call "read_height_restore_round::{closure#5}_bb3__11"]
-  let s27 : List Op := [.call "want_prepare"]
-  let s28 : List Op := s26 ++ s27
-  let s29 : List Op := if r.signedPrepare then s25 else s28
-  let s30 : List Op := if (r.prepare.isSome && (decide ((r.prepare.getD 0) = resolved))) then s29 else []
-  let s31 : List Op := [.call "signer_keys"]
-  let s32 : List Op := [.call "read_height_restore_round_bb49__99"]
-  let s33 : List Op := [.call "want_lock"]
-  let s34 : List Op := s32 ++ s33
-  let s35 : List Op := [.call "capture_height"]
-  let s36 : List Op := [.write "resend_recorded" "some(proposal.block_hash)"]
-  let s37 : List Op := [.call "read_height_restore_round_bb53__108"]
-  let s38 : List Op := s36 ++ s37
-  let s39 : List Op := [.call "want_proposal"]
-  let s40 : List Op := [.call "same_height_vote"]
-  let s41 : List Op := if ((r.prepare.isSome && (decide ((r.prepare.getD 0) = resolved))) && (r.signedPrepare && r.recordedVote)) then s40 else []
-  let s42 : List Op := [.call "pool_insert"]
-  let s43 : List Op := [.call "same_height_timeout"]
-  let s44 : List Op := if (r.timeout.isSome && r.builtTimeout) then s43 else []
-  let s45 : List Op := [.call "timeout_insert"]
-  let s46 : List Op := [.call "same_height_commit"]
-  let s47 : List Op := [.call "try_commit"]
-  let s48 : List Op := if r.commitLive then s47 else []
-  let s49 : List Op := s46 ++ s48
-  let s50 : List Op := s45 ++ s49
-  let s51 : List Op := if ((r.timeout.isSome && r.builtTimeout) && r.timeoutLive) then s50 else s49
-  let s52 : List Op := s44 ++ s51
-  let s53 : List Op := s42 ++ s52
-  let s54 : List Op := if (((r.prepare.isSome && (decide ((r.prepare.getD 0) = resolved))) && (r.signedPrepare && r.recordedVote)) && r.voteLive) then s53 else s52
-  let s55 : List Op := s41 ++ s54
-  let s56 : List Op := s39 ++ s55
-  let s57 : List Op := s38 ++ s56
-  let s58 : List Op := [.call "propose"]
-  let s59 : List Op := s58 ++ s55
-  let s60 : List Op := if (r.proposal.isSome && (decide ((r.proposal.getD 0) = resolved))) then s57 else s59
-  let s61 : List Op := s35 ++ s60
-  let s62 : List Op := s34 ++ s61
-  let s63 : List Op := s31 ++ s62
-  let s64 : List Op := if r.highAfterPrepare then s63 else s61
-  let s65 : List Op := s30 ++ s64
-  let s66 : List Op := s24 ++ s65
-  let s67 : List Op := s21 ++ s66
-  let s68 : List Op := s19 ++ s67
-  let s69 : List Op := if r.setB then s68 else s67
-  let s70 : List Op := s18 ++ s69
-  let s71 : List Op := s16 ++ s70
-  let s72 : List Op := s15 ++ s71
-  let s73 : List Op := if (r.lock.isSome && (decide ((r.lock.getD 0) = resolved))) then s72 else s67
-  s73
+  let s11 : List Op := [.call "round"]
+  let s15 : List Op := [.write "t_pqc" "some(core.now)"]
+  let s16 : List Op := s15 ++ s11
+  let s17 : List Op := [.call "bitmap_ones"]
+  let s19 : List Op := [.call "any_signer_in_set_b"]
+  let s20 : List Op := [.write "stage" "max(stage,1)"]
+  let s21 : List Op := [.call "build_timeout"]
+  let s22 : List Op := if r.timeout.isSome then s21 else []
+  let s23 : List Op := [.write "safety" "some(record)"]
+  let s24 : List Op := [.write "mine.timeout" "builtTimeout"]
+  let s25 : List Op := s23 ++ s24
+  let s26 : List Op := [.call "record_vote"]
+  let s27 : List Op := [.call "read_height_restore_round::{closure#5}_bb3__11"]
+  let s28 : List Op := [.call "want_prepare"]
+  let s29 : List Op := s27 ++ s28
+  let s30 : List Op := if r.signedPrepare then s26 else s29
+  let s31 : List Op := if (r.prepare.isSome && (decide ((r.prepare.getD 0) = resolved))) then s30 else []
+  let s32 : List Op := [.call "signer_keys"]
+  let s33 : List Op := [.call "read_height_restore_round_bb50__102"]
+  let s34 : List Op := [.call "want_lock"]
+  let s35 : List Op := s33 ++ s34
+  let s36 : List Op := [.call "capture_height"]
+  let s37 : List Op := [.write "resend_recorded" "some(proposal.block_hash)"]
+  let s38 : List Op := [.call "read_height_restore_round_bb54__111"]
+  let s39 : List Op := s37 ++ s38
+  let s40 : List Op := [.call "want_proposal"]
+  let s41 : List Op := [.call "same_height_vote"]
+  let s42 : List Op := if ((r.prepare.isSome && (decide ((r.prepare.getD 0) = resolved))) && (r.signedPrepare && r.recordedVote)) then s41 else []
+  let s43 : List Op := [.call "pool_insert"]
+  let s44 : List Op := [.call "same_height_timeout"]
+  let s45 : List Op := if (r.timeout.isSome && r.builtTimeout) then s44 else []
+  let s46 : List Op := [.call "timeout_insert"]
+  let s47 : List Op := [.call "same_height_commit"]
+  let s48 : List Op := [.call "try_commit"]
+  let s49 : List Op := if r.commitLive then s48 else []
+  let s50 : List Op := s47 ++ s49
+  let s51 : List Op := s46 ++ s50
+  let s52 : List Op := if ((r.timeout.isSome && r.builtTimeout) && r.timeoutLive) then s51 else s50
+  let s53 : List Op := s45 ++ s52
+  let s54 : List Op := s43 ++ s53
+  let s55 : List Op := if (((r.prepare.isSome && (decide ((r.prepare.getD 0) = resolved))) && (r.signedPrepare && r.recordedVote)) && r.voteLive) then s54 else s53
+  let s56 : List Op := s42 ++ s55
+  let s57 : List Op := s40 ++ s56
+  let s58 : List Op := s39 ++ s57
+  let s59 : List Op := [.call "propose"]
+  let s60 : List Op := s59 ++ s56
+  let s61 : List Op := if (r.proposal.isSome && (decide ((r.proposal.getD 0) = resolved))) then s58 else s60
+  let s62 : List Op := s36 ++ s61
+  let s63 : List Op := s35 ++ s62
+  let s64 : List Op := s32 ++ s63
+  let s65 : List Op := if r.highAfterPrepare then s64 else s62
+  let s66 : List Op := s31 ++ s65
+  let s67 : List Op := s25 ++ s66
+  let s68 : List Op := s22 ++ s67
+  let s69 : List Op := s20 ++ s68
+  let s70 : List Op := if r.setB then s69 else s68
+  let s71 : List Op := s19 ++ s70
+  let s72 : List Op := s17 ++ s71
+  let s73 : List Op := s16 ++ s72
+  let s74 : List Op := if (r.lock.isSome && (decide ((r.lock.getD 0) = resolved))) then s73 else s68
+  s74
 
 /-- All ordered normal-return operations. -/
 def restoreOps (r : RestoreSignals) := restoreCheckpointWith r (restoreRemainder r)

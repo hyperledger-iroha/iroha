@@ -59,6 +59,29 @@ def _guarded_document(package: str) -> dict:
     return FEATURE_HYGIENE._load_toml(_manifest_path(package))
 
 
+def test_core_model_fixtures_stay_test_only_and_adoption_cut_is_opt_in() -> None:
+    core = _guarded_document("iroha_core")
+    # taira_prefix::fixture reads the test committee from dependency builds of Core.
+    assert "iroha_data_model/test-fixtures" in core["features"]["iroha-core-tests"]
+    assert "iroha-core-tests" not in core["features"].get("default", [])
+    assert "test-fixtures" not in core["dependencies"]["iroha_data_model"]["features"]
+    assert "test-fixtures" in core["dev-dependencies"]["iroha_data_model"]["features"]
+    assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
+    assert core["features"]["taira-cut"] == []
+    adoption = _guarded_document("iroha_adoption_import")
+    assert not adoption["package"]["publish"]
+    assert "iroha_core/taira-cut" in adoption["features"]["cut-run"]
+    assert [
+        (package, feature) for package, feature, target in
+        (
+            *FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS,
+            *FEATURE_HYGIENE.EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS,
+        )
+        if target == "iroha_core/taira-cut"
+    ] == [("iroha_adoption_import", "cut-run")]
+    assert "cut-run" not in adoption["features"].get("default", [])
+
+
 def test_payment_workflow_fixtures_do_not_enable_model_certificate_fixtures() -> None:
     manifest = _guarded_document("iroha_payment")
     assert manifest["features"]["test-fixtures"] == ["dep:rustix"]
@@ -1798,4 +1821,34 @@ def test_parliament_ballot_model_dev_features_are_explicit(monkeypatch) -> None:
         str(manifest) in error
         and "[dev-dependencies] `iroha_data_model` must set `default-features = false`" in error
         for error in errors
+    ), errors
+
+
+def test_kaigi_campaign_forward_is_limited_to_release_evidence(monkeypatch) -> None:
+    manifest = ROOT / "integration_tests" / "Cargo.toml"
+    original_load = FEATURE_HYGIENE._load_toml
+    document = original_load(manifest)
+    evidence = "privacy-release-evidence"
+    member = "iroha/kaigi-soranet"
+    features = document["features"]
+    assert member in features[evidence]
+    assert evidence not in FEATURE_HYGIENE.local_default_feature_closure(
+        FEATURE_HYGIENE.cargo_visible_features(document)
+    )
+
+    def mutated_load(path: Path) -> dict:
+        return copy.deepcopy(document) if path == manifest else original_load(path)
+
+    monkeypatch.setattr(FEATURE_HYGIENE, "_load_toml", mutated_load)
+    features["default"].append(evidence)
+    errors = FEATURE_HYGIENE.check_repository(ROOT)
+    assert any(
+        f"forwards `{member}`" in error and "reachable from the local `default`" in error
+        for error in errors
+    ), errors
+    features["default"].pop()
+    features["other-campaign"] = [member]
+    errors = FEATURE_HYGIENE.check_repository(ROOT)
+    assert any(
+        f"feature `other-campaign` forwards `{member}`" in error for error in errors
     ), errors

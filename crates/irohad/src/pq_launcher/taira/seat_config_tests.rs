@@ -151,7 +151,7 @@ impl Fixture {
 
     /// Where a file of this name lies.
     fn folder(&self, name: &str) -> &Path {
-        if name.ends_with(".old") {
+        if name.as_bytes().ends_with(b".old") {
             self.copies.path()
         } else {
             self.home.path()
@@ -993,7 +993,7 @@ fn no_key_file_is_opened() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o000)).unwrap();
     }
     let inline = format!("private_key = \"{KEY}\"");
     let named = |text: String| {

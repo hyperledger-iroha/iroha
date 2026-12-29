@@ -163,7 +163,7 @@ pub(super) fn stored(state: &Parts<'_>, table: &'static str) -> Result<[Stored; 
         }
         Some([now, before])
     };
-    read().ok_or(Refusal::form(table))
+    read().ok_or_else(|| Refusal::form(table))
 }
 
 pub(super) fn decoded<T>(bytes: &[u8]) -> Option<T>
@@ -183,7 +183,7 @@ where
     rows.iter()
         .map(|(key, value)| Some((decoded(key)?, decoded(value)?)))
         .collect::<Option<_>>()
-        .ok_or(Refusal::form(table))
+        .ok_or_else(|| Refusal::form(table))
 }
 
 /// What stays: the validators of the genesis with their own stakes.
@@ -255,7 +255,7 @@ impl Image {
                     own = share.bonded.clone();
                 }
                 if !(mine && genesis) {
-                    let owner = literal(&share.staker).ok_or(differs(SHARES))?;
+                    let owner = literal(&share.staker).ok_or_else(|| differs(SHARES))?;
                     add(image.paid.entry(owner).or_default(), &whole, SHARES)?;
                     image.shares += 1;
                     image.withdrawals += share.pending_unbonds.len();
@@ -274,13 +274,13 @@ impl Image {
             let stored = custody.remove(&seat);
             if stored
                 .as_ref()
-                .map_or(!held.is_zero(), |(_, amount)| *amount != held)
+                .map_or_else(|| !held.is_zero(), |(_, amount)| *amount != held)
             {
                 return Err(differs(CUSTODY));
             }
             add(&mut total, &held, RESERVES)?;
             if genesis {
-                let (asset, _) = stored.ok_or(differs(CUSTODY))?;
+                let (asset, _) = stored.ok_or_else(|| differs(CUSTODY))?;
                 record.total_stake = own.clone();
                 image.kept.custody.insert(seat.clone(), (asset, own));
                 image.kept.validators.insert(seat, record);
@@ -311,7 +311,7 @@ impl Image {
             return Err(differs(ASSETS));
         }
         let key = |owner: &str| format!("{}#{owner}", escrow.definition);
-        let bank = key(&literal(&escrow.account).ok_or(differs(ASSETS))?);
+        let bank = key(&literal(&escrow.account).ok_or_else(|| differs(ASSETS))?);
         let mut change = |key: &str, new: &dyn Fn(Quantity) -> Option<Quantity>| {
             let balance = match balances.get(key) {
                 Some(balance) => json::from_value(balance.clone()).ok()?,
@@ -328,7 +328,7 @@ impl Image {
                         balance.checked_add(amount).ok()
                     })
                 })
-                .ok_or(differs(ASSETS))?;
+                .ok_or_else(|| differs(ASSETS))?;
         }
         Ok(())
     }
@@ -467,14 +467,16 @@ impl OldStakes {
                 return Err(differs(ELECTIONS));
             }
             for ((epoch, row), (new_epoch, found)) in old.iter().zip(&new) {
-                let mut expected = None;
-                if let Some(row) = row {
-                    let (kept, over) = committee(row, &removed).ok_or(differs(ELECTIONS))?;
+                let expected = if let Some(row) = row {
+                    let (kept, over) =
+                        committee(row, &removed).ok_or_else(|| differs(ELECTIONS))?;
                     if over {
                         list(ELECTIONS, epoch, undo, row);
                     }
-                    expected = Some(kept);
-                }
+                    Some(kept)
+                } else {
+                    None
+                };
                 let found = found.as_deref().map(json::from_str::<Value>).transpose();
                 let found = found.map_err(|_| Refusal::form(ELECTIONS))?;
                 if epoch != new_epoch || expected != found {
@@ -512,7 +514,9 @@ impl OldStakes {
     ) -> Result<(Vec<GenesisSelfStakeV1>, Registrations), Refusal> {
         let kept = &self.0[0].kept;
         let asset = |old: &OldAsset, table| {
-            let account = names.controller(&old.account).ok_or(differs(table))?;
+            let account = names
+                .controller(&old.account)
+                .ok_or_else(|| differs(table))?;
             Ok::<_, Refusal>(AssetId::with_scope(
                 old.definition.clone(),
                 account,
@@ -522,7 +526,7 @@ impl OldStakes {
         let mut principals = Vec::new();
         let mut validators = BTreeMap::new();
         for ((lane, validator), record) in &kept.validators {
-            let id = |old| names.controller(old).ok_or(differs(VALIDATORS));
+            let id = |old| names.controller(old).ok_or_else(|| differs(VALIDATORS));
             let retired = predecessor_id_bytes(validator).map_err(|_| differs(VALIDATORS))?;
             principals.push(GenesisSelfStakeV1 {
                 lane: lane.as_u32(),
@@ -551,7 +555,7 @@ impl OldStakes {
         let mut custody = BTreeMap::new();
         let mut total = Quantity::zero();
         for ((lane, owner), (held, amount)) in &kept.custody {
-            let owner = names.controller(owner).ok_or(differs(CUSTODY))?;
+            let owner = names.controller(owner).ok_or_else(|| differs(CUSTODY))?;
             custody.insert((*lane, owner), (asset(held, CUSTODY)?, amount.clone()));
             add(&mut total, amount, RESERVES)?;
         }
@@ -628,7 +632,7 @@ pub(super) fn former(world: &Parts<'_>, table: &'static str) -> Result<Former, R
         let now = now.into_iter().map(|(key, row)| (key, Some(row))).collect();
         Some([now, undo.into_iter().map(row).collect::<Option<_>>()?])
     };
-    read().ok_or(Refusal::form(table))
+    read().ok_or_else(|| Refusal::form(table))
 }
 
 /// The row of a chosen committee as the converted State must hold it, and whether the committee

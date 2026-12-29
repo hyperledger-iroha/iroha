@@ -1,12 +1,13 @@
 """Lower `SafetyRecord::check_consistency` and the tail of `SafetyRecord::decode` from the
 production reducer's dev-profile MIR, and inventory the producers of every restored record.
 
-`check_consistency` (`crates/iroha_sumeragi/src/safety.rs`) and its seven closures are lowered
+`check_consistency` (`crates/iroha_sumeragi/src/safety.rs`) and its twelve closures are lowered
 by a symbolic tree walk: a Boolean switch becomes a conditional that is folded into `&&`/`||`
 where both arms agree on the continuation, a discriminant switch becomes a Lean `match`, and
 every call must be in the interpreted table below. `Option::is_none_or` is `Option.all`, the
 derived `PartialEq` of `VoteKind`, `Hash32`, `EpochId` and `Option<u64>` is equality of the
-modelled fields, and `u64::checked_sub` is `checkedSub`. `PublicKey::is_well_formed`,
+modelled fields, and `u64::checked_sub` is `checkedSub`. `TimeoutCert::permits_fresh_with`
+uses the same checked operands as the received proposal. `PublicKey::is_well_formed`,
 `message::check_qc(..).is_ok()` and `message::check_tc(..).is_ok()` stay named observations
 (`Checks`): no consumer needs their length bounds.
 
@@ -33,6 +34,7 @@ from pathlib import Path
 
 from isi_catalog import ROOT
 import sumeragi_reducer_mir as reducer
+import sumeragi_justify_mir as justify
 from sumeragi_reducer_mir import Unsupported, blocks, fields
 from sumeragi_enter_mir import part
 
@@ -93,11 +95,11 @@ def impl_header(path, name, signature):
 
 LAYOUT_EXPECTED = {
     "SafetyRecord": ["instance", "epoch", "key", "height", "parent_commit_qc", "proposal", "proposal_signature",
-                     "prepare", "prepare_signature", "timeout", "lock", "high_tc", "first_prepare"],
+                     "prepare", "prepare_signature", "timeout", "lock", "high_tc", "alternate_tc", "first_prepare"],
     "Qc": ["kind", "instance", "epoch", "height", "view", "block_hash", "result", "signers", "agg_sig"],
     "TimeoutCert": ["instance", "epoch", "height", "view", "entries", "agg_sig", "high_pqc"],
     "RecordedTimeout": ["view", "high_pqc"],
-    "RecordedProposal": ["view", "block_hash", "justify"],
+    "RecordedProposal": ["view", "block_hash", "justify", "exclusion"],
     "RecordedVote": ["view", "block_hash", "result"],
     "machine::LocalKey": ["pk", "signer", "abstain_below", "unanchored", "restore"],
 }
@@ -119,6 +121,7 @@ FIELDS = {
         "prepare_signature": ("prepareSignature", "Opt:Sig", "std::option::Option<types::signatures::IndividualWire>"),
         "timeout": ("timeout", "Opt:RTimeout", "std::option::Option<safety::RecordedTimeout>"),
         "lock": ("lock", "Opt:Qc", "std::option::Option<message::Qc>"),
+        "alternate_tc": ("alternateTc", "Opt:Tc", "std::option::Option<std::boxed::Box<message::TimeoutCert>>"),
         "high_tc": ("highTc", "Opt:Tc", "std::option::Option<message::TimeoutCert>"),
     },
     "Qc": {
@@ -143,6 +146,7 @@ FIELDS = {
     "RProposal": {
         "view": ("view", "u64", "u64"),
         "block_hash": ("blockHash", "Hash", "types::Hash32"),
+        "exclusion": ("exclusion", "Opt:Tc", "std::option::Option<std::boxed::Box<message::TimeoutCert>>"),
         "justify": ("justify", "Opt:Tc", "std::option::Option<message::TimeoutCert>"),
     },
 }
@@ -325,10 +329,15 @@ CLOSURES = {
     "{closure#0}": "prepareQcHere",
     "{closure#1}": "tcHere",
     "{closure#2}": "parentOk",
-    "{closure#3}": "timeoutOk",
-    "{closure#3}::{closure#0}": "timeoutQcOk",
-    "{closure#4}": "proposalOk",
-    "{closure#4}::{closure#0}": "justifyQcOk",
+    "{closure#3}": "alternateOk",
+    "{closure#3}::{closure#0}": "alternateLatest",
+    "{closure#3}::{closure#0}::{closure#0}": "alternateHigh",
+    "{closure#3}::{closure#0}::{closure#0}::{closure#0}": "alternateDifferent",
+    "{closure#4}": "timeoutOk",
+    "{closure#4}::{closure#0}": "timeoutQcOk",
+    "{closure#5}": "proposalOk",
+    "{closure#5}::{closure#0}": "exclusionQcOk",
+    "{closure#5}::{closure#1}": "justifyQcOk",
 }
 PROMOTED = {"{closure#0}": ".prepare", "{closure#2}": ".commit"}
 LEAN_TYPE = {"Rec": "SafetyRecord", "Qc": "CompiledVerifierProgram.Qc", "Tc": "CompiledTcVerifierProgram.TimeoutCert", "RTimeout": "RecordedTimeout",
@@ -582,16 +591,28 @@ class Walk:
     # -- calls -------------------------------------------------------------
     def call(self, name, a):
         n = re.sub(r"\{closure@[^}]+\}", "{closure}", name)
+        if n == "std::option::Option::<Box<TimeoutCert>>::as_deref":
+            require(len(a) == 1 and a[0].t == "Opt:Tc", a)
+            return a[0]
+        if n == "std::option::Option::<Box<TimeoutCert>>::is_none":
+            require(len(a) == 1 and a[0].t == "Opt:Tc", a)
+            return V(atom(f"{wrap(a[0].e)}.isNone"), "Bool")
+        if n == "TimeoutCert::permits_fresh_with":
+            require([x.t for x in a] == ["Tc", "Tc"], a)
+            return V(atom(f"(permitsFresh {wrap(a[0].e)} {wrap(a[1].e)})"), "Bool")
+        if n == "<Hash32 as PartialEq>::ne":
+            require([x.t for x in a] == ["Hash", "Hash"], a)
+            return V(atom(f"({wrap(a[0].e)} != {wrap(a[1].e)})"), "Bool")
         if m := re.fullmatch(r"std::option::Option::<(\w+)>::(is_none|is_some)", n):
             require(len(a) == 1 and a[0].t == "Opt:" + OPT_INNER.get(m[1], "?"), (n, a))
             return V(atom(f"{wrap(a[0].e)}.{'isNone' if m[2] == 'is_none' else 'isSome'}"), "Bool")
         if m := re.fullmatch(r"std::option::Option::<(\w+)>::as_ref", n):
             require(len(a) == 1 and a[0].t == "Opt:" + OPT_INNER.get(m[1], "?"), (n, a))
             return a[0]
-        if m := re.fullmatch(r"std::option::Option::<(&\w+)>::is_none_or::<\{closure\}>", n):
+        if m := re.fullmatch(r"std::option::Option::<(&\w+)>::(is_none_or|is_some_and)::<\{closure\}>", n):
             require(len(a) == 2 and a[0].t == "Opt:" + OPT_INNER.get(m[1], "?") and a[1].t == "closure", (n, a))
             fn = self.closure_fn(a[1].e, a[0].t[4:])
-            return V(atom(f"({wrap(a[0].e)}.all {wrap(fn)})"), "Bool")
+            return V(atom(f"({wrap(a[0].e)}.{'all' if m[2] == 'is_none_or' else 'any'} {wrap(fn)})"), "Bool")
         if n == "types::PublicKey::is_well_formed":
             require(len(a) == 1 and a[0].t == "Key", a)
             return V(atom(f"(chk.keyWellFormed {wrap(a[0].e)})"), "Bool")
@@ -650,6 +671,13 @@ class Walk:
         path, graph, argname, tag = self.lib.closure_items[clo.token]
         require(tag == arg_tag, f"{self.name}: closure {path} applied to {arg_tag}")
         leaves = [(RENAME.get(n, n), v) for n, v in clo.leaves()]
+        # The alternate closure captures both tc_here(self) and self. Share a
+        # parameter only when the compiler supplied the same place both times.
+        records = [i for i, (name, _) in enumerate(leaves) if name == "r"]
+        if len(records) == 2:
+            require(all(v.t == "Rec" and v.e == "r" for n, v in leaves if n == "r"),
+                    f"conflicting record captures of {path}")
+            del leaves[records[1]]
         names = [n for n, _ in leaves]
         require(len(set(names)) == len(names), f"capture names of {path}: {names}")
         lean = CLOSURES[path]
@@ -842,7 +870,7 @@ CALLEES = {
     "SafetyRecord::decode": ("read_record",),
     # The predecessor decoder checks a converted record. The reverse handoff
     # reads a current record. Neither path installs a LocalKey.restore slot.
-    "SafetyRecord::check_consistency": ("predecessor::decode", "decode"),
+    "SafetyRecord::check_consistency": ("record_round_certificates_verify", "predecessor::decode", "decode"),
     "read_record": ("restore", "give_back"),
     "recommit_candidate": ("restore",),
     "check_recommit": ("restore",),
@@ -1007,7 +1035,7 @@ PREAMBLE = """import Sumeragi.CompiledTcVerifierProgram
 /-! Generated by `scripts/formal/sumeragi_record_check_mir.py` from the reducer's
 dev-profile MIR. Do not edit.
 
-`SafetyRecord::check_consistency` (`crates/iroha_sumeragi/src/safety.rs`) with its seven
+`SafetyRecord::check_consistency` (`crates/iroha_sumeragi/src/safety.rs`) with its twelve
 closures, and the tail of `SafetyRecord::decode` from the `check_consistency` call on the
 envelope's record. Certificates are the compiled verifiers' `Qc` and `TimeoutCert`.
 
@@ -1019,11 +1047,12 @@ equality of the modelled fields; `Option::is_none_or` is `Option.all`. -/
 namespace Sumeragi.CompiledRecordCheck
 open CompiledVerifierProgram (epochEq)
 
-/-- `RecordedProposal { view, block_hash, justify }`. -/
+/-- `RecordedProposal { view, block_hash, justify, exclusion }`. -/
 structure RecordedProposal where
   view : UInt64
   blockHash : VotePreimage.Hash32
   justify : Option CompiledTcVerifierProgram.TimeoutCert
+  exclusion : Option CompiledTcVerifierProgram.TimeoutCert
   deriving DecidableEq
 
 /-- `RecordedVote { view, block_hash, result }`. -/
@@ -1055,6 +1084,7 @@ structure SafetyRecord where
   timeout : Option RecordedTimeout
   lock : Option CompiledVerifierProgram.Qc
   highTc : Option CompiledTcVerifierProgram.TimeoutCert
+  alternateTc : Option CompiledTcVerifierProgram.TimeoutCert
   firstPrepare : Option (RecordedVote × Nat)
   deriving DecidableEq
 
@@ -1076,7 +1106,8 @@ structure Checks where
 def checkedSub (a b : UInt64) : Option UInt64 := if a < b then none else some (a - b)
 """
 
-ORDER = ["prepareQcHere", "tcHere", "parentOk", "timeoutQcOk", "timeoutOk", "justifyQcOk", "proposalOk"]
+ORDER = ["prepareQcHere", "tcHere", "parentOk", "alternateDifferent", "alternateHigh", "alternateLatest",
+         "alternateOk", "timeoutQcOk", "timeoutOk", "exclusionQcOk", "justifyQcOk", "proposalOk"]
 
 
 def lean_inventory(found_callers, found_writers):
@@ -1102,7 +1133,18 @@ def generate(mir):
     found_writers = writers(mir)
     pinned_sites(mir)
     require(sorted(lib.defs) == sorted(ORDER), f"closure definitions {sorted(lib.defs)}")
-    out = [PREAMBLE]
+    # Use the same checked operands as the receive path on full verifier fields.
+    actual, ops = justify.extracted(mir)
+    for key in ("permits", "permitsHigh", "permitsDifferent"):
+        require(actual[key] == justify.JUSTIFY_EXPECTED[key], f"altered witness predicate {key}")
+    lower, upper, other = (justify.common.LEAN_OPS[ops[k]] for k in ("lower", "upper", "other"))
+    out = [PREAMBLE, f"""/-- `TimeoutCert::permits_fresh_with`, over the original certificate fields. -/
+def permitsFresh (tc w : CompiledTcVerifierProgram.TimeoutCert) : Bool :=
+  tc.instanceId == w.instanceId && epochEq tc.epoch tc.epochContext w.epoch w.epochContext &&
+    tc.height == w.height && decide (w.view {upper} tc.view) && tc.highPqc.any (fun q =>
+      decide (q.fields.view {lower} w.view) &&
+      w.highPqc.all (fun a => a.fields.blockHash {other} q.fields.blockHash))
+"""]
     for name in ORDER:
         path, params, (arg, tag), body = lib.defs[name]
         ps = " ".join(f"({n} : {LEAN_TYPE[t]})" for n, t in params)

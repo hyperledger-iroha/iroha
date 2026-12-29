@@ -112,6 +112,7 @@ fn double_proposal(store: &AdoptedTairaStore, height: u64, seat: u32) -> NativeE
                 skipped_leaders: Vec::new(),
                 control_witness: ControlWitness::empty(),
             },
+            exclusion: None,
             justify: None,
             parent_qc: None,
             sig: Signature([0; SIGNATURE_LEN]),

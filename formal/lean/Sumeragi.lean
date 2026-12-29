@@ -6,6 +6,7 @@ import Sumeragi.ViewDeadline
 import Sumeragi.DetachedSignatures
 import Sumeragi.Durability
 import Sumeragi.BodyRetention
+import Sumeragi.TimeoutExclusion
 import Sumeragi.Exclusion
 import Sumeragi.ExclusionTrace
 import Sumeragi.ExclusionFormation

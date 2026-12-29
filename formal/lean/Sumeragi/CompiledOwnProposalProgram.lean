@@ -6,8 +6,8 @@ import Sumeragi.CompiledJustifyProgram
 The normal-return projection of the reviewed MIR of `leader_eligible`, `propose`,
 `try_repropose`, `request_authoring`, `on_payload_authored`, `propose_block`,
 `send_proposal` and `resend_recorded_proposal` (`machine/propose.rs`) with their
-closures: which block and which justification reach `send_proposal(me, block,
-justify)`, and the call `accept_proposal(None, proposal, bh, ad)` it ends with.
+closures: which block, justification and exclusion witness reach `send_proposal`,
+and the call `accept_proposal(None, proposal, bh, ad)` it ends with.
 `accept_proposal` itself is `CompiledJustifyProgram.accept`.
 
 Bodies are identities; `AvailableBody::hash(&block, crypto)` is the observed
@@ -200,6 +200,8 @@ structure AuthoredIn where
   retryWake : UInt64
   /-- The authored body. -/
   body : Nat
+  /-- The verified contrary slot at reservation time, possibly different since the request. -/
+  alternate : Option Exclusion
 
 /-- Exact authored source reaching the pre-reservation check. -/
 def authoredCandidate (i : AuthoredIn) : Option (Nat × Option TcHead) :=
@@ -215,9 +217,23 @@ def authoredCandidate (i : AuthoredIn) : Option (Nat × Option TcHead) :=
           i.otherEpoch || i.otherParent || i.otherResult then none else
       if !i.admission then none else some (i.body, justify)
 
-/-- Only a current candidate reaches `propose_block` with its stored justification. -/
+/-- Both attachments passed to `propose_block`. A high requires the current
+contrary slot to satisfy the same comparison as on receipt. Authentication of
+that slot is a separate input from the TC verifier. -/
+def authoredAttachments (i : AuthoredIn) : Option (Nat × Option TcHead × Option Exclusion) :=
+  if i.deferReservation then none else
+  match authoredCandidate i with
+  | none => none
+  | some (b, none) => some (b, none, none)
+  | some (b, some tc) =>
+    if tc.high.isSome then
+      (i.alternate.filter (permitsFresh tc)).map (fun w => (b, some tc, some w))
+    else some (b, some tc, none)
+
+/-- The no-exclusion branch used by the stronger high-following rule. -/
 def onPayloadAuthored (i : AuthoredIn) : Option (Nat × Option TcHead) :=
-  if i.deferReservation then none else authoredCandidate i
+  if i.deferReservation || (i.authoring.join.bind TcHead.high).isSome then none
+  else authoredCandidate i
 
 /-- `RecordedProposal`. -/
 structure Recorded where
@@ -323,9 +339,7 @@ def highTcWriters : List String := [
   "round.rs::enter_height | drop(Core.high_tc);",
   "round.rs::enter_height | Core.high_tc = move _;",
   "round.rs::enter_height | Core.high_tc = move _;",
-  "timeout.rs::on_verified_tc | drop(Core.high_tc);",
-  "timeout.rs::on_verified_tc | Core.high_tc = move _;",
-  "timeout.rs::on_verified_tc | Core.high_tc = move _;",
+  "timeout.rs::on_verified_tc | _ = &mut Core.high_tc;",
   "restart.rs::blank | Core { high_tc: move _ }",
   "entry | proposal.rs::check_justify | on_verified_tc | const true",
   "entry | timeout.rs::try_form_tc | on_verified_tc | const false",
@@ -339,15 +353,16 @@ def callSites : List String := [
   "propose.rs::build_tick | request_build(copy _)",
   "propose.rs::build_tick | request_build(copy _)",
   "propose.rs::on_control_witness_built | request_authoring(copy _, copy _, copy _, copy _)",
-  "propose.rs::on_payload_authored | propose_block(copy _, move _, move _)",
+  "propose.rs::on_payload_authored | propose_block(copy _, move _, move _, move _)",
   "propose.rs::on_payload_ready | request_build(copy _)",
   "propose.rs::on_proposal_admission_recovered | resend_recorded_proposal(copy _)",
-  "propose.rs::propose | propose_block(copy _, copy _, move _)",
+  "propose.rs::propose | propose_block(copy _, copy _, move _, move _)",
   "propose.rs::propose | request_build(copy _)",
-  "propose.rs::propose_block | send_proposal(copy _, copy _, move _, move _)",
-  "propose.rs::resend_recorded_proposal | send_proposal(copy _, copy _, move _, move _)",
+  "propose.rs::propose_block | send_proposal(copy _, copy _, move _, move _, move _)",
+  "propose.rs::resend_recorded_proposal | send_proposal(copy _, copy _, move _, move _, move _)",
+  "propose.rs::retry_excluded_high | request_build(copy _)",
   "propose.rs::send_proposal | accept_proposal(copy _, move _, move _, copy _, copy _)",
-  "propose.rs::try_repropose | propose_block(copy _, move _, move _)",
+  "propose.rs::try_repropose | propose_block(copy _, move _, move _, move _)",
   "propose.rs::wait_for_work | request_build(copy _)",
   "restart.rs::restore_round | propose(copy _)",
   "round.rs::enter_height | propose(copy _)",
@@ -418,9 +433,9 @@ def stateWriters : List String := [
   "propose.rs::propose_block | SafetyRecord.proposal = move _;",
   "propose.rs::propose_block | SafetyRecord.proposal = move _;",
   "give_back | drop(SafetyRecord.proposal);",
-  "give_back | drop(SafetyRecord.proposal) -> [return: bb87, unwind terminate(cleanup)];",
+  "give_back | drop(SafetyRecord.proposal) -> [return: bb90, unwind terminate(cleanup)];",
   "give_back | drop(SafetyRecord.proposal);",
-  "give_back | drop(SafetyRecord.proposal) -> [return: bb108, unwind terminate(cleanup)];"]
+  "give_back | drop(SafetyRecord.proposal) -> [return: bb113, unwind terminate(cleanup)];"]
 
 /-- The `Core` methods and closures run between a decision and `accept_proposal`; none
 writes or mutably borrows `Core.view` or `Core.high_tc`. -/

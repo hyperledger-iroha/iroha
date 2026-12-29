@@ -137,25 +137,21 @@ pub(in super::super) fn replace_once(text: &str, from: &str, to: &str) -> String
 /// The template as a complete seat file of the old release: every placeholder has a value, the
 /// four validators are named, and the settings that `seat-config` asks for are there.
 pub(in super::super) fn seat_text() -> String {
-    let validators: Vec<_> = (31..34)
-        .map(|seed| pair(seed, Algorithm::BlsNormal))
-        .collect();
-    let peers: String = validators
-        .iter()
-        .zip(2..)
-        .map(|(pair, number)| {
-            let key = pair.public_key();
-            format!("  \"{key}@taira-validator-{number}.sora.org:1337\",\n")
-        })
-        .collect();
-    let proofs: String = validators
-        .iter()
-        .map(|pair| {
-            let proof = hex::encode(consensus_pop_prove(pair.private_key()).unwrap());
-            let key = pair.public_key();
-            format!("  {{ public_key = \"{key}\", pop_hex = \"{proof}\" }},\n")
-        })
-        .collect();
+    use std::fmt::Write as _;
+
+    let mut peers = String::new();
+    let mut proofs = String::new();
+    for (seed, number) in (31..34).zip(2..) {
+        let validator = pair(seed, Algorithm::BlsNormal);
+        let key = validator.public_key();
+        let proof = hex::encode(consensus_pop_prove(validator.private_key()).unwrap());
+        writeln!(peers, "  \"{key}@taira-validator-{number}.sora.org:1337\",").unwrap();
+        writeln!(
+            proofs,
+            "  {{ public_key = \"{key}\", pop_hex = \"{proof}\" }},"
+        )
+        .unwrap();
+    }
     let key = |seed: u8| {
         let pair = pair(seed, Algorithm::Ed25519);
         pair.public_key().clone()

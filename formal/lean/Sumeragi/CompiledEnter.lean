@@ -273,8 +273,8 @@ theorem beforeTail_eq (i : Inputs) (c : Config) (t : UInt64) :
   -- The generated lists have two common stretches. Check their partition
   -- using operations alone, then interpret each stretch once on symbolic state.
   let base := entryOps true false true false
-  let front := (base.drop 1).take 18
-  let back := base.drop 19
+  let front := (base.drop 1).take 19
+  let back := base.drop 20
   let first (same : Bool) : List Op :=
     if same then [.write "hint" "currentHint"] else [.write "hint" "reconstructedHint"]
   let topology (has : Bool) : List Op := if has then [.write "topo" "newTopo"] else []

@@ -172,10 +172,10 @@ def parse(params, body, name="?"):
 def _base(typ):
     """`&mut machine::Core` -> `Core`; generic arguments are dropped."""
     t = re.sub(r"^&(?:mut )?", "", typ.strip())
-    t = re.sub(r"<.*$", "", t)
     # The predecessor safety record has its own Held with a different layout.
     if t == "machine::Held":
         return t
+    t = re.sub(r"<.*$", "", t)
     return t.rsplit("::", 1)[-1]
 
 
@@ -359,9 +359,9 @@ CACHE_METHODS = {
     "formQc": ("votes.rs", "try_form_qc", "_1: &mut Core, _2: &Vote"),
 }
 
-RESTORE_SHARED = ("bb12", "bb68", "bb69")
+RESTORE_SHARED = ("bb12", "bb69", "bb70")
 RESTORE_REGION = ["bb0", "bb1", "bb2", "bb3", "bb4", "bb5", "bb6", "bb7", "bb8", "bb9", "bb10", "bb11",
-                  "bb12", "bb13", "bb14", "bb15", "bb16", "bb85", "bb86", "bb87", "bb68", "bb69"]
+                  "bb12", "bb13", "bb14", "bb15", "bb16", "bb86", "bb87", "bb88", "bb69", "bb70"]
 
 
 def cache_programs(mir):
@@ -570,11 +570,11 @@ bb32: goto -> bb25;
 bb33: goto -> bb24;
 bb34: goto -> bb24;""",
     'restore': """()
-bb0: _134 = const false; _133 = const false; _131 = const false; _132 = const false; _134 = const true; _4 = &(*_1); _5 = &_2; _3 = restart::<impl Core>::record_matches_tip(move _4, copy _5) => bb1;
+bb0: _137 = const false; _136 = const false; _134 = const false; _135 = const false; _137 = const true; _4 = &(*_1); _5 = &_2; _3 = restart::<impl Core>::record_matches_tip(move _4, copy _5) => bb1;
 bb1: switchInt(move _3) -> [0: bb3, otherwise: bb2];
 bb2: _10 = &(*_1); _9 = Core::signer(move _10) => bb4;
-bb3: _7 = HaltReason::SafetyRecordInconsistent; _6 = Core::halt(copy _1, move _7) => bb85;
-bb4: _11 = discriminant(_9); switchInt(move _11) -> [1: bb5, 0: bb68, otherwise: bb12];
+bb3: _7 = HaltReason::SafetyRecordInconsistent; _6 = Core::halt(copy _1, move _7) => bb86;
+bb4: _11 = discriminant(_9); switchInt(move _11) -> [1: bb5, 0: bb69, otherwise: bb12];
 bb5: _8 = copy ((_9 as Some).0: machine::Me); _15 = &SafetyRecord.lock; _14 = @Option::<Qc>::iter(move _15) => bb6;
 bb6: _17 = &SafetyRecord.parent_commit_qc; _16 = @Option::<Qc>::iter(move _17) => bb7;
 bb7: _13 = <std::option::Iter<'_, Qc> as Iterator>::chain::<std::option::Iter<'_, Qc>>(move _14, move _16) => bb8;
@@ -583,15 +583,15 @@ bb9: _18 = move _12; goto -> bb10;
 bb10: _20 = &mut _18; _19 = <std::iter::Chain<std::option::Iter<'_, Qc>, std::option::Iter<'_, Qc>> as Iterator>::next(copy _20) => bb11;
 bb11: _21 = discriminant(_19); switchInt(move _21) -> [0: bb14, 1: bb13, otherwise: bb12];
 bb12: unreachable;
-bb13: _22 = copy ((_19 as Some).0: &message::Qc); _23 = Core::cache_cert_qc(copy _1, copy _22) => bb86;
+bb13: _22 = copy ((_19 as Some).0: &message::Qc); _23 = Core::cache_cert_qc(copy _1, copy _22) => bb87;
 bb14: _24 = &SafetyRecord.high_tc; _25 = discriminant((*_24)); switchInt(move _25) -> [1: bb15, 0: bb17, otherwise: bb12];
-bb15: _26 = &(((*_24) as Some).0: message::TimeoutCert); _130 = no_retag copy Core.crypto; _136 = copy (_130.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _28 = &(*_136); _27 = TimeoutCert::digest(copy _26, copy _28) => bb16;
-bb16: _30 = &mut Core.cert_cache; _29 = CertCache::insert(move _30, copy _27) => bb87;
-bb85: goto -> bb68;
-bb86: goto -> bb10;
-bb87: goto -> bb17;
-bb68: drop(_2) => bb69;
-bb69: return;""",
+bb15: _26 = &(((*_24) as Some).0: message::TimeoutCert); _133 = no_retag copy Core.crypto; _139 = copy (_133.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _28 = &(*_139); _27 = TimeoutCert::digest(copy _26, copy _28) => bb16;
+bb16: _30 = &mut Core.cert_cache; _29 = CertCache::insert(move _30, copy _27) => bb88;
+bb86: goto -> bb69;
+bb87: goto -> bb10;
+bb88: goto -> bb17;
+bb69: drop(_2) => bb70;
+bb70: return;""",
     'formQcKind': """&VoteKind: _1 = VoteKind::Prepare; _0 = &_1; return;""",
     'sites': """restart.rs::blank | _ = <CertCache as Default>::default();
 restart.rs::restore_round | _ = Core::cache_cert_qc(copy _, copy _);

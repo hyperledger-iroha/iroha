@@ -654,6 +654,8 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
 EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("integration_tests", "atomic-private-settlement-release", "iroha/test-network-private-settlement-evidence"),
     ("integration_tests", "fault_injection", "iroha_data_model/fault_injection"),
+    # The opt-in Taira campaign exercises the typed Kaigi SDK against two real relays.
+    ("integration_tests", "privacy-release-evidence", "iroha/kaigi-soranet"),
     ("iroha_musubi_service", "tls-native", "iroha/tls-native"),
     ("iroha_musubi_service", "tls-native-vendored", "iroha/tls-native-vendored"),
     ("iroha_musubi_service", "tls-rustls-webpki-roots", "iroha/tls-rustls-webpki-roots"),

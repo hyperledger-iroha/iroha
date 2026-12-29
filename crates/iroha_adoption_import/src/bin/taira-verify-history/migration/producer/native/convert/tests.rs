@@ -620,6 +620,32 @@ fn open_money_is_checked_before_the_archive_and_before_any_table() {
     assert_eq!(text, expected);
 }
 
+/// The checks that refuse the cut come first. This World is unreadable for them, and the
+/// archive does not exist. The refusal must be the one of the first check.
+#[cfg(unix)]
+#[test]
+fn a_malformed_account_table_cannot_mask_the_open_money_refusal() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    private(&root);
+    publish(&root.join(SNAPSHOT), br#"{"world":{"accounts":{}}}"#).unwrap();
+    let absent = root.join("absent");
+    let seat = Seat {
+        archive: &absent,
+        height: 22_508,
+        block: [1; 32],
+        result: [2; 32],
+        snapshot: &root,
+        local: &root,
+        release: &absent,
+    };
+    let world = br#"{"accounts":{}}"#;
+    let world = reconstruct::parts(str::from_utf8(world).unwrap()).unwrap();
+    let expected = offline_money::Tables::of(&world).err().unwrap().to_string();
+    let text = convert(&seat, Accepted::Nothing).err().unwrap().to_string();
+    assert_eq!(text, expected);
+}
+
 /// The real case: 52.12 and 1 are open. Without a list the text of the money check arrives here
 /// unchanged. With the exact amounts, from the file or signed, the conversion goes on to the
 /// archive, which does not exist.

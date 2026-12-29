@@ -42,7 +42,7 @@ PROPOSE_LOCK = "::propose::{closure#1}(_1:"
 REPROPOSE = "::try_repropose(_1: &mut Core)"
 AUTHORING = "::request_authoring(_1: &mut Core,"
 AUTHORED = "::on_payload_authored(_1: &mut Core, _2: u64, _3: AvailableBody)"
-SEND = "::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>)"
+SEND = "::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>, _5: std::option::Option<Box<TimeoutCert>>)"
 RESEND_MATCH = "::resend_recorded_proposal::{closure#1}(_1:"
 ON_STATUS = "::on_status(_1: &mut Core, _2: &types::PublicKey, _3: Status)"
 RESTORE = "::restore_round(_1: &mut Core, _2: SafetyRecord)"
@@ -79,8 +79,8 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
     # A template authored at another view would be proposed.
     (AUTHORED, "_48 = Ne(move _49, move _50)", "_48 = Eq(move _49, move _50)", "(i.originView == i.view)"),
     # The own proposal would replace a held proposal.
-    (SEND, "_139 = std::option::Option::<machine::Held>::is_none(move _140)",
-     "_139 = std::option::Option::<machine::Held>::is_some(move _140)", "if Option.isSome i.held then"),
+    (SEND, "_144 = std::option::Option::<machine::Held>::is_none(move _145)",
+     "_144 = std::option::Option::<machine::Held>::is_some(move _145)", "if Option.isSome i.held then"),
     # A record of another view would be re-sent.
     (RESEND_MATCH, "_3 = Eq(move _4, move _5)", "_3 = Ne(move _4, move _5)", "(r.view != i.view)"),
 ])
@@ -106,7 +106,7 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     (AUTHORING, "switchInt(move _18) -> [0: bb7, otherwise: bb11];",
      "switchInt(move _18) -> [0: bb11, otherwise: bb11];"),
     # on_payload_authored proposes a template authored at another view.
-    (AUTHORED, "switchInt(move _48) -> [0: bb26, otherwise: bb55];",
+    (AUTHORED, "switchInt(move _48) -> [0: bb26, otherwise: bb63];",
      "switchInt(move _48) -> [0: bb26, otherwise: bb26];"),
     # An unready admission must return to the builder before reservation.
     (AUTHORED, "ProposalAdmission::defer_reservation(move _75)", "ProposalAdmission::other(move _75)"),
@@ -117,11 +117,15 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     (AUTHORED, "saturating_add(move _82, copy _77)", "saturating_add(move _82, copy _76)"),
     (AUTHORED, "Build::IdleWait { req: copy _2, until: move _81 }",
      "Build::IdleWait { req: copy _2, until: copy _82 }"),
+    # Both the authoring condition and the transmitted exclusion are pinned.
+    ("::on_payload_authored::{closure#2}(_1:", "permits_fresh_with(copy _4, move _3)",
+     "permits_fresh_with(move _3, copy _4)"),
+    (SEND, "exclusion: move _118", "exclusion: move _117"),
     # send_proposal accepts its own proposal over a held one.
-    (SEND, "switchInt(move _139) -> [0: bb69, otherwise: bb68];",
-     "switchInt(move _139) -> [0: bb68, otherwise: bb68];"),
+    (SEND, "switchInt(move _144) -> [0: bb70, otherwise: bb69];",
+     "switchInt(move _144) -> [0: bb69, otherwise: bb69];"),
     # accept_proposal is called as for a received proposal.
-    (SEND, "_142 = std::option::Option::<&types::PublicKey>::None;", "_142 = std::option::Option::<&types::PublicKey>::Some(copy _2);"),
+    (SEND, "_147 = std::option::Option::<&types::PublicKey>::None;", "_147 = std::option::Option::<&types::PublicKey>::Some(copy _2);"),
 ])
 def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header, old, new):
     mutated = replace_in_item(reducer_mir, header, old, new)
@@ -141,9 +145,14 @@ def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header,
     # A new writer of the record's proposal.
     (RESTORE, "    bb0: {\n",
      "    bb0: {\n        (_2.5: std::option::Option<safety::RecordedProposal>) = const Option::<RecordedProposal>::None;\n"),
+    # Only the live proposal type can supply the leader's held-proposal check.
+    (SEND, "Option::<machine::Held>::is_none", "Option::<Held>::is_none"),
+    (SEND, "Option::<machine::Held>::is_none", "Option::<predecessor::Held>::is_none"),
     # The predecessor cleanup path must retain its own audited proposal drop.
-    ("fn give_back(", "drop((_8.5: std::option::Option<safety::RecordedProposal>)) -> [return: bb87, unwind terminate(cleanup)];",
-     "goto -> bb87;"),
+    ("fn give_back(", "drop((_8.5: std::option::Option<safety::RecordedProposal>)) -> [return: bb90, unwind terminate(cleanup)];",
+     "goto -> bb90;"),
+    ("fn give_back(", "drop((_8.5: std::option::Option<safety::RecordedProposal>)) -> [return: bb113, unwind terminate(cleanup)];",
+     "goto -> bb113;"),
     # A function between the decision and accept_proposal writes Core.view.
     (PUT_BODY, "    bb0: {\n", "    bb0: {\n        ((*_1).21: u64) = const 7_u64;\n"),
     # A function between the decision and accept_proposal mutably borrows Core.high_tc.
@@ -179,7 +188,7 @@ def test_frame_rejects_a_forbidden_callee(gate, reducer_mir):
 
 
 def test_outgoing_clone_preserves_proposal_signature(gate, reducer_mir):
-    mutated = replace_in_item(reducer_mir, "::clone(_1: &message::Proposal)", "sig: move _14", "sig: move _12")
+    mutated = replace_in_item(reducer_mir, "::clone(_1: &message::Proposal)", "sig: move _16", "sig: move _14")
     with pytest.raises(gate.Unsupported, match="proposal clone"):
         gate.generate(mutated)
 

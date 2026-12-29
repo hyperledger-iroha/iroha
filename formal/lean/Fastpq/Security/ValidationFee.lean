@@ -579,9 +579,9 @@ theorem reread_iff (b) : reread b = .accepted ↔ b = true := by cases b <;> dec
 
 /-- Reading the currency pin remains mandatory on the global root at a
 zero price. If the global XOR balance is short, the executor can try
-`swap_output::eligible`. A singleton transfer cannot qualify. If `qualify`
-reaches `resolve`, its ContractCall check rejects the transfer before any
-swap state read. `eligible` maps that rejection to no reservation, so the
+`swap_output::eligible`. A singleton transfer cannot qualify. After checking
+the fee intent and gas limit, `qualify` calls `resolve`. Its ContractCall
+check rejects the transfer before any swap-specific State read. `eligible` maps that rejection to no reservation, so the
 ordinary insufficient-balance result still applies. -/
 def evaluate (c : Context) (tx : Signed) (p : Policy) (scope : Option UInt64) : Outcome :=
   require (schedule c p scope) ▷ reread c.exemptionScopeRead ▷ claim c tx p scope ▷

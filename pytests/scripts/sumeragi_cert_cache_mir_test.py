@@ -40,6 +40,15 @@ VERIFY_TC = "::verify_tc_cached(_1: &mut Core, _2: &TimeoutCert)"
 RESTORE = "::restore_round(_1: &mut Core, _2: SafetyRecord)"
 
 
+def test_only_machine_held_uses_the_proposal_layout(gate):
+    """A matching field number on a different Held cannot stand for the proposal hash."""
+    mir = "        _1 = machine::Held { p: move _2, bh: copy _3 };\n"
+    field = "((*_4).1: types::Hash32)"
+    assert gate.rename_fields(field, {"_4": "&machine::Held"}, mir, gate.STRUCTS) == "machine::Held.bh"
+    for owner in ("Held", "predecessor::Held", "safety::predecessor::Held", "machine::Held<u64>"):
+        assert gate.rename_fields(field, {"_4": f"&{owner}"}, mir, gate.STRUCTS) == field
+
+
 def test_regenerates(gate, reducer_mir):
     assert gate.generate(reducer_mir) == gate.OUTPUT.read_text(encoding="utf-8")
 
@@ -102,11 +111,11 @@ def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header,
     # An unknown call before return.
     (VERIFY_QC, "    bb21: {\n        return;", "    bb21: {\n        _0 = opaque_cache_write() -> [return: bb26, unwind continue];\n    }\n\n    bb27: {\n        return;"),
     # A block outside the restore region jumps to the restored-QC insert.
-    (RESTORE, "_39 = SafetyRecord::timeout_view(move _40) -> [return: bb21, unwind: bb84];",
-     "_39 = SafetyRecord::timeout_view(move _40) -> [return: bb13, unwind: bb84];"),
+    (RESTORE, "_42 = SafetyRecord::timeout_view(move _43) -> [return: bb22, unwind: bb85];",
+     "_42 = SafetyRecord::timeout_view(move _43) -> [return: bb13, unwind: bb85];"),
     # A new reference to the certificate cache in another handler.
     ("::on_qc(_1: &mut Core, _2: Qc, _3: PqcVia)", "    bb0: {\n",
-     "    bb0: {\n        _98 = &mut ((*_1).58: machine::CertCache);\n"),
+     "    bb0: {\n        _98 = &mut ((*_1).59: machine::CertCache);\n"),
     # A new call of cache_cert_qc.
     ("::on_qc(_1: &mut Core, _2: Qc, _3: PqcVia)", "    bb0: {\n",
      "    bb0: {\n        _98 = Core::cache_cert_qc(copy _1, copy _97) -> [return: bb1, unwind continue];\n    }\n\n    bb901: {\n"),

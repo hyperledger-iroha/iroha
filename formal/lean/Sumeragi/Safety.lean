@@ -39,13 +39,37 @@ structure TimeoutCert {C : Committee} (H : History C) (w : Nat) where
   attained : ∃ p ∈ signers, Signer.rank (high.map Prod.fst) = Signer.rank (reported p)
   checked : ∀ v x, high = some (v, x) → PrepareQC H v x
 
-/-- S2–S5 and the verifier interface for one context. A positive-view Prepare
-uses a TC for precisely the preceding view and binds both fields of its high PQC. -/
+namespace TimeoutExclusion
+variable {C : Committee} {H : History C}
+
+/-- A verified TC with its original view. Authentication includes the maximum
+reported PrepareQC and its exact signing context. -/
+structure Evidence (H : History C) where
+  view : Nat
+  tc : TimeoutCert H view
+
+def Evidence.block (a : Evidence H) : Option Nat :=
+  a.tc.high.map (fun q => q.2.blockHash)
+
+/-- The witness must cover the actual certified view. Distinct results for the
+same block, or distinct encodings of a certificate, do not suffice. -/
+def Evidence.Covers (a : Evidence H) (u b : Nat) : Prop :=
+  u ≤ a.view ∧ a.block ≠ some b
+
+def Override (H : History C) (e u b : Nat) : Prop :=
+  ∃ a : Evidence H, a.view ≤ e ∧ a.Covers u b
+
+end TimeoutExclusion
+
+/-- S2–S5 and the verifier interface for one context. At positive views
+the preceding TC is mandatory. An honest Prepare binds its high's block
+and result unless another checked TC excludes that high. -/
 structure HonestRules {C : Committee} (H : History C) : Prop where
   signing : ∀ p, C.Honest p → Signer.Follows (H.events p)
   learned : ∀ p, C.Honest p → ∀ t v x, H.events p t = .learn v x → PrepareQC H v x
   justified : ∀ p, C.Honest p → ∀ t w x, H.events p t = .prepare (w+1) x →
-    ∃ tc : TimeoutCert H w, ∀ u y, tc.high = some (u, y) → x = y
+    ∃ tc : TimeoutCert H w, ∀ u y, tc.high = some (u, y) →
+      x = y ∨ TimeoutExclusion.Override H w u y.blockHash
 
 variable {C : Committee} {H : History C} {v w : Nat} {x y : Value}
 
@@ -113,21 +137,31 @@ theorem TimeoutCert.seesCommit (rules : HonestRules H) (tc : TimeoutCert H w)
     ∃ u y, tc.high = some (u, y) ∧ v ≤ u ∧ u ≤ w ∧ PrepareQC H u y :=
   TimeoutCert.carriedFromSigning rules.signing tc commit afterCommit
 
-/-- §7.5. Every PrepareQC at or above a CommitQC's view certifies its entire value. -/
-theorem preparedAfterCommit (rules : HonestRules H) (commit : CommitQC H v x)
+/-- A previous commit forces the entire certified value in every later
+PrepareQC. Both T's high and W's high lie strictly below the new Prepare
+view, so the two uses of induction do not presuppose agreement. -/
+theorem preparedAfterCommit (r : HonestRules H) (commit : CommitQC H v x)
     (le : v ≤ w) (prepare : PrepareQC H w y) : x = y := by
   induction w using Nat.strongRecOn generalizing y with
   | ind w ih =>
     by_cases same : v = w
     · subst w
-      exact prepareAgreement rules (commit.honestPrepare rules) prepare
-    · cases w with
-      | zero => omega
-      | succ prev =>
-        obtain ⟨p, honest, t, signed⟩ := prepare.honestVote
-        obtain ⟨tc, followsHigh⟩ := rules.justified p honest t prev y signed
-        obtain ⟨u, z, high, lower, upper, pqc⟩ := tc.seesCommit rules commit (by omega)
-        exact (ih u (by omega) lower pqc).trans (followsHigh u z high).symm
+      exact prepareAgreementFromSigning r.signing
+        (commit.prepareFromSigning r.signing r.learned) prepare
+    cases w with
+    | zero => omega
+    | succ e =>
+      obtain ⟨p, honest, t, signed⟩ := prepare.honestVote
+      obtain ⟨tc, rule⟩ := r.justified p honest t e y signed
+      obtain ⟨u, a, high, lower, upper, qc⟩ :=
+        tc.carriedFromSigning r.signing commit (by omega)
+      have forced := ih u (by omega) lower qc
+      rcases rule u a high with eq | ⟨witness, bound, covers, other⟩
+      · exact forced.trans eq.symm
+      obtain ⟨j, b, attached, lo, hi, verified⟩ :=
+        witness.tc.carriedFromSigning r.signing commit (Nat.le_trans lower covers)
+      have matchHigh : b = a := (ih j (by omega) lo verified).symm.trans forced
+      exact (other (by simp [TimeoutExclusion.Evidence.block, attached, matchHigh])).elim
 
 /-- Agreement on both block hash and execution result for all CommitQCs at one height. -/
 theorem agreement (rules : HonestRules H) (first : CommitQC H v x)

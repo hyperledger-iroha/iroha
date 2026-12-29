@@ -105,7 +105,18 @@ stark-network-tests = [
 ]
 # Non-shipping native exact-12 fixture builders used only by explicit
 # four-peer privacy release gates.
-privacy-release-evidence = ["iroha_core/privacy-release-evidence"]
+privacy-release-evidence = [
+  "iroha_core/privacy-release-evidence",
+  # The typed Kaigi campaign runs two real relays and the operator's hub.
+  "iroha/kaigi-soranet",
+  "dep:iroha_kaigi_route",
+  "dep:ed25519-dalek",
+  "dep:futures",
+  "dep:rcgen",
+  "dep:rustls",
+  "dep:tokio-rustls",
+  "dep:tokio-tungstenite",
+]
 # Explicit, ignored release harness for real-process atomic private settlement.
 # The feature owns no fixture/proof bypass; it only keeps the multi-hour native
 # proof and sixteen-node topology out of ordinary integration-test binaries.
@@ -161,6 +172,15 @@ rand_chacha = { version = "0.10.0", default-features = false, features = [
   "std",
 ] }
 iroha = { workspace = true }
+iroha_kaigi_route = { path = "../crates/iroha_kaigi_route", features = [
+  "client",
+], optional = true }
+ed25519-dalek = { version = "3.0.0", default-features = false, optional = true }
+futures = { workspace = true, features = ["std"], optional = true }
+rcgen = { version = "=0.14.10", optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 zk_ace_prover = { path = "../crates/zk_ace_prover", optional = true }
 
 [dev-dependencies]

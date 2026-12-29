@@ -842,11 +842,25 @@ pub fn activate_due(
                         &applied.selection,
                         &PublishedDefinitions(&wtx.runtime_definitions),
                         live.get_or_insert_with(|| {
-                            super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms)
+                            super::obligations::LiveObligations::for_activation(wtx).with_registered(wtx, now_ms)
                         }),
                     );
                     if let Some(reason) = &stranded {
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                    } else {
+                        // A local AMX refusal aborts block start before the change can lapse,
+                        // including when this node could not encode an original opening.
+                        match super::native_amx_capture::activation_lapse(wtx, &current, &applied.selection) {
+                            Ok(None) => {}
+                            Ok(Some(amx_gap)) => {
+                                iroha_logger::warn!(change_set = %id, %amx_gap, "change set lapses");
+                                return false;
+                            }
+                            Err(amx_refusal) => {
+                                support_refusal = Some(amx_refusal);
+                                return false;
+                            }
+                        }
                     }
                     stranded.is_none()
                 })
@@ -1107,7 +1121,8 @@ pub fn activate_due(
 
 /// Explain a readiness, transition or inventory refusal during the two-step keyed State rehearsal.
 /// The report uses the outcome recorded by [`activate_due`] in its disposable overlay. A newer
-/// policy may lapse a change for a reason outside these diagnostics.
+/// policy may lapse a change for a reason outside these diagnostics. A local AMX allocation
+/// or codec refusal supplies no lapse reason, just as it supplies no activation verdict.
 pub fn lapse_reason(
     wtx: &crate::state::WorldTransaction<'_, '_>,
     id: ChangeSetId,
@@ -1164,9 +1179,15 @@ pub fn lapse_reason(
     if !super::catalog::sccp::retains_profiles(wtx, &applied.selection) {
         return Some("change set would strand an active SCCP verifier".into());
     }
-    let live = super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms);
+    let live =
+        super::obligations::LiveObligations::for_activation(wtx).with_registered(wtx, now_ms);
     if let Some(reason) =
         super::obligations::stranded(&current, &applied.selection, &published, &live)
+    {
+        return Some(reason);
+    }
+    if let Some(reason) =
+        super::native_amx_capture::activation_lapse(wtx, &current, &applied.selection).ok()?
     {
         return Some(reason);
     }
@@ -1238,6 +1259,11 @@ pub fn lapse_reason(
     }
     if let Err(reason) =
         super::sorafs_reliability::check_transition(wtx, &current, &applied.selection, now_ms)
+    {
+        return Some(reason);
+    }
+    if let Err(reason) =
+        super::native_amx_capture::check_transition(wtx, &current, &applied.selection)
     {
         return Some(reason);
     }

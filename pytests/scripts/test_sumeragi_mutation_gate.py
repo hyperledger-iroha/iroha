@@ -5190,16 +5190,45 @@ def test_detached_native_amx_source_reuses_the_borrowed_engine_and_original_guar
     engine = owner.split("struct OriginalAmxSource {", 1)[1].split("/// Original State cut", 1)[0]
     assert "StateReadOnly" not in engine and "&'" not in engine
     assert "certified: Option<AmxTerminalReceipt>" in engine and "read: Option<NativeContextRead>" in engine
-    receipt = (source / "sumeragi/certified_chain/terminal_selection.rs").read_text()
-    carrier = receipt.split("struct AmxTerminalReceipt {", 1)[1].split("}", 1)[0]
-    assert "certified: CertifiedBlock" in carrier and "schedule: AllocationReservation" in carrier
-    assert ".certified_terminal_amx(source.height)?" in owner
-    assert "if !source.belongs_to(&self.source.budget)" in owner
     assert "budget: AllocationBudget" in engine and "source_started: bool" in engine
+    terminal = (source / "sumeragi/certified_chain/terminal_selection.rs").read_text()
+    receipt = terminal.split("struct AmxTerminalReceipt {", 1)[1].split("}", 1)[0]
+    assert "certified: CertifiedBlock" in receipt and "schedule: AllocationReservation" in receipt
+    acquisition = decoder_controls(owner)
+    assert "if !source.belongs_to(&self.source.budget)" in owner
+    acquisition("NativeAmxRecordProofOwnedV1::completed_original", """
+        if !source.belongs_to(&self.source.budget) {
+            return Err(Error::Source("",));
+        }
+    """)
+    acquisition("acquire_original_source", """
+        self.initialize_original_chain()?;
+        self.certify_original_source()?;
+        self.open_original_archive()
+    """)
+    acquisition("certify_original_source", """
+        if source.certified.is_none() {
+            source.certified = Some(
+                self.chain.as_mut().expect("").certified_terminal_amx(source.height)?,
+            );
+        }
+    """)
+    acquisition("open_original_archive", """
+        if source.read.is_none() {
+            source.read = Some(
+                NativeContextArchive::open_existing(
+                    self.view.kura(), source.budget.clone(),
+                    self.view.kura().native_context_archive_max_bytes(),
+                )?.read_job(
+                    source.height, source.certified.as_ref().expect("").block_hash(),
+                ),
+            );
+        }
+    """)
     owned = owner.split("pub struct NativeAmxRecordProofOwnedV1", 1)[1].split("impl<'v, V: StateReadOnly>", 1)[0]
     assert "source: OriginalAmxSource" in owned
     assert "pub fn new" not in owned and "impl Clone" not in owner
-    transfer = owner.split("pub fn try_detach(", 1)[1].split("/// Observe one actual", 1)[0]
+    transfer = named_rust_function(owner, "try_detach")
     assert transfer.index("borrowed portable observer must finish before detach") < transfer.index("self.acquire_original_source()?")
     assert "if !source.source_started" in transfer
     assert transfer.count("recheck_namespace()?") == 2
@@ -6580,20 +6609,35 @@ def test_returned_native_amx_context_mutation_uses_exact_original_graph_custody(
     assert "AllocationBudget::new" not in owner
     assert "into_uncharged" not in retained and "fn uncharged(" not in retained
     production = (core / "sumeragi/amx/native.rs").read_text()
-    source = production.split("fn authenticated_global_source(", 1)[1].split("\n}", 1)[0]
-    assert (
-        source.index("AmxParentPrefix::start(")
-        < source.index("original.instance_and_epoch()")
-        < source.index("RetainedGlobalSource::admit(instance, epoch, budget)")
-        < source.index(".authenticate_successor(successor_wire, budget)")
-        < source.index(".validate()")
-        < source.index("Ok(global)")
-    )
+    decoder_controls(production)("authenticated_global_source", """
+        let original = crate::sumeragi::certified_chain::AmxParentPrefix::start(
+            chain_id, parent, genesis_wire, budget,
+        ).map_err(|error| error.map_rejection(|error| invalid(error.to_string())))?;
+        let (instance, epoch) = original.instance_and_epoch();
+        let global = RetainedGlobalSource::admit(instance, epoch, budget)
+            .map_err(global_source_graph_error)?;
+        original.authenticate_successor(successor_wire, budget)
+            .map_err(|error| error.map_rejection(|error| invalid(error.to_string())))?;
+        global.canonical().validate().map_err(|error| invalid(error.to_string()))?;
+        Ok(global)
+    """)
     assert 'sumeragi_core_mutation = "HC219"' not in production
     parent = (core / "sumeragi/certified_chain/amx_parent.rs").read_text()
-    successor = parent.split("fn authenticate_successor(", 1)[1].split("\n    }", 1)[0]
-    assert "!self.prefix.belongs_to(budget) || !self.schedules.belongs_to(budget)" in successor
-    assert "step.has_genesis_anchor()" in successor
+    decoder_controls(parent)("AmxParentPrefix::authenticate_successor", """
+        let height = GENESIS_HEIGHT + 1;
+        if !self.prefix.belongs_to(budget) || !self.schedules.belongs_to(budget) {
+            return Err(ExecutionAttemptError::Deferred(retained_query_authority::invariant(),));
+        }
+        check_bound(wire, height)?;
+    """, """
+        let prefix = &mut self.prefix.as_mut_slice()[0];
+        let anchored = advance.complete_prepared_with_finish(prefix, artifacts, budget, |step| {
+            step.has_genesis_anchor()
+        })?;
+        if !anchored { return Err(ChainReadError::ForeignGenesis.into()); }
+        schedule_custody::check_prefix(&prefix.prefix.schedule)?;
+        schedule_custody::check_outcome(&prefix.prefix.tip.commitment().schedule)
+    """)
     assert "TODO(S6)" in (core / "sumeragi/amx/mod.rs").read_text()
     controls = (core / "sumeragi/amx/native/tests/returned_context.rs").read_text()
     for boundary in ("CertifiedTestChain::start(config)", "global.commit_at(1_500", "global.committed(2)",
@@ -7459,20 +7503,35 @@ def test_terminal_verification_slot_mutation_has_exact_owner_and_both_native_con
     assert source.count(needle) == 1
     assert f'#[cfg(all(test, {needle}))]' in source
     assert "frame: AdmittedFrameRead" in source
-    initialize = named_rust_function(source, "initialize_frame")
-    assert (
-        initialize.index("if !block.belongs_to(budget)")
-        < initialize.index("if self.frame.committed.is_none()")
-        < initialize.index("self.frame.committed = Some(admit_verification_slot(budget)?)")
-        < initialize.index("if self.frame.result.is_none()")
-        < initialize.index("self.frame.result = Some(admit_verification_slot(budget)?)")
-        < initialize.index("self.frame.initialize_prepared(")
-    )
     decode = named_rust_function(source, "decode_from")
-    assert (
-        decode.index("match self.initialize_frame(height, prefix, budget)")
-        < decode.index(needle) < decode.index("self.frame.take_committed()")
-    )
+    assert (decode.index("self.acquire_body()?")
+            < decode.index("match self.initialize_frame(height, prefix, budget)")
+            < decode.index(needle)
+            < decode.index("schedule_custody::check_outcome")
+            < decode.index("self.frame.take_committed()"))
+    initialize = decoder_controls(source)("initialize_frame", """
+        let block = self.body.as_ref().expect("");
+        if !block.belongs_to(budget) {
+            return Err(ExecutionAttemptError::Deferred(retained_query_authority::invariant(),));
+        }
+        if self.frame.committed.is_none() {
+            self.frame.committed = Some(admit_verification_slot(budget)?);
+        }
+        if self.frame.result.is_none() {
+            self.frame.result = Some(admit_verification_slot(budget)?);
+        }
+        if self.schedule.is_none() {
+    """, """
+        let header = if height == GENESIS_HEIGHT {
+            None
+        } else {
+            Some(self.artifacts.complete(block, budget)?.header().clone())
+        };
+        self.frame.initialize_prepared(
+            block.clone(), height, prefix.tip.root_scope, prefix.validation, budget, header,
+        )
+    """)
+    assert initialize.index("if self.schedule.is_none()") < initialize.index("self.frame.initialize_prepared(")
     mutation = decode.split(needle, 1)[1].split("return Err(cause)", 1)[0]
     assert "ExecutionAttemptError::Deferred(_)" in mutation
     assert "self.frame = AdmittedFrameRead::default();" in mutation
@@ -8306,9 +8365,10 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "old.image.registry.same_installation(registry)"),
     ("parent", "let digest = old.source_digest"),
     ("parent", "image.wire.as_slice() == wire"),
-    ("parent", "ResultOverlap::Checked(wire, digest), image"),
+    ("parent", "ResultOverlap::Checked(wire, digest)"),
     ("parent", "checked.provisional = Some(ParentProjection::Compared"),
     ("parent", "source: wire,"),
+    ("parent", "ResultOverlap::Checked(wire, digest), image"),
     ("parent", "Some(ParentProjection::Computed(ids)) => Some((ids, None))"),
     ("parent", "previous.ptr_eq(current)"),
     ("parent", "self.same_installation(&Self::capture())"),
@@ -8336,8 +8396,10 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "old.image.registry.same_installation(&registry)"),
     ("parent", "old.image.wire.as_slice() != wire"),
     ("parent", "crate::block::verify_ordinary_frame(resident.as_ref(), frame)"),
-    ("parent", "if image.wire.as_slice() != wire || !eligible(&resident)"),
+    ("parent", "image.wire.as_slice() != wire || !eligible(&resident)"),
     ("parent", "cache.measure_checked(self, shell, registry, true, None)"),
+    ("parent", "checked.provisional.as_ref()"),
+    ("parent", "if image.wire.as_slice() != wire || !eligible(&resident)"),
     ("parent", "old.merge(wire, &registry, prepared, checked.provisional.as_ref())"),
     ("parent", "old.merge(wire, &registry, prepared, None)"),
     ("parent", "self.observe(&measured, wire, registry, prepared, digest)"),
@@ -8351,9 +8413,10 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "(old.identities.clone(), old.image.clone())"),
     ("parent", "self.image.registry.same_installation(registry)"),
     ("parent", "let compared = prepared"),
-    ("parent", "&& self.ordinary"),
     ("parent", "std::ptr::eq(*source, wire)"),
     ("parent", "Image::ptr_eq(image, &self.image)"),
+    ("parent", "!compared && self.image.wire.as_slice() != wire"),
+    ("parent", "&& self.ordinary"),
     ("parent", "if !compared && self.image.wire.as_slice() != wire"),
     ("parent", "self.image.wire.as_slice() != wire"),
     ("parent", "self.ordinary |= !prepared"),

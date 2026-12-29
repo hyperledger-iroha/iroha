@@ -3,44 +3,19 @@ import Iroha.Isi.Runtime.TairaActivation
 /-! The one-use SORA Parliament bootstrap certificate for each authorized Taira deployment. The signed boundary authenticates
 the deployment, four plan signatures, ordered roster, registered proposer and exact release
 addition. The deployment projection includes both Taira chain/ledger pairs for this instruction.
-For ledger 2536, `Crypto.certified` requires the release-pinned deployment, predecessor,
-proposer and either the current authorization and notice or the exact committed plan.
-Only the original signed transaction at height 2282 can execute the latter. -/
+For ledger 2536, `Crypto.certified` requires the pinned chain, predecessor and proposer digest.
+It checks either the published authorization and notice or the consumed authorization and
+exact original plan, including its notice. Only the latter requires the original signed
+block and instruction at execution. Neither authorizes other activation kinds on 2536.
+The handler consumes the matching kind/plan marker and stores the complete frame. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets
 
-/-- Hash identities projected from the parent, block, signed entrypoint and sole instruction.
-Missing parent or missing entrypoint evidence cannot supply a complete origin. -/
-structure BootstrapOrigin where
-  parent : Nat
-  block : Nat
-  intent : Nat
-  instruction : Nat
-  deriving DecidableEq
-
-/-- Release constants shared by plan validation and the historical block check. -/
-structure CommittedBootstrap where
-  authorization : Nat
-  plan : Nat
-  origin : BootstrapOrigin
-
-/-- Queue eligibility for the sole bootstrap instruction, given the usual queue checks. -/
-def bootstrapQueue (pins : CommittedBootstrap) (cert : Certificate) (valid : Bool) : Bool :=
-  cert.authorization != pins.authorization && valid
-
-theorem committed_bootstrap_never_queued {pins : CommittedBootstrap} {cert : Certificate}
-    (historical : cert.authorization = pins.authorization) (valid : Bool) :
-    bootstrapQueue pins cert valid = false := by
-  simp [bootstrapQueue, historical]
-
-/-- Semantic qualification of the signed transaction. The committed decision adds a check
-before ordinary boundary admission. A local codec refusal discards the overlay as usual. -/
-def prepareBootstrap (pins : CommittedBootstrap) (origin : Option BootstrapOrigin)
-    (c : Crypto) (cert : Certificate) (s : State) : State :=
-  if cert.authorization = pins.authorization →
-      cert.plan = pins.plan ∧ s.height = 2282 ∧ origin = some pins.origin then
-    arm c .parliamentBootstrap cert s
-  else s
+/-- A consumed authorization never enters the queue even when all other checks pass. -/
+theorem committed_bootstrap_never_queued {cert : Certificate}
+    (historical : cert.authorization = committed2536Authority) (valid : Bool) :
+    (queueOriginAllowed .parliamentBootstrap cert && valid) = false := by
+  simp [queueOriginAllowed, historical]
 
 def scheduleBootstrap (c : Crypto) (index : List Nat) (who : AccountId) (cert : Certificate) :=
   taira c index .parliamentBootstrap who cert
@@ -80,32 +55,38 @@ theorem bootstrap_boundary {s : State} {c cert} (fresh : s.boundary = none)
 
 /-- The handler's success on an originally unarmed overlay has the exact boundary's
 authority and consumes the bootstrap permanently. -/
-theorem bootstrap_from_signed {pins origin c index who cert} {w after : World State} (fresh : w.fam.boundary = none)
+theorem bootstrap_from_signed {c index who cert} {w after : World State} (fresh : w.fam.boundary = none)
     (ran : (scheduleBootstrap c index who cert).run
-      { w with fam := prepareBootstrap pins origin c cert w.fam } = .ok ((), after)) :
-    (cert.authorization = pins.authorization →
-      cert.plan = pins.plan ∧ w.fam.height = 2282 ∧ origin = some pins.origin ∧
-      ∀ valid, bootstrapQueue pins cert valid = false) ∧
+      { w with fam := arm c .parliamentBootstrap cert w.fam } = .ok ((), after)) :
     w.fam.globalScope = true ∧ w.fam.registeredAccount cert.runtimeProposer = true ∧
     c.certified .parliamentBootstrap cert = true ∧
     ∀ later, arm c .parliamentBootstrap later { after.fam with boundary := none } =
       { after.fam with boundary := none } := by
-  unfold prepareBootstrap at ran
-  split at ran
-  case isFalse =>
-    have unauthorized := bootstrap_authority ran
-    simp [fresh] at unauthorized
-  rename_i history
   have authorized := bootstrap_authority ran
   have set : (arm c .parliamentBootstrap cert w.fam).boundary ≠ none := by
     change (arm c .parliamentBootstrap cert w.fam).boundary = some _ at authorized
     simp [authorized]
   obtain ⟨global, _, certified, account, _, _, _⟩ := bootstrap_boundary fresh set
-  refine ⟨?_, global, account, certified, fun later => bootstrap_spent (s := { after.fam with boundary := none })
+  exact ⟨global, account, certified, fun later => bootstrap_spent (s := { after.fam with boundary := none })
     (bootstrap_records ran).2.1 c later⟩
-  intro historical
-  obtain ⟨plan, height, transaction⟩ := history historical
-  exact ⟨plan, height, transaction, committed_bootstrap_never_queued historical⟩
+
+/-- The consumed authorization cannot enter the queue. A successful execution from a fresh
+overlay fixes both its plan and the original block, parent, intent and instruction. -/
+theorem bootstrap_original_history {c index who} {cert : Certificate} {w after : World State}
+    (fresh : w.fam.boundary = none) (historical : cert.authorization = committed2536Authority)
+    (ran : (scheduleBootstrap c index who cert).run
+      { w with fam := arm c .parliamentBootstrap cert w.fam } = .ok ((), after)) :
+    queueOriginAllowed .parliamentBootstrap cert = false ∧ cert.plan = committed2536Plan ∧
+      w.fam.height = 2282 ∧ w.fam.signedSchedule = some committed2536Context := by
+  have authorized := bootstrap_authority ran
+  have set : (arm c .parliamentBootstrap cert w.fam).boundary ≠ none := by
+    change (arm c .parliamentBootstrap cert w.fam).boundary = some _ at authorized
+    simp [authorized]
+  have allowed := (arm_authority fresh set).1
+  simp only [boundaryOk, Bool.and_eq_true] at allowed
+  have excluded : queueOriginAllowed .parliamentBootstrap cert = false := by
+    simpa using committed_bootstrap_never_queued historical true
+  exact ⟨excluded, by simpa [signedHistory, excluded] using allowed.2⟩
 
 /-- The authority read by a later transaction from the retained canonical certificate
 and the activated row. Its proposal identity and notice must still match that certificate. -/
@@ -117,6 +98,11 @@ def activeBootstrap (c : Crypto) (s : State) : Option Certificate := do
       r.changeSet == cert.changeSet && r.notice == cert.notice && r.window == 1 && r.status == .activated cert.changeSet.effective then
     some cert
   else none
+
+/-- Reading an activated receipt never depends on the requesting transaction's digests. -/
+theorem active_bootstrap_context_independent (c : Crypto) (s : State) (ctx : Option SignedScheduleContext) :
+    activeBootstrap c { s with signedSchedule := ctx } = activeBootstrap c s := by
+  rfl
 
 theorem active_bootstrap_iff {c s cert} :
     activeBootstrap c s = some cert ↔
@@ -149,6 +135,7 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
   rust := ["crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::impl Execute for ScheduleTairaParliamentBootstrapV1",
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
     "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {",
+    "crates/iroha_core/src/runtime/taira_activation.rs::fn sole_instruction(",
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn queue_admits(",
     "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::pub(super) fn check(",
     "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::fn matches_history(",
@@ -182,7 +169,7 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
   model := scheduleBootstrap
   characterization := [bootstrap_ok]
   effects := [bootstrap_within]
-  authority := [bootstrap_authority, bootstrap_from_signed]
+  authority := [bootstrap_authority, bootstrap_from_signed, bootstrap_original_history]
   invariant := [bootstrap_records]
 
 end Iroha.Isi.Runtime.ChangeSets

@@ -210,7 +210,10 @@ def test_only_refresh_writes_the_root_module(tmp_path, monkeypatch, capsys):
         assert "Iroha.lean does not import exactly the instruction modules" in capsys.readouterr().err
         assert files() == before
     assert isi_catalog.main(["--refresh"]) == 0
-    assert root.read_text(encoding="utf-8") == "import Iroha.Core.Witness\nimport Iroha.Isi.Family.File\n"
+    assert root.read_bytes() == b"import Iroha.Core.Witness\nimport Iroha.Isi.Family.File\n"
+    for generated in (lean / "anchors.json", lean / "report.json"):
+        raw = generated.read_bytes()
+        assert raw.endswith(b"\n") and b"\r" not in raw
     refreshed = files()
     assert isi_catalog.main(["--check"]) == 0
     assert files() == refreshed

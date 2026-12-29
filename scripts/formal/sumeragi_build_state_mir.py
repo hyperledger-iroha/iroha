@@ -2,12 +2,14 @@
 """Compile the leader's build state machine and the block store from the pinned rustc MIR.
 
 A fresh block above view zero is justified by the `Core.high_tc` that
-`request_authoring` reads. `CompiledOwnProposal.Sent.authored` needs that this TC,
-when it is the TC of `view - 1`, carries no PrepareQC (`gate`), and the other
-own-proposal paths need bodies stored under their hash (`keyed`). This translator
+`request_authoring` reads. Positive-view builds start on a TC without a high
+or after a fetch retry with a checked exclusion. The alternate is observed
+again before proposing. The other own-proposal paths need bodies stored
+under their hash (`keyed`). This translator
 reads, from the unoptimized dev-profile MIR of `iroha_sumeragi`:
 
-* the complete normal blocks of `request_build`, `build_tick`, `wait_for_work`,
+* the complete normal blocks of `retry_excluded_high` and its closures,
+  `request_build`, `build_tick`, `wait_for_work`,
   `on_payload_built`, `on_control_witness_built`, `on_payload_ready`,
   `reset_view`, `put_body`, `wanted_body_hash`, `on_body` and the retain
   closure of `prune_bodies`, and the reviewed windows of `enter_height` (the
@@ -31,7 +33,8 @@ reads, from the unoptimized dev-profile MIR of `iroha_sumeragi`:
   and the `Core` calls of `restore_round` before its view write reach no modeled
   function.
 
-It reuses, and runs first, the checks of `sumeragi_own_proposal_mir.py`
+It reuses, and runs first, the checks of `sumeragi_justify_mir.py`
+(`permits_fresh_with`), `sumeragi_own_proposal_mir.py`
 (`propose`, `request_authoring`, `on_payload_authored`, `propose_block`,
 `try_repropose`, the `Core.high_tc`/`Core.build`/`Core.fresh_build` writer
 tables and call sites), `sumeragi_learn_mir.py` (`on_verified_tc` and its
@@ -50,6 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import sumeragi_cert_cache_mir as common  # noqa: E402
 from sumeragi_cert_cache_mir import Unsupported, require  # noqa: E402,F401
+import sumeragi_justify_mir as justify  # noqa: E402
 import sumeragi_learn_mir as learn  # noqa: E402
 import sumeragi_own_proposal_mir as own  # noqa: E402
 import sumeragi_signing_trace_mir as trace  # noqa: E402
@@ -63,6 +67,10 @@ STRUCTS = own.STRUCTS
 
 # Complete normal-block programs.
 PROGRAMS = {
+    "retry": ("propose.rs", "retry_excluded_high"),
+    "retryTc": ("propose.rs", "retry_excluded_high::{closure#0}"),
+    "retryHash": ("propose.rs", "retry_excluded_high::{closure#0}::{closure#0}"),
+    "retryPermit": ("propose.rs", "retry_excluded_high::{closure#0}::{closure#1}"),
     "requestBuild": ("propose.rs", "request_build"),
     "buildTick": ("propose.rs", "build_tick"),
     "waitForWork": ("propose.rs", "wait_for_work"),
@@ -79,8 +87,8 @@ PROGRAMS = {
 # Reviewed windows (block labels) of larger functions.
 WINDOWS = {
     "enter": ("round.rs", "enter_height", (22, 23, 24, 26, 27, 29, 30, 31, 32, 33, 35, 36, 37, 39, 41,
-                                           64, 65, 66, 67, 69, 70)),
-    "restore": ("restart.rs", "restore_round", tuple(range(0, 23))),
+                                           43, 66, 67, 68, 69, 71, 72)),
+    "restore": ("restart.rs", "restore_round", tuple(range(0, 24))),
     "commit": ("round.rs", "commit_height", (35, 36)),
     "prune": ("mod.rs", "prune_bodies", (0, 1, 2)),
     "flush": ("round.rs", "flush_pending_apply", (12, 13, 14)),
@@ -91,6 +99,9 @@ ORDER = ("Gt", "Ge", "Lt", "Le")
 BOOL = ("false", "true")
 OPERATORS = {
     # name: (program, pattern with one group, allowed values or None for a decimal literal)
+    "retryDue": ("retry", r"_7 = (Ge|Gt|Le|Lt)\(move _8, move _9\)", ORDER),
+    "retryView": ("retryTc", r"_3 = <@Option<u64> as PartialEq>::(eq|ne)\(move _4, move _7\)", ("eq", "ne")),
+    "retryHashEq": ("retryHash", r"_0 = <Hash32 as PartialEq>::(eq|ne)\(move _3, copy _4\)", ("eq", "ne")),
     "requestReady": ("requestBuild", r"ready: const (false|true) \}", BOOL),
     "tickScheduled": ("buildTick", r"_5 = (Ge|Gt|Le|Lt)\(move _6, move _7\)", ORDER),
     "tickDeadline": ("buildTick", r"_14 = (Ne|Eq)\(move _15, const core::num::<impl u64>::MAX\)", EQ),
@@ -103,7 +114,7 @@ OPERATORS = {
     "readyRequested": ("ready", r"_14 = (Eq|Ne)\(move _15, copy _2\)", EQ),
     "readyFlag": ("ready", r"\(\*_12\) = const (true|false);", BOOL),
     "readyIdle": ("ready", r"_8 = (Eq|Ne)\(move _9, copy _2\)", EQ),
-    "restoreView": ("restore", r"_41 = (Gt|Ge|Lt|Le)\(copy _31, move _42\)", ORDER),
+    "restoreView": ("restore", r"_44 = (Gt|Ge|Lt|Le)\(copy _31, move _45\)", ORDER),
     "enterView": ("enter", r"Core\.view = const (\d+)_u64", None),
 }
 
@@ -121,6 +132,27 @@ def _window(text, labels, what):
 def programs(mir):
     out = {alias: common.program(mir, MACHINE + path, name, None, STRUCTS)
            for alias, (path, name) in PROGRAMS.items()}
+    # rustc prints only the two source variables for this three-field closure.
+    # Its three disjoint captures have distinct types. Check the sole borrowed hash
+    # comes from the requested argument (_18 = &_2 at bb6) as well as the closure's
+    # three corresponding typed reads in retryTc.
+    _, params, _, body = common.find(mir, MACHINE + "propose.rs", "retry_excluded_high",
+                                     "_1: &mut Core, _2: Hash32")
+    types, _, _ = common.parse(params, body, "retry_excluded_high")
+    require([k for k, t in types.items() if t == "&types::Hash32"] == ["_18"],
+            "retry hash capture")
+    # The retry compares with the promoted Idle discriminant. Unequal discriminants
+    # return false. Equal Idle discriminants go directly to true without payload reads.
+    require(common.layout(mir, "LocalParams").get("fetch_retry") == 7, "retry fetch delay")
+    promoted = re.findall(
+        r"^const propose::<impl at " + re.escape(MACHINE + "propose.rs") +
+        r":\d+:\d+: \d+:\d+>::retry_excluded_high::promoted\[0\]: &Build = \{\n(.*?)\n\}",
+        mir, re.M | re.S)
+    require(len(promoted) == 1, "retry Idle promotion")
+    out["retryIdle"] = promoted[0]
+    out["retryEq"] = _window(common.program(mir, MACHINE + "mod.rs", "eq",
+                                           "_1: &Build, _2: &Build", STRUCTS),
+                            (0, 1, 2, 3, 18), "Build::eq with Idle")
     for alias, (path, name, labels) in WINDOWS.items():
         out[alias] = _window(common.program(mir, MACHINE + path, name, None, STRUCTS), labels, name)
     return out
@@ -146,6 +178,7 @@ STORE_WRITES = [
 # The functions that write a projected field, by field, and the model of each.
 MODELS = {
     "propose": "proposeEffect",
+    "retry_excluded_high": "retryExcludedHigh",
     "request_build": "requestBuild",
     "build_tick": "buildTick",
     "wait_for_work": "waitForWork",
@@ -164,7 +197,7 @@ MODELS = {
     "on_verified_tc": "storeTc",
 }
 # Modeled functions that write no projected field: they decide which modeled callee runs.
-DISPATCHERS = {"build_tick", "try_repropose"}
+DISPATCHERS = {"build_tick", "try_repropose", "retry_excluded_high"}
 
 # The values `Core::blank` stores (after resolving the aggregate's operands).
 BLANK = {
@@ -231,6 +264,7 @@ def blank(mir):
 # For each modeled function, the modeled functions it reaches through unmodeled callees.
 MODELED_CALLS = {
     "propose": {"propose_block", "request_build"},
+    "retry_excluded_high": {"request_build"},
     "request_build": set(),
     "build_tick": {"request_build", "wait_for_work"},
     "wait_for_work": {"request_build"},
@@ -249,13 +283,13 @@ MODELED_CALLS = {
     "on_verified_tc": {"advance_to", "commit_height"},
 }
 # Reached through an unmodeled callee after the function's own projected writes:
-# `propose_block` (bb2/bb4, then `send_proposal`), `on_verified_tc` (bb8, then `on_qc` at
-# bb12), `restore_round` (bb19/bb22, then `timeout_insert`, `try_commit`, `pool_insert`).
+# `propose_block` (bb2/bb4, then `send_proposal`), `on_verified_tc` (bb7, then `on_qc` at
+# bb31), `restore_round` (bb19/bb23, then `timeout_insert`, `try_commit`, `pool_insert`).
 LATE = {"propose_block", "on_verified_tc", "restore_round"}
 
 # Modeled functions inlined into their callers' models, with every call site.
 INLINED = {
-    "request_build": ["build_tick", "build_tick", "on_payload_ready", "propose", "wait_for_work"],
+    "request_build": ["build_tick", "build_tick", "on_payload_ready", "propose", "retry_excluded_high", "wait_for_work"],
     "wait_for_work": ["build_tick", "on_payload_built", "on_payload_built"],
     "request_authoring": ["on_control_witness_built"],
     "reset_view": ["advance_to", "enter_height"],
@@ -267,8 +301,8 @@ INLINED = {
 # `wanted_body_hash(&block)`, template here).
 PUT_BODY_CALLERS = ["on_body", "propose_block"]
 
-# `restore_round`'s blocks up to its view write (bb22) and the Core calls in them.
-RESTORE_REGION = tuple(range(0, 22))
+# `restore_round`'s blocks up to its view write (bb23) and the Core calls in them.
+RESTORE_REGION = tuple(range(0, 23))
 RESTORE_CALLS = {"cache_cert_qc", "halt", "record_matches_tip", "signer"}
 
 
@@ -335,11 +369,11 @@ def calls(mir):
     for g in region:
         require(not _modeled_reach(info, g), f"restore_round region call {g} reaches a modeled function")
     # enter_height: bb22 (view = 0; reset_view) dominates bb41 (high_tc = None), which
-    # dominates the propose (bb69) and restore_round (bb70) calls.
+    # dominates the propose (bb71) and restore_round (bb72) calls.
     blocks = info["enter_height"][1]
     require(41 not in _reachable_avoiding(blocks, 0, {22}), "enter_height reaches bb41 around bb22")
     around = _reachable_avoiding(blocks, 0, {41})
-    require(69 not in around and 70 not in around, "enter_height reaches propose/restore_round around bb41")
+    require(71 not in around and 72 not in around, "enter_height reaches propose/restore_round around bb41")
     # leader_eligible (read before every projected write it guards) reaches no modeled function.
     require(not _modeled_reach(info, "leader_eligible"), "leader_eligible reaches a modeled function")
     return {f: sorted(v) for f, v in sorted(reach.items())}
@@ -363,6 +397,7 @@ def extracted(mir):
 @lru_cache(maxsize=2)
 def reused(mir):
     """Run the reused translators' checks; return the `advance_to` guard they read."""
+    justify.generate(mir)  # TimeoutCert::permits_fresh_with
     own.generate(mir)
     learn.generate(mir)
     rel, _sites, _entry, _routes = view_invariant.checked(mir)
@@ -371,6 +406,47 @@ def reused(mir):
 
 # Reviewed normal blocks, windows and inventories. `@name` marks a value read from the MIR.
 EXPECTED = {
+    'retry': """()
+bb0: _3 = copy Core.repropose; switchInt(move _3) -> [0: bb9, otherwise: bb1];
+bb1: _5 = &Core.build; _6 = const machine::propose::<impl machine::Core>::retry_excluded_high::promoted[0]; _4 = <Build as PartialEq>::eq(move _5, move _6) => bb2;
+bb2: switchInt(move _4) -> [0: bb9, otherwise: bb3];
+bb3: _8 = copy Core.now; _10 = copy Core.t_enter; _11 = copy (Core.local.7: u64); _9 = core::num::<impl u64>::saturating_add(move _10, move _11) => bb4;
+bb4: _7 = @retryDue(move _8, move _9); switchInt(move _7) -> [0: bb9, otherwise: bb5];
+bb5: _14 = &Core.high_tc; _13 = @Option::<TimeoutCert>::as_ref(move _14) => bb6;
+bb6: _16 = &Core.view; _17 = &Core.alternate_tc; _18 = &_2; _15 = {closure retry_excluded_high::{closure#0}} { self: move _16, hash: move _17 }; _12 = @Option::<&TimeoutCert>::is_some_and::<{closure retry_excluded_high::{closure#0}}>(move _13, move _15) => bb7;
+bb7: switchInt(move _12) -> [0: bb9, otherwise: bb8];
+bb8: _19 = propose::<impl Core>::request_build(copy _1) => bb9;
+bb9: return;""",
+    'retryTc': """bool
+bb0: _6 = copy TimeoutCert.view; _5 = core::num::<impl u64>::checked_add(move _6, const 1_u64) => bb1;
+bb1: _4 = &_5; _16 = no_retag copy (_1.0: &u64); _9 = copy (*_16); _8 = @Option::<u64>::Some(move _9); _7 = &_8; _3 = <@Option<u64> as PartialEq>::@retryView(move _4, move _7) => bb2;
+bb2: switchInt(move _3) -> [0: bb7, otherwise: bb3];
+bb3: _12 = &TimeoutCert.high_pqc; _11 = @Option::<Qc>::as_ref(move _12) => bb4;
+bb4: _17 = no_retag copy (_1.2: &types::Hash32); _13 = {closure retry_excluded_high::{closure#0}::{closure#0}} { hash: copy _17 }; _10 = @Option::<&Qc>::is_some_and::<{closure retry_excluded_high::{closure#0}::{closure#0}}>(move _11, move _13) => bb5;
+bb5: switchInt(move _10) -> [0: bb7, otherwise: bb6];
+bb6: _18 = no_retag copy (_1.1: &@Option<std::boxed::Box<message::TimeoutCert>>); _14 = @Option::<Box<TimeoutCert>>::as_deref(copy _18) => bb8;
+bb7: _0 = const false; goto -> bb9;
+bb8: _15 = {closure retry_excluded_high::{closure#0}::{closure#1}} { tc: copy _2 }; _0 = @Option::<&TimeoutCert>::is_some_and::<{closure retry_excluded_high::{closure#0}::{closure#1}}>(move _14, move _15) => bb9;
+bb9: return;""",
+    'retryHash': """bool
+bb0: _3 = &Qc.block_hash; _4 = no_retag copy (_1.0: &types::Hash32); _0 = <Hash32 as PartialEq>::@retryHashEq(move _3, copy _4) => bb1;
+bb1: return;""",
+    'retryPermit': """bool
+bb0: _3 = no_retag copy (_1.0: &message::TimeoutCert); _0 = TimeoutCert::permits_fresh_with(copy _3, copy _2) => bb1;
+bb1: return;""",
+    'retryIdle': """    let mut _0: &machine::Build;
+    let mut _1: machine::Build;
+
+    bb0: {
+        _1 = Build::Idle;
+        _0 = &_1;
+        return;
+    }""",
+    'retryEq': """bb0: _3 = discriminant((*_1)); _4 = discriminant((*_2)); _5 = Eq(copy _3, copy _4); switchInt(move _5) -> [0: bb2, otherwise: bb1];
+bb1: _6 = (copy _1, copy _2); _38 = no_retag copy (_6.0: &machine::Build); _10 = discriminant((*_38)); switchInt(move _10) -> [1: bb4, 2: bb5, 3: bb6, 0: bb3, otherwise: bb19];
+bb2: _0 = const false; goto -> bb18;
+bb3: _0 = const true; goto -> bb18;
+bb18: return;""",
     'requestBuild': """()
 bb0: _5 = &(*_1); _4 = propose::<impl Core>::leader_eligible(move _5) => bb1;
 bb1: _3 = &_4; _2 = @Option::<Me>::is_none(move _3) => bb2;
@@ -528,23 +604,24 @@ bb29: _53 = &mut Core.answered; _52 = BTreeSet::<(u64, u32)>::clear(move _53) =>
 bb30: _56 = &HeightConfig.committee; _55 = Committee::n(move _56) => bb31;
 bb31: _54 = Pools::new(move _55) => bb32;
 bb32: drop(Core.votes) => bb33;
-bb33: Core.votes = move _54; _103 = const true; _58 = @Option::<TimeoutVote>::None; _60 = &HeightConfig.committee; _59 = Committee::n(move _60) => bb35;
-bb35: _103 = const false; _57 = std::vec::from_elem::<@Option<TimeoutVote>>(move _58, move _59) => bb36;
-bb36: _103 = const false; drop(Core.timeouts) => bb37;
+bb33: Core.votes = move _54; _104 = const true; _58 = @Option::<TimeoutVote>::None; _60 = &HeightConfig.committee; _59 = Committee::n(move _60) => bb35;
+bb35: _104 = const false; _57 = std::vec::from_elem::<@Option<TimeoutVote>>(move _58, move _59) => bb36;
+bb36: _104 = const false; drop(Core.timeouts) => bb37;
 bb37: Core.timeouts = move _57; _61 = @Option::<Qc>::None; drop(Core.high_pqc) => bb39;
 bb39: Core.high_pqc = move _61; _62 = @Option::<TimeoutCert>::None; drop(Core.high_tc) => bb41;
-bb41: Core.high_tc = move _62; _64 = &mut Core.exec; _63 = BTreeMap::<Hash32, ExecState>::clear(move _64) => bb43;
-bb64: _102 = const true; _92 = &Core.halted; _91 = @Option::<HaltReason>::is_some(move _92) => bb65;
-bb65: switchInt(move _91) -> [0: bb67, otherwise: bb66];
-bb66: drop(_90) => bb73;
-bb67: _93 = discriminant(_90); switchInt(move _93) -> [0: bb69, 1: bb70, otherwise: bb68];
-bb69: _0 = propose::<impl Core>::propose(copy _1) => bb98;
-bb70: _102 = const false; _94 = move ((_90 as Some).0: safety::SafetyRecord); _0 = restart::<impl Core>::restore_round(copy _1, copy _94) => bb99;""",
-    'restore': """bb0: _134 = const false; _133 = const false; _131 = const false; _132 = const false; _134 = const true; _4 = &(*_1); _5 = &_2; _3 = restart::<impl Core>::record_matches_tip(move _4, copy _5) => bb1;
+bb41: Core.high_tc = move _62; _63 = @Option::<Box<TimeoutCert>>::None; drop(Core.alternate_tc) => bb43;
+bb43: Core.alternate_tc = move _63; _65 = &mut Core.exec; _64 = BTreeMap::<Hash32, ExecState>::clear(move _65) => bb45;
+bb66: _103 = const true; _93 = &Core.halted; _92 = @Option::<HaltReason>::is_some(move _93) => bb67;
+bb67: switchInt(move _92) -> [0: bb69, otherwise: bb68];
+bb68: drop(_91) => bb75;
+bb69: _94 = discriminant(_91); switchInt(move _94) -> [0: bb71, 1: bb72, otherwise: bb70];
+bb71: _0 = propose::<impl Core>::propose(copy _1) => bb100;
+bb72: _103 = const false; _95 = move ((_91 as Some).0: safety::SafetyRecord); _0 = restart::<impl Core>::restore_round(copy _1, copy _95) => bb101;""",
+    'restore': """bb0: _137 = const false; _136 = const false; _134 = const false; _135 = const false; _137 = const true; _4 = &(*_1); _5 = &_2; _3 = restart::<impl Core>::record_matches_tip(move _4, copy _5) => bb1;
 bb1: switchInt(move _3) -> [0: bb3, otherwise: bb2];
 bb2: _10 = &(*_1); _9 = Core::signer(move _10) => bb4;
-bb3: _7 = HaltReason::SafetyRecordInconsistent; _6 = Core::halt(copy _1, move _7) => bb85;
-bb4: _11 = discriminant(_9); switchInt(move _11) -> [1: bb5, 0: bb68, otherwise: bb12];
+bb3: _7 = HaltReason::SafetyRecordInconsistent; _6 = Core::halt(copy _1, move _7) => bb86;
+bb4: _11 = discriminant(_9); switchInt(move _11) -> [1: bb5, 0: bb69, otherwise: bb12];
 bb5: _8 = copy ((_9 as Some).0: machine::Me); _15 = &SafetyRecord.lock; _14 = @Option::<Qc>::iter(move _15) => bb6;
 bb6: _17 = &SafetyRecord.parent_commit_qc; _16 = @Option::<Qc>::iter(move _17) => bb7;
 bb7: _13 = <std::option::Iter<'_, Qc> as Iterator>::chain::<std::option::Iter<'_, Qc>>(move _14, move _16) => bb8;
@@ -553,16 +630,17 @@ bb9: _18 = move _12; goto -> bb10;
 bb10: _20 = &mut _18; _19 = <std::iter::Chain<std::option::Iter<'_, Qc>, std::option::Iter<'_, Qc>> as Iterator>::next(copy _20) => bb11;
 bb11: _21 = discriminant(_19); switchInt(move _21) -> [0: bb14, 1: bb13, otherwise: bb12];
 bb12: unreachable;
-bb13: _22 = copy ((_19 as Some).0: &message::Qc); _23 = Core::cache_cert_qc(copy _1, copy _22) => bb86;
+bb13: _22 = copy ((_19 as Some).0: &message::Qc); _23 = Core::cache_cert_qc(copy _1, copy _22) => bb87;
 bb14: _24 = &SafetyRecord.high_tc; _25 = discriminant((*_24)); switchInt(move _25) -> [1: bb15, 0: bb17, otherwise: bb12];
-bb15: _26 = &(((*_24) as Some).0: message::TimeoutCert); _130 = no_retag copy Core.crypto; _136 = copy (_130.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _28 = &(*_136); _27 = TimeoutCert::digest(copy _26, copy _28) => bb16;
-bb16: _30 = &mut Core.cert_cache; _29 = CertCache::insert(move _30, copy _27) => bb87;
+bb15: _26 = &(((*_24) as Some).0: message::TimeoutCert); _133 = no_retag copy Core.crypto; _139 = copy (_133.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _28 = &(*_139); _27 = TimeoutCert::digest(copy _26, copy _28) => bb16;
+bb16: _30 = &mut Core.cert_cache; _29 = CertCache::insert(move _30, copy _27) => bb88;
 bb17: _32 = &_2; _31 = SafetyRecord::resume_view(move _32) => bb18;
 bb18: _34 = &mut Core.high_pqc; _35 = &SafetyRecord.lock; _33 = <@Option<Qc> as Clone>::clone_from(move _34, copy _35) => bb19;
 bb19: _37 = &mut Core.high_tc; _38 = &SafetyRecord.high_tc; _36 = <@Option<TimeoutCert> as Clone>::clone_from(move _37, copy _38) => bb20;
-bb20: _40 = &_2; _39 = SafetyRecord::timeout_view(move _40) => bb21;
-bb21: Core.timeout_view = move _39; _42 = copy Core.view; _41 = @restoreView(copy _31, move _42); switchInt(move _41) -> [0: bb26, otherwise: bb22];
-bb22: Core.view = copy _31; _44 = &Core.topo; _43 = Topology::round(move _44, copy _31) => bb23;""",
+bb20: _40 = &mut Core.alternate_tc; _41 = &SafetyRecord.alternate_tc; _39 = <@Option<Box<TimeoutCert>> as Clone>::clone_from(move _40, copy _41) => bb21;
+bb21: _43 = &_2; _42 = SafetyRecord::timeout_view(move _43) => bb22;
+bb22: Core.timeout_view = move _42; _45 = copy Core.view; _44 = @restoreView(copy _31, move _45); switchInt(move _44) -> [0: bb27, otherwise: bb23];
+bb23: Core.view = copy _31; _47 = &Core.topo; _46 = Topology::round(move _47, copy _31) => bb24;""",
     'commit': """bb35: _73 = @Option::<Retx>::None; _74 = @Option::<Retx>::None; Core.retx = [move _73, move _74]; _75 = Build::Idle; Core.build = move _75; _76 = @Option::<FreshBuild>::None; drop(Core.fresh_build) => bb36;
 bb36: Core.fresh_build = move _76; _78 = &mut Core.control_received; _77 = BTreeMap::<types::PublicKey, u64>::clear(move _78) => bb38;""",
     'prune': """bb0: _3 = &(*_1); _2 = Core::needed_bodies(move _3, const true) => bb1;
@@ -613,9 +691,7 @@ restart.rs::restore_round | _ = &mut Core.high_tc;
 round.rs::enter_height | drop(Core.high_tc);
 round.rs::enter_height | Core.high_tc = move _;
 round.rs::enter_height | Core.high_tc = move _;
-timeout.rs::on_verified_tc | drop(Core.high_tc);
-timeout.rs::on_verified_tc | Core.high_tc = move _;
-timeout.rs::on_verified_tc | Core.high_tc = move _;
+timeout.rs::on_verified_tc | _ = &mut Core.high_tc;
 proposal.rs::put_body | _ = &mut Core.blocks;
 round.rs::flush_pending_apply | _ = &mut Core.blocks;
 mod.rs::prune_bodies | _ = &mut Core.blocks;""",
@@ -634,6 +710,7 @@ request_authoring |
 request_build | 
 reset_view | 
 restore_round | advance_to commit_height on_verified_tc propose
+retry_excluded_high | request_build
 try_repropose | propose_block
 wait_for_work | request_build""",
     'blank': """view | const 0_u64
@@ -675,7 +752,7 @@ and `now ⟪tickRequested⟫ deadline` (Requested), `now ⟪tickIdle⟫ until` (
 `enter_height`'s view `⟪enterView⟫`; and `restore_round`'s view test `resume ⟪restoreView⟫ view`. -/
 namespace Sumeragi.CompiledBuildStateProgram
 
-open CompiledJustifyProgram (TcHead)
+open CompiledJustifyProgram (TcHead Exclusion permitsFresh)
 open CompiledOwnProposalProgram
 
 /-- `u64::MAX`. -/
@@ -718,6 +795,30 @@ def requestBuild (r : RequestIn) (s : St) : St :=
   match r.eligible with
   | none => { s with build := .idle }
   | some _ => { s with fresh := true, build := .requested r.req r.deadline ⟪requestReady⟫ }
+
+/-- Observations at one unanswered fetch. The alternate may change after the request. -/
+structure RetryIn where
+  repropose : Bool
+  now : UInt64
+  entered : UInt64
+  fetchRetry : UInt64
+  hash : Nat
+  alternate : Option Exclusion
+  request : RequestIn
+
+/-- The elapsed-time test uses saturating addition. Equality with a valid UInt64 view
+also rules out checked addition overflowing the TC view. -/
+def retryAllowed (i : RetryIn) (s : St) : Bool :=
+  i.repropose && decide (s.build = .idle) &&
+    decide (i.now.toNat ⟪retryDue⟫ min (i.entered.toNat + i.fetchRetry.toNat) u64Max.toNat) &&
+    s.highTc.any (fun tc =>
+      (tc.view.toNat + 1 ⟪retryView⟫ s.view.toNat) &&
+      tc.high.any (fun q => q.fields.value.blockHash ⟪retryHashEq⟫ i.hash) &&
+      i.alternate.any (permitsFresh tc))
+
+/-- `retry_excluded_high` only requests work. It does not reserve a proposal. -/
+def retryExcludedHigh (i : RetryIn) (s : St) : St :=
+  if retryAllowed i s then requestBuild i.request s else s
 
 /-- `wait_for_work(req, ready, too_large)`: `fresh_build = None`, then `request_build()` when
 `ready && !too_large`, otherwise `Build::IdleWait { req, until: wake }`. -/
@@ -855,7 +956,8 @@ def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
     | none => s
     | some _ =>
       if i.deferReservation then { s with build := .idleWait req i.retryWake, fresh := false }
-      else blockEffect b s
+      else if (authoredAttachments { i with requested := some req.toNat }).isSome then blockEffect b s
+      else s
   | _ => s
 
 /-- `commit_height` (bb35–bb36): `build = Build::Idle; fresh_build = None`. -/
@@ -879,7 +981,7 @@ structure RestoreIn where
   /-- `record.resume_view()`. -/
   resume : UInt64
 
-/-- `restore_round` up to its view write (bb0–bb22): `high_tc.clone_from(&record.high_tc)`,
+/-- `restore_round` up to its view write (bb0–bb23): `high_tc.clone_from(&record.high_tc)`,
 then `view = resume` when `resume ⟪restoreView⟫ view`. It does not call `reset_view`. -/
 def restoreRound (r : RestoreIn) (s : St) : St :=
   if !r.tipMatches then s else
@@ -890,7 +992,7 @@ def restoreRound (r : RestoreIn) (s : St) : St :=
     if decide (r.resume ⟪restoreView⟫ s.view) then { s with view := r.resume } else s
 
 /-- `on_verified_tc(tc, _)`: no write when `tc.view.checked_add(1)` is `None` (bb0–bb1, bb3);
-otherwise `high_tc = Some(tc)` when `newerTc` (bb2, bb4–bb8). -/
+otherwise `high_tc = Some(tc)` when `newerTc` (bb2, bb4–bb7). -/
 def storeTc (tc : TcHead) (s : St) : St :=
   if tc.view.toNat + 1 < 2 ^ 64 then
     if CompiledLearnProgram.newerTc (s.highTc.map (·.view)) tc.view then { s with highTc := some tc } else s

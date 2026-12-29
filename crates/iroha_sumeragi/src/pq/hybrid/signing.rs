@@ -127,10 +127,6 @@ impl<'a> HybridSigner<'a> {
         let proposal = &draft.proposal;
         if !self.matches(request.instance(), request.epoch(), request.height())
             || request.certified()
-            || proposal
-                .justify
-                .as_ref()
-                .is_some_and(|tc| tc.high_pqc.is_some())
             || request.view() != proposal.view
             || (request.parent_hash(), request.parent_result()) != authority.tip
             || request.payload_hash() != proposal.header.payload_hash
@@ -144,7 +140,10 @@ impl<'a> HybridSigner<'a> {
             .verifier
             .proposal_subject(authority, draft, evidence, budget)
             .map_err(|_| SigningError::InvalidInput)?;
-        if leader != self.seat
+        // A high PrepareQC permits fresh signing only after the paired exclusion
+        // has been verified. It never grants a certified admission exemption.
+        if proposal.required_high().is_some()
+            || leader != self.seat
             || bh != request.block_hash()
             || ad != request.attachments_digest()
             || preimage::payload_hash(self.verifier.crypto, request.payload().as_slice())

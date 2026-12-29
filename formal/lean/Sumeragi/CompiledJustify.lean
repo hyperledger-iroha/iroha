@@ -10,27 +10,15 @@ Theorems over `CompiledJustifyProgram`, the projection of the reviewed MIR of
 `on_proposal`, `check_justify`, `justify_defect`, `check_header`,
 `header_defect`, `accept_proposal` and `certified_results`.
 
-* `accepted`: `on_proposal` passes a proposal at a view above zero to
-  `accept_proposal` only if it carries a TC of the Core's height whose view is
-  one below the proposal's, for which the `check_justify` closure saw
-  `tc.instance == self.instance` and `verify_tc_cached(tc) == true`; if that TC
-  carries a PrepareQC `Q`, the proposal's block hash is `Q.block_hash` (the TC
-  rule of `header_defect`) and the stored `Held.expected` is `Some(Q.result)`.
-* `prepare_value`: `try_prepare`'s candidate for that held proposal has the
-  held block hash, and when `certified_results` is computed from the held
-  proposal (and any lock) its result equals `Held.expected` when present.
-* `justified_value`: together, a Prepare candidate at view `w + 1` for a
-  proposal accepted by `on_proposal` signs exactly `Q.value` when the TC
-  carries `Q`, and is unconstrained (a fresh proposal) when it carries none.
-
-**Re-proposal rule the code enforces.** For a proposal at view `w + 1 > 0`:
-its `justify` is a TC of the current height at view `w` that verifies; if the
-TC's `high_pqc` is `Q`, the proposal's header hash equals `Q.block_hash` and
-the Prepare vote's result equals `Q.result`, so the signed value is
-`(Q.block_hash, Q.result)`; with no `high_pqc` any value is allowed. That is
-`HonestMemberRules.justified` with `tc.high = Q`: `∀ u y, tc.high = some (u, y)
-→ x = y`. The leader's own proposals reach `accept_proposal` through
-`send_proposal` (not compiled here). -/
+* `accepted` and `justified_value` cover the case without an exclusion.
+  A positive-view proposal must follow the preceding TC's high, if present.
+* `prepare_value` identifies the candidate's block and any required execution result.
+* `justified_general` proves the received-proposal disjunction for
+  `HonestMemberRules.justified`. With a second TC the projection checks
+  both view bounds, context, the other block and the second verifier.
+  Its cache starts at the state returned by the first verifier.
+* The leader's own proposals reach `accept_proposal` through
+  `send_proposal` (not compiled here). -/
 namespace Sumeragi.CompiledJustify
 
 open CompiledJustifyProgram CompiledLearnProgram CompiledCertCacheProgram CompiledCertCache
@@ -50,7 +38,8 @@ theorem checkedSub_one {a v : UInt64} (h : checkedSub a 1 = some v) : v.toNat + 
 
 /-- `justify_defect` returned `None` for a proposal above view zero. -/
 theorem justifyDefect_none {view height : UInt64} {justify : Option TcHead} {verified : Bool}
-    (none_ : justifyDefect view justify height verified = none) (pos : view ≠ 0) :
+    {exclusion : Option Exclusion}
+    (none_ : justifyDefect view justify height verified exclusion = none) (pos : view ≠ 0) :
     ∃ tc, justify = some tc ∧ tc.height = height ∧ tc.view.toNat + 1 = view.toNat ∧
       tc.instanceOk = true ∧ verified = true := by
   unfold justifyDefect at none_
@@ -80,6 +69,18 @@ theorem justifyDefect_none {view height : UInt64} {justify : Option TcHead} {ver
         exact ⟨tc, rfl, hh, checkedSub_one eq, hi, hver⟩
     · simp [hh] at none_
 
+/-- Every supplied witness was checked, including the second cached verifier call. -/
+theorem exclusionChecked {p : ProposalIn} {tc : TcHead} {a : Exclusion}
+    (ok : justifyDefect p.view p.justify p.height p.verified p.exclusion = none)
+    (main : p.justify = some tc) (attached : p.exclusion = some a) :
+    permitsFresh tc a = true ∧ a.tc.instanceOk = true ∧ a.verified = true := by
+  rw [main, attached] at ok
+  unfold justifyDefect at ok
+  split at ok
+  · contradiction
+  simp [Option.any] at ok
+  grind
+
 /-- The TC rule: `header_defect` returned `None` for a re-proposal of `Q`. -/
 theorem headerDefect_none {first fresh : Option Defect} {view : UInt64} {justify : Option TcHead}
     {bh : Nat} (none_ : headerDefect first view justify bh fresh = none) (pos : view ≠ 0)
@@ -97,7 +98,7 @@ theorem headerDefect_none {first fresh : Option Defect} {view : UInt64} {justify
     · simp [same] at none_
 
 /-- **Acceptance.** What `on_proposal` established before `accept_proposal(Some(from), ..)`. -/
-theorem accepted {i : ProposalIn} {h : Held} (acc : onProposalAccepts i = some h) (pos : i.view ≠ 0) :
+theorem accepted {i : ProposalIn} (ordinary : i.exclusion = none) {h : Held} (acc : onProposalAccepts i = some h) (pos : i.view ≠ 0) :
     ∃ tc, i.justify = some tc ∧ tc.height = i.height ∧ tc.view.toNat + 1 = i.view.toNat ∧
       tc.instanceOk = true ∧ i.verified = true ∧ i.view = i.coreView ∧
       h = accept i.view i.justify i.bh ∧
@@ -106,7 +107,7 @@ theorem accepted {i : ProposalIn} {h : Held} (acc : onProposalAccepts i = some h
   cases ha : i.admitted <;> simp only [ha, Bool.not_false, Bool.not_true, Bool.false_eq_true,
     ite_true, ite_false, reduceCtorEq] at acc
   cases hb : i.heldBefore <;> simp only [hb, Bool.false_eq_true, ite_true, ite_false, reduceCtorEq] at acc
-  cases hd : justifyDefect i.view i.justify i.height i.verified with
+  cases hd : justifyDefect i.view i.justify i.height i.verified i.exclusion with
   | some _ => simp [hd] at acc
   | none =>
     simp only [hd] at acc
@@ -127,6 +128,7 @@ theorem accepted {i : ProposalIn} {h : Held} (acc : onProposalAccepts i = some h
     | some _ => simp [hp] at acc
     | none =>
       simp only [hp] at acc
+      simp only [ordinary, required, Option.isNone_none, ite_true] at acc
       cases hhd : headerDefect i.first i.view i.justify i.bh i.fresh with
       | some _ => simp [hhd] at acc
       | none =>
@@ -180,7 +182,7 @@ theorem prepare_value {pi : CompiledSigningProgram.PrepareInput} {me : Nat}
 /-- **Justification.** A Prepare candidate built by `try_prepare` for the proposal that
 `on_proposal` accepted at view `w + 1`: the proposal carried a verified TC at view `w`, and
 when that TC carries `Q` the candidate's value is `Q.value`. -/
-theorem justified_value {i : ProposalIn} {h : Held} (acc : onProposalAccepts i = some h) {w : Nat}
+theorem justified_value {i : ProposalIn} (ordinary : i.exclusion = none) {h : Held} (acc : onProposalAccepts i = some h) {w : Nat}
     (view : i.view.toNat = w + 1) {pi : CompiledSigningProgram.PrepareInput} {me : Nat}
     {c : PrepareReservation.Vote} (chosen : CompiledSigningProgram.preparePrefix pi = some (me, c))
     {lock : Option QC} (held : pi.proposal = some (h.view, h.bh))
@@ -192,7 +194,7 @@ theorem justified_value {i : ProposalIn} {h : Held} (acc : onProposalAccepts i =
     intro zero
     rw [zero] at view
     simp at view
-  obtain ⟨tc, hj, height, tcView, inst, verified, _, stored, rule⟩ := accepted acc pos
+  obtain ⟨tc, hj, height, tcView, inst, verified, _, stored, rule⟩ := accepted ordinary acc pos
   obtain ⟨cv, cbh, cres⟩ := prepare_value chosen held certified
   refine ⟨tc, hj, height, by omega, inst, verified, by rw [cv, stored]; rfl, fun q hq => ?_⟩
   obtain ⟨bh, expected⟩ := rule q hq
@@ -577,7 +579,7 @@ refusal makes it `Core.height`, the runs' height by `core` [obs]. -/
 theorem justify_height {D : Digests H} {p : ProposalIn} {t : Tc} (enters : justifyEnters p = some t.head)
     (pos : p.view ≠ 0) (core : p.height = D.height) : t.head.height = D.height := by
   unfold justifyEnters at enters
-  cases hd : justifyDefect p.view p.justify p.height p.verified with
+  cases hd : justifyDefect p.view p.justify p.height p.verified p.exclusion with
   | some _ => simp [hd] at enters
   | none =>
     simp only [hd] at enters
@@ -595,7 +597,7 @@ theorem justify_sound {D : Digests H} {Q : QcContract C H} {T : TcContract C H Q
     (observed : (verifyTcCached i c).1 = p.verified) (core : p.height = D.height) : TcSound H t := by
   have height := justify_height enters pos core
   unfold justifyEnters at enters
-  cases hd : justifyDefect p.view p.justify p.height p.verified with
+  cases hd : justifyDefect p.view p.justify p.height p.verified p.exclusion with
   | some _ => simp [hd] at enters
   | none =>
     obtain ⟨_, _, _, _, _, verified⟩ := justifyDefect_none hd pos
@@ -605,7 +607,7 @@ theorem justify_sound {D : Digests H} {Q : QcContract C H} {T : TcContract C H Q
 proposal that `on_proposal` accepted has an `HonestTimeoutCert` at view `w` whose attached
 value, when present, is the candidate's value: `HonestMemberRules.justified` for that event. -/
 theorem justified {D : Digests H} {Q : QcContract C H} {T : TcContract C H Q} {p : ProposalIn}
-    {h : Held} (acc : onProposalAccepts p = some h) {w : Nat} (view : p.view.toNat = w + 1)
+    (ordinary : p.exclusion = none) {h : Held} (acc : onProposalAccepts p = some h) {w : Nat} (view : p.view.toNat = w + 1)
     {pi : CompiledSigningProgram.PrepareInput} {me : Nat} {cv : PrepareReservation.Vote}
     (chosen : CompiledSigningProgram.preparePrefix pi = some (me, cv)) {lock : Option QC}
     (held : pi.proposal = some (h.view, h.bh)) (certified : pi.certified = certifiedResults (some h) lock)
@@ -614,7 +616,7 @@ theorem justified {D : Digests H} {Q : QcContract C H} {T : TcContract C H Q} {p
     (full : i.full = true → T.ok t = true) (withHigh : i.withHigh = true → T.okHigh t = true)
     (observed : (verifyTcCached i c).1 = p.verified) (core : p.height = D.height) :
     ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → cv.value = y := by
-  obtain ⟨tc', hj, height, tcView, _, verified, _, bind⟩ := justified_value acc view chosen held certified
+  obtain ⟨tc', hj, height, tcView, _, verified, _, bind⟩ := justified_value ordinary acc view chosen held certified
   rw [head] at hj
   cases hj
   obtain ⟨htc, hhigh⟩ := verifyTc_sound covered digest high full withHigh (height.trans core)
@@ -628,6 +630,72 @@ theorem justified {D : Digests H} {Q : QcContract C H} {T : TcContract C H Q} {p
   | some q =>
     simp only [hq, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hy
     rw [bind q hq, hy.2]
+
+/-- Link each supplied witness to the second verifier call at the cache
+returned by the first. Neither validity nor a cache hit is assumed. -/
+def WitnessCall (D : Digests H) {Q : QcContract C H} (T : TcContract C H Q)
+    (p : ProposalIn) (after : Cache) : Prop :=
+  ∀ a, p.exclusion = some a → ∃ (w : Tc) (j : TcCall),
+    w.head = a.tc ∧ j.digest = D.digest (.tc w) ∧
+    j.high = w.head.high.map (fun q => D.digest (.qc q)) ∧
+    (j.full = true → T.ok w = true) ∧ (j.withHigh = true → T.okHigh w = true) ∧
+    (verifyTcCached j after).1 = a.verified
+
+theorem acceptChecks {p : ProposalIn} {h : Held} (acc : onProposalAccepts p = some h) :
+    justifyDefect p.view p.justify p.height p.verified p.exclusion = none := by
+  unfold onProposalAccepts at acc
+  split at acc
+  · contradiction
+  split at acc
+  · contradiction
+  split at acc
+  · contradiction
+  · assumption
+
+/-- Receive path, including a fresh block on a checked two-TC exclusion. -/
+theorem justified_general {D : Digests H} {Q : QcContract C H} {T : TcContract C H Q} {p : ProposalIn}
+    {h : Held} (acc : onProposalAccepts p = some h) {w : Nat} (view : p.view.toNat = w + 1)
+    {pi : CompiledSigningProgram.PrepareInput} {me : Nat} {cv : PrepareReservation.Vote}
+    (chosen : CompiledSigningProgram.preparePrefix pi = some (me, cv)) {lock : Option QC}
+    (held : pi.proposal = some (h.view, h.bh)) (certified : pi.certified = certifiedResults (some h) lock)
+    {t : Tc} (head : p.justify = some t.head) {c : Cache} (covered : Covered (Good D) c) {i : TcCall}
+    (digest : i.digest = D.digest (.tc t)) (high : i.high = t.head.high.map (fun q => D.digest (.qc q)))
+    (full : i.full = true → T.ok t = true) (withHigh : i.withHigh = true → T.okHigh t = true)
+    (observed : (verifyTcCached i c).1 = p.verified) (core : p.height = D.height)
+    (witness : WitnessCall D T p (verifyTcCached i c).2) :
+    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) →
+      cv.value = y ∨ HonestOverride H w u y.blockHash := by
+  cases ha : p.exclusion with
+  | none =>
+    obtain ⟨tc, rule⟩ := justified ha acc view chosen held certified head covered digest high full withHigh observed core
+    exact ⟨tc, fun u y eq => Or.inl (rule u y eq)⟩
+  | some a =>
+    have ok := acceptChecks acc
+    have pos : p.view ≠ 0 := by intro eq; simp [eq] at view
+    obtain ⟨tc', hj, height, tcView, _, verified⟩ := justifyDefect_none ok pos
+    rw [head] at hj
+    cases hj
+    obtain ⟨htc, hhigh⟩ := verifyTc_sound covered digest high full withHigh (height.trans core)
+      (observed.trans verified)
+    obtain ⟨permits, _, success⟩ := exclusionChecked ok head ha
+    obtain ⟨alt, j, ha', hd, hh, hf, hw, ho⟩ := witness a ha
+    have after : Covered (Good D) (verifyTcCached i c).2 :=
+      covered_step (Step.tc (T := T) t i digest high (fun h _ => full h) (fun h _ => withHigh h)) covered
+    simp only [permitsFresh, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Option.any_eq_true] at permits
+    obtain ⟨⟨⟨_, same⟩, upper⟩, q, hq, lower, other⟩ := permits
+    obtain ⟨wtc, whigh⟩ := verifyTc_sound after hd hh hf hw (by rw [ha', ← same, height, core])
+      (ho.trans success)
+    have prev : t.head.view.toNat = w := by omega
+    subst w
+    refine ⟨htc, fun u y eq => Or.inr ?_⟩
+    rw [hhigh, Tc.high, hq] at eq
+    cases eq
+    rw [← ha'] at upper lower other
+    refine ⟨alt.head.view.toNat, UInt64.le_iff_toNat_le.mp upper, UInt64.le_iff_toNat_le.mp lower, wtc, ?_⟩
+    rw [whigh, Tc.high]
+    cases eh : alt.head.high with
+    | none => simp
+    | some z => simpa [eh] using other
 
 end Join
 
@@ -728,7 +796,7 @@ theorem learned_example : HonestPrepareQC H4 3 ⟨7, 8⟩ :=
 
 /-- A re-proposal of `qc₃`'s block at view 4 justified by `tc4`, accepted by `on_proposal`. -/
 def prop4 : ProposalIn :=
-  ⟨4, some tc4.head, 7, true, false, 5, true, true, false, 4, none, none, none⟩
+  ⟨4, some tc4.head, 7, true, false, 5, true, true, false, 4, none, none, none, none⟩
 
 theorem prop4_accepted : onProposalAccepts prop4 = some ⟨4, 7, some 8⟩ := by decide
 
@@ -743,7 +811,19 @@ theorem justified_example :
     ∃ tc, prop4.justify = some tc ∧ tc.height = prop4.height ∧ tc.view.toNat = 3 ∧
       tc.instanceOk = true ∧ prop4.verified = true ∧ (⟨4, ⟨7, 8⟩⟩ : PrepareReservation.Vote).view = prop4.view ∧
       ∀ q, tc.high = some q → (⟨7, 8⟩ : Value) = q.fields.value :=
-  justified_value (lock := none) prop4_accepted rfl pi4_prepares rfl rfl
+  justified_value (i := prop4) (lock := none) rfl prop4_accepted rfl pi4_prepares rfl rfl
+
+/-- A tie in the TC views can justify a fresh block. The original result
+is no longer expected. Omitting the witness, or failing its verifier, rejects it. -/
+def fresh4 : ProposalIn :=
+  { prop4 with bh := 99, exclusion := some ⟨⟨5, 3, true, none⟩, true, true, true⟩ }
+
+theorem fresh4_accepted : onProposalAccepts fresh4 = some ⟨4, 99, none⟩ := by decide
+
+theorem fresh4_needsWitness : onProposalAccepts { fresh4 with exclusion := none } = none := by decide
+
+theorem fresh4_needsVerification :
+    onProposalAccepts { fresh4 with exclusion := some ⟨⟨5, 3, true, none⟩, true, true, false⟩ } = none := by decide
 
 end Example
 

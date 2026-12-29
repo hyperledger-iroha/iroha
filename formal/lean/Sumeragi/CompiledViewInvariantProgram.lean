@@ -25,7 +25,7 @@ Both the store (bb33–bb35, then `prune_bodies`) and the keep exit (bb32) reach
 def learnAdvances (exit : LockExit) (via : PqcVia) (c view : View) : Bool :=
   (exit == .store || exit == .keep) && via != .tc && (decide (c > view))
 
-/-- `on_verified_tc` (bb0–bb3, then after its `on_qc(tc.high_pqc, Tc)` call, bb13–bb25): the view
+/-- `on_verified_tc` (bb0–bb3, then after its `on_qc(tc.high_pqc, Tc)` call, bb32–bb44): the view
 it passes to `advance_to(_, true)`, if it calls it. `checked_add(tc.view, 1)` fails at `u64::MAX`,
 where the call returns before any other effect. -/
 def tcNext (t view : View) (awaiting : Bool) : Option View :=

@@ -311,20 +311,36 @@ committee arrays, proof bytes, validator text and compact keys, per-row
 allocation records, final ledger and shared header. The decoder checks array
 counts before reserving backing and retains Norito's cumulative logical
 allowance. A failed restore releases the partial generation and leaves the
-original field available for retry. The complete value still has to validate
-and match the canonical cell bytes.
+original field available for retry. Network identities, digest bytes, tagged
+scalars, decisions, beacon bindings and epoch authorization use fixed inline
+destinations. The complete value still has to validate and match the canonical
+cell bytes.
 
 The participant authenticates signed Global genesis and its actual H2 execution
 anchor with the funded prefix reader. Terminal archive selection charges original
 headers, certificate metadata and tables, payload availability, authority and
-schedule storage. A portable checkpoint resumes at its exact authenticated native
-successor. A refused read retains the original source for retry. The returned
-receipt retains its own schedule coverage after the borrowed walk retires.
+schedule storage. The immutable parent reader binds the complete SignedBlockWire
+before admitting the table ledger. It charges the entrypoint, output and AXT
+envelope arrays and their temporary element spans to the same pool. Canonical
+comparison sees the installed arrays. Shared readers retain the original charges
+until the last reader releases the block.
 
-TODO: cover the remaining bounded model decoder scratch for fixed-size fields,
-generic runtime selection and the independent Kura portable proof walk in
-physical accounting. Measure peak allocation through combined startup and
-recovery, including overlapping generations and execution proof decoding.
+Only full verification can install a portable checkpoint for reuse. A staged
+recovery cannot lend one. Before reusing that proof the reader checks the chain,
+network, marked journal and original manifest, genesis and frame digests through
+the native successor using one pool-funded 8 KiB window. A refused read retains
+the source for retry, including after the successor entered the gap cursor.
+The returned receipt keeps its schedule coverage after the walk retires.
+
+Native completion selects the captured bindings and retained restrictions from
+the current root by borrowing dependency edges. It reserves the selection arrays,
+operation arrays and wire strings in the execution pool before materialization.
+The ordinary registration path still includes the originally selected host roots.
+
+TODO: account for remaining temporary dependency sets, nested transaction bodies,
+result maps, receipts and diagnostics. Measure combined peak storage across cold
+startup, independent full proof verification and recovery with overlapping State
+generations.
 
 ## Current delivery boundary
 
@@ -535,8 +551,15 @@ unknown or rejected carrier is never relabelled Applied because another carrier 
 the obligation. Restart reconstructs authority from history without an extra journal.
 
 The independent-root tests cover an idle deadline across a pre-expiry relay
-restart with one bank offline and a separate delayed deciding vote. The latter
-limits the Global ingress queue, requires more definite refusals than the
+restart with one bank offline, a delayed first bank Prepare and a delayed
+deciding vote. The first Prepare case limits Bank A’s ingress, loses the route
+and a second voter, and restarts the Global sender. The same unexpired signed
+Prepare must reach Bank A after the signed Global freshness interval. The test
+compares its complete certified wire, escrow and journal identity before the
+certified Abort and refund. The interval measures elapsed time for the bank
+delivery. CT5 constrains the Global candidate timestamp.
+
+The deciding vote case limits the Global ingress queue, requires more definite refusals than the
 ambiguous dispatch bound, then takes the route and a second voter offline.
 It checks cold recovery of the original signed No and a certified Abort after
 the signed genesis freshness interval. CT5 applies to the candidate block.

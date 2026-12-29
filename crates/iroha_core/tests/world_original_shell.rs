@@ -1,4 +1,4 @@
-//! Actual allocator refusal and reclamation of the original admitted World shell.
+//! Actual allocator refusal and reclamation of the World shell and a shared AMX parent.
 
 use iroha_allocation::AllocationBudget;
 use iroha_core::state::{World, WorldBlockFields};
@@ -65,8 +65,8 @@ unsafe impl GlobalAlloc for Allocator {
                 && value.pointer == pointer as usize
             {
                 // SAFETY: Scope retains this borrow on this thread until
-                // observation is disabled; the test destroys its World
-                // shell inside that scope. No pointer escapes the observer.
+                // observation is disabled. Each matching owner is destroyed
+                // in this scope. No pointer escapes the observer.
                 value.reserved_at_free = unsafe { &*value.original_budget }.reserved_bytes();
                 value.frees += 1;
                 active.set(Some(value));
@@ -87,10 +87,13 @@ static ALLOCATOR: Allocator = Allocator;
 struct Scope<'a>(&'a AllocationBudget);
 impl<'a> Scope<'a> {
     fn new(source: &'a AllocationBudget, fail: bool) -> Self {
+        Self::with_layout(source, fail, Layout::new::<WorldBlockFields<'static>>())
+    }
+    fn with_layout(source: &'a AllocationBudget, fail: bool, layout: Layout) -> Self {
         assert!(OBSERVED.with(Cell::get).is_none());
         OBSERVED.with(|active| {
             active.set(Some(Observed {
-                layout: Layout::new::<WorldBlockFields<'static>>(),
+                layout,
                 fail,
                 allocations: 0,
                 frees: 0,
@@ -256,4 +259,95 @@ fn world_cell_generation_bytes() -> usize {
     .flatten()
     .map(|layout| layout.size())
     .sum()
+}
+
+#[test]
+fn native_amx_parent_allocator_refusal_retains_the_live_world_and_original_source() {
+    use iroha_allocation::{ChargedBuffer, ChargedBufferError};
+    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+    use iroha_data_model::{
+        NetworkId,
+        block::{
+            BlockHeader, PreparedSignatureBlockError, PreparedSignedBlockSignaturesDecode,
+            SharedSignedBlock, builder::BlockBuilder,
+        },
+        prelude::{AccountId, Level, Log, TransactionBuilder},
+        transaction::FeePaymentIntent,
+    };
+
+    let budget = AllocationBudget::new(64 << 20);
+    let world = World::try_with_execution_budget([], [], [], &budget).unwrap();
+    let live = world.try_block(&budget).unwrap();
+    let baseline = budget.reserved_bytes();
+    let key = KeyPair::try_from_seed(vec![0x57; 32], Algorithm::Ed25519).unwrap();
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"AMX parent test genesis",
+    )));
+    let mut builder = BlockBuilder::new(BlockHeader::new(
+        std::num::NonZeroU64::new(2).unwrap(),
+        Some(HashOf::from_untyped_unchecked(Hash::new(
+            b"AMX parent test predecessor",
+        ))),
+        None,
+        1_000,
+        0,
+    ));
+    // The odd table length distinguishes the requested backing from controls
+    // or temporary vectors that use power-of-two capacities.
+    for index in 0..7 {
+        let mut tx = TransactionBuilder::new(
+            network,
+            AccountId::new(key.public_key().clone()),
+            FeePaymentIntent::authority(vec![], None),
+        );
+        tx.set_creation_time(std::time::Duration::from_millis(900));
+        builder.push_transaction(
+            tx.with_instructions([Log::new(Level::INFO, format!("parent {index}"))])
+                .sign(key.private_key()),
+        );
+    }
+    let block = builder.build_with_signature(0, key.private_key());
+    let table = Layout::for_value(block.external_entrypoints_slice());
+    let wire = block.encode_wire().unwrap();
+    drop(block);
+    let mut input = ChargedBuffer::new(wire.len(), &budget).unwrap();
+    input.append(&wire).unwrap();
+    let mut decoder = PreparedSignedBlockSignaturesDecode::new(&budget).unwrap();
+    let decode = |decoder: &mut PreparedSignedBlockSignaturesDecode| {
+        decoder.decode_shared_wire(&input, SharedSignedBlock::reserve(&budget).unwrap())
+    };
+    {
+        let scope = Scope::with_layout(&budget, true, table);
+        assert!(
+            matches!(decode(&mut decoder), Err(PreparedSignatureBlockError::Storage(
+            ChargedBufferError::Allocator { requested_bytes }
+        )) if requested_bytes == table.size())
+        );
+        assert_eq!(scope.read().allocations, 1);
+        assert_eq!(scope.read().frees, 0);
+        assert_eq!(input.as_slice(), wire);
+    }
+    {
+        let scope = Scope::with_layout(&budget, false, table);
+        let shared = decode(&mut decoder).unwrap();
+        let last = shared.clone();
+        assert_eq!(
+            scope.read().pointer,
+            last.external_entrypoints_slice().as_ptr() as usize
+        );
+        drop(shared);
+        drop(decoder);
+        drop(input);
+        assert_eq!(scope.read().frees, 0);
+        drop(last);
+        let observed = scope.read();
+        assert_eq!((observed.allocations, observed.frees), (1, 1));
+        assert!(
+            observed.reserved_at_free
+                >= baseline + table.size() + SharedSignedBlock::allocation_layout().size()
+        );
+    }
+    assert_eq!(budget.reserved_bytes(), baseline);
+    assert!(budget.peak_reserved_bytes() > baseline + table.size() + wire.len());
+    drop(live);
 }

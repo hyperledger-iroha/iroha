@@ -17,6 +17,181 @@ impl Net for UnroutedTransport {
 }
 
 #[test]
+fn portable_resume_pins_genesis_and_restarts_at_a_newer_local_snapshot() {
+    use crate::{
+        governance::manifest::LaneManifestRegistry,
+        kura::BlockCount,
+        snapshot::{canonical_state_snapshot_hash, try_read_snapshot, try_write_snapshot},
+        state::WorldStateVerificationError,
+    };
+    use iroha_allocation::AllocationBudget;
+    use iroha_config::parameters::actual::{LaneConfig, Nexus, Pipeline};
+
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let mut fixture = crate::snapshot::tests::transferred_checkpoint_fixture();
+            let chain = fixture.source.state().chain_id_ref().clone();
+            let network = fixture.source.network_id();
+            let authority = fixture.source.genesis_account().clone();
+            let chunk = fixture.snapshot_config.merkle_chunk_size_bytes;
+            let source_key = fixture.key.public_key().clone();
+            let recipient = KeyPair::from_seed(vec![0x91; 32], iroha_crypto::Algorithm::Ed25519);
+            let local = fixture.directory.path().join("recipient-snapshots");
+            let received = fixture.directory.path().join("transfer/snapshots");
+            let config = fixture.kura_config;
+            let omitted = fixture.source.committed(2).block_hash();
+            drop(fixture.restored);
+
+            // The receiver acquired another certified block after H+1 and crashed before
+            // applying either. Obtain expected roots independently from the full chain.
+            fixture.source.commit(Vec::new());
+            let expected_four = fixture
+                .source
+                .state()
+                .verify_replayed_state_commitment()
+                .unwrap();
+            // The fixture uses batched fsync. Only the production append publishes the
+            // durable marker before this simulated crash, even with no writer thread.
+            fixture
+                .kura
+                .store_block(fixture.source.committed(4).block().clone())
+                .unwrap();
+            assert_eq!(fixture.kura.exact_durable_blocks_count().unwrap(), 4);
+            drop(fixture.kura);
+            fixture.source.commit(Vec::new());
+            let five = fixture.source.committed(5);
+            let expected_five = fixture
+                .source
+                .state()
+                .verify_replayed_state_commitment()
+                .unwrap();
+            let expected_snapshot = canonical_state_snapshot_hash(fixture.source.state()).unwrap();
+            drop(fixture.source);
+
+            // Rebuild the fixture network policy independently. The diagnostic switch is
+            // local, whereas a substituted bond amount must fail the complete root check.
+            let reopen = |path: &std::path::Path, key: &iroha_crypto::PublicKey, tip: usize| {
+                let (kura, count) = Kura::open_test_kura_with_configured_lane_config(
+                    &config,
+                    &LaneConfig::default(),
+                )
+                .unwrap();
+                assert_eq!(count.0, tip, "reopen truncated the certified suffix");
+                assert_eq!(kura.exact_durable_blocks_count().unwrap(), tip);
+                assert_eq!(kura.checkpoint_prefix_height(), Some(2));
+                assert!(kura.native_frame_read(2, omitted).unwrap().is_none());
+                let nexus = Nexus::default();
+                let manifests = Arc::new(
+                    LaneManifestRegistry::empty().rebind(&nexus.lane_catalog, &nexus.governance),
+                );
+                let pipeline = Pipeline::default();
+                let mut claim = try_read_snapshot(
+                    &AllocationBudget::new(pipeline.ivm_execution_max_bytes),
+                    path,
+                    &kura,
+                    &manifests,
+                    &nexus,
+                    crate::query::store::LiveQueryStore::start_test,
+                    BlockCount(tip),
+                    chunk,
+                    key,
+                    &chain,
+                    &network,
+                    &crate::state::default_zk_config(),
+                    #[cfg(feature = "telemetry")]
+                    crate::telemetry::StateTelemetry::default(),
+                    &crate::snapshot::tests::snapshot_read_budget_for_testing(),
+                )
+                .unwrap();
+                let mut gov = claim.gov.clone();
+                gov.citizenship_bond_amount = 0_u64.into();
+                gov.debug_trace_pipeline = !gov.debug_trace_pipeline;
+                claim.set_gov(gov);
+                claim.set_pipeline(pipeline);
+                claim
+            };
+            let inputs = |state: &Arc<State>| PrepareInputs {
+                state: Arc::clone(state),
+                events: tokio::sync::broadcast::channel(64).0,
+                genesis: None,
+                genesis_account: authority.clone(),
+                consensus_mode: ConsensusMode::Permissioned,
+            };
+            // Logical publication alone cannot extend the authenticated suffix.
+            {
+                let claim: Arc<State> = Arc::from(reopen(&received, &source_key, 4));
+                claim
+                    .kura()
+                    .append_pending_block_for_bench(five.block().clone());
+                assert_eq!(claim.kura().blocks_count(), 5);
+                assert_eq!(claim.kura().exact_durable_blocks_count().unwrap(), 4);
+                assert!(
+                    matches!(prepare(inputs(&claim)), Err(NodeError::Input(reason))
+                    if reason.contains("suffix height 5 differs from durable height 4"))
+                );
+                assert_eq!(claim.committed_height(), 2);
+            }
+            {
+                let mut claim = reopen(&received, &source_key, 4);
+                let mut foreign = claim.gov.clone();
+                foreign.citizenship_bond_amount = 1_u64.into();
+                claim.set_gov(foreign);
+                assert!(matches!(
+                    claim.authenticate_restored_keyed_state(),
+                    Err(WorldStateVerificationError::RestoredKeyedMismatch { height: 2, .. })
+                ));
+            }
+            {
+                let claim: Arc<State> = Arc::from(reopen(&received, &source_key, 4));
+                let mut wrong_key = inputs(&claim);
+                wrong_key.genesis_account = AccountId::new(recipient.public_key().clone());
+                let mut wrong_mode = inputs(&claim);
+                wrong_mode.consensus_mode = ConsensusMode::Npos;
+                for wrong in [wrong_key, wrong_mode] {
+                    assert!(matches!(prepare(wrong), Err(NodeError::Input(reason))
+                        if reason.contains("pinned genesis")));
+                    assert_eq!(claim.committed_height(), 2);
+                }
+                assert!(
+                    claim.authenticate_restored_keyed_state().unwrap(),
+                    "a wrong caller must not consume the original claim"
+                );
+            }
+            {
+                let state: Arc<State> = Arc::from(reopen(&received, &source_key, 4));
+                assert_eq!(state.committed_height(), 2);
+                let _prepared = prepare(inputs(&state)).unwrap();
+                assert_eq!(state.committed_height(), 4);
+                assert_eq!(
+                    state.verify_replayed_state_commitment().unwrap(),
+                    expected_four
+                );
+                try_write_snapshot(&state, &local, &recipient, chunk).unwrap();
+                state.kura().store_block(five.block().clone()).unwrap();
+                assert_eq!(state.kura().exact_durable_blocks_count().unwrap(), 5);
+            }
+            // This time both the checkpoint and its successor are in the native suffix.
+            // Verification must still traverse the sealed prefix without opening body H.
+            let state: Arc<State> = Arc::from(reopen(&local, recipient.public_key(), 5));
+            assert_eq!(state.committed_height(), 4);
+            let _prepared = prepare(inputs(&state)).unwrap();
+            assert_eq!(state.committed_height(), 5);
+            assert_eq!(
+                state.verify_replayed_state_commitment().unwrap(),
+                expected_five
+            );
+            assert_eq!(
+                canonical_state_snapshot_hash(&state).unwrap(),
+                expected_snapshot
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
+#[test]
 fn portable_resume_restored_state_replays_original_successor_and_reexports_checkpoint() {
     std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)

@@ -10,6 +10,9 @@ The model does not derive allocation bounds or prove allocator availability. -/
 
 -- Rust: crates/iroha_core/src/sumeragi/amx/mod.rs::fn advance_sumeragi_amx(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native/retained/global.rs::fn project(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot.rs::pub(crate) fn decode_snapshot(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs::pub(super) fn decision(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs::pub(super) fn authorization(
 -- Rust: crates/iroha_core/src/sumeragi/amx/captured.rs::fn begin_with(
 -- Rust: crates/iroha_core/src/sumeragi/amx/captured.rs::fn expire_with(
 -- Rust: crates/iroha_core/src/sumeragi/amx/captured.rs::fn relay_with(

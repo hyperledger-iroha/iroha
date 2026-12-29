@@ -5,7 +5,8 @@ import Sumeragi.VotePool
 
 The normal-return projection of the reviewed MIR of `on_proposal`,
 `check_justify` and its closure, `Proposal::justify_defect`, `check_header` and
-its `enabled` closure, `Proposal::header_defect` and its TC-rule closures,
+its `enabled` closure, `Proposal::header_defect`, `Proposal::required_high`,
+`TimeoutCert::permits_fresh_with` and their TC-rule closures,
 `accept_proposal` and `certified_results` (`machine/proposal.rs`,
 `message.rs`). `NO_TC_RULE` is `false` and `Defect::TcRule` is the
 discriminant the `enabled` closure maps to `!NO_TC_RULE`.
@@ -15,6 +16,12 @@ Results of calls are observations: the step-1 signature check, the two
 `check_justify` closure, read only after the height and view tests),
 `check_parent`, the first seven header checks, and the fresh-proposal checks.
 `Core.view` is read after `check_justify`, which may advance the view.
+
+The optional witness is checked after the first TC. The two context
+comparisons are observations. Bounds are `high.view ≤ witness.view`
+and `witness.view ≤ tc.view`, with `other.block != high.block`.
+The reviewed `Proposal::att_digest` passes all three attachments. The digest
+implementation and signature binding remain assumptions.
 
 Read from the MIR: the justification height test `!=`, the view
 test `!=` against `view.checked_sub(1)`, the TC-rule
@@ -39,6 +46,25 @@ structure TcHead where
   high : Option QC
   deriving DecidableEq, Repr
 
+/-- Second verifier observation for `Proposal.exclusion`. The context checks
+compare the witness directly with the preceding TC. -/
+structure Exclusion where
+  tc : TcHead
+  sameInstance : Bool
+  sameEpoch : Bool
+  verified : Bool
+  deriving DecidableEq, Repr
+
+def permitsFresh (tc : TcHead) (w : Exclusion) : Bool :=
+  w.sameInstance && w.sameEpoch && tc.height == w.tc.height &&
+    decide (w.tc.view ≤ tc.view) && tc.high.any (fun q =>
+      decide (q.fields.view ≤ w.tc.view) &&
+      w.tc.high.all (fun a => a.fields.value.blockHash != q.fields.value.blockHash))
+
+/-- After validation, only a proposal without an exclusion must follow its high. -/
+def required (justify : Option TcHead) (exclusion : Option Exclusion) : Option TcHead :=
+  if exclusion.isNone then justify else none
+
 /-- The defects this projection distinguishes. -/
 inductive Defect where
   | unexpectedJustify
@@ -53,11 +79,11 @@ def checkedSub (a b : UInt64) : Option UInt64 := if a < b then none else some (a
 
 /-- `p.justify_defect(height, |tc| tc.instance == self.instance && self.verify_tc_cached(tc))`.
 `verified` is the `verify_tc_cached` result, read only after the other tests. -/
-def justifyDefect (view : UInt64) (justify : Option TcHead) (height : UInt64) (verified : Bool) :
-    Option Defect :=
+def justifyDefect (view : UInt64) (justify : Option TcHead) (height : UInt64) (verified : Bool)
+    (exclusion : Option Exclusion) : Option Defect :=
   if view == 0 then
     match justify with
-    | none => none
+    | none => if exclusion.isSome then some .unexpectedJustify else none
     | some _ => some .unexpectedJustify
   else
     match justify with
@@ -66,6 +92,8 @@ def justifyDefect (view : UInt64) (justify : Option TcHead) (height : UInt64) (v
       if tc.height != height then some .invalidJustify
       else if some tc.view != checkedSub view 1 then some .invalidJustify
       else if !(tc.instanceOk && verified) then some .invalidJustify
+      else if exclusion.any (fun w => !(permitsFresh tc w && w.tc.instanceOk && w.verified))
+        then some .invalidJustify
       else none
 
 /-- `p.justify.and_then(|tc| tc.high_pqc.as_ref())`. -/
@@ -129,11 +157,12 @@ structure ProposalIn where
   first : Option Defect
   /-- The fresh-proposal checks of `header_defect`. -/
   fresh : Option Defect
+  exclusion : Option Exclusion
   deriving DecidableEq, Repr
 
 /-- `check_justify` runs `on_verified_tc(tc, true)`. -/
 def justifyEnters (i : ProposalIn) : Option TcHead :=
-  match justifyDefect i.view i.justify i.height i.verified with
+  match justifyDefect i.view i.justify i.height i.verified i.exclusion with
   | some _ => none
   | none => i.justify
 
@@ -141,7 +170,7 @@ def justifyEnters (i : ProposalIn) : Option TcHead :=
 def onProposalAccepts (i : ProposalIn) : Option Held :=
   if !i.admitted then none else
   if i.heldBefore then none else
-  match justifyDefect i.view i.justify i.height i.verified with
+  match justifyDefect i.view i.justify i.height i.verified i.exclusion with
   | some _ => none
   | none =>
     if !i.same then none else
@@ -151,8 +180,8 @@ def onProposalAccepts (i : ProposalIn) : Option Held :=
     match i.parent with
     | some _ => none
     | none =>
-      match headerDefect i.first i.view i.justify i.bh i.fresh with
+      match headerDefect i.first i.view (required i.justify i.exclusion) i.bh i.fresh with
       | some _ => none
-      | none => some (accept i.view i.justify i.bh)
+      | none => some (accept i.view (required i.justify i.exclusion) i.bh)
 
 end Sumeragi.CompiledJustifyProgram

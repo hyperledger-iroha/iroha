@@ -466,6 +466,7 @@ fn proposal_pair(reader: &LaneProofRead) -> Evidence {
             height,
             view: 0,
             header,
+            exclusion: None,
             justify: None,
             parent_qc: None,
             sig: Signature([0; SIGNATURE_LEN]),

@@ -10,7 +10,7 @@
 //! The release fixes the original network, runtime, committee, closed journal and the
 //! reviewed content of the change. The final predecessor cut is not known when a release
 //! is built, so its height, block and snapshot are signed by all four pinned validators.
-//! [`verify_restored`] compares those signed values with the commissioned archive and
+//! `verify_restored` compares those signed values with the commissioned archive and
 //! with the durable block of the same Kura. A receipt alone never selects a cut. That
 //! comparison needs the certified successor, so a node still cannot start from the source
 //! height. Only the offline run that makes the first block opens that State.

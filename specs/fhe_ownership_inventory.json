@@ -16837,9 +16837,7 @@
    "role": "incidental",
    "tasks": [],
    "summary": "The FASTPQ opening plan checker matches object relocations to linked branch targets. One mangled Vec::extend_from_slice symbol names iroha_fhe. The checker executes no FHE arithmetic.",
-   "files": [
-    {"path": "scripts/formal/fastpq_plan_moves.py", "patterns": ["fhe"], "evidence": "17extend_from_sliceCs8jV9Dl8l391_9iroha_fhe"}
-   ]
+   "files": [{"path": "scripts/formal/fastpq_plan_moves.py", "patterns": ["fhe"], "evidence": "17extend_from_sliceCs8jV9Dl8l391_9iroha_fhe"}]
   },
   {
    "id": "formal.isi_models",

@@ -516,7 +516,6 @@ fn only_a_release_build_states_its_manifest() -> io::Result<()> {
             "2.0.0",
             Some(commit),
             None,
-            None,
             Some("default"),
             Some("x86_64-unknown-linux-gnu"),
         )

@@ -141,6 +141,7 @@ EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
         ("sorafs_orchestrator", "taikai_viewer"),
         ("soranet-handshake-harness", "soranet-handshake-harness"),
         ("soranet-relay", "soranet-popctl"),
+        ("soranet-relay", "soranet-relay-loopback"),
         ("soranet-relay", "soranet_admission_token"),
         ("soranet-relay", "soranet_vpn_settlement"),
         ("telemetry-schema-diff", "telemetry-schema-diff"),

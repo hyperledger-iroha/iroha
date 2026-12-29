@@ -30,6 +30,7 @@ use std::{
 #[cfg(test)]
 mod guarded_publication;
 mod instance_recovery;
+mod portable;
 mod prepared_journal;
 mod raw_attempt;
 mod retained_journal;

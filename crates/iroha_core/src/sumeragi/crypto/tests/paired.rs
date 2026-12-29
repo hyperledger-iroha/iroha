@@ -141,7 +141,7 @@ fn paired_first_signatures_verify_real_manifest_proposal_and_prepare() {
         };
         let body = author_body(header, payload, &config, &budget, &crypto, &bls[pos]);
         let bh = body.hash(&crypto);
-        let ad = preimage::att_digest(&crypto, None, None);
+        let ad = preimage::att_digest(&crypto, None, None, None);
         let mut subject = b"sumeragi/availability/sign\0".to_vec();
         subject.extend_from_slice(I.as_bytes());
         subject.extend_from_slice(&TEST_EPOCH.id.epoch.to_be_bytes());
@@ -173,6 +173,7 @@ fn paired_first_signatures_verify_real_manifest_proposal_and_prepare() {
                 view: 0,
                 header: body.header().clone(),
                 justify: None,
+                exclusion: None,
                 parent_qc: None,
                 sig: Signature([0; SIGNATURE_LEN]),
             },
@@ -188,6 +189,8 @@ fn paired_first_signatures_verify_real_manifest_proposal_and_prepare() {
             manifest: &manifest,
             justify: None,
             high: None,
+            exclusion: None,
+            exclusion_high: None,
             parent_qc: None,
         };
         let request = proposal_signing_request(&body, bh, 0, ad, false);

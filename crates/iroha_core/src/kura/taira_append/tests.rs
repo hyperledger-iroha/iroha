@@ -570,6 +570,15 @@ fn a_completed_store_passes_the_audited_copy_of_the_storage_check() {
     )
     .unwrap();
     assert!(copy.taira_origin().is_some());
+    // The audit copy must retain the original configured binding, even without a State.
+    copy.bind_lane_storage_network(seat.export.archive.anchor().network_id())
+        .unwrap();
+    copy.verify_configured_primary_geometry_reference(
+        lanes.primary(),
+        crate::state::derive_static_lane_incarnations(&catalog)[&lanes.primary().lane_id],
+        iroha_data_model::nexus::LaneLifecycleParameterV1::catalog_hash(&catalog),
+    )
+    .unwrap();
     let tip = NonZeroUsize::new(5).unwrap();
     assert_eq!(copy.exact_durable_blocks_count().unwrap(), 5);
     assert_eq!(copy.get_durable_block_hash(tip), Some(cut.facts().second));

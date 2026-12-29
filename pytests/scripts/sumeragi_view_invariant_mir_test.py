@@ -75,7 +75,7 @@ def test_inventory(gate, reducer_mir):
     (ON_QC, "_78 = Gt(copy _27, move _79);", "_78 = Ge(copy _27, move _79);",
      "(decide (c > view))", "(decide (c ≥ view))"),
     # on_verified_tc would skip the advance for a TC of the current view.
-    (ON_VERIFIED_TC, "_22 = Ge(move _23, move _24);", "_22 = Gt(move _23, move _24);",
+    (ON_VERIFIED_TC, "_42 = Ge(move _43, move _44);", "_42 = Gt(move _43, move _44);",
      "(decide (t ≥ view))", "(decide (t > view))"),
     # timeout_insert would sign below the view.
     (TIMEOUT_INSERT, "_39 = Ge(copy _38, move _40);", "_39 = Le(copy _38, move _40);",
@@ -122,10 +122,13 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, be
     (SELECT_KEYS, "((*_1).32: std::option::Option<safety::SafetyRecord>) = move _29;\n        _32",
      "((*_1).32: std::option::Option<safety::SafetyRecord>) = move _47;\n        _32", "select_keys"),
     # SafetyRecord::fresh starts with a timeout reservation.
-    (FRESH, "timeout: move _11,", "timeout: move _5,", "not None"),
+    (FRESH, "timeout: move _12,", "timeout: move _5,", "not None"),
+    # A fresh key cannot carry an alternate TC. The older-TC path must still run the lock step.
+    (FRESH, "alternate_tc: move _10", "alternate_tc: move _5", "not None"),
+    (ON_VERIFIED_TC, "bb62: {\n        goto -> bb29;", "bb62: {\n        goto -> bb32;", "on_verified_tc"),
     # Fresh records have no supplemental vote. Dispatch can only update that field.
-    (FRESH, "first_prepare: move _10", "first_prepare: move _5", "not None"),
-    (RETAIN, "((*_2).12: std::option::Option<(safety::RecordedVote, types::signatures::IndividualWire)>) = move _53;\n        goto",
+    (FRESH, "first_prepare: move _11", "first_prepare: move _5", "not None"),
+    (RETAIN, "((*_2).13: std::option::Option<(safety::RecordedVote, types::signatures::IndividualWire)>) = move _53;\n        goto",
      "((*_2).8: std::option::Option<types::signatures::IndividualWire>) = move _53;\n        goto", "replay dispatch effects"),
 ])
 def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header, old, new, message):

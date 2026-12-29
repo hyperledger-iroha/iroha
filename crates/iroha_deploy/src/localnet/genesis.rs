@@ -80,11 +80,15 @@ pub(super) struct Inputs<'a> {
 
 /// Build, sign and publish genesis: `genesis.json`, `genesis.signed.nrt`,
 /// `genesis.expected_hash` and the genesis key files. Returns the signed block hash.
-pub(super) fn write(inputs: Inputs<'_>) -> Result<HashOf<BlockHeader>> {
+pub(super) fn write(
+    inputs: Inputs<'_>,
+    mark: &mut dyn FnMut(&'static str),
+) -> Result<HashOf<BlockHeader>> {
     let manifest = build(&inputs)?
         .with_consensus_mode(inputs.request.opts.consensus_mode)
         .with_consensus_meta()?;
-    sign_and_publish(manifest, inputs)
+    mark("genesis_built");
+    sign_and_publish(manifest, inputs, mark)
 }
 
 fn build(inputs: &Inputs<'_>) -> Result<RawGenesisTransaction> {
@@ -165,6 +169,7 @@ fn build(inputs: &Inputs<'_>) -> Result<RawGenesisTransaction> {
 fn sign_and_publish(
     manifest: RawGenesisTransaction,
     inputs: Inputs<'_>,
+    mark: &mut dyn FnMut(&'static str),
 ) -> Result<HashOf<BlockHeader>> {
     let Inputs {
         request,
@@ -193,6 +198,7 @@ fn sign_and_publish(
     crate::sora_network::ensure_generated_key_policy(&persisted, &config.sumeragi)?;
     let key_pair = KeyPair::new(genesis_public_key.clone(), genesis_private_key.0.clone())
         .wrap_err("make genesis key pair")?;
+    mark("genesis_reloaded");
     let (bound, block, nexus_context) =
         crate::genesis::staging::bind_and_sign_staged_sumeragi_context_with_preimage(
             persisted,
@@ -206,6 +212,7 @@ fn sign_and_publish(
             authorities.map(GeneratedAuthorities::creation_time_ms),
         )
         .wrap_err("stage and sign genesis block")?;
+    mark("genesis_executed_and_signed");
     let mut bound_json =
         norito::json::to_json_pretty(&bound).wrap_err("encode bound genesis manifest")?;
     bound_json.push('\n');

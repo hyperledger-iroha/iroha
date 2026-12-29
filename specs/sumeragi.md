@@ -417,8 +417,9 @@ vote_preimage(kind, h, v, bh, R) = TAG_SIG ‖ kind ‖ I ‖ E ‖ be64(h) ‖ 
 tmo_preimage(h, v, hq)           = TAG_SIG ‖ 0x04 ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ enc(hq)       (hq = view of the carried PrepareQC)
 echo_preimage(nonce, height)     = TAG_SIG ‖ 0x05 ‖ I ‖ E ‖ be64(nonce) ‖ be64(height)        (probe echo, §3.5, §7.4 R2)
 
-ad = att_digest(justify, parent_qc)
-   = H(TAG_ATT ‖ opt(justify.map(tc_digest)) ‖ opt(parent_qc.map(qc_digest)))
+witness = ε if exclusion is None, else opt(Some(tc_digest(exclusion)))
+ad = att_digest(justify, parent_qc, exclusion)
+   = H(TAG_ATT ‖ opt(justify.map(tc_digest)) ‖ opt(parent_qc.map(qc_digest)) ‖ witness)
 qc_digest(c) = H(TAG_QC ‖ c.kind ‖ I ‖ E ‖ be64(c.height) ‖ be64(c.view) ‖ c.block_hash ‖ c.result ‖
                  be32(len(c.signers)) ‖ c.signers ‖ c.agg_sig)
 tc_digest(t) = H(TAG_TC ‖ I ‖ E ‖ be64(t.height) ‖ be64(t.view) ‖ be32(len(t.entries)) ‖
@@ -447,6 +448,7 @@ struct Proposal {
     instance: Hash32, height: u64, view: u64,  // round of this proposal (≥ header.origin_view)
     header: BlockHeader,
     justify: Option<TimeoutCert>,  // Some iff view > 0: a TC for (height, view − 1)
+    exclusion: Option<TimeoutCert>, // independent contrary quorum, only for a fresh override (§7.3)
     parent_qc: Option<Qc>,         // a CommitQC of height − 1; None iff height == g + 1
     sig: Signature,                // by L(height, view) over prop_preimage(height, view, bh, ad)
 }
@@ -1300,6 +1302,7 @@ struct Core {
     timeouts: Vec<Option<TimeoutVote>>,  // highest-view timeout per signer at h (len n_h)
     high_pqc: Option<Qc>,                // lock: highest-view PrepareQC seen at h
     high_tc: Option<TimeoutCert>,        // highest-view TC seen at h
+    alternate_tc: Option<TimeoutCert>,   // newest contrary TC retained for this high
     safety: SafetyRecord,                // last value handed to PersistSafety for the signing key (§7.4)
     pm: Pacemaker,                       // start_level, fast_streak, last_exec_ms (maximum over h), latency_ewma, qc_lat_ewma (§9)
     sync: SyncState,                     // §6.9 (target, target_verified, sources, buffer, outstanding request)
@@ -1316,7 +1319,7 @@ earliest pending deadline. Helpers used below: `C = C_h`; `n, f, q, a` of `C_h`;
 except self, set A of `(h, view)` first, and for a `Proposal` or a CommitQC broadcast also
 `C_{h+1} \ C_h` when `C_{h+1}` is known; `sign(..)` = sign with `keys[signer]` (signatures are
 deterministic: the same key and preimage always give the same bytes, §12.1);
-`persist()` = `safety.lock = high_pqc.clone(); safety.high_tc = high_tc.clone();` push
+`persist()` = `safety.lock = high_pqc.clone(); safety.high_tc = high_tc.clone(); safety.alternate_tc = alternate_tc.clone();` push
 `PersistSafety(safety.clone())`. Every signed message is created *after* `persist()` in the same
 action list, and O2 (§12.3) holds every externally visible action after a `PersistSafety` until
 the record is durable. A node whose `signer` is `None` at `h` (not in `C_h`, or its key abstains
@@ -1363,7 +1366,7 @@ that a mutation targets the actual current validation site.
 5. **Cheap rejects before any signature check:** an object byte-identical to one held; a vote
    whose `(kind, view, signer)` slot already holds the same `(bh, R)`; a PrepareQC with view
    `< high_pqc.view` (or equal: same value by the uniqueness lemma); a TC with view
-   `≤ high_tc.view` that is not a proposal's `justify`; a CommitQC for a committed height equal in
+   `≤ high_tc.view` unless it can improve `alternate_tc` or accompanies a proposal; a CommitQC for a committed height equal in
    value to the committed one; a timeout equal in `(view, hq)` to the stored one of its signer.
    Every object held by the core (pool entries, timeouts, certificates, proposals) was verified or
    formed locally from verified parts, so a cheap reject only ever compares against verified
@@ -1384,7 +1387,7 @@ that a mutation targets the actual current validation site.
    round `h + 1` (not awaiting); otherwise drop (an awaiting node gets the proposal again through
    its late-entry `Status`, §6.11).
    If `p.height > h + 1`: pass `p.parent_qc` to §6.9 as a sync hint and drop.
-1. **Authenticate.** `bh = block_hash(p.header)`, `ad = att_digest(p.justify, p.parent_qc)`.
+1. **Authenticate.** `bh = block_hash(p.header)`, `ad = att_digest(p.justify, p.parent_qc, p.exclusion)`.
    Verify `p.sig` under `C_h[L(h, w)]` over `prop_preimage(h, w, bh, ad)`. Failure → drop silently
    (a relay may have tampered; nothing is attributable).
 2. **Duplicates and equivocation.** If a proposal for `(h, w)` is already held: same `(bh, ad)` →
@@ -1398,7 +1401,9 @@ that a mutation targets the actual current validation site.
    signed by `L(h, w)`: an honest leader never signs two (S1), and bytes a relay can change (the
    availability carrier or actual rows) do not change `(bh, ad)` (§3.3), so an honest leader cannot be framed (§7.5).
 3. **Justify.** `w == 0`: `p.justify` MUST be `None`. `w > 0`: `p.justify` MUST be a valid TC
-   (§3.4) for `(h, w − 1)`; run the TC handler (§6.7) on it (it may advance `view` to `w`).
+   (§3.4) for `(h, w − 1)`. Verify any `exclusion` TC and all §7.3 comparisons
+   before processing either attachment. Only the justification drives the TC handler
+   (§6.7) and can advance `view` to `w`. Offer the verified witness to `alternate_tc` at this height.
    A violation is a signed defect → step 7.
 4. **View.** If `w < view`: if `bh` is wanted (§6.9), pass the original manifest to
    acquisition under the independently selected historical source; stop. If `w > view`: drop.
@@ -1408,10 +1413,10 @@ that a mutation targets the actual current validation site.
 6. **Header (signed content).** `header.instance == I`, `header.height == h`,
    `parent_hash == tip.block_hash`, `parent_result == tip.result`,
    `payload_len ≤ max_block_bytes(h)`, and:
-   - **TC rule** — `w > 0` and `p.justify.high_pqc = Some(Q)`: `bh == Q.block_hash` (re-proposal;
+   - **TC rule** — `w > 0`, `p.justify.high_pqc = Some(Q)` and no exclusion: `bh == Q.block_hash` (re-proposal;
      `expected_R = Q.result`). No other header check: `Q`'s honest signers checked this header
      against the same parent.
-   - **Fresh block** — `w == 0`, or `p.justify.high_pqc = None`: `origin_view == w`;
+   - **Fresh block** — `w == 0`, `p.justify.high_pqc = None` or a valid exclusion: `origin_view == w`;
      `proposer == idx(L(h, w))`; `skipped_leaders == [L(h, x) for x in 0..min(w, a_h)]`;
      `payload_len > 0` at every view, including certified re-proposals (§3.2).
 7. **Signed defect.** A failure in step 3, 5 or 6 is attributable to `L(h, w)`:
@@ -1600,7 +1605,13 @@ On `tc` (height `h`; from wire, from a proposal's `justify`, from `Status`, or f
 1. Verify (§3.4) unless formed locally or cached. Failure → drop. If `tc.view = u64::MAX` → drop
    whole: no view follows it, and rules 2–3 alone would leave the lock above `view`. Only `q`
    timeouts of view `u64::MAX` can form it, which needs `2^64 − 1` view changes of the height.
-2. If `high_tc` is `None` or `tc.view > high_tc.view`: `high_tc = tc`.
+2. Replace `high_tc` only on a strictly higher view or first installation. With an empty
+   high clear `alternate_tc`. With a nonempty high retain the newest verified TC at this
+   height whose high is absent or names another block. On replacement prefer the displaced
+   TC if contrary, even on a tie. Otherwise keep the existing contrary TC. An older or tied
+   standalone TC can only improve the contrary slot, strictly by view. Such a receipt stops
+   here. Broadcast that slot as a separate ordinary TC alongside periodic Status. This also
+   works after restore. An alternate does not remove the lock or undo a timeout fence.
 3. If `tc.high_pqc = Some(Q)`: run §6.5 steps 2a and 2c on `Q` (lock and want only, §6.5).
 4. If `tc.view ≥ view`: `advance_to(tc.view + 1)`; then, if `L(h, tc.view + 1) ≠ me` and `tc`
    did not arrive as that leader's own `justify`, `Send(Tc(tc))` to `L(h, tc.view+1)` (one unicast
@@ -1642,7 +1653,7 @@ On `tc` (height `h`; from wire, from a proposal's `justify`, from `Status`, or f
    Entering: `h += 1; view = 0; t_enter = now; t_prop = t_body = None; timeout_view = None;
    proposal = None; build = None; asked = false; stage = initial stage (§5.2 hint, from c);
    t_ready = t_pqc = t_lastvote = None; mine = empty; repropose = false;
-   votes, timeouts, high_pqc, high_tc, exec, cert_cache, reported := empty; blocks and wants :=
+   votes, timeouts, high_pqc, high_tc, alternate_tc, exec, cert_cache, reported := empty; blocks and wants :=
    only those of pending_apply; signer = the configured (not retired) key in C_h that does not
    abstain at h and is not unanchored (§7.4); safety = SafetyRecord::fresh(key, h, parent_commit_qc = c)` (in
    memory; written by the next `persist()`) unless a restored record for `(key, h)` exists (§7.4
@@ -1768,9 +1779,13 @@ key, `timeout_view < v`, and no proposal recorded at `(h, v)`.
    matching empty answer. At every view an eligible leader can wake immediately for work;
    consensus view timers remain independent of local queue contents. An idle chain retains
    its committed height while timeout certificates may advance views.
-3. **Preserve certified work.** If a later-view TC carries `Q`, re-propose exactly `Q`'s valid
-   nonempty block. Fetch a missing body from its signers; never replace certified work with a
-   fresh payload or an empty block.
+3. **Prefer certified work.** If the preceding TC carries `Q`, try the original block
+   first. Fetch missing rows from its signers. On a fetch retry at least `fetch_retry`
+   after entry, an eligible leader with a §7.3 witness may request fresh work while
+   acquisition continues. Recheck the pair before reserving fresh work. The first
+   successful reservation wins. Carry the exclusion on the fresh proposal only.
+   It gets every ordinary application admission, clock, custody and execution check.
+   Elapsed time, a full store and a local lock alone never authorize an override.
 4. **Authenticate application control.** After retaining the first matching nonempty bounded
    payload, request `BuildControlWitness { req, context: { height, view, epoch, parent_hash,
    parent_result } }`. No absent, late or oversized payload starts this request. Retain that
@@ -1892,8 +1907,8 @@ On `Status s` from peer `p` (`p` is the authenticated sender, §1.4), in this or
    lagging voter lacks often follows the peer's periodic `Status` within the window.
 4. Record `(p, s.height, s.view, s.proposal_hash)` in `peers`.
    Then, after §6.1 rule 5: `s.committed_qc` → §6.8 (height `h`), §6.9 (height `> h`), or §7.6
-   only if its value differs from the committed one; `s.high_tc` → §6.7 if its view is
-   `> high_tc.view`; `s.high_pqc` → §6.5 if its view is `> high_pqc.view`. If `s.height < h`,
+   only if its value differs from the committed one; `s.high_tc` → §6.7 if it can
+   advance `high_tc` or improve `alternate_tc`; `s.high_pqc` → §6.5 if its view is `> high_pqc.view`. If `s.height < h`,
    reply with our `Status` (rate-limited, §6.1). If `s.proposal_hash` is a wanted hash, add `p` as
    a source.
 
@@ -1982,7 +1997,7 @@ killed by a named deterministic test:
 | SR7 | Lock = highest-view PrepareQC, never decreasing within a height | §6.5, §7.2 | MS7 |
 | SR8 | A timeout carries the lock held at signing time | §6.6 | MS8 |
 | SR9 | ≤ 1 timeout per `(h,v)`; only the stored exact timeout is re-sent or used as own TC entry | §6.6 | MS9 |
-| SR10 | Voter TC rule: a TC-justified proposal must be `TC.high_pqc`'s block, and `R == Q.result` | §6.2, §6.3 | MS10a, MS10b |
+| SR10 | Voter TC rule: bind the high block and result unless an authenticated contrary quorum permits fresh work | §6.2, §6.3, §7.3 | MS10a, MS10b, MS87 |
 | SR11 | TC formation: `high_pqc` = PrepareQC of the maximal signed `hq` | §6.7 | MS11 |
 | SR12 | TC verification recomputes the maximal `hq` and checks `high_pqc` against it | §3.4 | MS12 |
 | SR13 | Quorum `q = n − f` everywhere | §1.2 | MS13 |
@@ -2001,7 +2016,7 @@ killed by a named deterministic test:
 | SR26 | Timeout recorded with its exact carried PrepareQC; `timeout_view` restored | §6.6, R4 | MS26 |
 | SR27 | Prepare recorded and restored | §6.3, R4 | MS27 |
 | SR28 | (removed in revision 4: the record's `commit` field is gone; SR25 records the Commit through the lock) | — | — |
-| SR29 | Proposal (view, bh, justify) recorded and restored | §6.10, R4 | MS29 |
+| SR29 | Proposal (view, bh, justify, exclusion) recorded and restored | §6.10, R4 | MS29 |
 | SR30 | The recorded lock is restored into `high_pqc` | R4 | MS30 |
 | SR31 | A missing record makes the key abstain wherever it may have signed: unanchored until fresh probe replies signed by `2f + 1` member keys of `C_{t'+2}` other than its own report committed heights `≤ t'`, then abstaining at heights `≤ t' + 2`; a node with an unanchored or abstaining key answers no probe; only replies that echo the probe nonce under a valid echo signature (§3.3) count, for the key that signed them | R2 | MS31, MS31b, MS31c, MS31d, MS31e |
 | SR32 | R5 verifies the recorded parent CommitQC; every `pending_apply` flush checks parent linkage; R6 abstains below the record's height | R5, §6.9, R6 | MS32a, MS32b, MS32c |
@@ -2030,16 +2045,22 @@ record, restored on restart, and reset only when the height changes. It is *not*
 ### 7.3 TC rule (Jolteon / HotStuff-2 style) and why there is no voter-side lock check
 
 - A proposal at view `v > 0` MUST carry a valid TC for `(h, v−1)`. If `TC.high_pqc = Some(Q)`, the
-  proposal MUST be `Q`'s block and voters bind `Q.result`; if `None`, any fresh valid block.
+  proposal MUST be `Q`'s block and voters bind `Q.result`, except for the following rule.
+  An empty high requires a fresh block.
+- A proposal can instead carry an exclusion witness `W` exactly when the preceding TC
+  `T` has high `Q`, both certificates independently pass §3.4 for this instance,
+  epoch, committee and height, `Q.view ≤ W.view ≤ T.view`, and `W` has no high or
+  names a **different block**. Equal views are allowed. The proposal must then be
+  fresh. View zero forbids both attachments.
 - `TC.high_pqc` is the PrepareQC with the maximum `hq` over the TC's *signed* entries. Verifiers
   recompute the maximum from the signed `hq` values (§3.4); an aggregator cannot attach a lower
   PrepareQC than its signers declared, and a signer cannot inflate `hq` because the individual
   timeout vote must carry a valid PrepareQC of that view to be aggregated.
 - A TC formed from any `q` timeouts is valid; honest aggregators prefer entries with the highest
   `hq` (§6.7), but safety does not depend on that.
-- The `justify` TC and the parent CommitQC are covered by the leader's signature (`ad`). Safety does
-  not need this (both are self-verifying), but it makes every TC-rule violation attributable to the
-  leader and denies relays any way to make an honest leader's proposal look defective.
+- The leader's signature covers both TCs and the parent CommitQC through `ad`.
+  Each certificate verifies independently. Binding the exact attachments makes
+  TC-rule violations attributable to the leader and prevents relay substitution.
 - **No voter-side lock check.** Safety follows from the TC rule alone (§7.5). A lock check
   ("refuse unless the proposal matches my lock or the TC shows a higher QC") would make the vote
   depend on local state: when a Byzantine node or a race composes TCs from `q` timeouts that exclude
@@ -2057,13 +2078,14 @@ struct SafetyRecord {
     key: PublicKey,                                  // the consensus key this record belongs to
     height: u64,                                     // round height the record describes
     parent_commit_qc: Option<Qc>,                    // CommitQC of height − 1 (None at g + 1)
-    proposal: Option<(u64, Hash32, Option<TimeoutCert>)>, // (view, bh, justify) of the last proposal reserved for signing
+    proposal: Option<(u64, Hash32, Option<TimeoutCert>, Option<TimeoutCert>)>, // view, bh, justify, exclusion
     proposal_signature: Option<Signature>,           // exact successful signature; None for an unsigned reservation
     prepare: Option<(u64, Hash32, Hash32)>,    // (view, bh, R) of the last Prepare reserved for signing
     prepare_signature: Option<Signature>,            // exact successful signature; None for an unsigned reservation
     timeout: Option<(u64, Option<Qc>)>,              // (view, exact PrepareQC carried) of the last timeout reserved for signing
     lock: Option<Qc>,                                // high_pqc at write time; also the record of every Commit (§6.5)
     high_tc: Option<TimeoutCert>,                    // high_tc at write time (the certificate that justified the view)
+    alternate_tc: Option<TimeoutCert>,               // contrary TC, verified again on restart
     first_prepare: Option<(RecordedVote, Signature)>, // earlier acknowledged local Prepare for delayed replay
 }
 ```
@@ -2123,8 +2145,15 @@ Application retires the height's body files. A failed publication keeps its orig
 for retry. Once its height is applied, the next distinct write drops the pending original, also
 when that write precedes the height's prune in the queue. Earlier release of durable bodies
 uses a durable safety record of the same height. The driver protects the record's lock and
-`high_tc.high_pqc` blocks and every body Core still holds, wants or names. A different signed body can be released only if the
-durable lock's view exceeds the upper bound on all its local proposal and Prepare signing views.
+`high_tc.high_pqc` blocks and every body Core still holds, wants or names. For any remaining signed
+body the driver needs a finite upper bound on all local proposal and Prepare reservations.
+A durable lock strictly above that bound permits release. After an actual refusal of
+a fresh proposal at the current height, the driver also accepts a durable `high_tc`
+at or above both that bound and the refusal view plus the committee size. This
+local grace period gives delayed vote collectors one rotation. It supplies no voting
+authority. Failed, superseded and pending record writes cannot release anything.
+Restart can delay the grace period. Application clears it. A new reservation while
+the record is queued counts in the bound at completion.
 A known unsigned body outside the keep set can be released on a durable record without a lock.
 Signing reservations count even if the signer failed. A newly stored body inherits the greatest
 forgotten signing view of its height. Files found on restart carry an unknown signing view and
@@ -2136,9 +2165,13 @@ signer refusal. No reservations, no eligible signer, an unverified record or any
 other height supplies no bound. Attaching the inventory preserves queued records,
 covers absent hashes at the same height and takes the maximum with any already
 routed reservations. This recovers an upper bound only. It never triggers deletion.
-Release still requires a strictly higher durable lock and the keep checks above
-(see `BodyRetention.restoredCommitRetained`). The block of the highest honest lock stays held by its honest Prepare signers:
-releasing it needs a durable lock at a higher view, and no honest member holds one.
+The unknown-view sentinel never qualifies. The durable record carries up to two
+ordinary TCs. For a block released under a TC at `e`, a later TC requiring that
+block at a Prepare view `u ≤ e` has a contrary witness covering `u`. Either the
+release TC still occupies that slot or a newer contrary TC covers it.
+An empty latest TC itself covers every preceding release. These comparisons are
+checked by `Sumeragi.TimeoutExclusion`. A later signing reservation needs its own
+coverage. Keep all durable signing fences and original replay signatures.
 
 When a durable record permits release of one unapplied body, the file store marks
 unfinished physical reads matching the height, block hash and removed file identity
@@ -2155,10 +2188,10 @@ still requires authenticated committed storage for a read interrupted by pruning
 Every lock above a committed block's commit view certifies that same block (§7.5). Under the
 checked-lock, tracked-signature and ordered-write hypotheses, every live quorum therefore
 contains an honest commit-view Prepare signer that stored the body and cannot release it under
-this rule (`BodyRetention.liveCommittedHolder`). Continued retrieval requires intact storage and
-service. An older PrepareQC can still arrive, so replacing a Prepare record alone cannot free
-its body. Repeated uncommitted views can fill the fresh share. Without a recoverable
-certificate this can still stall the height (§8.1 and §15 Q2).
+this rule. A TC covering that commit must name its exact block and result (§7.5),
+which pins the body even under pressure. See `BodyRetention.liveCommittedHolder`
+and `Sumeragi.TimeoutExclusion`. Retrieval requires intact storage and service.
+Replacing a Prepare record alone never permits deleting its signed body.
 
 **Delayed Prepare replay.** At each height an unlocked validator retains the first
 acknowledged local Prepare as the seed for the first collector. At dispatch of a safety write the native driver selects
@@ -2395,8 +2428,10 @@ constant-size restart cursor never affects on-chain metering.
    tip.result)` (or is present at `g + 1`, absent above it), the record contradicts the block
    store: `Halt(SafetyRecordInconsistent)` (its parent CommitQC would be the `parent_qc` of a
    re-sent proposal). Every other retained/nested certificate must also verify under its
-   authenticated height committee before installing any round state. Otherwise restore from it: `proposal`, `prepare`, `timeout`, `lock`, `high_tc` into `safety`;
-   `high_pqc = lock`; `high_tc = record.high_tc`; `timeout_view = timeout.view`; `mine.timeout` =
+   authenticated height committee before installing any round state. Restore the
+   verified record into `safety`, including the exact proposal and its attachments.
+   Set `high_pqc = lock`, `high_tc = record.high_tc`, `alternate_tc = record.alternate_tc`,
+   `timeout_view = timeout.view`; `mine.timeout` =
    the timeout rebuilt from the recorded `(view, carried QC)` (re-signing an identical preimage
    gives identical bytes, §12.1); `view` = the maximum of `proposal.view`, `prepare.view`,
    `timeout.view`, `lock.view` and `high_tc.view + 1` over the entries present (0 if none; the
@@ -2520,7 +2555,9 @@ PrepareQC at `(h, v')`, `v' ≥ v`, certifies `(B, R)`. Induction on `v'`. `v' =
 an honest signer holding a PrepareQC of `v` for `(B, R)` (S3); Lemma 1. `v' > v`: the PrepareQC has
 ≥ `q − f ≥ 1` honest signer, who accepted a proposal for `(h, v')` justified by a valid TC for
 `(h, v'−1)` and applied the TC rule. By Lemma 3 that TC's `high_pqc` has view in `[v, v'−1]` and by
-induction certifies `(B, R)`; so the proposal is `B` and the honest signer bound `R` (it votes only
+induction certifies `(B, R)`. Any exclusion would require a second verified TC of view at
+least that high's view and at most `v'−1`. By Lemma 3 and the same induction its high also
+certifies `(B, R)`, contradicting §7.3. Thus the proposal is `B` and the signer bound `R` (it votes only
 if its own result equals `Q.result`). Lemma 1 gives the whole PrepareQC.
 
 *Corollary (agreement).* Take CommitQCs at `(h, v)` and `(h, v')`, `v ≤ v'`. The one at `v'` has an
@@ -2576,10 +2613,14 @@ deterministic execution `R = exec(S_{h−1}, B)`. Apply re-checks it (O3, SR34).
 ### 8.1 Assumptions after GST
 
 Transaction progress requires valid work available to an eligible honest leader, and durable
-body storage that can admit each proposal (§7.4). A node whose uncertified share is full of bodies
-it signed above its lock admits no fresh proposal at that height. If `f + 1` honest members are in
-that state, §7.4 can still recover a common delayed Prepare quorum. Without such a quorum
-or another available certificate the height has no progress guarantee. Admission can defer a body while timeout,
+body storage with room for the pinned records and fresh work after §7.4 reclamation.
+A common delayed Prepare quorum can still restore certified work. If disjoint signed
+bodies fill the fresh share, honest validators must continue timing out, exchanging
+certificates and completing record writes. After a refusal and a rotation a covering
+durable TC reclaims the unpinned finite prefix. A hidden PrepareQC then either has
+a retrievable body or needs a covering witness delivered to the leader for §6.10.
+Full stores with unknown signing histories, permanent write failure or insufficient
+space for the live pins are outside this progress claim. Admission can defer a body while timeout,
 vote and serving work continues. The next certified body to apply has its own record of
 headroom. This argument assumes the underlying storage can complete its ordered writes. An idle
 chain, a permanently invalid workload, or exhausted durable storage has no height-progress
@@ -2649,8 +2690,9 @@ simulator's post-heal delays respect this, and §9.4 validates the nominal case.
   broadcast voting forms
   the PrepareQC and CommitQC within `2Δ + 2δ ≤ (1−φ)·T`. No honest node times out first, so the
   CommitQC exists and reaches every honest node within `σ`.
-  A TC whose `high_pqc` is below some honest lock can name a block that every honest
-  signer released. That view may fail. A higher lock can reach other honest members through
+  A TC can name a block released by every honest signer. For a covered high,
+  delivery of a contrary TC permits the §6.10 retry. A view without either the
+  original body or that evidence may fail. A higher lock can reach other honest members through
   timeouts (§6.7 step 3).
 - **L5 Honest leaders recur.** The leaders of any `f + 1` consecutive views of a height are
   `f + 1` consecutive entries of `nd_h`, hence distinct (§2.1, slot substitution rotates views
@@ -2743,7 +2785,7 @@ turns in exchange for no absence records in headers.
 | Poison transaction | `Invalid` → early timeout + `PayloadRejected` → builder quarantines the culpable transaction only; no evidence; start level unchanged | one or two views; that view's (honest) leader is demoted once |
 | Lost safety record (with or without block-store loss) | key unanchored until signed probe echoes from `2f + 1` members of `C_{t'+2}` show it caught up; abstains through `t' + 2` | that key signs nothing until then; the node counts as one of the `f` faults until it anchors |
 | Lagging node | `Status.committed_qc` / `parent_qc` → sync (one request outstanding, fetch overlaps apply); others never wait | none for others |
-| Whole-cluster restart | records (lock, `high_tc`, exact timeout) and stored bodies restored; Status re-synchronises views | ≤ one view |
+| Whole-cluster restart | records (lock, `high_tc`, `alternate_tc`, exact timeout) and stored bodies restored; Status re-synchronises views | ≤ one view |
 
 ### 8.4 Bounded memory and storage (what is retained, when it is discarded)
 
@@ -2754,7 +2796,7 @@ turns in exchange for no absence records in headers.
 | timeouts | `n` (highest-view per signer) | on commit |
 | fresh proposal parts | one payload ≤ `max_block_bytes`, one inline 2048-byte control witness | proposal, view advance or height advance |
 | application-control ingress | one timestamp per current member; driver one pending 2048-byte partial per sender | bounded cadence; obsolete source or halt clears |
-| certificates | `high_pqc`, `high_tc`, `tip.commit_qc`; `cert_cache` ≤ `4n` digests (LRU) | replaced monotonically / LRU / on commit |
+| certificates | `high_pqc`, `high_tc`, `alternate_tc`, `tip.commit_qc`; `cert_cache` ≤ `4n` digests (LRU) | replaced monotonically / LRU / on commit |
 | block bodies in memory | ≤ 6: current proposal, `high_pqc`'s, `high_tc.high_pqc`'s, 2 `pending_apply`, 1 in flight | `advance_to` keeps only `high_pqc`'s, `high_tc.high_pqc`'s and `pending_apply`'s; height entry keeps only `pending_apply`'s (all reloadable from the body store) |
 | body store (driver, disk) | node-local byte and entry limits under the capacity rule of §7.4, with one extra record for the next committed body to apply | at apply; earlier once a durable lock supersedes every view at which this node signed the body, or at a durable record when the body is unsigned and outside the keep set (§7.4) |
 | `exec` entries | one per body in memory, plus `tip.exec_req` | at every `DiscardExecution` not keeping them (view change, commit); all on height entry except `tip.exec_req` (cleared by its answer) |
@@ -3877,7 +3919,7 @@ abstaining, not awaiting; §7.4 Keys), the core checks each arriving message bef
 handle it: the signature of a proposal of `(h, v)` whose leader `L(h, v)` is that key; a vote; a
 PrepareQC or CommitQC; a timeout with its `high_pqc`; a TC with its entries and `high_pqc`; a
 `Status`'s `committed_qc`, `high_pqc` and `high_tc`; and a sync response's CommitQCs. A proposal's
-`justify` travels as a TC on its own, and dropping a signed proposal would lose the evidence of
+`justify` and `exclusion` also travel as standalone TCs. Dropping a signed proposal would lose evidence of
 its defects. It considers only objects of heights `h` and `h + 1` whose configuration is known and
 whose epoch is that configuration's, and the key's index in that committee. The record covers a
 signature at a lower height than its own; at its own height and epoch, a proposal of view `≤
@@ -4542,7 +4584,26 @@ and advancing views while checking that every signed body and vote survives.
 Restart the same stores again with room for one additional maximum record
 on exactly three members. Those members must Prepare a fresh block and all
 four must apply at least three heights. This control depends on restored
-capacity. Progress under sustained pressure remains open (§15.2).
+capacity. The companion `f40_disjoint_full_stores_progress_without_new_capacity`
+keeps all four byte limits unchanged through restart and the entire healed run.
+It requires a refusal, reclamation, a new committed block and three applied heights
+on every validator. `repeated_full_entry_pressure_reclaims_only_covered_reservations`
+cycles the production 4,090-entry fresh share three times with fixed limits.
+`f40_file_stores_reopen_full_then_release_commit_and_restart` moves the same
+disjoint simulator history onto four file-backed drivers. The drivers reopen the
+original records and bodies, exchange encoded frames, commit new work, prune,
+reopen and commit again.
+
+`f40_file_stores_reclaim_production_entry_limit_with_signed_da_occupancy` uses
+the production file-store limits. It retains the simulator's disjoint Prepare
+histories and fills the remaining proposal slots with separately authored,
+signed RS16 bodies. It verifies all 16,360 files before recovery. A quorum must
+physically release those additional files before pruning. The four drivers
+commit three distinct new blocks with intervening restarts at the original
+capacity. The preloaded files model occupancy only. They do not represent
+16,360 Prepare votes. Both file tests use the simulator's signing and execution
+fixtures. A production-limit partition soak with ordinary proposal traffic on
+separate daemon processes remains open.
 
 ### 13.4 Mutations that MUST be detected
 
@@ -4654,6 +4715,7 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MS42 | `PublicationRecoveryRequired` handler — ignores the irreversible local failure | `det_s42_original_publication_recovery_halts`: the original publication cannot retry, so halt immediately, sign/schedule nothing and retain serving | — | O-HALT, O-SIGN |
 | MS49 | Native codec converts a captured original local decoder refusal to malformed-frame text | `scoped_decode_refusal_is_not_malformed_native_evidence`, `codec_resource_errors_survive_lossless_norito_conversion`: preserve the canonical `DecodeLocalRefusal` and its counter owner, retry identical bytes outside the refused scope, and reject raw diagnostics, stale scope replay and corrupt frames | — | original refusal owner and exact retry |
 | MS50 | Static byte-domain length violations become retryable local resource refusals | `protocol_byte_lengths_are_terminal_codec_errors`: reject empty or oversized availability rows and oversized control witnesses as malformed bytes; valid rows still retry after local decode limits are removed | — | permanent wire bounds versus local limits |
+| MS87 | Permit a witness older than the high | `det_s87_exclusion_must_cover_the_high_view` | A delayed PrepareQC above the witness cannot be overridden. |
 | MS51 | `request_exec` — emits `Execute { certified: false }` for a block that a held PrepareQC certifies (the application clock guard of §4.5 then applies to certified re-proposals) | `f33_hidden_prepareqc_due_work_block_commits_after_lag`: n=4 F33 with the simulator's clock guard, every transaction applies due work; a Byzantine proxy tail hides PQC(B) of a due-work block B; the views fail until a TC carries PQC(B) and B is re-proposed past `sumeragi.due_work_max_lag_ms` of the honest wall clocks → each tested seed records an honest execution of B with `certified = true` (CT5 skipped), and B commits in a later view. `det_s51_execute_certified_flag`: a fresh block and its retry after `Failed(ClockAhead)` are executed with `certified = false`; after TC(1) carries the hidden PQC(B, 0), the re-proposal and its retry after `Failed(StaleDueWork)` are executed with `certified = true`, and X Prepares `Q.result`; on a second core, a PQC(C, 0) formed by the others reaches X while the guard refuses C, and the retry of C is executed with `certified = true` (the node's lock); X never Prepares while refusing C and Commit-votes only after the others' QC. `det_s51_reproposal_q_certifies_without_matching_lock` isolates Q as the only certificate of the executed block while X retains a newer lock on a different block. `delayed_prepare_below_quorum_survives_empty_timeouts_and_nested_revelation` requires certified execution after the delayed disclosure in §15 Q2 | F39 | Direct certified/vote assertions, O-LIVE |
 | MS52 | fake driver executor (the simulator's model of §4.5) — CT1 deleted: an honest executor never answers `Failed(ClockAhead)` | `clock_guard_certified_time_within_two_drifts`: n=4, two honest wall clocks at `+max_clock_drift_ms`, one at real time; a Byzantine member that votes proposes in turn blocks dated `+2·max_clock_drift_ms` and far-future blocks → the far-future blocks are refused and never commit, and every committed block time is within `2·max_clock_drift_ms` of the smallest honest wall clock. Under MS52 a far-future block commits. `clock_guard_liveness_with_f_plus_one_slow_clocks` also detects it; `guard_rules_and_leads` unconditionally checks CT1's exact boundary | F39 | Direct comparison, O-TIME |
 | MS53 | Accept a zero-length proposal at a later view | `empty_proposals_are_rejected_at_every_view`: reject empty fresh proposals and certified re-proposals at every view | — | O-SIGN, nonempty work |
@@ -4758,6 +4820,7 @@ and MS30.
 | ML40 | Discard the first acknowledged Prepare during R4 replay recovery | `machine::tests::handlers::first_prepare_survives_a_later_reservation_and_restart` | Restart must restore both exact local Prepare seeds. |
 | ML41 | Drop the latest collector and its local vote while keeping the first collector | `machine::tests::handlers::mixed_restart_recovers_exact_newer_prepare_without_displacing_the_first` | Two restarted holders and two live holders each lack a quorum for their own seed. The latest exact acknowledged vote must reach a restarted collector. |
 | ML42 | Reserve a proposal after authoring outlives its original publication | `machine::tests::signing::superseded_authoring_rebuilds_before_reserving_the_view` | An unreserved stale completion returns to bounded build waiting and allows current work in the same view. |
+| ML44 | Suppress fresh work with a contrary quorum | `det_l44_unavailable_high_yields_to_fresh_work` | A missing high with valid exclusion prompts fresh work on retry. |
 | ML43 | Wait the full empty-payload interval after a deferred nonempty build | `machine::tests::signing::superseded_authoring_rebuilds_before_reserving_the_view` | With no further arrival, the same view retries exactly at the shorter interval in either timeout order. |
 | ML26 | `on_proposal` step 2 — no early timeout on proven leader equivocation (evidence only) | `det_l25_equivocating_leader_early_timeout`: n=4, X in set A; twin B of the held A (both signed by `L(h, 0)`), with and without X's Prepare of A first → `ProposalEquivocation` evidence and exactly one timeout at view 0 (`hq = None`); no further vote at view 0, even with PQC(A); the twin again → nothing; `q − 1` other timeouts → view 1 at once; not equivocation (no evidence, no timeout): a same signed proposal with a damaged availability carrier of A, B signed by another member, B carrying A's signature, twins of view 0 after X entered view 1 | F5 | direct assertion, O-LIVE |
 
@@ -5747,6 +5810,8 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC1010 | Omit the restart directory sync after a visible replacement | `restart_retries_directory_sync_before_returning_visible_record` | Failed final sync must still prevent admission until the file entry is durable. |
 | HC1003 | Tiny fresh proposals consume the certified entry reserve | `sumeragi::driver::custody::tests::fresh_entries_leave_certified_slots_across_restart` | The byte reserve alone does not leave room in the bounded entry map. |
 | HC823 | Body admission refuses the next applied body once the capacity is full | `sumeragi::driver::custody::tests::next_applied_body_admitted_beyond_the_capacity`; `sumeragi::driver::tests::kernel::next_applied_body_admitted_beyond_full_store` | The committed body of the next height to apply may use the one record kept beyond the capacity, so a full store never stops apply (and apply prunes) |
+| HC1111 | Ignore durable timeout coverage | `f40_disjoint_full_stores_progress_without_new_capacity` | Disjoint signed stores resume with the same capacity. |
+| HC1112 | Ignore the reservation ceiling during timeout release | `pressure_requires_durable_coverage_and_keeps_pins` | Unknown and newer signing views stay held. |
 | HC825 | Lock-superseded release judges a body by its first signed view instead of the maximum | `sumeragi::driver::custody::tests::release_keeps_bodies_signed_above_the_lock` | A body signed below a later lock and again at or above it (a re-proposal) is kept: only the maximum view at which this node signed it is compared with the durable lock |
 | HC826 | Lock-superseded release is queued with its record instead of after it is durable | `sumeragi::driver::tests::kernel::release_follows_its_lock_record` | A release is queued only when the record carrying its lock is durable; a record superseded before it was written decides nothing, so a crash never leaves this node a signer above its durable lock without the body |
 | HC827 | Autoscale opens elastic lanes beyond the global execution ceiling | `sumeragi::lanes::step::tests::scale_out_stops_at_the_global_execution_ceiling` | Scale-out never makes lane 0 and the open elastic lanes target more transactions per second than the global chain's input slots per block cadence (`specs/sumeragi_lanes.md` §6.2); the ceiling never blocks scale-in. |
@@ -5884,100 +5949,17 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
 1. **Boundary application latency.** Ordinary parameters retain lag two. Authority changes use
    the applied certified boundary (§10); qualify the resulting boundary latency on real networks.
 2. **Crashed-leader cost and durable availability.** `payload_retry_interval` is 5 s and never
-   creates a block. Queue-independent view-0 grace still costs 7.2 s at the defaults before
-   replacing a crashed leader. Durable bodies are released at apply, or earlier when a durable
-   lock supersedes every view at which this node signed them (§7.4). The stale-certificate
-   exclusion rule below is proposed, not adopted. It would bound the signing
-   obligations at one height during repeated uncertified views. With today's rule,
-   `f+1` full honest stores can still stall if no matching replay quorum survives. For
-   example at n=4, A and B alone can repeatedly Prepare while C receives only timeouts
-   and D stays silent. Even intact copies of A and B's votes cannot form a quorum.
-   In F40, by contrast, three intact original signatures let §7.4 recover an actual QC.
-   A verified TC at view `e` excludes every CommitQC at views `v ≤ e` unless its high
-   PrepareQC is at some `u ≥ v` for the exact same block **and** result (§7.5 Lemma 3
-   and agreement, `BodyRetention.priorCommitRequiresSameHigh`). An empty high excludes all
-   such commits. Neither conclusion excludes a hidden PrepareQC or a later re-proposal.
-
-   For example at n=4, a faulty collector D can retain the view-0 PrepareQC signed by
-   A, B and D while A, B and C all time out without learning it. Even after that empty-high
-   TC, D can sign a view-1 timeout naming the old PrepareQC. Two honest view-1 timeouts
-   with no high and D's timeout form a valid TC that requires the original block at view 2.
-   D can withhold its body. If all honest holders deleted their copies, the existing
-   rules admit the delayed lock and all later honest timeouts can carry it indefinitely.
-   Filtering only bare QCs leaves this nested path through a TC, a proposal justification,
-   Status or a restored safety record. A local filter also fails to inform other members
-   which evidence overrules that high. The current driver therefore never releases a signed
-   body on a TC alone. A successor rule must make exclusion evidence durable, retrievable
-   and authoritative across every such path, including restart of a member with unknown
-   signing views. F40 and the delayed-certificate controls must both progress before adoption.
-
-   `delayed_prepare_below_quorum_survives_empty_timeouts_and_nested_revelation`
-   exercises this distinction in Core. Two distinct visible shares stay below quorum
-   through at least 32 empty-high timeout certificates, even when a third member
-   forwards the second share. The collector then discloses the original exact
-   PrepareQC inside a later TC. Its high authorizes certified execution of the
-   original body. Only new-view votes from the three honest members certify
-   and commit the re-proposal. The hidden QC itself cannot supply a later vote.
-
-   `Sumeragi.RetentionLowerBound` checks these four-member signing histories.
-   For each of `k` earlier bodies, a separate history with the same honest signing
-   prefix can disclose its PrepareQC in the next TC. Without an independent
-   recovery source, a common inventory of whole bodies covering every such high
-   needs all `k` distinct bodies. In the silent history, with tracked signatures
-   and intact stores, §7.4 leaves A and B holding all `k` each. At 4,090 entries
-   per holder no exact quorum has space for a fresh distinct proposal. Native
-   reachability and general progress remain open. From `formal/lean` run
-   `lake build Sumeragi.RetentionLowerBound` and
-   `lake env lean --run tools/SumeragiRetentionLowerBound.lean`.
-
-   **Proposed quorum evidence.** `Sumeragi.Exclusion` checks a stronger rule
-   in Lean only. For one instance, epoch, committee and height, a separate
-   domain would attest that no CommitQC exists through view `e`. Honest voters
-   would require a verified TC at `e` with no high, or one whose high at `u` is
-   covered by an earlier such statement at `z` with `u ≤ z < e`, signed by an
-   exact quorum. Strict descent rules out self-justification. The old lock
-   and signed timeout reports remain intact. A proposal still requires the
-   immediate preceding TC. Overriding its high requires a quorum statement
-   covering that certified view and no later than the preceding TC. A node
-   would retain the greatest verified
-   statement, persist it before any release and keep every body still named by
-   the driver. Unknown signing history cannot supply a finite upper bound.
-
-   The model proves exclusion of delayed commits, agreement, a historical durable write
-   and protection against release at the modeled decision for one honest signer
-   in each live quorum for a commit or the highest nonexcluded PrepareQC, and
-   reclamation of a covered, unpinned finite prefix. In
-   `Sumeragi.ExclusionTrace`, for arbitrarily many unsuccessful views, two honest
-   members sign Prepare votes and a faulty member discloses a hidden PrepareQC
-   through timeout evidence. With exact exclusion quorums the two holders keep
-   one pinned body and all three honest validators certify the next value in
-   the constructed history. Without issuance, a silent faulty member permits
-   a history with no QC and all those bodies retained. It assumes intact custody,
-   source-bound authentication, checked locks and tracked reservations.
-
-   `Sumeragi.ExclusionFormation` characterizes issuance at one view under a
-   fixed valid history. An exact timeout quorum must have no high or a high
-   covered by an earlier statement. Existing and willing issuers must also
-   supply an exact quorum for that same view. For example, with four validators,
-   signatures from A and B in one view and B and C in the next leave both
-   statements incomplete. If all the ballots remain available and A also
-   issues in the second view, the second statement can form. This does not
-   guarantee dissemination or agreement on a view during leader changes.
-
-   `Sumeragi.ExclusionRecovery` handles a report quorum with a checked
-   maximum attachment and no existing statement covering its view. Either
-   retained matching ballots from an exact quorum suffice for issuance, or
-   the reported high remains uncovered. In the latter case take any live
-   quorum and one set of durable decisions. The greater of that high and
-   the checked locks of its honest responders has an honest signer in the
-   quorum who had custody and cannot release that body at this decision.
-   Hidden QCs may be higher. The result assumes authenticated cuts and
-   tracked signatures. It does not guarantee intact storage, delivery,
-   simultaneous observations or convergence while locks advance.
-
-   A governed protocol decision, canonical encodings, bounded dispatch,
-   evidence recovery across all adoption paths, and a native progress proof
-   are still required. No node accepts such statements or deletes on that basis.
+   creates a block. Queue-independent view-0 grace still costs 7.2 s at the defaults.
+   Measure progress with sustained full stores, delayed signatures and real disk
+   service at the production limit. The §7.3 rule uses two existing timeout quorums.
+   `Sumeragi.RetentionLowerBound` explains why requiring every previously signed
+   body forever cannot fit a finite store. `Sumeragi.Exclusion` and its issuance
+   models explore a separate signed statement. That statement is outside the wire
+   contract. The implemented rule is modeled in `Sumeragi.TimeoutExclusion`.
+   A faulty collector can disclose an old PrepareQC inside a later TC even after
+   an empty-high timeout. The original quorum still verifies. The delayed and
+   nested disclosure controls re-propose the original when available, while
+   `det_l44_unavailable_high_yields_to_fresh_work` covers unavailable work.
 3. **Predictable schedule.** Leaders and proxy tails are a round-robin over a per-committee
    permutation, so they are known ahead of time. This removes seed grinding and gives slot
    fairness (§2.1), but lets an attacker aim a DoS at upcoming leaders; the cost of that is bounded by

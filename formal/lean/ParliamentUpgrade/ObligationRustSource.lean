@@ -10,6 +10,15 @@ the captured default handler, and a bounded traversal of the finite dependency g
 -- Rust: crates/iroha_core/src/runtime/obligations.rs::pub(crate) fn is_empty(&self)
 -- Rust: crates/iroha_core/src/runtime/obligations.rs::pub fn stranded(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn execution_selection(
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::impl ExecutionSelectionStorage for OrdinaryStorage
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture/funding.rs::fn overflow(
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture/funding.rs::fn start(
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture/funding.rs::impl ExecutionSelectionStorage for Storage<'_>
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture/funding.rs::pub(super) fn context(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::impl From<ChargedBufferError> for GraphError
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture.rs::fn into_instruction(
+-- Rust: crates/iroha_core/src/sumeragi/amx/mod.rs::impl From<crate::runtime::native_amx_capture::Error> for AmxWriteError
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn execution_selection_with<
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn broken_by(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn implementation_for(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn binding<'a>(
@@ -44,8 +53,9 @@ def absent (g : Catalog) (c : Capture) (next : Selection) (id : Nat) : Bool :=
       | .interface _ => (Upgrade.Registered.bindingFor g c id).isNone
       | _ => false
 
-/-- The model's successful finite walk enumerates the Rust closure set. Rust's BTreeSet
-iterates in identity order. Use this same order when constructing the ephemeral selection. -/
+/-- Rust enqueues each newly discovered identity once and iterates the resulting set in
+identity order. The registry uses OrdinaryStorage, which supplies empty arrays for the counted
+selection. The native storage branch below also preserves local failure. -/
 def contextFor (g : Catalog) (c : Capture) (next : Selection) : Option Selection := do
   if !g.validCapture c || (c.kernel, c.commitment, c.services) !=
       (next.kernel, next.commitment, next.services) then none else
@@ -53,6 +63,26 @@ def contextFor (g : Catalog) (c : Capture) (next : Selection) : Option Selection
     if ids.mergeSort.any (absent g c next) then none else
       let selection := Upgrade.Registered.context g c next ids
       if g.closed selection then some selection else none
+
+/-- The original pool refusal carries its own release observation. The physical allocator
+reports only the requested layout size. The Rust source checks both conversions. -/
+inductive NativeAllocationFailure (Owner : Type) where
+  | admission (original : Owner)
+  | allocator (requestedBytes : Nat)
+
+/-- The observation comes from storage calls actually reached during this attempt, including
+bookkeeping. Local refusal precedes any protocol verdict. The projection assumes successful
+allocations have the requested capacities and does not model the allocator itself. -/
+def nativeContextFor {Owner : Type} (g : Catalog) (c : Capture) (next : Selection)
+    (observed : Option (NativeAllocationFailure Owner)) :
+    Except (NativeAllocationFailure Owner) (Option Selection) :=
+  match observed with
+  | some original => .error original
+  | none => .ok (contextFor g c next)
+
+theorem nativeContextFor_refused {Owner : Type} (g : Catalog) (c : Capture) (next : Selection)
+    (original : NativeAllocationFailure Owner) :
+    nativeContextFor g c next (some original) = .error original := rfl
 
 /-- `broken_by` projected to whether there is a reason to reject. Lookup and capture
 errors in either iteration also count as gaps in the registry. -/
@@ -75,8 +105,10 @@ def gap (g : Catalog) (c : Capture) (prev next : Selection) : Bool :=
     | none => true
     | some ids => ids.mergeSort.any (breaks g c prev ctx)
 
-/-- Earlier orderbook rejection and later native gap results are supplied at their
-Rust call sites. An empty census is necessary for the all-classes-empty fast path. -/
+/-- Earlier orderbook rejection and later native gaps are supplied at their Rust call sites.
+The latter include the conclusive AMX result after the cached census. The empty fast path
+requires all classes, including the separate AMX check, to be clear. Local failure is the
+support refusal in the activation projection and supplies no conclusive AMX gap. -/
 def stranded (g : Catalog) (prev next : Selection) (records : List Record) (now : Nat)
     (othersEmpty bookGap laterGap : Bool) : Bool :=
   let captures := census now records

@@ -148,7 +148,7 @@ fn known<'a>(source: &Source<'a>) -> Checked<BTreeMap<(LaneId, Digest), Known<'a
 }
 
 fn hex_name(instance: &Digest) -> String {
-    instance.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(instance)
 }
 
 /// Names of a store's frames. They must run from 1 without a gap or another file.

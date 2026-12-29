@@ -769,8 +769,9 @@ fn a_closed_record_with_a_time_that_does_not_fit_its_status_is_refused_by_name()
 fn a_closed_proposal_needs_no_registered_account_and_an_open_one_does() {
     let [mut closed, mut open] = [Source::new(), Source::new()];
     closed.finish(&case(1));
+    let path = open.open(&case(1), 1);
     let ended = Ended {
-        path: open.open(&case(1), 1),
+        path,
         account: open.address(),
         expires: 1,
         approvals: 1,
@@ -782,7 +783,7 @@ fn a_closed_proposal_needs_no_registered_account_and_an_open_one_does() {
         rows.retain(|path, _| group(path) != Ok("account"));
         rows
     };
-    for (source, ended) in [(&closed, vec![]), (&open, vec![ended])] {
+    for (source, ended) in [(&closed, Vec::new()), (&open, vec![ended])] {
         assert_eq!(
             reservations(&source.rows, Some(&registry)),
             Ok((expected.clone(), ended))

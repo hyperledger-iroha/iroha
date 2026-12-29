@@ -336,25 +336,27 @@ fn a_foreign_signature_is_refused() {
     let [first, second] = pair();
     let taira = network(TAIRA_NETWORK_ID_V1);
     let good = log(&text(Position::First, COMMIT));
-    let own = builder(taira)
-        .with_instructions([good.clone()])
-        .sign(key().private_key());
-    // The same content for a moment later. Its signature has the same length, so it can take
-    // the place of the right one in the file.
+    // Sign the same log one millisecond later, then attach that signature to the original
+    // payload. Re-encode the transaction so every wire field and checksum remains valid.
     let mut later = builder(taira);
     later.set_creation_time(Duration::from_millis(1_001));
-    let later = later.with_instructions([good]).sign(key().private_key());
-    let [own, foreign] =
-        [&own, &later].map(|signed| signed.signature().payload().payload().to_vec());
-    let at = first
-        .windows(own.len())
-        .position(|part| part == own)
+    let later = later
+        .with_instructions([good.clone()])
+        .sign(key().private_key());
+    later.verify_signature().unwrap();
+    let swapped = builder(taira)
+        .with_instructions([good])
+        .try_build_with_signature(later.signature().payload().clone(), key().public_key())
         .unwrap();
-    let mut swapped = first.clone();
-    swapped[at..at + foreign.len()].copy_from_slice(&foreign);
+    let original = DecodedVersionedSignedTransaction::decode_versioned(&first).unwrap();
+    assert_eq!(swapped.payload(), original.signed().payload());
+    let swapped = swapped.encode_wire_v1().unwrap();
     assert_ne!(swapped, first);
     check([&first, &second], COMMIT).unwrap();
-    assert!(check([&swapped, &second], COMMIT).is_err());
+    assert_eq!(
+        check([&swapped, &second], COMMIT).unwrap_err().reason(),
+        "a transaction of the cut has no valid signature"
+    );
 }
 
 #[test]

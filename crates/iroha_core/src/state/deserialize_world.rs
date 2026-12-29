@@ -8835,7 +8835,7 @@ fn take_native_beacon_sessions(
 
 #[cfg(test)]
 #[path = "deserialize_world_global_amx_tests.rs"]
-mod global_amx_tests;
+pub(crate) mod global_amx_tests;
 
 /// Preserve the canonical cell layout. Validate both cuts and reacquire each
 /// graph under this State's execution pool before installing either generation.

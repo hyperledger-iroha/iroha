@@ -215,7 +215,9 @@ def test_file_backed_callers_and_manifest_payment_are_exported():
     positions = [bound.index(command) for command in commands]
     assert positions == sorted(positions)
     assert 'fastpq_routed_authority.py"' in runner
-    assert 'for name in TransferAuthority TransferBridge LedgerPayment PlanPayment; do' in runner
+    assert runner.count(
+        "for name in TransferAuthority TransferBridge DirectTransfer LedgerPayment PlanPayment DispatchMir TransferDispatch InitialPermission InitialGate; do"
+    ) == 3
     assert 'lake build Iroha.Isi.Asset.NumericTransfer' in runner
     assert 'lean "$src/tools/FastpqRoutedReplay.lean" > "$build/routed.txt"' in runner
     assert 'cmp "$build/routed.txt" "$(dirname "$FASTPQ_ROUTED_ROWS")/routed-rust.txt"' in runner
@@ -287,7 +289,8 @@ def test_payment_runner_requires_ledger_before_build(tmp_path, monkeypatch, mode
     monkeypatch.setenv("FASTPQ_LEDGER_PROJECT", "ledger")
     files = ["Iroha/Isi/Asset/NumericTransfer.lean"]
     files.extend(f"tools/Fastpq{name}.lean" for name in
-                 ("TransferAuthority", "TransferBridge", "LedgerPayment", "PlanPayment"))
+                 ("TransferAuthority", "TransferBridge", "DirectTransfer", "LedgerPayment", "PlanPayment",
+                  "DispatchMir", "TransferDispatch", "InitialPermission", "InitialGate"))
     for file in files:
         proc = subprocess.run(
             ["bash", str(CHECK.with_name("check_payment.sh")), mode, "source"],
@@ -315,6 +318,80 @@ def test_plan_bounds_check_registered_handler_and_generated_paths():
                      "materialized", "materialized_witness", "materialized_event",
                      "captured", "captured_witness", "captured_event"]
     assert "PlanPayment.principal" in plan and "FundedRuntime.prepared" in plan
+    assert "import FastpqTransferDispatch" in plan
+    assert len(re.findall(r"^ *check_dispatch_mir$", runner, re.M)) == 2
+    assert 'FastpqDispatchMirReplay.lean" > "$build/dispatch.txt"' in runner
+    assert 'cmp "$build/dispatch.txt" "$here/../lean/tools/FastpqDispatchMir.txt"' in runner
+    assert 'fastpq_transfer_dispatch_mir.py"' in runner
+    assert 'FastpqInitialGateReplay.lean" > "$build/gate.txt"' in runner
+    assert 'cmp "$build/gate.txt" "$here/../lean/tools/FastpqInitialGate.txt"' in runner
+    replay = 'FastpqDispatchScopeReplay.lean" > "$build/scope.txt"'
+    compare = '--mir "$mir" --lean "$build/dispatch.txt" --gate "$build/gate.txt" --scope "$build/scope.txt"'
+    assert runner.index("for name in DispatchBorrow ") < runner.index(replay) < runner.index(compare)
+    assert "InitialGate.Verified" in plan and "InitialGate.verified bound" in plan
+    assert 'leanchecker FastpqDispatchNative' in runner
+    assert 'leanchecker FastpqDispatchLink' in runner
+    assert 'fastpq_dispatch_native.py" "${native[@]}"' in runner
+    assert 'native+=(--rlib "$FASTPQ_DISPATCH_RLIB")' in runner
+    assert 'fastpq_dispatch_caller.py" "${native[@]}"' in runner
+    assert 'local native=(--check)' in runner
+    assert 'fastpq_dispatch_unwind.py" "${native[@]}"' in runner
+    assert 'fastpq_dispatch_iterator.py" "${iterator[@]}"' in runner
+    assert 'fastpq_dispatch_provider.py" "${provider[@]}"' in runner
+    assert 'provider+=(--deps "$FASTPQ_DISPATCH_PROVIDER_DEPS")' in runner
+    assert 'iterator+=(--rlib "$FASTPQ_DISPATCH_ITERATOR_RLIB" --core-rlib' in runner
+    assert 'leanchecker -v "$mod"' in runner
+    tools = ("DispatchBorrow", "DispatchCopy", "DispatchCaller", "DispatchCapture", "DispatchPages",
+             "DispatchUnwind", "DispatchTransit", "DispatchPacket", "DispatchResult", "DispatchPanic",
+             "DispatchOutcome", "DispatchScope",
+             "DispatchHandoff", "DispatchResume", "DispatchLifecycle", "DispatchIterator",
+             "DispatchFee", "DispatchConstructor", "DispatchFootprint", "DispatchFeeMir", "DispatchMeter", "DispatchOrigin",
+             "DispatchOriginWords", "DispatchOriginLayout", "DispatchSelect", "DispatchJournal",
+             "DispatchDecision", "DispatchProvenance", "DispatchGuardWords", "DispatchProviderWords",
+             "DispatchOptions", "DispatchSlice", "DispatchFlags", "DispatchSlot",
+             "DispatchGuardFrame", "DispatchGuards")
+    loop = runner.split("for name in DispatchBorrow ", 1)[1].split("; do", 1)[0]
+    assert tuple(loop.replace(chr(92), " ").split()) == tools[1:]
+    assert '  check_dispatch_sites' in runner
+    assert 'leanchecker -v FastpqDispatchSites' in runner
+    assert runner.index("leanchecker -v FastpqDispatchSites") < runner.index("FastpqDispatchImage.lean") \
+        < runner.index("leanchecker -v FastpqDispatchImage")
+    assert 'FastpqDispatchSitesReplay.lean" > "$build/dispatch-sites.txt"' in runner
+    assert 'fastpq_dispatch_sites.py"' in runner and '--lean "$build/dispatch-sites.txt"' in runner
+    assert "import FastpqDispatchMeter" in plan and "DispatchMeter.Verified" in plan
+    assert "DispatchMeter.verified seen.signed seen.call native" in plan
+    assert "DispatchOrigin.Verified i.request.signedBytes d" in plan
+    assert "DispatchOrigin.verified seen.signed seen.call" in plan
+    assert "import FastpqDispatchProvenance" in plan
+    assert "DispatchProvenance.Verified i.request.signedBytes d i.initial r.finalWorld" in plan
+    assert "DispatchProvenance.verified seen.signed seen.call native" in plan
+    assert "import FastpqDispatchGuards" in plan
+    assert "DispatchGuards.Verified i.request.signedBytes d i.initial r.finalWorld" in plan
+    assert "DispatchGuards.verified seen.call provenance" in plan
+    storage = CHECK.with_name("PlanStorage.lean").read_text(encoding="utf-8")
+    assert "import FastpqDispatchGuardFrame" in storage
+    frame = (CHECK.parent.parent / "lean/tools/FastpqDispatchGuardFrame.lean").read_text(encoding="utf-8")
+    assert "import FastpqDispatchFootprint" in frame
+    assert "PlanBounds.captured_witness" in storage
+    assert runner.index("leanchecker -v PlanBounds") < runner.index(
+        'lean -o "$build/PlanStorage.olean" PlanStorage.lean'
+    ) < runner.index("leanchecker -v PlanStorage")
+    assert 'FastpqDispatchOriginReplay.lean" > "$build/origin.txt"' in runner
+    assert 'fastpq_dispatch_origin.py"' in runner
+    assert '--mir "$origin_mir" --lean "$build/origin.txt"' in runner
+    assert 'fee_mir="${FASTPQ_DISPATCH_FEE_MIR:-}"' in runner
+    assert 'if [[ -z "$fee_mir" && -n "${FASTPQ_FUNDED_FIXTURES:-}" && -f "$FASTPQ_FUNDED_FIXTURES/dispatch-fee.mir" ]]' in runner
+    assert 'fee_mir="$FASTPQ_FUNDED_FIXTURES/dispatch-fee.mir"' in runner
+    fee_replay = 'FastpqDispatchFeeMirReplay.lean" > "$build/fee.txt"'
+    fee_cli = '--mir "$fee_mir" --lean "$build/fee.txt"'
+    assert runner.index(fee_replay) < runner.index('fastpq_dispatch_fee_mir.py"') < runner.index(fee_cli)
+    assert "DispatchSites.Verified" in plan and "DispatchSites.verified" in plan
+    assert "DispatchNative.Verified" in plan
+    assert "DispatchNative.verified bound seen.signed seen.call" in plan
+    dispatch = (CHECK.parent.parent / "lean/tools/FastpqTransferDispatch.lean").read_text()
+    assert "import FastpqDispatchMir" in dispatch
+    assert "DispatchMir.invoke" in dispatch and "DispatchMir.ordinary" in dispatch
+    assert "TransferDispatch.Bound" in plan and "TransferDispatch.bound" in plan
     assert "FundedRuntime.Allocated" in plan
     assert {"FundedTree", "FundedWalk", "FundedRuntime", "FundedRebalance",
             "FundedStorage", "FundedWindow", "FundedIndex", "FundedInsert", "FundedRemove",
@@ -334,7 +411,8 @@ def test_plan_bounds_check_registered_handler_and_generated_paths():
             "CaptureScope", "CaptureStamp", "CaptureBatch", "CaptureArchive",
             "CaptureProducer", "CapturePermit", "CaptureRuntime", "CaptureLoading"} <= set(modules)
     bundle_modules = {"BundleWindows", "BundleTrace", "BundleLimits", "BundleHandoff",
-                      "BundleProcess", "BundleProcessLoop"}
+                      "BundleProcess", "BundleRootBytes", "BundleRootStore", "BundleRootVector",
+                      "BundleRootCall", "BundleRootImage", "BundleProcessLoop"}
     assert bundle_modules <= set(modules)
     assert "BundleProcessLoop.Joint" in plan and "BundleProcessLoop.joined" in plan
     assert "IteratorRetention.loaded" in plan and "PlanPayment.submitted" in plan
@@ -539,9 +617,15 @@ def test_plan_bounds_check_registered_handler_and_generated_paths():
         "BundleHandoff": ["input s.reg z.reg z.mem", "word m 0x12000", "theorem recovered"],
         "BundleProcess": ["CaptureLoading.execute", "BundleLimits.receive", "BundlePC.execute_eq",
                           "BundleWindows.fetched", "BundleTrace.dispatch", "BundleLimits.arguments"],
+        "BundleRootBytes": ["ByteVerifier.characterization", "(bs.drop 41).take 32"],
+        "BundleRootStore": ["header m slot", "h.length < h.capacity", "theorem pushed"],
+        "BundleRootVector": ["BundleRootBytes.accepted", "pushed (merged ok m)", "frames.flatMap digest"],
+        "BundleRootCall": ["decode caller getter", "theorem loaded", "theorem issued"],
+        "BundleRootImage": ["BundleRootCall.execute", "BundleRootStore.push", "BundleRootCall.issued"],
         "BundleProcessLoop": ["BundleProcess.invoke", "BundleProcess.mounted", "IteratorCached.cached",
                               "BundleHandoff.borrowed", "BundleHandoff.exhausted", "BundleProcess.stopped",
-                              "BundleProcess.arguments", "CaptureLoading.reserve (BundleWindows.overlay rest)"],
+                              "BundleProcess.arguments", "CaptureLoading.reserve (BundleRootImage.overlay rest)",
+                              "BundleRootImage.append", "BundleRootVector.appended", "BundleRootVector.finished"],
     }.items():
         module_text = (tools / f"Fastpq{module}.lean").read_text(encoding="utf-8")
         for step in steps:
@@ -647,9 +731,10 @@ def test_plan_bounds_check_registered_handler_and_generated_paths():
     assert bundle_modules <= set(comparisons)
     assert 'lean "$src/tools/FastpqBundleWindowTests.lean"' in runner
     assert 'lean "$src/tools/FastpqPlatformProcessTests.lean"' in runner
+    assert 'lean "$src/tools/FastpqBundleRootTests.lean"' in runner
     replays = ["SignatureRouteTests", "GroupReplay"]
     assert comparisons[comparisons.index("ShaBlock"):] == modules[modules.index("ShaBlock"):] + replays + [
-        "GroupFieldTests", "InvTests", "KeyTests", "PlatformProcessTests", "BundleWindowTests",
+        "GroupFieldTests", "InvTests", "KeyTests", "PlatformProcessTests", "BundleWindowTests", "BundleRootTests",
     ]
     assert 'cmp "$src/tools/Fastpq$name.lean" "$here/../lean/tools/Fastpq$name.lean"' in runner
     for name in replays:

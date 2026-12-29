@@ -729,12 +729,18 @@ Run these with a new binary before it replaces an old one:
   exports an already retained checkpoint after matching the stopped store's native replay.
   The new private directory contains the unchanged signed checkpoint, a sparse Kura store with
   certified prefix proofs and actual H+1, and a final `checkpoint-transfer.json` inventory.
-  Configure the joining node's snapshot and Kura paths to the package's `snapshots/` and `kura/`
-  children, set `snapshot.verification_public_key` to the reported public snapshot key, and use
-  Strict startup with the independently pinned genesis. Startup still authenticates the complete
-  State and executes H+1. Earlier omitted bodies remain unavailable to body and transaction
-  queries. See the [source contract](../../specs/runtime_upgrades.md#portable-checkpoint-transfer)
-  for the current qualification status.
+  Direct read-only restore uses the exporter's public snapshot key and Merkle chunk size.
+- `--receive-runtime-checkpoint-from <Torii-origin> --runtime-checkpoint-output <new-directory>`
+  downloads a served package and checks the complete State at H and actual H+1 on a Strict copy.
+  With `snapshot.mode = "read_write"`, the recipient signs an immutable copy of H with its own
+  snapshot key and verifies a second restart with its local Merkle chunk size. With `"readonly"`,
+  set `snapshot.verification_public_key` and `snapshot.merkle_chunk_size_bytes` to the reported
+  `restart_verification_key` and `restart_merkle_chunk_size_bytes`. Disabled restoration is refused.
+  After success point the joining node's snapshot and Kura paths at the output's `snapshots/` and
+  `kura/` children. Use Strict startup with the independently pinned genesis, matching network
+  policy and initial catalog. The command leaves the configuration file unchanged. Omitted bodies
+  remain unavailable to body and transaction queries. See the
+  [source contract](../../specs/runtime_upgrades.md#portable-checkpoint-transfer) for qualification.
 
 `lifecycle.exit_on_stdin_close = true` makes the daemon shut down cleanly when
 its standard input reaches end-of-file; a local supervisor sets it and holds the

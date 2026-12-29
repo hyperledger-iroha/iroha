@@ -12,6 +12,43 @@ use rustix::process::{Signal, getpid, kill_process};
 use std::num::NonZeroU32;
 use tokio::sync::oneshot;
 
+#[test]
+fn kaigi_qualification_never_dials_a_name_or_nonlocal_address() {
+    assert!(local_kaigi_hub("wss://127.0.0.1:9200/"));
+    for url in [
+        "ws://127.0.0.1:9000/",
+        "wss://127.0.0.1:0/",
+        "wss://localhost:9000/",
+        "wss://127.0.0.1.example:9000/",
+        "wss://127.0.0.1@192.0.2.1:9000/",
+        "wss://192.0.2.1:9000/",
+    ] {
+        assert!(!local_kaigi_hub(url), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn kaigi_qualification_rejects_other_listeners_before_binding() {
+    let mut config = strict_test_identity([7; 32]).config;
+    config.mode = RelayMode::Exit;
+    config.exit_routing.kaigi_stream = Some(config::KaigiStreamRoutingConfig {
+        hubs: vec![config::KaigiHubConfig {
+            ws_url: "wss://127.0.0.1:8111/".to_owned(),
+            public_key_hex: "00".repeat(32),
+            trust_anchor_path: Some("hub.crt".into()),
+        }],
+        ..Default::default()
+    });
+    for (listen, admin) in [("0.0.0.0:0", None), ("127.0.0.1:0", Some("127.0.0.1:0"))] {
+        config.listen = listen.to_owned();
+        config.admin_listen = admin.map(str::to_owned);
+        let result = RelayRuntime::run_kaigi_loopback(config.clone(), |_| panic!("bound!")).await;
+        assert!(
+            matches!(result, Err(RelayError::Config(ConfigError::Routing(message))) if message.contains("qualification"))
+        );
+    }
+}
+
 /// Longer than any test should take, so only a hang reaches it.
 const HANG: Duration = Duration::from_secs(180);
 const PUZZLE: Puzzle = Puzzle {

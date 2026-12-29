@@ -29,7 +29,7 @@ use iroha_data_model::soranet::{
     Digest32, RelayId,
     kaigi_route::{
         KaigiCircuitBindingV1, KaigiHubFrameV1 as Frame, KaigiRouteCloseV1 as Close,
-        KaigiRouteOpenV1, KaigiRouteRecordKindV1 as Kind,
+        KaigiRouteOpenV1, KaigiRoutePathV1, KaigiRouteRecordKindV1 as Kind,
     },
 };
 use quinn::{
@@ -270,9 +270,13 @@ impl TestRelay {
         let (send, receive) = connection.accept_bi().await.ok()?;
         let binding = KaigiCircuitBindingV1 {
             transcript_hash: session.transcript_hash,
-            stream_id: VarInt::from(send.id()).into_inner(),
+            path: KaigiRoutePathV1::Stream(VarInt::from(send.id()).into_inner()),
         };
-        assert_eq!(binding.stream_id, 4, "the first exit stream");
+        assert_eq!(
+            binding.path,
+            KaigiRoutePathV1::Stream(4),
+            "the first exit stream"
+        );
         let protection = RecordLayer::new(session.session_key, RecordEndpoint::Relay)
             .and_then(|layer| {
                 layer.stream(RecordStreamContext::new(
