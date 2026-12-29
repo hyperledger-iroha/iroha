@@ -1,4 +1,4 @@
-"""Controls for exact, whole-binary node test execution and coverage receipts."""
+"""Controls for exact native node test execution and coverage receipts."""
 
 import contextlib
 import copy
@@ -119,6 +119,29 @@ class NodeTestArchives(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(ci.run_harness("iroha_core", self.suites["iroha_core"])["cases"], self.runnable)
 
+    def test_large_log_isi_preview_preserves_the_full_libtest_verdict(self):
+        # The canonical-history outcome fixture executes a 3 MiB Log instruction.
+        prefix = " INFO log_isi: " + "x" * (3 << 20)
+        suffix = "x" * 8192 + " trailing diagnostic"
+        for valid in (True, False):
+            def display(summary):
+                return prefix + (summary if valid else summary.replace("ok.", "FAILED.")) + suffix
+
+            self.write_program("iroha_core", self.runnable, display=display)
+            output = io.StringIO()
+            with self.subTest(valid=valid), contextlib.redirect_stdout(output):
+                if valid:
+                    result = ci.run_harness("iroha_core", self.suites["iroha_core"])
+                    self.assertEqual(result["cases"], self.runnable)
+                else:
+                    with self.assertRaises(ValueError):
+                        ci.run_harness("iroha_core", self.suites["iroha_core"])
+            preview = output.getvalue()
+            self.assertIn("INFO log_isi:", preview)
+            self.assertIn("characters omitted", preview)
+            self.assertIn("trailing diagnostic", preview)
+            self.assertLess(len(preview), 16_384)
+
     def test_nested_sample_archive_uses_only_the_captured_cargo_output(self):
         import tomllib
 
@@ -221,6 +244,57 @@ class NodeTestArchives(unittest.TestCase):
         helper.unlink()
         with self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()):
             ci.run_harness("iroha_core", suite)
+
+    @unittest.skipUnless(shutil.which("rustc"), "the native libtest control needs rustc")
+    def test_core_workers_use_exact_names_and_require_the_complete_archive(self):
+        suite = self.suites["iroha_core"]
+        # A substring filter for case_1 would also select case_10.
+        names = [f"case_{n}" for n in range(12)]
+        source = self.root / "core_tests.rs"
+        source.write_text("".join(f"#[test] fn {name}() {{}}\n" for name in names)
+                          + '#[test] #[ignore = "offline"] fn later() { panic!() }\n')
+        subprocess.run(["rustc", "--test", source, "-o", suite["path"]], check=True)
+        suite["sha256"] = ci.digest(Path(suite["path"]))
+        suite["cases"] = {**dict.fromkeys(names, "ok"), "later": "ignored"}
+        suites = {"iroha_core": suite}
+        archive = self.root / "core.tar.zst"
+        archive.write_bytes(b"Core archive")
+        ci.save(self.root / "complete.json", {
+            "suites": suites, "packages": ["iroha_core"], "order": ["iroha_core"],
+            "archives": {"core": ci.digest(archive)}, "source": {},
+        })
+        plan = ci.worker_plan(self.suites)
+        self.assertEqual(plan.pop("other"), ("other", None))
+        self.assertEqual(plan.pop("torii"), ("torii", None))
+        self.assertEqual(len(plan), 6)
+        with (contextlib.chdir(self.root), patch.object(ci, "identity", return_value={}),
+              patch.object(ci, "nextest_list", return_value=suites) as listing,
+              contextlib.redirect_stdout(io.StringIO())):
+            for worker, (group, cases) in plan.items():
+                self.assertEqual(group, "core")
+                self.assertEqual(list(cases.values()).count("ok"), 2)
+                ci.run_group(worker, self.root, self.root / f"receipt-{worker}.json")
+            ci.verify(self.root)
+            with self.assertRaisesRegex(ValueError, "unexpected native worker"):
+                ci.run_group("core", self.root, self.root / "unused")
+            listing.return_value = {"iroha_core": {**suite, "cases": plan["core-1"][1]}}
+            with self.assertRaisesRegex(ValueError, "archive inventory differs"):
+                ci.run_group("core-1", self.root, self.root / "unused")
+            first = self.root / "receipt-core-1.json"
+            second = self.root / "receipt-core-2.json"
+            ci.save(first, {**ci.load(second), "group": "core-1"})
+            with self.assertRaisesRegex(ValueError, "coverage for core-1"):
+                ci.verify(self.root)
+            # Even if a planner defect also changes the expected worker receipts,
+            # the independent union check must still reject overlaps and gaps.
+            plan["core-1"] = plan["core-2"]
+            with patch.object(ci, "worker_plan", return_value=plan):
+                with self.assertRaisesRegex(ValueError, "duplicate native test"):
+                    ci.verify(self.root)
+                del plan["core-1"]
+                first.unlink()
+                with self.assertRaisesRegex(ValueError, "incomplete native test"):
+                    ci.verify(self.root)
 
     def test_inventory_and_executable_identity_fail_closed(self):
         ci_suite = {"status": "listed", "kind": "lib", "package-name": "iroha_core", "binary-id": "iroha_core",

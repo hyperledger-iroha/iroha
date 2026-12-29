@@ -2218,7 +2218,7 @@ def test_full_node_route_preserves_the_original_package_and_feature_selection() 
     ]
 
 
-def test_node_workflow_builds_the_selected_group_and_requires_every_whole_harness() -> None:
+def test_node_workflow_builds_the_selected_group_and_requires_every_native_worker() -> None:
     """The verified archive, exact worker selection, and mandatory receipts share one source checkout."""
     caller = (ROOT / ".github/workflows/pr.yml").read_text()
     assert "if: needs.rust_changes.outputs.has_node_rust == 'true'" in caller
@@ -2249,7 +2249,9 @@ def test_node_workflow_builds_the_selected_group_and_requires_every_whole_harnes
     assert "name: node-native-archive-${{ matrix.group }}" in workers
     assert 'ci/node_test_archives.py --run "$GROUP"' in workers
     assert '--input target/ci/node --receipt "target/ci/node/receipt-$GROUP.json"' in workers
-    assert "name: node-native-coverage-${{ matrix.group }}" in workers
+    assert "GROUP: ${{ matrix.worker }}" in workers
+    assert "name: node-native-coverage-${{ matrix.worker }}" in workers
+    assert "path: target/ci/node/receipt-${{ matrix.worker }}.json" in workers
     assert "if: always()" in verify and "needs: [build, tests]" in verify
     assert 'test "$BUILD" = success' in verify and 'test "$TESTS" = success' in verify
     assert "pattern: node-native-coverage-*" in verify

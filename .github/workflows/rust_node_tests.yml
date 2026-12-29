@@ -106,7 +106,7 @@ jobs:
           retention-days: 1
 
   tests:
-    name: Node tests (${{ matrix.group }})
+    name: Node tests (${{ matrix.worker }})
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -138,9 +138,9 @@ jobs:
           docker exec --user 0 --workdir / iroha-core-tests \
             install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp
           docker exec iroha-core-tests test -w /iroha-tmp
-      - name: Run whole native harnesses with their Cargo settings
+      - name: Run selected native tests with their Cargo settings
         env:
-          GROUP: ${{ matrix.group }}
+          GROUP: ${{ matrix.worker }}
         run: >-
           docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS
           --env GITHUB_WORKSPACE --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
@@ -149,8 +149,8 @@ jobs:
           --input target/ci/node --receipt "target/ci/node/receipt-$GROUP.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: node-native-coverage-${{ matrix.group }}
-          path: target/ci/node/receipt-${{ matrix.group }}.json
+          name: node-native-coverage-${{ matrix.worker }}
+          path: target/ci/node/receipt-${{ matrix.worker }}.json
           if-no-files-found: error
           retention-days: 1
 
@@ -175,5 +175,5 @@ jobs:
           pattern: node-native-coverage-*
           path: target/ci/node
           merge-multiple: true
-      - name: Verify every recorded native harness was exercised exactly once
+      - name: Verify every planned case and harness against the inventory
         run: python3 -I -S ci/node_test_archives.py --verify target/ci/node

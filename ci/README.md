@@ -78,8 +78,11 @@ Cargo's `CARGO_BIN_EXE_*` supplies sibling binaries for other package tests.
 The PR runs `iroha_deploy` on three workers for ordinary tests, retained
 body history, and the 64-body expiry campaign. The ordinary worker also
 runs Clippy, builds, docs, integration targets and doctests. When Core is
-selected, the remaining binary-free node packages share a build and run
-as whole native test harnesses. The CLI library receives the verified
+selected, the remaining binary-free node packages share a single build.
+Up to six workers run disjoint exact test names from the same Core library
+archive. The other harnesses run whole. Verification checks the combined
+results against the original inventory, including ignored cases.
+The CLI library receives the verified
 OpenSSH client as a read-only mount in both focused and archived jobs.
 
 The PR splits `integration_tests` across hosted runners with one test thread

@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 GROUPS = ("core", "torii", "other")
+CORE_WORKERS = 6
 OUTPUT = Path("target/ci/node")
 SCRIPT = Path(__file__).resolve()
 RUN_ENV = {"CARGO", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "OUT_DIR", "LD_LIBRARY_PATH",
@@ -95,6 +96,27 @@ def capture(record: Path, args: list[str]) -> None:
 
 def group_names(suites: dict) -> list[str]:
     return [group for group in GROUPS if any(s["group"] == group for s in suites.values())]
+
+
+def worker_plan(suites: dict) -> dict[str, tuple[str, dict | None]]:
+    """Map each worker to its archive and, only for the Core library, exact cases."""
+    plan = {}
+    for group in group_names(suites):
+        if group != "core":
+            plan[group] = (group, None)
+            continue
+        cases = suites["iroha_core"]["cases"]
+        # Distribute adjacent expensive fixtures. Place runnable names first so
+        # each worker runs tests even if a module contains many ignored cases.
+        count = min(CORE_WORKERS, sum(value == "ok" for value in cases.values()))
+        if count < 2:
+            plan[group] = (group, None)
+            continue
+        names = sorted(cases, key=lambda name: (cases[name] == "ignored", name))
+        for index in range(count):
+            selected = {name: cases[name] for name in names[index::count]}
+            plan[f"core-{index + 1}"] = (group, selected)
+    return plan
 
 
 def nextest_list(args: list[str], packages: list[str]) -> dict:
@@ -194,14 +216,15 @@ def native_case_results(path: Path, expected: dict) -> dict:
     return cases
 
 
-def run_harness(binary: str, suite: dict) -> dict:
+def run_harness(binary: str, suite: dict, selected: dict | None = None) -> dict:
     executable = Path(suite["path"])
     if digest(executable) != suite["sha256"]:
         raise ValueError(f"wrong executable for {binary}")
     env = {**os.environ, **suite["env"]}
-    expected = suite["cases"]
+    expected = suite["cases"] if selected is None else selected
+    filters = [] if selected is None else ["--exact", *expected]
     ignored = sum(value == "ignored" for value in expected.values())
-    expected_summary = (len(expected) - ignored, 0, ignored, 0, 0)
+    expected_summary = (len(expected) - ignored, 0, ignored, 0, len(suite["cases"]) - len(expected))
     # The pinned libtest writes the heading, verdict, and complete count tuple
     # separately. Concurrent stdout writers can add text between these chunks.
     marker = "test result: "
@@ -214,10 +237,18 @@ def run_harness(binary: str, suite: dict) -> dict:
         # The pinned stable libtest writes one result per test here. Iroha's logger
         # also writes to stdout and can interleave with libtest's pretty formatter.
         logfile = Path(directory) / "libtest.log"
-        with subprocess.Popen([str(executable), "--logfile", str(logfile)], cwd=suite["cwd"], env=env,
+        with subprocess.Popen([str(executable), "--logfile", str(logfile), *filters],
+                              cwd=suite["cwd"], env=env,
                               stdout=subprocess.PIPE, text=True, errors="replace", bufsize=1) as process:
             for line in process.stdout:
-                print(line, end="", flush=True)
+                # A real Log instruction can emit a multi-MiB message on one
+                # line. Bound only its console preview. Libtest may interleave
+                # a verdict with that line, so always parse the original below.
+                display = line
+                if len(line) > 16_384 and "log_isi" in line:
+                    omitted = len(line) - 8192
+                    display = f"{line[:4096]} ... [{omitted} characters omitted] ... {line[-4096:]}"
+                print(display, end="", flush=True)
                 if not markers and marker not in line:
                     continue
                 for token in tokens.finditer(line):
@@ -259,10 +290,14 @@ def check_manifest(manifest: dict) -> None:
         raise ValueError("invalid harness plan")
 
 
-def run_group(group: str, directory: Path, receipt: Path) -> None:
+def run_group(worker: str, directory: Path, receipt: Path) -> None:
     source = directory / "complete.json"
     manifest = load(source)
     check_manifest(manifest)
+    plan = worker_plan(manifest["suites"])
+    if worker not in plan:
+        raise ValueError(f"unexpected native worker: {worker}")
+    group, cases = plan[worker]
     path = directory / f"{group}.tar.zst"
     if manifest["source"] != identity() or digest(path) != manifest["archives"].get(group):
         raise ValueError("wrong source, workspace, toolchain or test archive")
@@ -282,30 +317,41 @@ def run_group(group: str, directory: Path, receipt: Path) -> None:
     results, failures = [], []
     for binary in selected:
         try:
-            results.append(run_harness(binary, manifest["suites"][binary]))
+            results.append(run_harness(binary, manifest["suites"][binary], cases))
         except (ValueError, OSError) as error:
             print(error, file=sys.stderr, flush=True)
             failures.append(binary)
     if failures:
         raise ValueError(f"failed native test harnesses: {', '.join(failures)}")
     receipt.parent.mkdir(parents=True, exist_ok=True)
-    save(receipt, {"group": group, "complete": digest(source), "results": results})
+    save(receipt, {"group": worker, "complete": digest(source), "results": results})
 
 
 def verify(directory: Path) -> None:
     path = directory / "complete.json"
     manifest = load(path)
     check_manifest(manifest)
-    groups = group_names(manifest["suites"])
-    if {p.name for p in directory.glob("receipt-*.json")} != {f"receipt-{g}.json" for g in groups}:
+    plan = worker_plan(manifest["suites"])
+    if {p.name for p in directory.glob("receipt-*.json")} != {f"receipt-{worker}.json" for worker in plan}:
         raise ValueError("missing or unexpected native worker receipts")
-    for group in groups:
-        receipt = load(directory / f"receipt-{group}.json")
+    complete = digest(path)
+    covered = {}
+    for worker, (group, cases) in plan.items():
+        receipt = load(directory / f"receipt-{worker}.json")
         expected = [{"binary": binary, "sha256": manifest["suites"][binary]["sha256"],
-                     "cases": manifest["suites"][binary]["cases"]}
+                     "cases": manifest["suites"][binary]["cases"] if cases is None else cases}
                     for binary in manifest["order"] if manifest["suites"][binary]["group"] == group]
-        if receipt != {"group": group, "complete": digest(path), "results": expected}:
-            raise ValueError(f"missing, extra, duplicate or unsuccessful coverage for {group}")
+        if receipt != {"group": worker, "complete": complete, "results": expected}:
+            raise ValueError(f"missing, extra, duplicate or unsuccessful coverage for {worker}")
+        # Also compare the union with the unsplit inventory independently of
+        # the partition algorithm. Empty binaries still require a receipt.
+        for result in receipt["results"]:
+            seen = covered.setdefault(result["binary"], {})
+            if seen.keys() & result["cases"].keys():
+                raise ValueError(f"duplicate native test coverage for {worker}")
+            seen.update(result["cases"])
+    if covered != {binary: suite["cases"] for binary, suite in manifest["suites"].items()}:
+        raise ValueError("incomplete native test coverage")
     print(f"Verified {len(manifest['order'])} original Cargo test harnesses")
 
 
@@ -317,7 +363,7 @@ if __name__ == "__main__":
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--build", action="store_true")
     action.add_argument("--plan", type=Path)
-    action.add_argument("--run", choices=GROUPS)
+    action.add_argument("--run", metavar="WORKER")
     action.add_argument("--verify", type=Path)
     parser.add_argument("--packages")
     parser.add_argument("--input", type=Path, default=OUTPUT)
@@ -330,7 +376,8 @@ if __name__ == "__main__":
     elif options.plan:
         manifest = load(options.plan)
         check_manifest(manifest)
-        print("matrix=" + json.dumps({"include": [{"group": g} for g in group_names(manifest["suites"])]}))
+        plan = worker_plan(manifest["suites"])
+        print("matrix=" + json.dumps({"include": [{"group": g, "worker": w} for w, (g, _) in plan.items()]}))
     elif options.run:
         if not options.receipt:
             parser.error("--run requires --receipt")
