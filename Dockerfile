@@ -133,7 +133,7 @@ RUN <<EOT
     fi
   else
     apt-get update -y
-    apt-get install -y curl ca-certificates jq bubblewrap
+    apt-get install -y curl ca-certificates jq bubblewrap adduser
     if [ "$CONFIG_PROFILE" = "taira" ]; then
       apt-get install -y \
         python3-minimal util-linux socat \

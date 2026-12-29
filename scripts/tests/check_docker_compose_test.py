@@ -207,6 +207,18 @@ else:
             self.assertIn(f"      - scripts/tests/{test}", paths)
             self.assertIn(f"unittest discover -s scripts/tests -p {test}", body)
 
+    def test_slim_runtime_provisions_account_tools_before_creating_iroha(self):
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        runtime = dockerfile.split("FROM ${IROHA_RUNTIME_IMAGE}\n", 1)[1]
+        before_group, creation = runtime.split('addgroup --gid "$GID" "$USER"', 1)
+        # Both commands come from Debian's adduser package. The single and
+        # nexus images skip the Taira-only package installation.
+        common = before_group.split("apt-get update -y", 1)[1].split('if [ "$CONFIG_PROFILE"', 1)[0]
+        packages = common.split("apt-get install -y", 1)[1].split()
+        self.assertIn("adduser", packages)
+        self.assertIn('adduser --disabled-password', creation)
+        self.assertIn('USER ${UID}:${GID}', creation)
+
     def test_compose_uses_pinned_public_bases_on_hosted_linux(self):
         body = (WORKFLOWS / "pr_docker_compose.yml").read_text()
         self.assertIn("runs-on: ubuntu-24.04", body)
