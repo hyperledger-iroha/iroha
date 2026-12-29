@@ -448,6 +448,7 @@ pub(super) fn quote(
         }
         SYSCALL_TLV_EQ => byte_price(gas::HOST_BYTE_GAS_BASE, 2),
         SYSCALL_AXT_BEGIN
+        | SYSCALL_AXT_STAGE_ANCHORED_PAIR
         | SYSCALL_SHA256_HASH
         | SYSCALL_SHA3_HASH
         | SYSCALL_SM3_HASH

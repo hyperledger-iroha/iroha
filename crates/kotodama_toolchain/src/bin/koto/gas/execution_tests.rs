@@ -34,7 +34,7 @@ impl IVMHost for PreparedHost {
 
 fn run(source: &str, arguments: Option<Json>) -> (IVM, u64) {
     let image = Compiler::new().compile_source(source).unwrap();
-    let entries = bounds(&image, Scope::Execution).unwrap();
+    let entries = bounds(&image, Scope::Execution).unwrap().entries;
     let entry = entries.iter().find(|e| e.name == "run").unwrap();
     let preparation = entry.argument_record_upper_bound;
     assert_eq!(preparation > 0, arguments.is_some());
@@ -363,9 +363,10 @@ fn returned_gas_requires_refunds_and_covers_state_replay_and_err() {
         vm.call_result_word_count().unwrap();
         let spent = before - vm.remaining_gas();
         let bound = report
-            .entries
+            .bounds
             .as_ref()
             .unwrap()
+            .entries
             .iter()
             .find(|e| e.name == entry)
             .unwrap()
@@ -441,9 +442,10 @@ fn bounded_pages_and_sysvars_require_the_right_refund_scope() {
         let report = GasReport::check_returned(Some(&image), u64::MAX);
         assert!(report.passed(), "{report}");
         let maximum = report
-            .entries
+            .bounds
             .as_ref()
             .unwrap()
+            .entries
             .iter()
             .map(|e| e.bound.unwrap())
             .max()
@@ -474,7 +476,9 @@ fn every_emission_uses_the_largest_authenticated_declaration() {
             }}"
         );
         let image = Compiler::new().compile_source(&source).unwrap();
-        bounds(&image, Scope::Returned).unwrap()[0].bound.unwrap()
+        bounds(&image, Scope::Returned).unwrap().entries[0]
+            .bound
+            .unwrap()
     };
     let mixed = bound(&format!("{small} {large}"));
     assert_eq!(bound(&format!("{large} {small}")), mixed);

@@ -704,7 +704,13 @@ def test_clock_and_review_gates_in_core_validation_files_are_detected(tmp_path: 
           'pub fn gate(chain: &str) -> bool { chain == "minamoto" || chain != "sora-testnet" }')
     assert_unlisted(tmp_path, "crates/iroha_core_zk/src/chain_gate.rs", "chain_literal", "minamoto")
     assert_unlisted(tmp_path, "crates/iroha_core_zk/src/chain_gate.rs", "chain_literal", "sora-testnet")
-    assert entry(CENSUS, "chain.network_name_literals")["status"] == "not_a_gate"
+    literals = entry(CENSUS, "chain.network_name_literals")
+    assert literals["status"] == "not_a_gate"
+    scope = "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs"
+    assert [scope, "chain_literal", "TairaGlobal", 1] in literals["sites"]
+    decoder = (ROOT / scope).read_text()
+    for tag in ("TairaGlobal", "NonGlobal"):
+        assert f'"{tag}" => Ok(CertifiedResultScope::{tag})' in decoder
     # The tracked tree: the clock readings are pinned, and no review gate exists there.
     # Every reading was read in repair round 3: phase and lock timings, one
     # telemetry duration, one directory stamp and the admission network time.

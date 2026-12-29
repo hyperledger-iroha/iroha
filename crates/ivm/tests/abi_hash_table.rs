@@ -18,8 +18,8 @@ fn abi_hash_markdown_matches_computed_values() {
     }
     assert_eq!(
         rows.len(),
-        3,
-        "expected ABI V1, lifecycle and carrier profile rows"
+        ivm::IvmProfileId::IMPLEMENTED.len(),
+        "each implemented profile has exactly one row"
     );
     let mut parsed = Vec::new();
     for row in rows {
@@ -54,4 +54,15 @@ fn abi_hash_markdown_matches_computed_values() {
     );
     assert_ne!(carrier.1, named.1);
     assert_ne!(carrier.1, v1.1);
+    let pair = parsed
+        .iter()
+        .find(|(name, _)| name == ivm::syscalls::AXT_PAIR_HOST_PROFILE)
+        .expect("paired AXT profile row present");
+    assert_eq!(
+        pair.1,
+        hex::encode(ivm::IvmProfileId::C10_AXT_PAIR.abi_hash())
+    );
+    for predecessor in [v1, named, carrier] {
+        assert_ne!(pair.1, predecessor.1);
+    }
 }

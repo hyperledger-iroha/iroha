@@ -8681,6 +8681,7 @@ fn fixed_builtin_message(builtin: Builtin) -> Option<FixedBuiltinMessage> {
         Builtin::StageAnchoredSpend => {
             M::Static("axt_stage_anchored_spend expects (AxtAnchoredSpendV1)")
         }
+        Builtin::StageAnchoredPair => M::Static("axt::stage_anchored_pair expects (bytes)"),
         Builtin::AxtCommit => M::Static("axt_commit expects no arguments"),
         Builtin::DeactivateContractInstance
         | Builtin::RemoveSmartContractBytes
@@ -20085,6 +20086,7 @@ mod tests {
             "axt_begin",
             "axt_touch",
             "axt_stage_anchored_spend",
+            "axt_stage_anchored_pair",
             "axt_commit",
         ] {
             let builtin = Builtin::from_name(name).expect("registered builtin");

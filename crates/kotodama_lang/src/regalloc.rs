@@ -1677,6 +1677,7 @@ pub(crate) fn visit_instr_uses<F: FnMut(Temp)>(instr: &Instr, mut f: F) {
         VrfVerifyBatch { batch, .. } => f(*batch),
         AxtBegin { descriptor } => f(*descriptor),
         StageAnchoredSpend { spend } => f(*spend),
+        StageAnchoredPair { pair } => f(*pair),
         AxtTouch { dsid, manifest } => {
             f(*dsid);
             if let Some(m) = manifest {
@@ -1884,6 +1885,7 @@ fn dest_temp(instr: &Instr) -> Option<Temp> {
         | Instr::AxtBegin { .. }
         | Instr::AxtTouch { .. }
         | Instr::StageAnchoredSpend { .. }
+        | Instr::StageAnchoredPair { .. }
         | Instr::VerifyDsProof { .. }
         | Instr::AxtCommit
         | Instr::TransferBatchBegin

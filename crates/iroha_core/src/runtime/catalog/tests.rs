@@ -740,6 +740,11 @@ mod addition_tests {
         );
         assert!(!catalog.executes_definition(&oracle));
         assert!(!crate::runtime::attestation::release_host_profiles(catalog).contains(&oracle));
+        // The paired spend host adds a definition without changing any service or recipe.
+        let pair = axt_pair::profile().definition_id();
+        assert!(expected.insert(pair));
+        assert!(!catalog.baseline_definitions.contains(&pair));
+        assert!(catalog.executes_definition(&pair));
         // The authority service adds only its exact compiled profile and native owners
         // composed with that profile; its declared interfaces/storage are counted above.
         for (id, descriptor) in &catalog.definitions {

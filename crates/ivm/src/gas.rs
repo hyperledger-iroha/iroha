@@ -882,6 +882,24 @@ pub fn schedule_hash_for_policy(policy: crate::SyscallPolicy) -> Option<Hash> {
         crate::SyscallPolicy::AbiV1
         | crate::SyscallPolicy::AbiV1GenericCarrier
         | crate::SyscallPolicy::AbiV1RuntimeLifecycle => Some(schedule_hash()),
+        crate::SyscallPolicy::AbiV1AxtPair => {
+            // Bind the new byte-linear call without changing any predecessor schedule.
+            let mut descriptor = canonical_gas_schedule_descriptor();
+            // Prepared Blob roots pay the complete record and copy charges.
+            // Entry checks the freshly installed pointer without a second payload hash.
+            descriptor.parameters.push(GasParameter {
+                name: "axt_pair_prepared_single_blob_root_pointer_v1",
+                value: crate::call_gas::pointer(0).ok()?,
+            });
+            let number = crate::syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR;
+            let spec = crate::host::host_syscall_metering_spec(policy, number)?;
+            let index = descriptor
+                .syscalls
+                .binary_search_by_key(&number, |item| item.number)
+                .err()?;
+            descriptor.syscalls.insert(index, metering_record(&spec));
+            Some(Hash::new(encode_gas_schedule_descriptor(&descriptor)))
+        }
         crate::SyscallPolicy::AbiV1Oracle => Some(Hash::new(encode_gas_schedule_descriptor(
             &oracle_gas_schedule_descriptor()?,
         ))),

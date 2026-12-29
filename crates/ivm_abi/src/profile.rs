@@ -164,10 +164,11 @@ pub struct IvmProfileId {
 
 impl IvmProfileId {
     /// Every selectable host profile, in descriptor order.
-    pub const IMPLEMENTED: [Self; 3] = [
+    pub const IMPLEMENTED: [Self; 4] = [
         Self::C10_ABI_V1,
         Self::C10_RUNTIME_LIFECYCLE,
         Self::C10_GENERIC_CARRIER,
+        Self::C10_AXT_PAIR,
     ];
 
     /// ABI V1 for ordinary programs and contracts.
@@ -178,6 +179,9 @@ impl IvmProfileId {
 
     /// Restricted descriptor-selected carrier instructions.
     pub const C10_GENERIC_CARRIER: Self = Self::of_policy(SyscallPolicy::AbiV1GenericCarrier);
+
+    /// Contract ABI V1 with the governed joint AXT spend operation.
+    pub const C10_AXT_PAIR: Self = Self::of_policy(SyscallPolicy::AbiV1AxtPair);
 
     /// Resolve a named host policy.
     #[must_use]
@@ -197,12 +201,14 @@ impl IvmProfileId {
         static ABI_V1: OnceLock<[u8; 32]> = OnceLock::new();
         static RUNTIME_LIFECYCLE: OnceLock<[u8; 32]> = OnceLock::new();
         static GENERIC_CARRIER: OnceLock<[u8; 32]> = OnceLock::new();
+        static AXT_PAIR: OnceLock<[u8; 32]> = OnceLock::new();
         static ORACLE: OnceLock<[u8; 32]> = OnceLock::new();
         let cached = match self.policy {
             SyscallPolicy::AbiV1 => &ABI_V1,
             SyscallPolicy::AbiV1RuntimeLifecycle => &RUNTIME_LIFECYCLE,
             SyscallPolicy::AbiV1GenericCarrier => &GENERIC_CARRIER,
             SyscallPolicy::AbiV1Oracle => &ORACLE,
+            SyscallPolicy::AbiV1AxtPair => &AXT_PAIR,
         };
         *cached.get_or_init(|| crate::syscalls::hash_abi_descriptor(self.policy))
     }
@@ -538,6 +544,7 @@ mod tests {
                 IvmProfileId::C10_ABI_V1,
                 IvmProfileId::C10_RUNTIME_LIFECYCLE,
                 IvmProfileId::C10_GENERIC_CARRIER,
+                IvmProfileId::C10_AXT_PAIR,
             ]
         );
         assert_eq!(

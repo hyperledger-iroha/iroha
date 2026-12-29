@@ -2064,7 +2064,8 @@ impl IVMHost for CoreHost {
             syscalls::SYSCALL_AXT_BEGIN => self.handle_axt_begin(vm),
             syscalls::SYSCALL_AXT_TOUCH => self.handle_axt_touch(vm),
             syscalls::SYSCALL_VERIFY_DS_PROOF => self.handle_axt_verify_ds_proof(vm),
-            syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND => {
+            syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND
+            | syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR => {
                 Err(VMError::Trap(VmTrap::PermissionDenied))
             }
             syscalls::SYSCALL_AXT_COMMIT => self.handle_axt_commit(vm),

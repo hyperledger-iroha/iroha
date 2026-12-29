@@ -349,7 +349,17 @@ def test_plan_bounds_check_registered_handler_and_generated_paths():
              "DispatchOriginWords", "DispatchOriginLayout", "DispatchSelect", "DispatchJournal",
              "DispatchDecision", "DispatchProvenance", "DispatchGuardWords", "DispatchProviderWords",
              "DispatchOptions", "DispatchSlice", "DispatchFlags", "DispatchSlot",
-             "DispatchGuardFrame", "DispatchGuards")
+             "DispatchGuardFrame", "DispatchDigestWords", "DispatchIdentity",
+             "DispatchCompare", "DispatchDigest", "DispatchGuards", "DispatchMemoWords",
+             "DispatchMemo", "DispatchExpectWords", "DispatchWarm", "DispatchAtomicWords",
+             "DispatchWriterWords", "DispatchAtomic", "DispatchWriter", "DispatchPublishLink",
+             "DispatchPublication", "DispatchAcquire", "DispatchCache", "DispatchLookup",
+             "DispatchLanes", "DispatchMemcmpWords", "DispatchMemcmpCore", "DispatchMemcmpLink",
+             "DispatchMemcmpBranches", "DispatchMemcmpCPU", "DispatchMemcmp", "DispatchMemcmpLayout",
+             "DispatchMemcmpProcess", "DispatchMemcmpStub", "DispatchMemcmpCall", "DispatchMemcmpOption",
+             "DispatchMemcmpImage", "DispatchMemcmpFrame", "DispatchMemcmpSelection", "DispatchNetwork",
+             "DispatchOrder", "DispatchFreeze", "DispatchReceipt", "DispatchValidation", "DispatchAdmission",
+             "DispatchRetention", "DispatchQuarantine")
     loop = runner.split("for name in DispatchBorrow ", 1)[1].split("; do", 1)[0]
     assert tuple(loop.replace(chr(92), " ").split()) == tools[1:]
     assert '  check_dispatch_sites' in runner
@@ -368,6 +378,16 @@ def test_plan_bounds_check_registered_handler_and_generated_paths():
     assert "import FastpqDispatchGuards" in plan
     assert "DispatchGuards.Verified i.request.signedBytes d i.initial r.finalWorld" in plan
     assert "DispatchGuards.verified seen.call provenance" in plan
+    assert "DispatchIdentity.identity profile p h raw f calls" in plan
+    assert 'fastpq_dispatch_digest.py" "${digest[@]}"' in runner
+    assert 'fastpq_dispatch_memo.py" "${digest[@]}"' in runner
+    assert 'fastpq_dispatch_expect.py" "${digest[@]}"' in runner
+    assert 'fastpq_dispatch_writer.py" "${provider[@]}"' in runner
+    assert 'fastpq_dispatch_atomic.py" "${atomic[@]}"' in runner
+    assert 'fastpq_dispatch_memcmp.py" "${memcmp[@]}"' in runner
+    assert 'local memcmp=(--check)' in runner and 'memcmp+=(--live --llvm)' in runner
+    assert 'atomic+=(--stdlib "$FASTPQ_DISPATCH_STDLIB")' in runner
+    assert len(re.findall(r"leanchecker FastpqExecutorMemo\n *check_dispatch_mir\n", runner)) == 2
     storage = CHECK.with_name("PlanStorage.lean").read_text(encoding="utf-8")
     assert "import FastpqDispatchGuardFrame" in storage
     frame = (CHECK.parent.parent / "lean/tools/FastpqDispatchGuardFrame.lean").read_text(encoding="utf-8")
@@ -376,6 +396,35 @@ def test_plan_bounds_check_registered_handler_and_generated_paths():
     assert runner.index("leanchecker -v PlanBounds") < runner.index(
         'lean -o "$build/PlanStorage.olean" PlanStorage.lean'
     ) < runner.index("leanchecker -v PlanStorage")
+    publication = CHECK.with_name("PlanPublication.lean").read_text(encoding="utf-8")
+    assert "import FastpqDispatchLookup" in publication
+    assert "DispatchLookup.available d.tx.payloadBytes" in publication
+    assert "PlanBounds.captured_witness" in publication
+    assert "DispatchCache.selected trace source" in publication
+    assert runner.index("leanchecker -v PlanBounds") < runner.index(
+        'lean -o "$build/PlanPublication.olean" PlanPublication.lean'
+    ) < runner.index("leanchecker -v PlanPublication") < runner.index("lean CheckPublication.lean")
+    audit = CHECK.with_name("CheckPublication.lean").read_text(encoding="utf-8")
+    assert "collectAxioms root" in audit and "value.getUsedConstants" in audit
+    assert "info.value? (allowOpaque := true)" in audit
+    for name in ("PlanBounds.captured_witness", "DispatchLookup.available", "DispatchCache.selected",
+                 "DispatchAcquire.order_iff", "DispatchWriter.submitted", "DispatchWriter.taken"):
+        assert f"``{name}" in audit
+    assert runner.index("lean CheckPublication.lean") < runner.index(
+        'lean -o "$build/PlanComparison.olean" PlanComparison.lean'
+    ) < runner.index("leanchecker -v PlanComparison") < runner.index("lean CheckComparison.lean")
+    comparison = CHECK.with_name("CheckComparison.lean").read_text(encoding="utf-8")
+    assert "collectAxioms root" in comparison and "value.getUsedConstants" in comparison
+    for name in ("PlanComparison.captured_witness", "PlanPublication.captured_witness",
+                 "DispatchQuarantine.decision", "DispatchQuarantine.exactOrder", "DispatchRetention.retained",
+                 "DispatchValidation.payloadDenied", "DispatchRetention.receipt",
+                 "DispatchAdmission.selected", "DispatchAdmission.gate", "DispatchValidation.approved",
+                 "DispatchReceipt.lookup_eq", "DispatchOrder.external", "DispatchFreeze.accepted",
+                 "DispatchNetwork.located", "DispatchNetwork.writer", "DispatchMemcmpSelection.mounted",
+                 "DispatchMemcmpOption.tested", "DispatchMemcmpCall.enters", "DispatchMemcmpStub.first",
+                 "DispatchMemcmpFrame.agreement", "DispatchMemcmpBranches.called",
+                 "DispatchMemcmpProcess.receipt", "DispatchMemcmp.executed"):
+        assert f"``{name}" in comparison
     assert 'FastpqDispatchOriginReplay.lean" > "$build/origin.txt"' in runner
     assert 'fastpq_dispatch_origin.py"' in runner
     assert '--mir "$origin_mir" --lean "$build/origin.txt"' in runner

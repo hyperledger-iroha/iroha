@@ -8,8 +8,10 @@ provides diagnostic evidence only.
 | [Baseline lifecycle](#state-and-authority-assertions) | Baseline record, from genesis | Production authorization and usage circuits, both room policies, concurrent joins, eviction, expiry, signed relay leases, two cold restarts |
 | [Typed calls](#typed-calls-after-parliaments-vote) | [Typed calls](kaigi_sessions.md) | Activation by Parliament, certified membership, encrypted media, payment, cold restarts, strict replay |
 
-Neither sends media through a relay. `cargo test -p iroha_kaigi_route` runs a call through real
-relay and hub code in one process ([Kaigi over SoraNet](soranet/kaigi_over_soranet.md#tests)).
+The baseline checks ledger behavior. The typed campaign sends encrypted media through
+two loopback relay processes and a separate Kaigi hub. It tests relay failover and hub
+restart. The [Kaigi over SoraNet tests](soranet/kaigi_over_soranet.md#tests) also cover
+the in-process transport.
 
 `iroha_core::privacy_release_evidence::kaigi` builds the fixtures of both tests.
 
@@ -129,6 +131,7 @@ block.
 | An auditor's grants | The header alone is not enough. Header and page give a view without a seat. After a revocation Torii answers 403 and the reader has no view. A restored grant works again. |
 | Eviction while the guest's validator is down | The other two get new keys and go on. The guest, with its old view and all payloads, opens nothing. After the restart its validator refuses the roster. It needs a new invitation to return. |
 | Cold restart of all four validators | The same roster is proven everywhere, and media goes on with a room that existed before. |
+| Relay failover and hub restart | Both relays carry sessions. Two members reconnect through the surviving relay. All three reconnect with fresh labels after the hub restarts. |
 | Payment | A host's usage report and an idle session move no money. The claim of a third account pays the host the price of the acknowledged time once. A forged voucher and an early refund get the exact native refusal. |
 | End, refund and removal in one transaction | Payer and host together hold what the payer had at first. |
 | A private call | Prove joins, a leave and a return at sequence 2. At 17,250 gas per minute, two 1,200 ms segments total 690 gas. Replaying the first proof must fail with the stale usage context error. The end proven before anyone joined is still valid. |
@@ -156,16 +159,22 @@ First run these exact non-network leaves from the captured binaries with `--exac
 - Core: `privacy_release_evidence::kaigi::tests::typed_call_proofs_bind_the_constant_authorization_root`
 - Campaign harness: `parliament::kaigi::private_usage_matches_the_release_segments`
 - Campaign harness: `parliament::kaigi::signed_genesis_with_kaigi_keys_fits_the_input_limit`
+- Campaign harness: `parliament::kaigi::media::processes::readiness_requires_a_bound_local_port`
+- Campaign harness: `parliament::kaigi::media::disclosure::detects_plaintext_in_logs_across_read_boundaries`
 
-Before starting the typed leaf, build the CLI, both Parliament wallet helpers
-and the ceremony and broker programs from the same checkout. These local
+Before starting the typed leaf, build the CLI, both Parliament wallet helpers,
+the ceremony and broker programs, the hub and the loopback relay from the same checkout. These local
 diagnostic commands use the standard Cargo target layout.
 
 ```sh
 cargo build --locked --release -p iroha_cli --bin iroha
 cargo build --locked --release -p iroha --example parliament_credential_draft --example parliament_ballot_wallet
 cargo build --locked --release -p irohad --features test-network-disposable-broker --bin iroha3d_taira --bin iroha_test_runtime_provider_broker
+cargo build --locked --release -p iroha_kaigi_route --features hub-cli --bin kaigi-hub
+cargo build --locked --release -p soranet-relay --features loopback-testing,dev-tools --bin soranet-relay-loopback
 bin="$PWD/target/release"
+export TEST_NETWORK_BIN_KAIGI_HUB="$bin/kaigi-hub"
+export TEST_NETWORK_BIN_SORANET_RELAY="$bin/soranet-relay-loopback"
 export TEST_NETWORK_BIN_IROHA="$bin/iroha"
 export TEST_NETWORK_BIN_IROHAD_TAIRA="$bin/iroha3d_taira"
 export TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER="$bin/iroha_test_runtime_provider_broker"
@@ -175,6 +184,13 @@ For a separate target directory or retained binaries, use absolute executable
 paths. Keep `examples/parliament_credential_draft` and `examples/parliament_ballot_wallet`
 beside the CLI. The [decision driver](../integration_tests/tests/taira_keyed_state_campaign/parliament/decision.rs)
 checks for them only after proposal admission.
+
+Before opening the voting window, use the campaign harness to run
+`parliament::kaigi::media::encrypted_process_control` with the network flags below.
+The control uses fixture finality to exercise the actual hub and both loopback
+relays. The four-validator campaign separately verifies the certified decisions.
+Both require absolute executable paths. The loopback worker announces its local
+listener on stdout. The public relay provides no such readiness record.
 
 The typed campaign builds its daemon pair with
 `scripts/tests/taira_parliament_campaign_daemons.py`. Set `TAIRA_PARLIAMENT_SOURCE_COMMIT`
@@ -199,5 +215,7 @@ bundle consumed by `iroha_test_network`'s release runner.
 Retain the source seal, exact Cargo artifact/features, raw test log, four process logs,
 signed genesis, effective configuration, Kura/state stores, restart observations and
 pre/post binary hashes. Keep raw disposable signing configuration private. Successful
-execution covers these lifecycles only: relay transport, independent audits, physical
-hardware and complete product qualification remain separate gates.
+execution covers these lifecycles and the local transport path. Keep the failover,
+reconnection and disclosure check results with the validator logs. Public listener
+qualification, independent audits, hardware and complete product qualification remain
+separate gates.

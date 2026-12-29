@@ -77,7 +77,7 @@ pub const RUN_PHASES: &[RunPhase] = &[
             "crate::argument_record::prepare_default_call_arguments",
             "memory.call_frames.prepare_root",
             "prepare_root_register_events",
-            "prepared.install_call_arguments",
+            "prepared.install_root_arguments",
             "prepared.is_bound_to",
             "validate_call_tables",
         ],

@@ -277,7 +277,12 @@ fn costs(
     prices
 }
 
-fn bounds(image: &[u8], scope: Scope) -> Result<Vec<Entry>, String> {
+struct GasBounds {
+    schedule_hash: iroha_crypto::Hash,
+    entries: Vec<Entry>,
+}
+
+fn bounds(image: &[u8], scope: Scope) -> Result<GasBounds, String> {
     let admitted = verify_build_contract_artifact(image).map_err(|e| e.to_string())?;
     if admitted.metadata.mode != 0 || admitted.metadata.max_cycles != 0 {
         return Err("ZK trace padding is outside the prepared-call gas model".into());
@@ -291,10 +296,14 @@ fn bounds(image: &[u8], scope: Scope) -> Result<Vec<Entry>, String> {
     }
     if !matches!(
         admitted.profile,
-        ivm_abi::IvmProfileId::C10_ABI_V1 | ivm_abi::IvmProfileId::C10_RUNTIME_LIFECYCLE
+        ivm_abi::IvmProfileId::C10_ABI_V1
+            | ivm_abi::IvmProfileId::C10_RUNTIME_LIFECYCLE
+            | ivm_abi::IvmProfileId::C10_AXT_PAIR
     ) {
         return Err("unsupported host profile".into());
     }
+    let schedule_hash = gas::schedule_hash_for_policy(admitted.syscall_policy)
+        .ok_or("missing host gas schedule")?;
     let literals = ivm_abi::metadata::LiteralDirectory::validate(
         image,
         admitted.header_len,
@@ -368,7 +377,7 @@ fn bounds(image: &[u8], scope: Scope) -> Result<Vec<Entry>, String> {
     if interface.entrypoints.is_empty() {
         return Err("no public entrypoints".into());
     }
-    interface
+    let entries = interface
         .entrypoints
         .iter()
         .map(|entry| {
@@ -395,14 +404,18 @@ fn bounds(image: &[u8], scope: Scope) -> Result<Vec<Entry>, String> {
                 bound,
             })
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok(GasBounds {
+        schedule_hash,
+        entries,
+    })
 }
 
 /// Result of the optional artifact check, independent of source and equivalence certificates.
 pub(super) struct GasReport {
     scope: Scope,
     limit: u64,
-    entries: Result<Vec<Entry>, String>,
+    bounds: Result<GasBounds, String>,
 }
 
 impl GasReport {
@@ -416,13 +429,13 @@ impl GasReport {
     }
 
     fn for_scope(image: Option<&[u8]>, limit: u64, scope: Scope) -> Self {
-        let entries = image
+        let bounds = image
             .ok_or_else(|| "no compared image".to_owned())
             .and_then(|image| bounds(image, scope));
         Self {
             scope,
             limit,
-            entries,
+            bounds,
         }
     }
 
@@ -434,8 +447,9 @@ impl GasReport {
     }
 
     pub(super) fn passed(&self) -> bool {
-        self.entries.as_ref().is_ok_and(|entries| {
-            entries
+        self.bounds.as_ref().is_ok_and(|bounds| {
+            bounds
+                .entries
                 .iter()
                 .all(|entry| entry.bound.is_ok_and(|n| n <= self.limit))
         })
@@ -446,8 +460,8 @@ impl GasReport {
             return Err(KotoError::Internal("missing proof checkers".into()));
         };
         let mut rows = Vec::new();
-        if let Ok(entries) = &self.entries {
-            for entry in entries {
+        if let Ok(bounds) = &self.bounds {
+            for entry in &bounds.entries {
                 let name = &entry.name;
                 rows.push(match entry.bound {
                     Ok(bound) => {
@@ -467,10 +481,12 @@ impl GasReport {
             }
         }
         let status = if self.passed() { "checked" } else { "failed" };
-        // Both admitted profiles share the same frozen schedule. Commit the
-        // additional prices and limits without changing that live identity.
-        let schedule_hash = gas::schedule_hash();
-        let schedule = schedule_hash.to_string();
+        // Bind the exact verified image's schedule independently of the prepared prices.
+        let schedule = self
+            .bounds
+            .as_ref()
+            .ok()
+            .map(|b| b.schedule_hash.to_string());
         let limit = self.limit;
         let pricing_hash = gas::prepared::hash().to_string();
         let (name, scope, outcomes) = match self.scope {
@@ -481,7 +497,7 @@ impl GasReport {
                 "normal_return_including_err",
             ),
         };
-        let detail = self.entries.as_ref().err();
+        let detail = self.bounds.as_ref().err();
         let mut checker = norito::json!({
             "name": name, "version": "1", "status": status,
             "scope": scope, "outcomes": outcomes, "limit": limit, "schedule_hash": schedule,
@@ -521,9 +537,9 @@ impl fmt::Display for GasReport {
             "  prepared IVM {scope}, excluding input preparation, limit {}",
             self.limit
         )?;
-        match &self.entries {
-            Ok(entries) => {
-                for entry in entries {
+        match &self.bounds {
+            Ok(bounds) => {
+                for entry in &bounds.entries {
                     write!(f, "\n    {}  ", entry.name)?;
                     match entry.bound {
                         Ok(n) if n <= self.limit => write!(f, "at most {n}")?,
@@ -685,7 +701,7 @@ mod tests {
             .join("../../formal/lean/Kotodama/GuardedWords.lean");
         assert_eq!(witness, std::fs::read_to_string(reviewed).unwrap());
         for scope in [Scope::Execution, Scope::Returned] {
-            let entries = bounds(&image, scope).unwrap();
+            let entries = bounds(&image, scope).unwrap().entries;
             assert_eq!(entries.len(), 1);
             let limit = entries[0].bound.unwrap();
             assert_eq!(limit, 7_355_221);
@@ -707,7 +723,9 @@ mod tests {
             }"#,
             )
             .unwrap();
-        let gas = bounds(&image, Scope::Execution).unwrap()[0].bound.unwrap();
+        let gas = bounds(&image, Scope::Execution).unwrap().entries[0]
+            .bound
+            .unwrap();
         let mut vm = ivm::IVM::new(gas);
         vm.set_host(ivm::CoreHost::new());
         vm.load_program(&image).unwrap();
@@ -965,10 +983,12 @@ mod tests {
                 gas::HOST_BYTE_GAS_BASE + 64 * gas::SYSCALL_GAS_PER_BYTE
             );
         }
-        assert_eq!(
-            quote(SYSCALL_AXT_BEGIN),
-            gas::HOST_BYTE_GAS_BASE + maximum_envelope() * gas::SYSCALL_GAS_PER_BYTE
-        );
+        for n in [SYSCALL_AXT_BEGIN, SYSCALL_AXT_STAGE_ANCHORED_PAIR] {
+            assert_eq!(
+                quote(n),
+                gas::HOST_BYTE_GAS_BASE + maximum_envelope() * gas::SYSCALL_GAS_PER_BYTE
+            );
+        }
         assert_eq!(
             quote(SYSCALL_SORACLOUD_READ_CONFIG),
             gas::G_SORACLOUD + maximum_envelope() * gas::SYSCALL_GAS_PER_BYTE
@@ -980,7 +1000,7 @@ mod tests {
         let image = Compiler::new().compile_source(
             "seiyaku Flags { view fn active() authorize(anyone) -> bool ensures(result) { true } }"
         ).unwrap();
-        let entries = bounds(&image, Scope::Execution).unwrap();
+        let entries = bounds(&image, Scope::Execution).unwrap().entries;
         assert_eq!(entries.len(), 1);
         let gas = entries[0].bound.unwrap();
         assert!(gas > 1);

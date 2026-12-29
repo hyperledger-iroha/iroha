@@ -139,6 +139,20 @@ struct PreparedArgumentRecordInner {
     canonical_schema: Arc<[u8]>,
     decode_plan: ArgumentDecodePlan,
 }
+/// The pointer returned by copying one authenticated Blob into fresh VM storage.
+/// This value lives only on the interpreter stack until root entry, before the
+/// first guest instruction. Captured tables and guest decoders cannot supply it.
+pub(crate) struct InstalledBlob {
+    pointer: u64,
+    envelope_bytes: u64,
+}
+impl InstalledBlob {
+    pub(crate) fn matches(self, pointer: u64, payload: u64) -> bool {
+        pointer == self.pointer
+            && payload.checked_add(TLV_ENVELOPE_BYTES as u64) == Some(self.envelope_bytes)
+    }
+}
+
 /// A schema-validated public argument record ready for one IVM invocation.
 ///
 /// The canonical signed bytes and their decoded ABI-word plan are immutable and
@@ -174,6 +188,14 @@ impl PreparedArgumentRecord {
     /// Rejects invalid table counts, a missing or mismatched decode-gas prepayment, insufficient
     /// remaining gas, or insufficient owned memory for the complete invocation preparation.
     pub fn install_call_arguments(&self, vm: &mut IVM, result_words: usize) -> Result<(), VMError> {
+        self.install_root_arguments(vm, result_words).map(|_| ())
+    }
+
+    pub(crate) fn install_root_arguments(
+        &self,
+        vm: &mut IVM,
+        result_words: usize,
+    ) -> Result<Option<InstalledBlob>, VMError> {
         let result_bytes = result_table_bytes(result_words)?;
         vm.consume_prepaid_argument_decode(self.inner.decode_plan.gas())?;
         vm.debit_gas(
@@ -191,11 +213,11 @@ impl PreparedArgumentRecord {
             &self.inner.decode_plan.allocation_lengths(),
             reserved_heap,
         )?;
-        materialize_decode_plan(vm, &self.inner.decode_plan)?;
+        let (_, blob) = materialize_decode_plan(vm, &self.inner.decode_plan)?;
         let result_base = vm.alloc_heap(result_bytes)?;
         vm.set_register(12, result_base);
         vm.set_register(13, result_words as u64);
-        Ok(())
+        Ok(blob)
     }
     /// Return the unchanged canonical record bytes carried by the signed call.
     #[must_use]
@@ -1519,12 +1541,12 @@ pub(crate) fn decode_argument_record(
     vm: &mut dyn crate::host::SyscallContext,
 ) -> Result<u64, VMError> {
     let plan = plan_argument_record_decode(vm)?;
-    materialize_decode_plan(vm, &plan)
+    materialize_decode_plan(vm, &plan).map(|(gas, _)| gas)
 }
 fn materialize_decode_plan(
     vm: &mut dyn crate::host::SyscallContext,
     plan: &ArgumentDecodePlan,
-) -> Result<u64, VMError> {
+) -> Result<(u64, Option<InstalledBlob>), VMError> {
     let gas = plan.gas();
     let raw_heap_bytes = plan.raw_heap_bytes();
     vm.preflight_host_tlv_allocations_with_reserved_heap(
@@ -1599,7 +1621,20 @@ fn materialize_decode_plan(
     };
     vm.write_register(10, table_pointer)?;
     vm.write_register(11, words.len() as u64)?;
-    Ok(gas)
+    // validate_record_shape authenticated the complete TLV before building this
+    // immutable plan. Only the exact pointer produced above can carry that fact.
+    let blob = match (&plan.decoded[..], &plan.roots[..]) {
+        ([DecodedArgument::Pointer(envelope)], [0])
+            if envelope.starts_with(&(PointerType::Blob as u16).to_be_bytes()) =>
+        {
+            Some(InstalledBlob {
+                pointer: words[0],
+                envelope_bytes: envelope.len() as u64,
+            })
+        }
+        _ => None,
+    };
+    Ok((gas, blob))
 }
 #[cfg(test)]
 mod tests {

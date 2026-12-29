@@ -454,7 +454,8 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         "crates/ivm/src/call_runtime.rs",
         PrepareRejection: [DecodeError, PermissionDenied],
         InitializationTrap: [
-            ControlFlowViolation, DecodeError, NoritoInvalid, PermissionDenied, PrivacyViolation,
+            AbiTypeNotAllowed, ControlFlowViolation, DecodeError, NoritoInvalid, PermissionDenied,
+            PrivacyViolation,
         ],
         InterpreterTrap: [ControlFlowViolation, DecodeError, NoritoInvalid, PrivacyViolation],
     ),

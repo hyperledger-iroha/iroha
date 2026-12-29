@@ -170,6 +170,7 @@ impl IVM {
             (true, false) => RootArguments::DefaultHost,
         };
         let _register_batch = self.prepare_root_register_events(route)?;
+        let mut installed_blob = None;
         if let Some(captured) = captured {
             self.set_register(10, captured.tables.argument_base);
             self.set_register(11, captured.tables.argument_words);
@@ -182,7 +183,8 @@ impl IVM {
                 {
                     return Err(VMError::Trap(VmTrap::DecodeError));
                 }
-                prepared.install_call_arguments(self, layout.frame.result_words)?;
+                installed_blob =
+                    prepared.install_root_arguments(self, layout.frame.result_words)?;
             } else {
                 crate::argument_record::prepare_default_call_arguments(
                     host,
@@ -213,7 +215,7 @@ impl IVM {
         self.registers.set(1, self.memory.code_len());
         self.registers.set_tag(1, false);
         self.contract_outer_return_pc = Some(self.memory.code_len());
-        self.validate_call_tables(callable, true)?;
+        self.validate_call_tables(callable, true, installed_blob)?;
         self.memory.call_frames.enter_prepared_root(prepared_frame);
         self.native_root_committed();
         Ok(())
@@ -251,7 +253,7 @@ impl IVM {
             },
             self.memory.stack_top(),
         )?;
-        self.validate_call_tables(callable, false)?;
+        self.validate_call_tables(callable, false, None)?;
         self.memory.call_frames.enter_prepared_child(prepared_frame);
         Ok(())
     }
@@ -260,6 +262,7 @@ impl IVM {
         &mut self,
         callable: &EmbeddedCallableV1,
         root: bool,
+        installed_blob: Option<crate::argument_record::InstalledBlob>,
     ) -> Result<(), VMError> {
         let index = self
             .contract_interface
@@ -295,6 +298,37 @@ impl IVM {
             callable.frame_bytes,
             layout.frame.result_words,
         )?)?;
+        // Only the named host reuses validation of a single freshly installed
+        // Blob. No guest or host callback can run between copying it and this
+        // check. All subsequent uses (including staging) authenticate it again.
+        if root
+            && self.syscall_policy() == crate::SyscallPolicy::AbiV1AxtPair
+            && let Some(blob) = installed_blob
+            && matches!(
+                callable.arguments.nodes.as_slice(),
+                [CallTypeNodeV1::Leaf(EntrypointValueKindV1::Blob)]
+            )
+        {
+            self.debit_gas(crate::call_gas::NODE + crate::call_gas::WORD)?;
+            self.ensure_public_memory(argument, 8)?;
+            let pointer = self.memory.load_u64(argument)?;
+            let (payload, _) = self.inspect_owned_public_tlv_header(pointer)?;
+            self.debit_gas(crate::call_gas::pointer(0)?)?;
+            if !blob.matches(pointer, payload) {
+                return Err(VMError::Trap(VmTrap::NoritoInvalid));
+            }
+            let (policy, abi) = crate::pointer_abi::current_policy()
+                .unwrap_or_else(|| (self.syscall_policy(), self.abi_version()));
+            if abi != 1
+                || !crate::pointer_abi::is_type_allowed_for_policy(policy, PointerType::Blob)
+            {
+                return Err(VMError::Trap(VmTrap::AbiTypeNotAllowed {
+                    abi,
+                    type_id: PointerType::Blob as u16,
+                }));
+            }
+            return Ok(());
+        }
         self.validate_call_values(&callable.arguments, layout.arguments, argument, false)?;
         Ok(())
     }
@@ -508,6 +542,88 @@ mod tests {
         vm.load_program(&bytes).unwrap();
         vm.set_program_counter(pc).unwrap();
         vm
+    }
+
+    #[test]
+    fn axt_pair_reuses_only_the_fresh_single_blob_at_root_entry() {
+        use crate::IvmProfileId;
+        use ivm_abi::{
+            codec::encode_canonical_norito,
+            entrypoint::{
+                EntrypointArgumentRecordV1, EntrypointValueAtomV1,
+                entrypoint_argument_schema_hash_v1,
+            },
+            pointer_abi::encode_tlv,
+        };
+        for profile in [IvmProfileId::C10_ABI_V1, IvmProfileId::C10_AXT_PAIR] {
+            let code =
+                KotodamaCompiler::new_with_options(kotodama_lang::compiler::CompilerOptions {
+                    host_policy: profile.policy(),
+                    ..Default::default()
+                })
+                .compile_source(
+                    "seiyaku Root { view fn main(bytes raw) authorize(anyone) -> bytes { raw } }",
+                )
+                .unwrap();
+            let interface = ProgramMetadata::parse_for_profile(&code, profile)
+                .unwrap()
+                .contract_interface
+                .unwrap();
+            let entry = &interface.entrypoints[0];
+            let schema = entry.argument_schema.as_ref().unwrap();
+            let callable = interface
+                .callables
+                .iter()
+                .find(|c| c.entry_pc == entry.entry_pc)
+                .unwrap();
+            let tlv = encode_tlv(PointerType::Blob, &[0x5c; 128]).unwrap();
+            let record = EntrypointArgumentRecordV1 {
+                schema_hash: entrypoint_argument_schema_hash_v1(
+                    &encode_canonical_norito(schema).unwrap(),
+                ),
+                atoms: vec![EntrypointValueAtomV1::Pointer(tlv.clone())],
+            };
+            let prepared = crate::prepare_argument_record_with_gas_limit(
+                schema,
+                encode_canonical_norito(&record).unwrap().into(),
+                100_000,
+            )
+            .unwrap();
+            let mut vm = IVM::new(100_000);
+            vm.load_program_for_profile(&code, profile).unwrap();
+            prepared.precharge_vm(&mut vm).unwrap();
+            let blob = prepared
+                .install_root_arguments(&mut vm, 1)
+                .unwrap()
+                .unwrap();
+            let before = vm.remaining_gas();
+            vm.validate_call_tables(callable, true, Some(blob)).unwrap();
+            let fixed = crate::call_gas::frame(callable.frame_bytes, 1).unwrap()
+                + crate::call_gas::NODE
+                + crate::call_gas::WORD
+                + crate::call_gas::pointer(0).unwrap();
+            let named = profile == IvmProfileId::C10_AXT_PAIR;
+            assert_eq!(
+                before - vm.remaining_gas(),
+                fixed + if named { 0 } else { 128 }
+            );
+            let before = vm.remaining_gas();
+            vm.validate_call_tables(callable, true, None).unwrap();
+            assert_eq!(before - vm.remaining_gas(), fixed + 128);
+            if named {
+                prepared.precharge_vm(&mut vm).unwrap();
+                let blob = prepared
+                    .install_root_arguments(&mut vm, 1)
+                    .unwrap()
+                    .unwrap();
+                let other = vm.alloc_host_tlv(&tlv).unwrap();
+                vm.store_u64(vm.register(10), other).unwrap();
+                assert!(matches!(
+                    vm.validate_call_tables(callable, true, Some(blob)),
+                    Err(VMError::Trap(VmTrap::NoritoInvalid))
+                ));
+            }
+        }
     }
 
     #[test]
@@ -927,7 +1043,7 @@ mod tests {
         vm.store_u64(tables.argument_base, wrong).unwrap();
         let before = vm.remaining_gas();
         assert!(matches!(
-            vm.validate_call_tables(&callable, true),
+            vm.validate_call_tables(&callable, true, None),
             Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
         assert_eq!(
@@ -941,7 +1057,7 @@ mod tests {
         assert!(vm.call_result_word_count().is_err());
         let (correct, _) = cursor_pointer(&mut vm, EntrypointValueKindV1::Int);
         vm.store_u64(tables.argument_base, correct).unwrap();
-        vm.validate_call_tables(&callable, true).unwrap();
+        vm.validate_call_tables(&callable, true, None).unwrap();
     }
 
     #[test]
@@ -965,7 +1081,7 @@ mod tests {
             .call_frames
             .prepare_root(vm.memory.stack_top(), &frame, tables, vm.memory.stack_top())
             .unwrap();
-        vm.validate_call_tables(&root, true).unwrap();
+        vm.validate_call_tables(&root, true, None).unwrap();
         vm.memory.call_frames.enter_prepared_root(prepared);
         assert!(
             root.frame_bytes >= 16,
@@ -1026,7 +1142,7 @@ mod tests {
             .call_frames
             .prepare_root(vm.memory.stack_top(), &frame, tables, vm.memory.stack_top())
             .unwrap();
-        vm.validate_call_tables(&callable, true).unwrap();
+        vm.validate_call_tables(&callable, true, None).unwrap();
         vm.memory.call_frames.enter_prepared_root(prepared);
         vm.store_u64(tables.result_base, wrong).unwrap();
         vm.registers.set(10, tables.result_base);

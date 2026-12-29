@@ -2990,6 +2990,7 @@ fn rewrite_instr_uses<F: FnMut(&mut Temp)>(instr: &mut ir::Instr, mut f: F) {
         VrfVerifyBatch { batch, .. } => f(batch),
         AxtBegin { descriptor } => f(descriptor),
         StageAnchoredSpend { spend } => f(spend),
+        StageAnchoredPair { pair } => f(pair),
         AxtTouch { dsid, manifest } => {
             f(dsid);
             if let Some(m) = manifest {
@@ -3183,6 +3184,7 @@ fn dest_temp_mut(instr: &mut ir::Instr) -> Option<&mut Temp> {
         | ir::Instr::AxtBegin { .. }
         | ir::Instr::AxtTouch { .. }
         | ir::Instr::StageAnchoredSpend { .. }
+        | ir::Instr::StageAnchoredPair { .. }
         | ir::Instr::VerifyDsProof { .. }
         | ir::Instr::AxtCommit
         | ir::Instr::TransferBatchBegin

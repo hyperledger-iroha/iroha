@@ -320,6 +320,14 @@ running release does not implement yet is rejected; there is no interim path.
   Open decisions and Yes custody must drain before a change that would strand
   their completion. Receipt writes start with successful Network inputs in
   the actual activation block. No earlier block gains a receipt.
+- Once the keyed receipt service is active, draft `iroha.ivm.axt_pair.v1`
+  as a separate addition for [two spends in one signed contract call](amx.md#remote-spend-availability).
+  The change activates one [ABI V1 host profile](runtime/ivm_host_profiles.md#paired-axt-spending)
+  and publishes its definition if missing. It preserves the existing hosts,
+  services and genesis recipes. SORA Parliament on the universal root or the
+  administrator threshold on a founded child must approve this change, followed
+  by support from every validator (§6). The profile requires both its own
+  activation and the selected keyed receipt service at execution.
 - The commitment covers the storage installed in the selection: every canonical field is a storage
   definition, cells stay explicit at their initial value, and storage not installed leaves every
   root unchanged.
