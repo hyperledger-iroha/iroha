@@ -16,3 +16,11 @@ cluster. It removes them on exit. Set `RUNTIME_IMAGE`, `POSTGRES_IMAGE`, or
 `SDK_IMAGE` to select other prebuilt images. Omitting the unittest selector
 runs every case. The three-hash case waits for three commits, permutes their
 hashes and checks the entire response to one signed `GetTransactions`.
+
+`ToriiTest.test_atomic_batch_error` shows how to diagnose an atomic batch in
+Python without peer logs. Open `StatusStream` for **each** signed transaction
+hash before submission. Use `iroha.endpoint_pb2_grpc.CommandService_v1Stub`:
+the SDK 1.6.0.2 `tx_status_stream()` convenience tuple includes the error code
+but not the hash, command name or command index. Read intermediate
+`STATEFUL_VALIDATION_FAILED` responses; the final `REJECTED` alone does not
+identify the command. `failed_cmd_index` is zero-based *inside* the transaction.
