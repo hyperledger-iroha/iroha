@@ -74,6 +74,44 @@ fn assert_both_reject(
 }
 
 #[test]
+fn amx_witness_donates_the_original_charged_key_and_value_to_capture() {
+    use super::super::native_capture_fixture::{seal_native_source, with_native_capture_source};
+    use iroha_data_model::sumeragi_amx::{AmxDecisionV1, AmxOutcomeV1, AmxRecordV1};
+
+    with_native_capture_source(true, |_, mut block, _recording, mut source, _| {
+        seal_native_source(&mut block, &mut source).unwrap();
+        let inventory = block
+            .verified_fastpq_source_inventory_for_capture()
+            .unwrap();
+        let pool = block.pipeline_ivm_prepared_cache.execution_budget();
+        let record = AmxRecordV1::Decision(AmxDecisionV1 {
+            tx: [46; 32],
+            outcome: AmxOutcomeV1::Abort,
+        });
+        crate::exec_witness::record_write_amx_record(&record, pool).unwrap();
+        let drained = DrainedWitness::drain(&inventory).unwrap();
+        assert_eq!(drained.amx.count_for(pool), Some(1));
+        assert_eq!(
+            drained
+                .amx
+                .count_for(&iroha_allocation::AllocationBudget::new(65_536)),
+            None
+        );
+        let (key, value) = drained.amx.original_buffers();
+        let original = (key.as_ptr(), value.as_ptr());
+        let owner = block.retain_quantity_source_witness(drained).unwrap();
+        let write = owner
+            .writes
+            .iter()
+            .find(|write| write.key.as_slice() == record.witness_key())
+            .unwrap();
+        assert_eq!((write.key.as_ptr(), write.value.as_ptr()), original);
+        assert_eq!(write.value, record.witness_value().unwrap());
+        owner.verify_current(&block).unwrap();
+    });
+}
+
+#[test]
 fn first_drain_reuses_only_the_original_unchanged_unmetered_recorder() {
     use super::super::native_capture_fixture::{seal_native_source, with_native_capture_source};
     use crate::exec_witness;
@@ -191,18 +229,22 @@ fn checked_drain_moves_exact_bundles_and_rechecks_foreign_or_metered_views() {
     passes.set(0);
     let checked = drain();
     let original = checked.bundles.as_ptr();
-    let actual = checked.finish(&inventory).unwrap();
+    let (actual, amx) = checked.finish(&inventory).unwrap();
+    assert_eq!(
+        amx.count_for(&iroha_allocation::AllocationBudget::new(0)),
+        Some(0)
+    );
     assert_eq!(actual.fastpq_transcripts.as_ptr(), original);
     assert_eq!(actual.fastpq_transcripts, bundles(&transcripts));
     assert_eq!(passes.get(), 0);
 
     let metered = drain();
     norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
-        assert_eq!(metered.finish(&inventory).unwrap(), actual);
+        assert_eq!(metered.finish(&inventory).unwrap().0, actual);
     });
     assert_eq!(passes.get(), 1);
     let mut other = inventory.clone();
-    assert_eq!(drain().finish(&other).unwrap(), actual);
+    assert_eq!(drain().finish(&other).unwrap().0, actual);
     assert_eq!(passes.get(), 2);
     other.transcript_seal.digest = Hash::new(b"another source");
     assert!(drain().finish(&other).is_err());

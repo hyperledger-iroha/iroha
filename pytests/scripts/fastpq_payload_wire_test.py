@@ -123,7 +123,7 @@ def samples(tmp_path_factory):
     output = subprocess.check_output([oracle, path], cwd=ROOT, timeout=120, text=True)
     rows = {}
     for line in output.splitlines():
-        label, wire, payload, charged, signing, entry = line.split("\t")
+        label, wire, payload, charged, metered, signing, entry = line.split("\t")
         assert label not in rows
         signed = bytes.fromhex(wire)
         body = bytes.fromhex(payload)
@@ -132,6 +132,10 @@ def samples(tmp_path_factory):
         assert inner == body and bundle == b"\x00"
         assert signed == b"\x01" + pack(sig, body, bundle, witness)
         assert int(charged) == len(signed) - 1 + 40
+        assert len(witness) == 50
+        assert int(metered) == len(body) + 40 + len(witness)
+        if label == "fixture":
+            assert (int(charged), int(metered)) == (646, 501)
         fields = unpack(body, 9)
         assert body == pack(*fields)
         key = witness[-32:]
@@ -145,7 +149,7 @@ def samples(tmp_path_factory):
             assert signed == original
             assert signing == props["payload.prehash"]
             assert entry == props["canonical.hash"]
-        rows[label] = (signed, [payload, charged, intent.hex(), *map(str, EXPECTED[label])])
+        rows[label] = (signed, [payload, charged, metered, intent.hex(), *map(str, EXPECTED[label])])
     assert list(rows) == list(EXPECTED)
     return rows
 
@@ -260,3 +264,40 @@ def test_reject_noncanonical_and_out_of_profile(samples):
     assert len(set(cases.values()) | {wire}) == len(cases) + 1
     actual = replay([f"{label}\t{raw.hex()}" for label, raw in cases.items()])
     assert actual == {label: ["reject"] for label in cases}
+
+
+def test_payment_digests(samples, tmp_path):
+    """Compare the Lean hash core with Rust payments and independent boundary digests."""
+    if not shutil.which("lake"):
+        pytest.skip("requires lake")
+    env = os.environ.copy()
+    env["LEAN_PATH"] = os.pathsep.join([
+        str(tmp_path),
+        subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"], cwd=LEAN,
+                                text=True, timeout=1200).strip(),
+    ])
+    for name in ("FastpqHashWriter", "FastpqBlakeCore"):
+        subprocess.run(
+            ["lake", "env", "lean", "--root=tools", "-o", str(tmp_path / f"{name}.olean"),
+             f"tools/{name}.lean"], env=env, cwd=LEAN, check=True, timeout=1200,
+        )
+    rows, expected = [], []
+    for wire, _ in samples.values():
+        _, payload, _, _ = unpack(wire[1:], 4)
+        fields = unpack(payload, 9)
+        rows.append("payment\t" + wire.hex())
+        # The fixture setup already checked the Rust hashes and exact account bytes.
+        expected.append("\t".join((digest(payload), digest(bytes(4) + wrap(payload)),
+                                   fields[1][8:].hex())))
+    for n in (0, 1, 7, 8, 31, 32, 63, 64, 127, 128, 129, 255, 256, 257, 511, 512, 513, 4096):
+        data = bytes(i % 251 for i in range(n))
+        rows.append("message\t" + data.hex())
+        expected.append(digest(data))
+    rows += ["message\ta", "message\tgg", "payment\t00", "missing"]
+    expected += ["reject"] * 4
+    result = subprocess.run(
+        ["lake", "env", "lean", "--run", "tools/FastpqDigest.lean"], env=env,
+        input="\n".join(rows) + "\n", text=True, capture_output=True, cwd=LEAN, timeout=1200,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == expected

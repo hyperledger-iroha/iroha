@@ -101,6 +101,48 @@ def test_valid_manifest_and_repository_pass(tmp_path: Path) -> None:
     assert "1 outputs" in result.stdout
 
 
+@pytest.mark.parametrize(
+    "field,paths,error",
+    [
+        ("generator_sources", ["absent.py", "scripts/*.py"],
+         "generator_sources[1] must not contain glob metacharacters"),
+        ("inputs", ["../bad", "../bad"], "inputs contains duplicate entries"),
+        ("outputs", ["src/missing.rs", "src/../bad.rs"],
+         "outputs[1] must be a normalized repository-relative path"),
+    ],
+)
+def test_path_list_errors_precede_file_checks(tmp_path, field, paths, error) -> None:
+    repo = _init_repo(tmp_path)
+    entries = tomllib.loads((repo / "generated-files.toml").read_text())["generated"]
+    entries[0][field] = paths
+    with pytest.raises(GUARD.ValidationError) as failure:
+        GUARD._validate_generated_entries(entries, root=repo, tracked=GUARD._git_tracked_paths(repo))
+    assert str(failure.value) == f"generated[0].{error}"
+
+
+def test_external_entry_allows_empty_inputs_and_normalizes_outputs(tmp_path: Path) -> None:
+    _write_manifest(tmp_path, extra='external = true\nprovenance = "fixture"\n')
+    entries = tomllib.loads((tmp_path / "generated-files.toml").read_text())["generated"]
+    entries[0].update(generator_sources=[], inputs=[], outputs=[r"src\generated.rs"])
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/generated.rs").touch()
+    tracked = {"src/generated.rs"}
+    assert GUARD._validate_generated_entries(entries, root=tmp_path, tracked=tracked) == tracked
+    entries[0]["unknown"] = 1
+    with pytest.raises(GUARD.ValidationError, match="has unknown keys: unknown"):
+        GUARD._validate_generated_entries(entries, root=tmp_path, tracked=tracked)
+
+
+def test_input_lookup_handles_literal_paths_and_partial_filename_globs() -> None:
+    paths = {"src/v1.rs", "src/v2.rs", "src/v10.rs", "src/sub/v1.rs", "other/v1.rs"}
+    assert GUARD._matching_paths(paths, "src/v1.rs") == {"src/v1.rs"}
+    assert GUARD._matching_paths(paths, "src/v.rs") == set()
+    assert GUARD._matching_paths(paths, "src/v?.rs") == {"src/v1.rs", "src/v2.rs"}
+    assert GUARD._matching_paths(paths, "src/v[2-4].rs") == {"src/v2.rs"}
+    assert GUARD._matching_paths(paths, "**/v1.rs") == {"src/v1.rs", "src/sub/v1.rs", "other/v1.rs"}
+    assert GUARD._matching_paths(paths, "src/v1.rs/**") == {"src/v1.rs"}
+
+
 def test_repository_policy_forbids_dependency_and_portal_caches() -> None:
     manifest = tomllib.loads(
         (ROOT / "generated-files.toml").read_text(encoding="utf-8")

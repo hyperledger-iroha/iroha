@@ -266,8 +266,10 @@ fn prepaid_reserved_apply_keeps_only_untouched_generation_advances() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let mut f = fixture();
     let before = identity(&f.cursor);
-    let child = without_allocations(|| CursorCheckpoint::new_deferred(&mut f.cursor).unwrap());
-    without_allocations(|| child.apply_reserved());
+    let mut child = without_allocations(|| CursorCheckpoint::new_deferred(&mut f.cursor).unwrap());
+    without_allocations(|| child.disarm_reserved());
+    assert!(catch_unwind(AssertUnwindSafe(|| child.disarm_reserved())).is_err());
+    drop(child);
     let applied = identity(&f.cursor);
     assert_eq!(applied.txid, before.txid + 1);
     assert_eq!(applied.root, before.root);
@@ -275,11 +277,11 @@ fn prepaid_reserved_apply_keeps_only_untouched_generation_advances() {
     assert_eq!(applied.last, before.last);
     let mut child = CursorCheckpoint::new_deferred(&mut f.cursor).unwrap();
     insert_with_growth(&mut child, &f.policy, 1, 8);
-    assert!(catch_unwind(AssertUnwindSafe(|| child.apply_reserved())).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(move || child.disarm_reserved())).is_err());
     assert_eq!(identity(&f.cursor), applied);
     let mut child = CursorCheckpoint::new_deferred(&mut f.cursor).unwrap();
     drop(child.checkpoint().unwrap());
-    assert!(catch_unwind(AssertUnwindSafe(|| child.apply_reserved())).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(move || child.disarm_reserved())).is_err());
     assert_eq!(identity(&f.cursor), applied);
     finish(f);
 }
@@ -295,7 +297,7 @@ fn prepaid_reserved_apply_consumes_the_final_generation_only_on_success() {
         assert_eq!(f.cursor.txid, last - 1);
         CursorCheckpoint::new_deferred(&mut f.cursor)
             .unwrap()
-            .apply_reserved();
+            .disarm_reserved();
         assert_eq!(f.cursor.txid, last);
         assert!(CursorCheckpoint::new_deferred(&mut f.cursor).is_none());
     });

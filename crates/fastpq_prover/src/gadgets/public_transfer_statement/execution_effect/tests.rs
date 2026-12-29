@@ -619,16 +619,43 @@ fn genuine_core_capture_preserves_all_effects_and_refuses_substitution() {
     for pair in compact.windows(2) {
         assert_eq!(pair[0].new_root, pair[1].old_root);
     }
+    // The second sort can move the last transfer ahead of mint and burn.
+    // Look up each original port by ordinal and leg, then follow the stored
+    // key index into the distinct-key array just as the preparer does.
+    let source =
+        execution_quantity_key_v1(&FastpqExecutionQuantityKeyV1::Balance(first.source.clone()))
+            .unwrap();
+    let destination = execution_quantity_key_v1(&FastpqExecutionQuantityKeyV1::Balance(
+        first.destination.clone(),
+    ))
+    .unwrap();
+    let supply = execution_quantity_key_v1(&FastpqExecutionQuantityKeyV1::Supply(
+        first.source.asset.clone(),
+    ))
+    .unwrap();
+    assert!(
+        prepared
+            .keys()
+            .windows(2)
+            .all(|pair| pair[0].key < pair[1].key)
+    );
     for ordinal in 0..4 {
         for leg in 0..2 {
-            assert_eq!(
-                prepared
-                    .rows()
-                    .iter()
-                    .filter(|row| row.effect_ordinal == ordinal && row.leg == leg)
-                    .count(),
-                1
-            );
+            let mut matching = prepared
+                .rows()
+                .iter()
+                .filter(|row| row.effect_ordinal == ordinal && row.leg == leg);
+            let row = matching.next().expect("one row for each original port");
+            assert!(matching.next().is_none());
+            let expected_key = match (ordinal, leg) {
+                (_, 0) => &source,
+                (0 | 3, 1) => &destination,
+                (1 | 2, 1) => &supply,
+                _ => unreachable!(),
+            };
+            let assigned = &prepared.keys()[row.key_index];
+            assert_eq!(&assigned.key, expected_key);
+            assert_eq!(assigned.path, row.update.path);
         }
     }
 
@@ -682,7 +709,10 @@ fn genuine_core_capture_preserves_all_effects_and_refuses_substitution() {
             "semantic mutation {mutation}"
         );
     }
-    assert_eq!(norito::encode_canonical(&(effects, inputs)).unwrap(), bytes);
+    assert_eq!(
+        norito::encode_canonical(&(effects, inputs, original_source_leaf)).unwrap(),
+        bytes
+    );
 }
 
 fn retire() -> FastpqExecutionEffectKindV1 {

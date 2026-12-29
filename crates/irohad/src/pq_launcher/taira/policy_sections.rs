@@ -59,7 +59,7 @@ pub(super) use manifests::{Renewal, check_folders};
 const HEADER: &str = "policy-sections v1";
 
 /// What is compared, in the order of the output. The first five are sections of the State root.
-/// The last two compare the selected network and local crypto defaults separately.
+/// The last two compare chain identity and local crypto defaults separately from State.
 /// Crypto admission and monetary policy come from committed State.
 const SECTIONS: [&str; 7] = [
     "state.oracle",
@@ -74,7 +74,7 @@ const SECTIONS: [&str; 7] = [
 /// What address literals depend on.
 const NETWORK: [&str; 2] = ["chain", "chain_discriminant"];
 
-/// The settings needed to compare State policy, network identity and local crypto defaults.
+/// Inputs for the five State sections, chain identity and local crypto defaults.
 pub(super) const POLICIES: [&str; 6] = [
     "chain",
     "chain_discriminant",
@@ -385,11 +385,14 @@ fn digests(seat: &Config, plain: &Config) -> io::Result<[[u8; 32]; 7]> {
             [0; 32],
         )
     };
-    // The loaded compliance files are a section of their own; here a constant stands for them.
-    let compliance = seat.nexus.compliance.enabled.then_some([0; 32]);
-    let nexus =
-        nexus_consensus_policy_digest_with_runtime_policies(&seat.nexus, None, compliance, None)
-            .map_err(|_| refused("the nexus settings have no canonical form"))?;
+    // The loaded compliance files have their own section. Use a constant for them here.
+    let nexus = nexus_consensus_policy_digest_with_runtime_policies(
+        &seat.nexus,
+        None,
+        seat.nexus.compliance.enabled.then_some([0; 32]),
+        None,
+    )
+    .map_err(|_| refused("the nexus settings have no canonical form"))?;
     let manifests = crate::freeze_lane_manifests_for_startup_replay(&seat.nexus)
         .map_err(|_| refused("a governed lane has no valid manifest in the configured folders"))?
         .baseline_consensus_policy_digest();

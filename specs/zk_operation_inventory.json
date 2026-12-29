@@ -13407,7 +13407,7 @@
      "crates/iroha_core_zk/src/ram_lfe_proof.rs",
      "crates/iroha_core_zk/src/ram_lfe_proof"
     ],
-    "census": {"blake2b": 1, "blake3": 3, "hkdf": 4, "iroha_hash": 1, "sha3_384": 19, "sha3_512": 3},
+    "census": {"blake2b": 1, "blake3": 3, "hkdf": 4, "iroha_hash": 1, "sha3_384": 21, "sha3_512": 3},
     "native": [
      {
       "role": "receipt associated data and output hashes",
@@ -13466,10 +13466,10 @@
       "symbol": "fn packed_hash<C: ConstraintSystem<Field = Gf256>>("
      },
      {
-      "role": "record, packed plaintext and running sum commitments across decryption blocks",
+      "role": "record, message and running sum commitments across client encryption and decryption blocks",
       "algorithm": "SHA3-384",
-      "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs",
-      "symbol": "hash(PACKED_DOMAIN, None, &packed),"
+      "path": "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs",
+      "symbol": "hash(W::MESSAGE_DOMAIN, None, &packed),"
      },
      {
       "role": "identifier from the function identity and ordered outputs",

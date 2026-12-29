@@ -1636,7 +1636,9 @@ def require_block_start_construction(state: str) -> None:
     # it is not a complete semantic proof of arbitrary Rust programs.
     for location, expected in (
         (path, "d694204747a41789095c7da99feef666ad4312e211f2ef1ae5af861ea8e1c4d8"),
-        (runtime_path, "e41e1b591e85ae5c2388051a9dc97fbdfc4e953de9352427db6172c7b8525d85"),
+        # The status projection takes the same World parameters directly.
+        # Block construction and its acquired owners are unchanged.
+        (runtime_path, "770e88992257a03184373d5fdcc9099addbc6d16052931e647bb4db8bf535aa0"),
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
         # Proposal readiness uses try_read(). Before projecting intents in wire
@@ -5262,6 +5264,52 @@ def require_encrypted_beacon_dkg_source(model: str, core: str) -> None:
         raise RuntimeError(f"{core_path}: geometry and original verifier must precede event admission")
 
 
+def require_transfer_payment_order(transfer: str, asset_path: str) -> None:
+    """Bind the consuming wrapper and both balance writers to the checked retail hook."""
+    def body(declaration: str) -> str:
+        method = mask_rust(rust_item(transfer, declaration, asset_path))
+        return compact_rust(method[method.index("{"):])
+
+    payment = "crate::retail_fee::record_payment("
+    principal = ".apply_prechecked_numeric_asset_transfer_delta_exact("
+    wrapper = body("fn apply(")
+    delegate = "self.apply_in_place(state_transaction)?;"
+    if (not wrapper.startswith("{" + delegate + "Ok(AppliedNumericTransfer{")
+            or wrapper.count(".apply_in_place(") != 1 or payment in wrapper or principal in wrapper):
+        raise RuntimeError(f"{asset_path}: transfer must propagate in-place apply before success")
+
+    # Match the whole prefix through the first write. A conditional, early return
+    # or swallowed error around either call must not satisfy an ordering check.
+    checks = {
+        "fn apply_in_place(": """
+            let current = self.ensure_current(state_transaction);
+            let retail_usage_update = self.retail_usage_update.take();
+            current?;
+        """,
+        "fn apply_after_batch_preflight(": """
+            debug_assert!(self.control_update.is_none(), "",);
+        """,
+    }
+    charge_and_apply = """
+        debug_assert!(self.numeric_spec.check(self.amount.as_numeric()).is_ok(), "",);
+        if self.retail_payment {
+            crate::retail_fee::record_payment(
+                state_transaction, &self.source_id, self.destination_id.account(), &self.amount,
+            )?;
+        }
+        state_transaction.world.apply_prechecked_numeric_asset_transfer_delta_exact(
+            &self.source_id, &self.destination_id, &self.amount, &self.prechecked_delta,
+            self.source_policy,
+        )?;
+    """
+    for declaration, check in checks.items():
+        apply = body(declaration)
+        prefix = compact_rust(mask_rust("{" + check + charge_and_apply))
+        if (not apply.startswith(prefix) or apply.count(payment) != 1
+                or apply.count(principal) != 1):
+            raise RuntimeError(f"{asset_path}: native assessment must precede principal transfer in {declaration}")
+
+
 def require_signed_deferred_authority_and_native_fees(
     fee: str, authority: str, retail: str, asset: str, transaction: str, core: str,
     admission_source: str,
@@ -5528,14 +5576,7 @@ def require_signed_deferred_authority_and_native_fees(
         "retail_payment: matches!(source_policy, NumericAssetTransferSourcePolicy::User"
         " | NumericAssetTransferSourcePolicy::PrivacyPoolDeposit(_))",
     ))
-    for declaration in ("fn apply(", "fn apply_after_batch_preflight("):
-        apply = item(transfer, declaration, asset_path)
-        require(asset_path, apply, (
-            "if self.retail_payment {crate::retail_fee::record_payment(state_transaction, &self.source_id, self.destination_id.account(), &self.amount,)?;}",
-            ".apply_prechecked_numeric_asset_transfer_delta_exact(",
-        ))
-        if apply.index("crate::retail_fee::record_payment(") > apply.index(".apply_prechecked_numeric_asset_transfer_delta_exact("):
-            raise RuntimeError(f"{asset_path}: native assessment must precede principal transfer")
+    require_transfer_payment_order(transfer, asset_path)
 
     admission = item(transaction, "pub(crate) fn validate_stateful_admission(", tx_path)
     require(tx_path, admission, (

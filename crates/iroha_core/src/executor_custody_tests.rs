@@ -178,7 +178,7 @@ fn a_live_amx_participation_blocks_executor_migration() {
     use iroha_data_model::sumeragi_amx::{AmxBeginV1, AmxGlobalEntryV1, SumeragiAmxState};
     use iroha_model_base::topology::DataSpaceId;
     with_escrow(AssetEscrowStatus::Released, |tx| {
-        *tx.world.sumeragi_amx.get_mut() = SumeragiAmxState {
+        let source = SumeragiAmxState {
             dataspaces: Vec::new(),
             transactions: vec![AmxGlobalEntryV1 {
                 begin: AmxBeginV1 {
@@ -194,6 +194,11 @@ fn a_live_amx_participation_blocks_executor_migration() {
                 decided: None,
             }],
         };
+        *tx.world.sumeragi_amx.get_mut() = crate::sumeragi::amx::RetainedGlobalAmx::admit(
+            &source,
+            tx.pipeline_ivm_prepared_cache.execution_budget(),
+        )
+        .unwrap();
         let raw = replacement();
         let mut executor = Executor::UserProvided(LoadedExecutor::load(raw.clone()).unwrap());
         assert!(

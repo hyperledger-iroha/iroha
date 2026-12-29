@@ -66,6 +66,7 @@ enum Transition {
     Identity,
     NativeProgress,
     RejectedRetry,
+    ExpiredRetry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
@@ -159,6 +160,12 @@ pub(super) enum Progress {
     Carrier {
         identity: TransactionIdentityV1,
         target_height: u64,
+    },
+    /// A contiguous exact-input walk crossed this signature-bound deadline.
+    /// The checkpoint is mandatory. A locator or local time cannot supply it.
+    ExpiredCarrier {
+        identity: TransactionIdentityV1,
+        expires_at_ms: u64,
     },
     /// Every non-genesis block through `inspected_height` was checked for this exact effect.
     /// A newer generic finality prefix cannot supply this contiguous inspection claim.
@@ -288,6 +295,7 @@ struct ActiveObservation {
     source_plan: Digest32,
     instruction: Hash,
     handoff_effect: Option<Hash>,
+    lifetime: Option<super::ledger::SignedLifetime>,
 }
 
 /// One route owns N ordinary carriers, one two-slot handoff group, one live slot and one staging slot.
@@ -385,8 +393,43 @@ impl PendingCustody {
             source_plan,
             instruction,
             handoff_effect,
+            lifetime: None,
         });
         Ok(lease)
+    }
+
+    /// Retain only the authenticated identity and its signed deadline for this
+    /// visit. The workflow reauthenticates its original wire after every restart.
+    pub(super) fn remember_lifetime(
+        &self,
+        key: &PendingKey,
+        lifetime: super::ledger::SignedLifetime,
+    ) -> Result<()> {
+        let mut active = self
+            .active_observation
+            .lock()
+            .map_err(|_| CustodyError::Conflict)?;
+        let observation = active.as_mut().ok_or(CustodyError::Binding)?;
+        if observation.source_plan != key.source_plan
+            || observation.instruction != key.instruction
+            || observation.file.upgrade().is_none()
+        {
+            return Err(CustodyError::Binding);
+        }
+        observation.lifetime = Some(lifetime);
+        Ok(())
+    }
+
+    pub(super) fn carrier_deadline(&self, identity: TransactionIdentityV1) -> Result<Option<u64>> {
+        let active = self
+            .active_observation
+            .lock()
+            .map_err(|_| CustodyError::Conflict)?;
+        Ok(active
+            .as_ref()
+            .filter(|visit| visit.file.upgrade().is_some())
+            .and_then(|visit| visit.lifetime)
+            .and_then(|lifetime| lifetime.deadline(identity)))
     }
 
     /// Clone only the active original native lock for one bounded worker job. This owner
@@ -519,6 +562,14 @@ impl PendingCustody {
                 Progress::Carrier { target_height, .. },
                 Some(height),
             ) => height >= 1 && *target_height >= 2 && height <= *target_height,
+            (
+                Slot::Pending(PendingKey {
+                    kind: PendingKind::Carrier | PendingKind::HandoffCarrier(_),
+                    ..
+                }),
+                Progress::ExpiredCarrier { .. },
+                Some(height),
+            ) => height >= 2,
             (
                 Slot::Pending(PendingKey {
                     kind: PendingKind::Handoff(_),
@@ -678,6 +729,16 @@ impl PendingCustody {
             Some((verifier, tip, proof)) => (Some(verifier), Some(tip), Some(proof)),
             None => (None, None, None),
         };
+        if let Progress::ExpiredCarrier {
+            identity,
+            expires_at_ms,
+        } = body.progress
+        {
+            let certified = tip.as_ref().ok_or(CustodyError::Binding)?;
+            if !super::ledger::verified_expiry(certified, identity, expires_at_ms)? {
+                return Err(CustodyError::Binding);
+            }
+        }
         Ok(Some(LoadedProgress {
             digest,
             progress: body.progress,
@@ -905,7 +966,7 @@ impl PendingCustody {
     }
 
     /// Bind actual journaled signed bytes before dispatch. A different identity requires
-    /// the explicit native-rejection gate; this method cannot reset an unresolved attempt.
+    /// a certified terminal result. This method cannot reset an unresolved attempt.
     pub(super) fn bind_signed_identity(
         &self,
         key: &PendingKey,
@@ -987,6 +1048,34 @@ impl PendingCustody {
         )
     }
 
+    /// The signed checkpoint records the old carrier's complete negative walk.
+    /// Re-import the proof before replacing it, even on a cold retry.
+    pub(super) fn rebind_after_durable_expiry(
+        &self,
+        key: &PendingKey,
+        expected: &Digest32,
+        identity: TransactionIdentityV1,
+    ) -> Result<Digest32> {
+        let slot = Slot::Pending(key.clone());
+        let current = self.load(&slot)?.ok_or(CustodyError::Binding)?;
+        if current.digest != *expected {
+            return Err(CustodyError::Conflict);
+        }
+        if !matches!(current.progress, Progress::ExpiredCarrier { identity: old, .. } if old != identity)
+            || identity.signed_transaction_hash != identity.entrypoint_hash
+        {
+            return Err(CustodyError::Binding);
+        }
+        self.publish_body(
+            &slot,
+            Some(expected),
+            Progress::SignedCarrier { identity },
+            None,
+            None,
+            Transition::ExpiredRetry,
+        )
+    }
+
     fn publish_body(
         &self,
         slot: &Slot,
@@ -1045,7 +1134,29 @@ impl PendingCustody {
                 Some(Progress::Carrier { .. }),
                 Progress::SignedCarrier { .. },
                 Transition::RejectedRetry,
+            )
+            | (
+                Some(Progress::ExpiredCarrier { .. }),
+                Progress::SignedCarrier { .. },
+                Transition::ExpiredRetry,
             ) => true,
+            (
+                Some(Progress::Carrier { identity: old, .. }),
+                Progress::ExpiredCarrier {
+                    identity: new,
+                    expires_at_ms,
+                },
+                Transition::NativeProgress,
+            ) => {
+                old == new
+                    && self.carrier_deadline(*old)? == Some(*expires_at_ms)
+                    && current
+                        .as_ref()
+                        .and_then(|saved| saved.height)
+                        .is_some_and(|previous| {
+                            height == Some(previous) || height == previous.checked_add(1)
+                        })
+            }
             (
                 Some(
                     Progress::SignedCarrier { identity: old }
@@ -1053,7 +1164,13 @@ impl PendingCustody {
                 ),
                 Progress::Carrier { identity: new, .. },
                 Transition::NativeProgress,
-            ) => old == new,
+            ) => {
+                // The original genesis cannot contain a relay carrier. From
+                // there a checkpoint may only advance one inspected block.
+                // A corrected locator can still restart an earlier walk.
+                let previous = current.as_ref().and_then(|saved| saved.height).unwrap_or(1);
+                old == new && height.is_some_and(|next| next <= previous.saturating_add(1))
+            }
             _ => false,
         };
         if !permitted {

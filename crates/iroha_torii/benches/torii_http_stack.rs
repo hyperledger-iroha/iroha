@@ -7,6 +7,10 @@
 //! that shared overhead. `pipeline_miss` also measures a local transaction status
 //! lookup for a hash absent from the signed genesis fixture.
 //!
+//! Load probes have fixed expected HTTP statuses. An in-process status probe
+//! reports a cold State-busy or deadline refusal and requires the next setup
+//! request to succeed. Timed requests are never retried.
+//!
 //! `TORII_HTTP_STACK_MODE` selects what the binary does:
 //! - unset or `criterion`: Criterion benchmarks of one in-process request per probe.
 //! - `mcp`: sequential stateless MCP POSTs through the in-process router (select methods with
@@ -22,6 +26,11 @@
 //!   separately. Every phase must still return the expected status.
 //!   Selecting both `livez` and `metrics` also measures one liveness client while the
 //!   other connections scrape Prometheus, to expose HTTP worker starvation.
+//!   For /livez, /status, /metrics and mixed liveness, `latency_attribution` compares
+//!   counts above matching thresholds on the socket and inside HTTP middleware.
+//!   The server interval includes pre-authentication through response construction.
+//!   It excludes outer layers, recording metrics, socket delivery and client scheduling.
+//!   Counts are aggregate distributions, not paired timings of individual requests.
 //! - `dump`: canonical responses for a fixed request matrix, for byte comparison of two
 //!   builds.
 //!
@@ -77,6 +86,9 @@ use tokio::{
     net::TcpStream,
 };
 use tower::ServiceExt as _;
+
+#[path = "torii_http_stack/attribution.rs"]
+mod attribution;
 
 #[path = "torii_http_stack/mcp.rs"]
 mod mcp;
@@ -569,6 +581,7 @@ fn socket_request(probe: &Probe) -> Vec<u8> {
 /// Owners that must outlive every request sent to the router under test.
 struct Fixture {
     torii: Option<Torii>,
+    metrics: Arc<Metrics>,
     _chain: CertifiedTestChain,
     _data_dir: test_utils::TestDataDirGuard,
     _kiso_child: Child,
@@ -632,8 +645,9 @@ fn build_fixture(address: Option<SocketAddr>) -> Fixture {
     ));
     let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
     let local_peer_id = chain.validators()[0].0.clone();
+    let metrics = Arc::new(Metrics::default());
     let (telemetry, telemetry_child) = core_telemetry::start(
-        Arc::new(Metrics::default()),
+        Arc::clone(&metrics),
         chain.state().clone(),
         chain.kura().clone(),
         queue.clone(),
@@ -665,6 +679,7 @@ fn build_fixture(address: Option<SocketAddr>) -> Fixture {
     .with_local_peer_id(local_peer_id);
     Fixture {
         torii: Some(torii),
+        metrics,
         _chain: chain,
         _data_dir: data_dir,
         _kiso_child: kiso_child,
@@ -695,8 +710,8 @@ fn build_in_process() -> InProcess {
     }
 }
 
-/// Send one request in process and return its status and collected body length.
-async fn send_in_process(router: Router, probe: &Probe) -> (u16, usize) {
+/// Send one request in process and return its status and collected body.
+async fn send_in_process(router: Router, probe: &Probe) -> (u16, axum::body::Bytes) {
     let response = router
         .oneshot(in_process_request(probe))
         .await
@@ -711,7 +726,21 @@ async fn send_in_process(router: Router, probe: &Probe) -> (u16, usize) {
         .await
         .expect("collect probe response")
         .to_bytes();
-    (status, body.len())
+    (status, body)
+}
+
+async fn warm_in_process(router: &Router, probe: &Probe) -> (u16, usize) {
+    let mut setup = attribution::Warmup::default();
+    for _ in 0..2 {
+        let (status, body) = send_in_process(router.clone(), probe).await;
+        if setup.observe(probe.name, status, &body) {
+            break;
+        }
+    }
+    (
+        attribution::expected_status(probe.name),
+        setup.finish(probe.name, 1),
+    )
 }
 
 fn worker_threads() -> usize {
@@ -737,13 +766,12 @@ fn run_criterion() {
         let mut group = criterion.benchmark_group("torii_http_stack_in_process");
         for probe in selected_probes(LOAD_PROBES) {
             let router = in_process.router.clone();
-            let (expected_status, _) = runtime.block_on(send_in_process(router.clone(), &probe));
+            let (expected_status, _) = runtime.block_on(warm_in_process(&router, &probe));
             group.bench_function(probe.name, |bencher| {
                 bencher.iter(|| {
-                    let (status, length) =
-                        runtime.block_on(send_in_process(router.clone(), &probe));
+                    let (status, body) = runtime.block_on(send_in_process(router.clone(), &probe));
                     assert_eq!(status, expected_status, "probe status changed under load");
-                    std::hint::black_box(length)
+                    std::hint::black_box(body.len())
                 });
             });
         }
@@ -811,11 +839,16 @@ fn run_profile() {
     let duration = measured_duration();
     for probe in selected_probes(LOAD_PROBES) {
         let router = in_process.router.clone();
-        let (status, body_length) = runtime.block_on(send_in_process(router.clone(), &probe));
+        let (status, body_length) = runtime.block_on(warm_in_process(&router, &probe));
         // Warm caches, lazily registered metric children and rate-limit buckets.
         runtime.block_on(async {
             for _ in 0..2_000 {
-                send_in_process(router.clone(), &probe).await;
+                let (actual, _) = send_in_process(router.clone(), &probe).await;
+                assert_eq!(
+                    actual, status,
+                    "unexpected in-process response to {}",
+                    probe.name
+                );
             }
         });
         // Allocation pass: one task, counters enabled only around the requests.
@@ -824,7 +857,12 @@ fn run_profile() {
             let bytes_before = ALLOCATED_BYTES.load(Ordering::Relaxed);
             COUNT_ALLOCATIONS.store(true, Ordering::Relaxed);
             for _ in 0..ALLOCATION_SAMPLE_REQUESTS {
-                send_in_process(router.clone(), &probe).await;
+                let (actual, _) = send_in_process(router.clone(), &probe).await;
+                assert_eq!(
+                    actual, status,
+                    "unexpected in-process response to {}",
+                    probe.name
+                );
             }
             COUNT_ALLOCATIONS.store(false, Ordering::Relaxed);
             (
@@ -1034,6 +1072,7 @@ async fn liveness_during_scrapes(
     connections: usize,
     duration: Duration,
     metrics_request: &Arc<Vec<u8>>,
+    metrics: &Metrics,
 ) {
     let livez = Arc::new(socket_request(&get("livez", "/livez", true)));
     let mut clients = Vec::with_capacity(connections);
@@ -1045,6 +1084,7 @@ async fn liveness_during_scrapes(
         assert_eq!(read_socket_response(&mut stream, &mut buffer).await.0, 200);
         clients.push((stream, buffer, request));
     }
+    let window = attribution::Window::start(&metrics.torii_http_request_duration_seconds, "/livez");
     let start = Instant::now();
     let deadline = start + duration;
     let mut workers: Vec<_> = clients
@@ -1078,6 +1118,7 @@ async fn liveness_during_scrapes(
         p999_label(summary.p999_us),
         summary.max_us,
     );
+    window.report("mixed", "livez", connections, &latencies, 0);
 }
 
 /// Connection setup cost: every request opens a fresh TCP connection, so the accept
@@ -1174,21 +1215,14 @@ fn run_socket(mcp_mode: bool) {
     let measure_interference = connections > 1 && probes.iter().any(|probe| probe.name == "livez");
     for probe in probes {
         let request = Arc::new(socket_request(&probe));
-        // A transient admission failure must never become the expected response.
-        let status = match probe.name {
-            "livez" | "health" | "api_version" | "status" | "status_weighted" | "metrics" => 200,
-            "pipeline_miss" | "not_found" => 404,
-            name => panic!("missing expected HTTP status for {name}"),
-        };
+        let status = attribution::expected_status(probe.name);
         for (phase_index, concurrency) in [1, connections].into_iter().enumerate() {
             // Warm shared caches on the first stream and exercise every subsequent
             // connection once before starting the common deadline. Prepare them on
             // the caller so a failed connection cannot strand workers at a barrier.
             let warmups = if phase_index == 0 { 500 } else { 1 };
             let mut sockets = Vec::with_capacity(concurrency);
-            let mut body_length = None;
-            let mut busy_warmups = 0;
-            let mut expired_warmups = 0;
+            let mut setup = attribution::Warmup::default();
             client_runtime.block_on(async {
                 for _ in 0..concurrency {
                     let mut stream = connect(address, nodelay).await;
@@ -1197,49 +1231,18 @@ fn run_socket(mcp_mode: bool) {
                         stream.write_all(&request).await.expect("write request");
                         let (actual, length) = read_socket_response(&mut stream, &mut buffer).await;
                         let body = &buffer[buffer.len() - length..];
-                        // Never infer a healthy status from a transient refusal.
-                        if matches!(probe.name, "status" | "status_weighted") && actual == 503 {
-                            let error: iroha_torii_shared::ErrorEnvelope =
-                                norito::json::from_slice(body).expect("JSON status refusal");
-                            match StatusFailureReason::from_code(error.code()) {
-                                Some(StatusFailureReason::StateBusy) => busy_warmups += 1,
-                                Some(StatusFailureReason::DeadlineElapsed) => expired_warmups += 1,
-                                _ => panic!("unexpected status refusal: {}", error.code()),
-                            }
-                            continue;
-                        }
-                        assert_eq!(
-                            actual,
-                            status,
-                            "unexpected {} warmup status, body = {}",
-                            probe.name,
-                            String::from_utf8_lossy(body)
-                        );
-                        body_length = Some(length);
-                    }
-                    // An unmounted route also returns 404. Validate the typed error
-                    // once outside the timed loop so it cannot pass for a lookup.
-                    if phase_index == 0 && probe.name == "pipeline_miss" {
-                        let error: iroha_torii_shared::ErrorEnvelope = norito::json::from_slice(
-                            &buffer[buffer.len() - body_length.unwrap()..],
-                        )
-                        .expect("JSON transaction status error");
-                        assert_eq!(
-                            error.code(),
-                            iroha_torii_shared::PIPELINE_TRANSACTION_STATUS_NOT_FOUND_CODE
-                        );
+                        setup.observe(probe.name, actual, body);
                     }
                     sockets.push((stream, buffer));
                 }
             });
-            if busy_warmups != 0 || expired_warmups != 0 {
-                eprintln!(
-                    "torii_http_stack mode=warmup probe={} concurrency={concurrency} requests={} status_state_busy={busy_warmups} status_deadline_elapsed={expired_warmups}",
-                    probe.name,
-                    warmups * concurrency,
-                );
-            }
-            let body_length = body_length.expect("no successful warmup responses");
+            let body_length = setup.finish(probe.name, concurrency);
+            let window = matches!(probe.path, "/livez" | "/status" | "/metrics").then(|| {
+                attribution::Window::start(
+                    &fixture.metrics.torii_http_request_duration_seconds,
+                    probe.path,
+                )
+            });
             let before = Counters::now();
             let started = Instant::now();
             let deadline = started + duration;
@@ -1300,6 +1303,9 @@ fn run_socket(mcp_mode: bool) {
                 p999_label(summary.p999_us),
                 summary.max_us,
             );
+            if let Some(window) = window {
+                window.report("socket", probe.name, concurrency, &latencies, unexpected);
+            }
             // Let the listener retire the closed connections so the next phase stays
             // inside the default per-IP connection admission bound.
             std::thread::sleep(PHASE_SETTLE);
@@ -1313,6 +1319,7 @@ fn run_socket(mcp_mode: bool) {
                 connections,
                 duration,
                 &request,
+                &fixture.metrics,
             ));
             std::thread::sleep(PHASE_SETTLE);
         }

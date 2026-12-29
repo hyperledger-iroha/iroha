@@ -449,6 +449,7 @@ mod tests {
         );
         let spartan_lifecycle = activate_for_testing("iroha.kagemusha.spartan.v1", &post_lifecycle);
         let spartan_combined = activate_for_testing("iroha.kagemusha.spartan.v1", &post_combined);
+        let signing_keys = activate_for_testing("iroha.account.signing_key.v1", &post_combined);
         assert_eq!(time_then_ironwood, ironwood_then_time);
         let mut selections = vec![
             catalog.lifecycle.clone(),
@@ -562,6 +563,9 @@ mod tests {
         stock.extend(spartan_kernel.iter().map(migrate));
         selections.extend(stock);
         selections.extend(spartan_kernel);
+        // Core emits this binding set by upgrading the installed Parliament + keys root.
+        // Composing the same owners in reverse order must yield the identical SDK pin.
+        selections.push(signing_keys);
         assert_eq!(
             SUPPORTED_LIFECYCLE_PAIRS,
             selections.iter().map(pair).collect::<Vec<_>>()
@@ -702,6 +706,39 @@ mod tests {
             assert!(invalid.plan.validate().is_err());
             assert!(invalid.verify().is_err());
         }
+    }
+
+    #[test]
+    fn lifecycle_activation_pins_the_signing_key_owner_and_interface() {
+        use iroha_data_model::isi::account_signing_key::SetAccountSigningKeyV1;
+        pyo3::Python::initialize();
+        let [combined, _] = merged_selections_for_testing();
+        let parliament =
+            activate_for_testing("iroha.governance.parliament.anonymous.v1", &combined);
+        let selected = activate_for_testing("iroha.account.signing_key.v1", &parliament);
+        let owners = lifecycle_binding_owners(&selected).unwrap();
+        let key = owners.signing_key.unwrap();
+        let index = selected
+            .bindings
+            .iter()
+            .position(|binding| binding.wire_id == SetAccountSigningKeyV1::WIRE_ID)
+            .unwrap();
+        assert_eq!(selected.bindings[index].implementation, key);
+        let mut crossed = witness_for_selection(selected.clone());
+        assert_eq!(crossed.selected_identity().unwrap(), selected.id().unwrap());
+        crossed.selection.bindings[index].interface = parliament.bindings[0].interface;
+        assert_eq!(lifecycle_binding_owners(&crossed.selection), Some(owners));
+        assert!(crossed.selected_identity().is_err());
+
+        let mut crossed = witness_for_selection(selected);
+        let foreign = combined.bindings[0].implementation;
+        assert_ne!(key, foreign);
+        crossed.selection.bindings[index].implementation = foreign;
+        let slot = crossed.selection.active.binary_search(&key).unwrap();
+        crossed.selection.active[slot] = foreign;
+        crossed.selection.active.sort_unstable();
+        assert!(lifecycle_binding_owners(&crossed.selection).is_some());
+        assert!(crossed.selected_identity().is_err());
     }
 
     #[test]

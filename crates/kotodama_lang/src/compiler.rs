@@ -573,6 +573,74 @@ fn emit_get_private_input_arguments(
 fn push_syscall(code: &mut Vec<u8>, number: u32) {
     push_word(code, isa::encode_scall(number));
 }
+/// Borrow one exact signed-spend TLV from a published byte argument in r10.
+///
+/// A public record can nearly fill the V1 heap. Normalizing and unwrapping it
+/// into two new allocations would make a full proof impossible to stage. Check
+/// the inner extent before asking the host to authenticate the bounded view.
+fn emit_anchored_spend_view(
+    code: &mut Vec<u8>,
+    base: u8,
+    length: u8,
+    word: u8,
+    immediately_staged: bool,
+) -> Result<(), String> {
+    use instruction::wide::arithmetic::{ANDI, OR, SLL, SRL};
+    let require = |code: &mut Vec<u8>, condition, left, right| -> Result<(), String> {
+        push_word(code, isa::encode_branch_rv(condition, left, right, 8)?);
+        push_syscall(code, syscalls::SYSCALL_ABORT);
+        Ok(())
+    };
+    let [high, low] = (PointerType::AxtAnchoredSpendV1 as u16).to_be_bytes();
+    let overhead = ivm_abi::entrypoint::ENTRYPOINT_RETURN_TLV_ENVELOPE_BYTES_V1 as i64;
+    emit_addi(code, base, 10, 0);
+    // Publication has already authenticated the outer TLV. Read its length
+    // from that header instead of metering the full payload a second time.
+    require(code, 0x1, base, 0)?; // publication preserves a null pointer
+    let read_length = |code: &mut Vec<u8>, shift| {
+        emit_addi(code, 11, 0, shift);
+        push_word(code, isa::encode_rr(SRL, word, word, 11));
+        emit_addi(code, 10, 0, 0);
+        for _ in 0..4 {
+            emit_addi(code, 11, 0, 8);
+            push_word(code, isa::encode_rr(SLL, 10, 10, 11));
+            push_word(code, isa::encode_ri(ANDI, 11, word, 255));
+            push_word(code, isa::encode_rr(OR, 10, 10, 11));
+            emit_addi(code, 11, 0, 8);
+            push_word(code, isa::encode_rr(SRL, word, word, 11));
+        }
+    };
+    push_word(code, isa::encode_load64(word, base, 0)?);
+    read_length(code, 24);
+    emit_addi(code, 11, 0, overhead);
+    require(code, 0x7, 10, 11)?; // unsigned >=
+    emit_addi(code, length, 10, -overhead);
+
+    // Published host TLVs start on eight-byte boundaries. The inner type
+    // straddles the two little-endian words at offsets 0 and 8. Only read
+    // aligned words, wholly inside the authenticated outer frame.
+    push_word(code, isa::encode_load64(word, base, 0)?);
+    emit_addi(code, 11, 0, 56);
+    push_word(code, isa::encode_rr(SRL, 10, word, 11));
+    emit_addi(code, 11, 0, i64::from(high));
+    require(code, 0x0, 10, 11)?;
+    push_word(code, isa::encode_load64(word, base, 8)?);
+    push_word(code, isa::encode_ri(ANDI, 10, word, 255));
+    emit_addi(code, 11, 0, i64::from(low));
+    require(code, 0x0, 10, 11)?;
+
+    // Skip the low type byte and version. Decode the four big-endian
+    // length bytes and require the inner TLV to exhaust the outer payload.
+    read_length(code, 16);
+    require(code, 0x0, 10, length)?;
+    emit_addi(code, 10, base, 7);
+    // STAGE authenticates this exact view before decoding or recording it.
+    // For any other use, authenticate the view before it can escape.
+    if !immediately_staged {
+        push_syscall(code, syscalls::SYSCALL_INPUT_PUBLISH_TLV);
+    }
+    Ok(())
+}
 fn emit_addi_inplace(code: &mut Vec<u8>, reg: u8, mut value: i64) {
     while value != 0 {
         let chunk = isa::chunk_immediate(value);
@@ -6420,8 +6488,22 @@ impl Compiler {
                                 push_word(&mut code, isa::encode_addi(10, rs, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
-                            emit_addi(&mut code, 11, 0, type_id as i64);
-                            code.extend_from_slice(&pointer_from_bytes);
+                            if *kind == DRK::AxtAnchoredSpendV1 {
+                                let immediately_staged = matches!(
+                                    bb.instrs.get(instruction_index + 1),
+                                    Some(Instr::StageAnchoredSpend { spend }) if spend == dest
+                                );
+                                emit_anchored_spend_view(
+                                    &mut code,
+                                    scratch1,
+                                    scratch2,
+                                    scratchd,
+                                    immediately_staged,
+                                )?;
+                            } else {
+                                emit_addi(&mut code, 11, 0, type_id as i64);
+                                code.extend_from_slice(&pointer_from_bytes);
+                            }
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::PointerEq { dest, left, right } => {
@@ -7885,7 +7967,15 @@ impl Compiler {
                         }
                         Instr::StageAnchoredSpend { spend } => {
                             load_pointer(spend, 10, scratch1, DRK::AxtAnchoredSpendV1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
+                            // A fresh view is already in the owned argument buffer.
+                            // Literal and other pointer sources still need publication.
+                            if !matches!(
+                                instruction_index.checked_sub(1).and_then(|i| bb.instrs.get(i)),
+                                Some(Instr::PointerFromNorito { dest, kind: DRK::AxtAnchoredSpendV1, .. })
+                                    if dest == spend
+                            ) {
+                                code.extend_from_slice(&publish_tlv);
+                            }
                             push_syscall(&mut code, syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND);
                         }
                         Instr::VerifyDsProof { dsid, proof } => {

@@ -120,9 +120,15 @@ fn an_address_that_is_damaged_foreign_or_elsewhere_is_refused_by_the_name_of_its
         )),
         "the address table does not have the account in this setting: torii.faucet.authority"
     );
-    // Nobody has looked at what the node does with an account in these settings.
+    // Unrecognized settings, including retired staking fields, cannot supply accounts.
     let elsewhere = "an address of the old release stands where no account is expected: ";
-    for path in ["torii.faucet.note", "network.peers.[]", "torii.*.authority"] {
+    for path in [
+        "torii.faucet.note",
+        "network.peers.[]",
+        "torii.*.authority",
+        "nexus.staking.stake_escrow_account_id",
+        "nexus.staking.slash_sink_account_id",
+    ] {
         let file = one(path, &format!("see {old}, please"));
         let name = path.replace(".[]", "[]");
         assert_eq!(

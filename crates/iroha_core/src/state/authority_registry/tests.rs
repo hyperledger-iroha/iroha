@@ -73,6 +73,16 @@ fn authority_registry_declares_every_owner_and_typed_canonical_schema() {
         nominal_name(),
         norito::schema::identity::nominal_name::<crate::sumeragi::amx::RetainedNativeAmx>(),
     );
+    let Role::Canonical(Canonical::Cell(Schema::Norito { nominal_name, .. })) =
+        fields()["world.sumeragi_amx"].role
+    else {
+        panic!("the Global AMX coordinator must retain its typed canonical owner");
+    };
+    assert_eq!(
+        nominal_name(),
+        norito::schema::identity::nominal_name::<iroha_data_model::sumeragi_amx::SumeragiAmxState>(
+        ),
+    );
     assert_eq!(super::runtime::RUNTIME_FIELDS.len(), 10);
     assert_eq!(
         STATE_FIELDS.len(),

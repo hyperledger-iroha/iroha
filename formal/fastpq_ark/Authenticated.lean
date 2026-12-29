@@ -1,10 +1,10 @@
 import Machine
-import Fastpq.Security.Payment
+import Fastpq.Security.ReturnedPayment
 
-/-! Restrict the linked effect experiment to an authenticated transfer
-selected from the captured block. The decoder must complete its field
-visits. A bad outcome lacks a corresponding authenticated execution
-witness for that exact submission. -/
+/-! The signed transfer occupies a specific position in the captured block.
+Admission binds the replay index and fees to that position. The verifier
+counts the work, checks the local releases and reads the caller bytes. A bad outcome
+lacks an authenticated execution witness for that same submission. -/
 
 namespace Fastpq.Security.Authenticated
 open FieldRealization FixedAirInputs VerifierSchedule
@@ -20,6 +20,7 @@ structure Input where
   shift : UInt64
   signed : NoritoProof.Bytes
   text : Payment.Text
+  origin : BlockReader.Context
   evidence : AuthenticatedExecution.Evidence
   resources : NativeAdmission.Resources NoritoProof.Bytes
 
@@ -29,11 +30,11 @@ variable (p : NoritoProof.Bytes) (h : Program) (sheet : Sheet) {σ : Type}
 
 def wins (a : Input) (calls : Oracle.Table) :=
   Link.NativeLoading.placement a.shift ∧
-  Payment.admitted a.text a.signed a.evidence a.request a.item.1.source ∧
-  (¬ ∃ r, Payment.Corresponds a.text a.signed a.evidence a.request profile h.code sheet a.item.1.source r) ∧
+  BlockReader.admitted a.origin a.text a.signed a.evidence a.request a.item.1.source ∧
+  (¬ ∃ r, BlockReader.Corresponds a.origin a.text a.signed a.evidence a.request profile h.code sheet a.item.1.source r) ∧
   a.item.1.env = Runtime.environment a.resources.thread a.resources.layout
     a.resources.archive a.resources.metered ∧
-  (Link.LoadedImage.accepts profile p h a.item.1 calls a.item.2 raw f .effect a.shift = true ∧
+  (ReturnedPayment.accepts profile p h a.item.1 calls .effect a.item.2 raw f a.shift = true ∧
     ∃ d, NoritoScope.decode a.item.1.env
       (Implementation.wire p (Codegen.submitted a.item.1 a.item.2)) = some d ∧
       Runtime.Vec.available a.resources.alloc 0 (Runtime.Vec.requests a.resources.layout d) = true ∧
@@ -41,25 +42,27 @@ def wins (a : Input) (calls : Oracle.Table) :=
 
 theorem resource_event (a : Input) (calls : Oracle.Table) :
     wins p h sheet f raw a calls ↔ Link.NativeLoading.placement a.shift ∧
-    Payment.admitted a.text a.signed a.evidence a.request a.item.1.source ∧
-    (¬ ∃ r, Payment.Corresponds a.text a.signed a.evidence a.request profile h.code sheet a.item.1.source r) ∧
-    Payment.completed profile p h a.item.1 calls a.item.2 a.resources := by
-  rw [Payment.completed_iff]
+    BlockReader.admitted a.origin a.text a.signed a.evidence a.request a.item.1.source ∧
+    (¬ ∃ r, BlockReader.Corresponds a.origin a.text a.signed a.evidence a.request profile h.code sheet a.item.1.source r) ∧
+    NativePayment.completed profile p h a.item.1 calls a.item.2 a.resources := by
+  rw [NativePayment.completed_iff]
   unfold wins
   refine and_congr_right fun _ => and_congr_right fun _ => and_congr_right fun _ => ?_
+  rw [ReturnedPayment.accepts_eq]
   constructor
   · rintro ⟨env,ok⟩
     exact ⟨env,(NativeAdmission.decision_iff profile p h a.item.1 calls a.item.2 raw f .effect
       a.shift a.resources.read a.resources.alloc a.resources.thread a.resources.layout
       a.resources.archive a.resources.start a.resources.metered env).mp ok⟩
-  · exact fun ok => ⟨ok.1,NativeAdmission.loaded profile p h a.item.1 calls a.item.2 raw f
-      .effect a.shift a.resources ok⟩
+  · intro ok
+    exact ⟨ok.1,NativeAdmission.loaded profile p h a.item.1 calls a.item.2 raw f .effect
+      a.shift a.resources ok⟩
 
 theorem subset (a : Input) (calls : Oracle.Table) :
     wins p h sheet f raw a calls → Machine.wins p h sheet f raw .effect a.item calls := by
   rintro ⟨_,g,no,_,ok,_⟩
-  rw [Link.LoadedImage.accepts_eq] at ok
-  exact ⟨fun sat => no ((Payment.pointwise g).mp sat),ok⟩
+  rw [ReturnedPayment.accepts_eq,Link.LoadedImage.accepts_eq] at ok
+  exact ⟨fun sat => no ((BlockReader.pointwise g).mp sat),ok⟩
 
 variable (submit : Nat → Oracle.Table → Input)
 

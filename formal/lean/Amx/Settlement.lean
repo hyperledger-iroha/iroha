@@ -6,6 +6,9 @@ import Iroha.Isi.Amx.Balances
 Delivery is an attempt to execute Settle. Its certificate, transcript, fees and
 checked custody transfer are explicit inputs to progress. -/
 
+-- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::fn authenticated_global_source(
+-- Rust: crates/iroha_core/src/sumeragi/certified_chain/amx_parent.rs::fn start(
+-- Rust: crates/iroha_core/src/sumeragi/certified_chain/amx_parent.rs::fn authenticate_successor(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn retain_escrow(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn release_removed<T>(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn copy(

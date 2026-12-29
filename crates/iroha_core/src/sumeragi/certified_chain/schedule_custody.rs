@@ -25,16 +25,19 @@ pub(super) fn retained_schedule_bytes() -> Option<usize> {
     let prefix = committee
         .checked_mul(PREFIX_SLOTS)?
         .checked_add(prefix_slot_bytes()?)?;
-    // Each result can carry current, two Ready slots, boundary.next and
-    // boundary.preparation. Only the latter has two election bond quantities.
-    // Canonical BigInt decoding materializes exactly the native digits of
-    // each bounded magnitude. Reserve their maximum even when stored inline.
-    let outcome = committee
-        .checked_mul(5)?
-        .checked_add(MAX_MANTISSA_BYTES.checked_mul(2)?)?;
     committee
         .checked_add(prefix.checked_mul(2)?)?
-        .checked_add(outcome.checked_mul(2)?)
+        .checked_add(outcome_bytes()?.checked_mul(2)?)
+}
+
+/// One outcome can carry current, two Ready slots, boundary.next and
+/// boundary.preparation. Only the latter has two election bond quantities.
+/// Canonical BigInt decoding materializes exactly the native digits of
+/// each bounded magnitude. Reserve their maximum even when stored inline.
+pub(super) fn outcome_bytes() -> Option<usize> {
+    query_reader::maximum_committee_bytes()?
+        .checked_mul(5)?
+        .checked_add(MAX_MANTISSA_BYTES.checked_mul(2)?)
 }
 
 type Check = Result<(), ExecutionAttemptError<ChainReadError>>;

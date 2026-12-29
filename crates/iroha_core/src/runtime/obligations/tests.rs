@@ -767,10 +767,15 @@ fn only_a_live_amx_participation_of_the_world_is_acted_on() {
         "no participant is installed"
     );
 
-    *stx.world.sumeragi_amx.get_mut() = coordinator(vec![
+    let source = coordinator(vec![
         global_entry(1, None),
         global_entry(2, Some(AmxOutcomeV1::Abort)),
     ]);
+    *stx.world.sumeragi_amx.get_mut() = crate::sumeragi::amx::RetainedGlobalAmx::admit(
+        &source,
+        stx.pipeline_ivm_prepared_cache.execution_budget(),
+    )
+    .unwrap();
     let native = native_participant(&[(3, None), (4, Some(AmxOutcomeV1::Commit))]);
     *stx.world.sumeragi_amx_participant.get_mut() = crate::sumeragi::amx::RetainedNativeAmx::admit(
         &native,

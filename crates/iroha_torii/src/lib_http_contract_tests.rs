@@ -1,5 +1,54 @@
 // Crate-root HTTP middleware, metadata and response-contract test modules.
 
+// Focused routers below and in the other HTTP tests mount individual
+// policies without requiring a complete AppState or route catalog.
+#[cfg(test)]
+async fn attach_request_id(
+    mut req: axum::http::Request<Body>,
+    next: Next,
+) -> Result<AxResponse, Infallible> {
+    let request_id = install_request_id(&mut req);
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .insert(HeaderName::from_static(REQUEST_ID_HEADER), request_id);
+    Ok(response)
+}
+
+#[cfg(test)]
+async fn enforce_required_api_token_private_no_store(
+    State(app): State<SharedAppState>,
+    req: axum::http::Request<Body>,
+    next: Next,
+) -> Result<AxResponse, Infallible> {
+    let public_path = app.require_api_token && is_public_sorafs_gateway_path(&req);
+    let mut response = next.run(req).await;
+    apply_listener_cache_policy(&app, public_path, &mut response);
+    Ok(response)
+}
+
+#[cfg(test)]
+async fn attach_matched_route_metadata(
+    State(index): State<MountedRouteIndex>,
+    mut req: axum::http::Request<Body>,
+    next: Next,
+) -> Result<AxResponse, Infallible> {
+    let metadata = install_matched_route_metadata(&index, &mut req);
+    let mut response = next.run(req).await;
+    response.extensions_mut().insert(metadata);
+    Ok(response)
+}
+
+#[cfg(test)]
+async fn enforce_catalog_private_no_store(
+    req: axum::http::Request<Body>,
+    next: Next,
+) -> Result<AxResponse, Infallible> {
+    let mut response = next.run(req).await;
+    apply_catalog_cache_policy(&mut response);
+    Ok(response)
+}
+
 #[cfg(test)]
 mod matched_route_metadata_tests {
     use super::*;
@@ -242,16 +291,8 @@ mod matched_route_metadata_tests {
                 enforce_api_token,
             ))
             .layer(axum::middleware::from_fn_with_state(
-                manifest.route_index(),
-                attach_matched_route_metadata,
-            ))
-            .layer(axum::middleware::from_fn_with_state(
-                app.clone(),
-                mark_host_selected_sorafs_route,
-            ))
-            .layer(axum::middleware::from_fn_with_state(
-                app.clone(),
-                enforce_required_api_token_private_no_store,
+                (app.clone(), manifest.route_index()),
+                with_http_request_context,
             ))
             .with_state(app);
 
@@ -306,12 +347,14 @@ mod matched_route_metadata_tests {
                 Request::builder()
                     .uri("/v1/tests/items/customer-secret")
                     .header(header::HOST, "site.example")
+                    .header(REQUEST_ID_HEADER, "blocked-123")
                     .body(Body::empty())
                     .expect("catalog request"),
             )
             .await
             .expect("catalog response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[REQUEST_ID_HEADER], "blocked-123");
         let metadata = response
             .extensions()
             .get::<MatchedRouteMetadata>()
@@ -326,6 +369,8 @@ mod matched_route_metadata_tests {
     async fn credential_exchange_overwrites_conflicting_inner_cache_policy() {
         use http_body_util::BodyExt as _;
 
+        let app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
+        assert!(!app.require_api_token);
         let mut builder = RouterBuilder::new(
             (),
             RouteCatalog::new(&[CREDENTIAL_EXCHANGE]),
@@ -334,35 +379,45 @@ mod matched_route_metadata_tests {
         .expect("valid credential-exchange catalog");
         builder.route(
             &CREDENTIAL_EXCHANGE,
-            catalog_post(|| async {
-                let mut response = (StatusCode::OK, "credential-response").into_response();
-                response.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=86400"),
-                );
-                response
-            })
+            catalog_post(
+                |Extension(RequestCorrelationId(id)): Extension<RequestCorrelationId>| async move {
+                    assert_eq!(id, "credential-42");
+                    let mut response = (StatusCode::OK, "credential-response").into_response();
+                    response
+                        .extensions_mut()
+                        .insert(MatchedRouteMetadata::unmatched());
+                    response
+                        .headers_mut()
+                        .insert(REQUEST_ID_HEADER, HeaderValue::from_static("inner"));
+                    response.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=86400"),
+                    );
+                    response
+                },
+            )
             .authenticated_in_handler(HandlerAuthentication::OperatorCredentialExchange),
         );
         let (router, manifest) = builder.finish().expect("complete credential router");
         let router = router
             .layer(axum::middleware::from_fn_with_state(
-                manifest.route_index(),
-                attach_matched_route_metadata,
+                (app, manifest.route_index()),
+                with_http_request_context,
             ))
-            .layer(axum::middleware::from_fn(enforce_catalog_private_no_store))
             .with_state(());
         let response = router
             .oneshot(
                 Request::builder()
                     .method(axum::http::Method::POST)
                     .uri(CREDENTIAL_EXCHANGE.path())
+                    .header(REQUEST_ID_HEADER, "credential-42")
                     .body(Body::empty())
                     .expect("request"),
             )
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[REQUEST_ID_HEADER], "credential-42");
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL),
             Some(&HeaderValue::from_static("private, no-store"))

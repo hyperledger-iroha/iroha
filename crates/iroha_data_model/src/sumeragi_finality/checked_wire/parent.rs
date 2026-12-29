@@ -42,6 +42,18 @@ pub(super) struct ParentImage {
     registry: Registry,
 }
 
+// Either the worker computed both projections or the complete original
+// source already compared equal to this exact, immutable ordinary image.
+// Keep the allocation alive so a replacement cannot reuse its address.
+#[expect(
+    variant_size_differences,
+    reason = "keep the two computed identities inline without allocating on the decode path"
+)]
+pub(super) enum ParentProjection<'a> {
+    Computed(Identities),
+    Compared { source: &'a [u8], image: Image },
+}
+
 struct Witness {
     image: Image,
     identities: Identities,
@@ -53,9 +65,32 @@ struct Witness {
 impl Witness {
     // Called only after this mode's strict decoder has accepted the complete
     // original frame. Its graph and all its charges stay with that reader.
-    fn merge(&mut self, wire: &[u8], registry: &Registry, prepared: bool) -> bool {
-        if !self.image.registry.same_installation(registry) || self.image.wire.as_slice() != wire {
+    fn merge(
+        &mut self,
+        wire: &[u8],
+        registry: &Registry,
+        prepared: bool,
+        prior: Option<&ParentProjection<'_>>,
+    ) -> bool {
+        if !self.image.registry.same_installation(registry) {
             return false;
+        }
+        // The prepared decoder borrowed the very same source throughout.
+        // Another cache, an intervening replacement or a different borrow
+        // must compare its complete bytes again, including the certificate.
+        let compared = prepared
+            && self.ordinary
+            && matches!(
+                prior,
+                Some(ParentProjection::Compared { source, image })
+                    if std::ptr::eq(*source, wire) && Image::ptr_eq(image, &self.image)
+            );
+        if !compared && self.image.wire.as_slice() != wire {
+            return false;
+        }
+        #[cfg(all(test, feature = "transparent_api"))]
+        if compared {
+            tests::IMAGE_HITS.set(tests::IMAGE_HITS.get() + 1);
         }
         self.ordinary |= !prepared;
         self.prepared |= prepared;
@@ -180,16 +215,19 @@ impl ParentWireCache {
         height: u64,
         wire: &'a [u8],
         registry: &Registry,
-    ) -> Option<ResultOverlap<'a>> {
+    ) -> Option<(ResultOverlap<'a>, Image)> {
         if !eligible_context(wire.len()) {
             return None;
         }
         let slot = self.0[(height & 1) as usize].try_lock().ok()?;
         let old = slot.as_ref()?;
-        (old.ordinary
-            && old.image.registry.same_installation(registry)
-            && old.image.wire.as_slice() == wire)
-            .then_some(ResultOverlap::Checked(wire, old.source_digest))
+        if !old.ordinary || !old.image.registry.same_installation(registry) {
+            return None;
+        }
+        let image = old.image.clone();
+        let digest = old.source_digest;
+        drop(slot);
+        (image.wire.as_slice() == wire).then_some((ResultOverlap::Checked(wire, digest), image))
     }
 
     /// Decode an original prepared parent. A matching ordinary comparison
@@ -214,8 +252,13 @@ impl ParentWireCache {
             return CheckedWire::decode_prepared(decoder, input);
         }
         let registry = Registry::capture();
-        if let Some(overlap) = self.checked_for_overlap(height, wire, &registry) {
-            return CheckedWire::decode_prepared_inner(decoder, input, overlap);
+        if let Some((overlap, image)) = self.checked_for_overlap(height, wire, &registry) {
+            let mut checked = CheckedWire::decode_prepared_inner(decoder, input, overlap)?;
+            checked.provisional = Some(ParentProjection::Compared {
+                source: wire,
+                image,
+            });
+            return Ok(checked);
         }
         let overlap = resident
             .filter(|body| body.header().height().get() == height && eligible(body))
@@ -227,7 +270,7 @@ impl ParentWireCache {
         });
         let mut checked = checked?;
         if registry.current() {
-            checked.provisional = projections.map(|(ids, _)| ids);
+            checked.provisional = projections.map(|(ids, _)| ParentProjection::Computed(ids));
         }
         Ok(checked)
     }
@@ -237,7 +280,7 @@ impl ParentWireCache {
     /// have identical domains, headers and field bytes in both modes.
     fn measure_checked(
         &self,
-        checked: CheckedWire<'_>,
+        mut checked: CheckedWire<'_>,
         shell: ReservedSharedSignedBlock,
         registry: Registry,
         prepared: bool,
@@ -249,7 +292,7 @@ impl ParentWireCache {
         }
         if let Ok(mut slot) = self.slot(&checked.block).try_lock()
             && let Some(old) = slot.as_mut()
-            && old.merge(wire, &registry, prepared)
+            && old.merge(wire, &registry, prepared, checked.provisional.as_ref())
         {
             let identities = old.identities.clone();
             let image = old.image.clone();
@@ -264,6 +307,10 @@ impl ParentWireCache {
         }
         // Never hold a slot while hashing. Another reader can populate it
         // during the two projections, so merge again before replacing it.
+        let provisional = match checked.provisional.take() {
+            Some(ParentProjection::Computed(ids)) => Some((ids, None)),
+            _ => provisional,
+        };
         let (mut measured, digest) = match provisional {
             Some((identities, digest)) => (
                 MeasuredBlockWire {
@@ -293,7 +340,7 @@ impl ParentWireCache {
         }
         let mut slot = self.slot(measured.block()).try_lock().ok()?;
         if let Some(old) = slot.as_mut()
-            && old.merge(wire, &registry, prepared)
+            && old.merge(wire, &registry, prepared, None)
         {
             return Some(old.image.clone());
         }
@@ -343,17 +390,14 @@ impl ParentWireCache {
             let slot = self.slot(&resident).try_lock().ok()?;
             let old = slot.as_ref()?;
             let accepted = if prepared { old.prepared } else { old.ordinary };
-            if !accepted
-                || !old.image.registry.same_installation(&registry)
-                || old.image.wire.as_slice() != wire
-            {
+            if !accepted || !old.image.registry.same_installation(&registry) {
                 return None;
             }
             (old.identities.clone(), old.image.clone())
         };
         // A cold slot or another decoder mode cannot lend the graph. Only
         // traverse its entries when the whole input has a matching witness.
-        if !eligible(&resident) {
+        if image.wire.as_slice() != wire || !eligible(&resident) {
             return None;
         }
         // Never run the codec holding either Kura's data lock or a slot.
@@ -488,10 +532,7 @@ impl CheckedWire<'_> {
         cache: &ParentWireCache,
     ) -> MeasuredBlockWire {
         match self.prepared_registry.take() {
-            Some(registry) => {
-                let provisional = self.provisional.take().map(|ids| (ids, None));
-                cache.measure_checked(self, shell, registry, true, provisional)
-            }
+            Some(registry) => cache.measure_checked(self, shell, registry, true, None),
             None => self.into_measured(shell),
         }
     }
@@ -512,6 +553,7 @@ pub(super) mod tests {
 
     thread_local! {
         pub(super) static PROJECTION_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static IMAGE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     pub(in crate::sumeragi_finality::checked_wire) fn parent() -> SignedBlock {
@@ -633,7 +675,9 @@ pub(super) mod tests {
             .unwrap();
         assert!(prepared_children(checked.block(), &pool));
         assert_eq!(checked.block().encode_wire().unwrap(), bytes);
+        IMAGE_HITS.set(0);
         let paid = checked.into_measured_parent(SharedSignedBlock::reserve(&pool).unwrap(), &cache);
+        assert_eq!(IMAGE_HITS.get(), 1);
         assert!(!SharedSignedBlock::ptr_eq(ordinary.block(), paid.block()));
         assert_eq!(paid.proposal_identity(), ordinary.proposal_identity());
         assert_eq!(
@@ -647,6 +691,75 @@ pub(super) mod tests {
                 .is_none()
         );
         drop((resident, ordinary, input, decoder, paid));
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn parent_wire_prepared_measurement_rechecks_a_replaced_image() {
+        set_instruction_registry(registry::default());
+        let cache = ParentWireCache::default();
+        let pool = AllocationBudget::new(8 * 1024 * 1024);
+        let mut block = parent();
+        let certificate = |tail| {
+            CommitCertificate::from_untrusted_parts(
+                vec![1],
+                vec![2],
+                vec![3],
+                vec![tail; MIN_OVERLAP_BYTES],
+            )
+        };
+        block.set_commit_certificate(Some(certificate(4)));
+        let height = block.header().height().get();
+        let wire = block.encode_wire().unwrap();
+        let mut input = ChargedBuffer::new(wire.len(), &pool).unwrap();
+        input.append(&wire).unwrap();
+        let ordinary = |bytes| {
+            cache
+                .decode(
+                    SharedSignedBlock::reserve(&pool).unwrap(),
+                    bytes,
+                    &pool,
+                    None,
+                )
+                .unwrap()
+        };
+        drop(ordinary(&wire));
+        let mut decoder = PreparedSignedBlockSignaturesDecode::new(&pool).unwrap();
+        let checked = cache
+            .decode_prepared(height, &mut decoder, &input, None)
+            .unwrap();
+        assert!(matches!(
+            &checked.provisional,
+            Some(ParentProjection::Compared { .. })
+        ));
+
+        // Replace the slot between decode and handoff. The two blocks
+        // share a header, length and both projected hashes.
+        block.set_commit_certificate(Some(certificate(5)));
+        let replacement = block.encode_wire().unwrap();
+        assert_eq!(wire.len(), replacement.len());
+        assert_ne!(wire, replacement);
+        let other = ordinary(&replacement);
+        assert_eq!(other.block().hash(), checked.block().hash());
+        IMAGE_HITS.set(0);
+        let paid = checked.into_measured_parent(SharedSignedBlock::reserve(&pool).unwrap(), &cache);
+        assert_eq!(IMAGE_HITS.get(), 0);
+        assert_eq!(other.proposal_identity(), paid.proposal_identity());
+        assert_eq!(
+            other.executed_identity().unwrap(),
+            paid.executed_identity().unwrap()
+        );
+        assert_eq!(paid.parent_image.as_ref().unwrap().wire.as_slice(), wire);
+        assert_eq!(
+            other.parent_image.as_ref().unwrap().wire.as_slice(),
+            replacement
+        );
+        assert!(
+            cache
+                .reuse_prepared(paid.block().clone(), &input, &pool)
+                .is_some()
+        );
+        drop((other, paid, input, decoder));
         assert_eq!(pool.reserved_bytes(), 0);
     }
 

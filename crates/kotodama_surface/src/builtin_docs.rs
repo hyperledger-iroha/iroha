@@ -25,7 +25,7 @@ pub const BUILTIN_DOCS: &[(&str, &str)] = &[
     ),
     (
         "AxtAnchoredSpendV1::parse",
-        "Parse a V1 anchored-spend descriptor for an atomic cross-dataspace transaction.",
+        "Parse a V1 anchored spend from a canonical Norito string literal or runtime bytes containing the complete typed AxtAnchoredSpendV1 TLV. The host verifies authorization at redemption.",
     ),
     (
         "AxtDescriptor::parse",

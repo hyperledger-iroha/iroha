@@ -61,7 +61,8 @@ Symbol 6 represents the validator registration binding for commission-only terms
 Symbols 7 and 8 are the lifecycle and native AMX implementations after projection onto
 the AXT source receipt service. The service has no instruction of its own.
 Symbol 9 represents the shared Ironwood implementation identified by
-`BootstrapPrivacyIronwoodPoolV1`, the sole owner of the local Time and Ironwood marker. -/
+`BootstrapPrivacyIronwoodPoolV1`, the sole owner of the local Time and Ironwood marker.
+The trigger lifecycle selection publishes neither projected AXT owner. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,
@@ -219,12 +220,16 @@ theorem receipt_ownership :
       recipes.filter (owns recipes 0 later) = [] ∧
       recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
 
-/-- After genesis admission on the disposable chain, the shared Ironwood implementation
-identifies the local marker. Publishing it later or on a child root grants no ownership. -/
+/-- A disposable root that signed Ironwood at genesis owns only its own marker,
+even after acquiring both AXT receipt owners. Publishing Ironwood later or on a
+child root grants no ownership. -/
 theorem local_time_ironwood_ownership :
     let signed : Root := ⟨false, fun i => [9].contains i, []⟩
+    let withReceipts := adopt signed ⟨10, 11, [7, 8]⟩
     let later := adopt ⟨false, fun _ => false, []⟩ ⟨10, 11, [9]⟩
     (recipes.filter (owns recipes 0 signed)).map Recipe.name =
+        ["runtime_local_time_ironwood_foundation_v1"] ∧
+      (recipes.filter (owns recipes 0 withReceipts)).map Recipe.name =
         ["runtime_local_time_ironwood_foundation_v1"] ∧
       recipes.filter (owns recipes 0 later) = [] ∧
       recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide

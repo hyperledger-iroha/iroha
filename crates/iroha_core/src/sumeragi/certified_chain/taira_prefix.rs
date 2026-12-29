@@ -161,7 +161,7 @@ impl TairaRoot {
         }
     }
 
-    fn parent(
+    pub(super) fn parent(
         &self,
         owner: AuthorityOwner<'_>,
     ) -> Result<SealedParent, ExecutionAttemptError<ChainReadError>> {
@@ -178,7 +178,7 @@ impl TairaRoot {
         Ok(())
     }
 
-    fn check_first(&self, original: &CommittedBlock) -> Result<(), ChainReadError> {
+    pub(super) fn check_first(&self, original: &CommittedBlock) -> Result<(), ChainReadError> {
         let height = self.first_current();
         if original.height() != height || original.block_hash() != self.first_block {
             return Err(ChainReadError::HeaderMismatch { height });

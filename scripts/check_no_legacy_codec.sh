@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+for required_tool in git find; do
+  if ! command -v "$required_tool" >/dev/null 2>&1; then
+    echo "required legacy-codec guard tool is unavailable: ${required_tool}" >&2
+    exit 2
+  fi
+done
+
 ROOT="$(git rev-parse --show-toplevel)"
 violations=()
 retired_codec_pattern='parity[-_]'"scale"
@@ -12,8 +19,11 @@ retired_alias_routing_activation_pattern='AliasRegistryRoutingActivationV1|alias
 
 if command -v rg >/dev/null 2>&1; then
   search_backend=rg
-else
+elif command -v grep >/dev/null 2>&1; then
   search_backend=grep
+else
+  echo "required legacy-codec guard tool is unavailable: rg or grep" >&2
+  exit 2
 fi
 
 search_file() {

@@ -465,7 +465,7 @@ fn rejected_merge_does_not_propagate_empty_replacement_or_change_target_identity
             },
             replaces_fastpq_transcripts: true,
         };
-        merge_overlay_frame(&mut target, source);
+        merge_overlay_frame(&mut target, source, &mut AmxWrites::default());
         assert!(!target.replaces_fastpq_transcripts);
         assert_eq!(*target.witness.fastpq_transcripts, transcript_map(1));
         assert!(Arc::ptr_eq(

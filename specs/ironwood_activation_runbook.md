@@ -5,8 +5,30 @@ Taira's existing ledger must never be reset. See `ironwood_runtime_transition.md
 immutable definitions and the mandatory decoder rollout gate. Concrete network,
 asset, accounts, pool ID, height, notices and signatures are operator-selected
 committed inputs; this document does not invent Taira values or permissions.
-Taira has no account able to propose, so its one owner-authorized route is the
-[certified activation](runtime/taira_time_ironwood_v1.md), not the sequence below.
+## Public Taira 2536
+
+The [original certified Time and Ironwood activation](runtime/taira_time_ironwood_v1.md)
+belongs to genesis 4978. On 2536 the [activated Parliament receipt](runtime/taira_parliament_bootstrap_v1.md)
+can identify one authorized runtime proposer. Its authority is limited to creating an
+anonymous runtime-upgrade attempt. It grants no vote, schedule, validator attestation
+or pool bootstrap permission.
+
+The governed composition for selection
+`4ad0cef21e53e815a762b340c13f6e2ad123f6d79e6ffba80876334de1da077f`
+retains the Parliament activation at 2,291 and account signing keys at 3,720.
+Authenticate the complete projection in steps 1–3. The proposal preserves both
+signing-key tables and closes the replacement timed-OVN interfaces at the first
+block they exist. A different predecessor or restriction set needs a new review.
+
+For this selection, after qualification, use the authorized proposer and the
+anonymous Parliament route in place of the ordinary proposal command in step 3.
+With no required provenance endorsements the native command is
+`iroha app gov anonymous-parliament runtime-upgrade create --change-set change_set.json`.
+If endorsements are required, stop until they are authenticated and included in
+the native request. Check the committed policy, citizen participation, frozen
+roster, voting and enactment result. Continue to step 4 only after a certified
+schedule for the exact change set. Each validator must verify support. Step 6
+still requires a separate authority. No receipt from 4978 applies here.
 
 ## Authority and exact transaction sequence
 
@@ -135,16 +157,16 @@ These transaction types are implemented in `runtime/change_set.rs`,
 signed-genesis exemption is not available on a running chain. This procedure never
 uses a genesis reset, a node-local activation flag or a new IVM ABI.
 
-## Current Parliament prerequisites: activation unavailable
+## Parliament qualification outside the deployment-specific bootstrap
 
 The current design uses anonymous on-chain ballots. The retired timed-OVN/TLE
 registration, custody, opening and threshold-release sequence is not an activation
-route. Core admits and executes anonymous ballots only on a root whose selection
-installs the anonymous Parliament family, and only for attempts of the
-candidate-testing purpose: the proof profile is not qualified, no network has
-activated the family and no attempt has the production purpose. A proposal, CLI
-draft, public finding, support attestation or candidate certificate cannot
-substitute for a genuine governance result.
+route. A root must have the anonymous Parliament family installed. A candidate-testing
+purpose can never enact a production change. A network with a verified activated
+bootstrap certificate may exercise only the narrowly scoped runtime-upgrade
+authority documented above. General production use requires a qualified proof
+profile. A proposal, CLI draft, public finding, support attestation or candidate
+certificate cannot substitute for a genuine governance result.
 
 The required work is recorded in [Parliament implementation goals](parliament_ballot_implementation_goals.md)
 and [B6 qualification evidence](../docs/validation/parliament_ballot_b6.md):
@@ -160,10 +182,9 @@ and [B6 qualification evidence](../docs/validation/parliament_ballot_b6.md):
    record. Authorization to implement/test the candidate does not authorize
    binding production use or supply another party's attestation.
 
-TODO: publish the exact qualified anonymous-ballot transaction sequence here after
-E2/E3/B6 are complete. Until then, stop before governance submission and activation;
-no node-local configuration switch, retired TLE provider, fixture approval or
-ledger reset supplies the missing authority.
+Publish the general qualified anonymous-ballot transaction sequence after
+E2/E3/B6 are complete. Keep that path closed until qualification. Local configuration,
+retired TLE providers, fixture approvals and ledger resets supply no authority.
 
 The eventual runtime proposal must retain its committed notice and proposal bytes,
 a genuine `GovernanceCertificateV1` for the exact effect and expected head, and
@@ -228,7 +249,9 @@ hash of the full ordered binding table in `scheduled_lifecycle_supported_pairs.r
 The table covers Time and combined roots, their Parliament and Spartan cuts,
 and the C10, kernel lifecycle and contract bridge steps before and after Parliament.
 The generator checks both C10 activation orders and the keyed and scoped
-transitions against the compiled catalog. The separate Taira reconstruction tests must still match
+transitions against the compiled catalog. It also reconstructs the 2536 Parliament
+and signing-key selections in order, then checks the combined successor against
+the same compact witness classifier. The separate Taira reconstruction tests must still match
 both certified selection IDs before a deployment can use that history.
 The verifier recomputes the IDs from certified witness descriptors and checks pair membership, exact
 service closure, uniform active bindings, selected profile equality and certified

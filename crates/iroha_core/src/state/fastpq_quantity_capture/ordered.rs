@@ -408,25 +408,25 @@ impl Payment {
     fn checked(
         &self,
         templates: &[Resolved],
-        before: Option<Commitment>,
-        context: FastpqExecutionEffectContextV1,
-        authority: Hash,
-        authorization: Hash,
-        kind: QuantityKindInput<'_>,
-    ) -> Option<(Commitment, usize)> {
-        if self.context != context {
+        before: Option<&Commitment>,
+        context: &FastpqExecutionEffectContextV1,
+        authority: &Hash,
+        authorization: &Hash,
+        kind: &QuantityKindInput<'_>,
+    ) -> Option<&(Commitment, usize)> {
+        if &self.context != context {
             return None;
         }
         let steps = self.steps.as_ref()?;
         let i = match before {
             None => 0,
-            Some(prefix) if prefix == steps[0].0 => 1,
+            Some(prefix) if prefix == &steps[0].0 => 1,
             _ => return None,
         };
         let template = templates.get(self.index)?;
-        if authority != template.authority
-            || authorization != template.authorizations[i]
-            || kind != self.kind(template, i)
+        if authority != &template.authority
+            || authorization != &template.authorizations[i]
+            || kind != &self.kind(template, i)
         {
             return None;
         }
@@ -458,7 +458,7 @@ impl Payment {
             hits[i] += 1;
             hits
         });
-        Some(steps[i])
+        Some(&steps[i])
     }
 }
 
@@ -524,12 +524,12 @@ impl QuantityCandidateArchive {
     pub(super) fn prepared_step(
         &self,
         position: Option<u64>,
-        before: Option<Commitment>,
-        context: FastpqExecutionEffectContextV1,
-        authority: Hash,
-        authorization: Hash,
-        kind: QuantityKindInput<'_>,
-    ) -> Option<(Commitment, usize)> {
+        before: Option<&Commitment>,
+        context: &FastpqExecutionEffectContextV1,
+        authority: &Hash,
+        authorization: &Hash,
+        kind: &QuantityKindInput<'_>,
+    ) -> Option<&(Commitment, usize)> {
         let window = self.window.as_ref()?;
         let i = usize::try_from(position?).ok()?.checked_sub(window.start)?;
         let payment = window.rows.as_slice().get(i)?;
@@ -1071,10 +1071,10 @@ mod tests {
                 .checked(
                     templates,
                     prefix,
-                    context,
-                    effect.authority_digest,
-                    effect.authorization_context,
-                    QuantityKindInput::from(&effect.kind),
+                    &context,
+                    &effect.authority_digest,
+                    &effect.authorization_context,
+                    &QuantityKindInput::from(&effect.kind),
                 )
                 .unwrap();
             prefix = Some(step);
@@ -1206,38 +1206,41 @@ mod tests {
         let t = QuantityKindInput::from(&expected.effects[0].kind);
         let b = QuantityKindInput::from(&expected.effects[1].kind);
         let (prefix, first) = row
-            .checked(templates, None, context, authority, auth, t)
+            .checked(templates, None, &context, &authority, &auth, &t)
             .unwrap();
         let (result, second) = row
-            .checked(templates, Some(prefix), context, authority, auth, b)
+            .checked(templates, Some(prefix), &context, &authority, &auth, &b)
             .unwrap();
         let mut scalar = Commitment::new(context);
-        for (item, length) in expected.effects.iter().zip([first, second]) {
+        for (item, &length) in expected.effects.iter().zip([first, second]) {
             assert_eq!(norito::encode_canonical(item).unwrap().len(), length);
             scalar.append(EffectRef::from(item)).unwrap();
         }
-        assert_eq!(result, scalar);
+        assert_eq!(result, &scalar);
+        let steps = row.steps.as_ref().unwrap();
+        assert!(std::ptr::eq(prefix, &steps[0].0));
+        assert!(std::ptr::eq(result, &steps[1].0));
         let other = Hash::new(b"changed");
         let mut changed = context;
         changed.entry.entry_hash = other;
         assert!(
-            row.checked(templates, None, changed, authority, auth, t)
+            row.checked(templates, None, &changed, &authority, &auth, &t)
                 .is_none()
         );
         assert!(
-            row.checked(templates, None, context, other, auth, t)
+            row.checked(templates, None, &context, &other, &auth, &t)
                 .is_none()
         );
         assert!(
-            row.checked(templates, None, context, authority, other, t)
+            row.checked(templates, None, &context, &authority, &other, &t)
                 .is_none()
         );
         assert!(
-            row.checked(templates, None, context, authority, auth, b)
+            row.checked(templates, None, &context, &authority, &auth, &b)
                 .is_none()
         );
         assert!(
-            row.checked(templates, Some(result), context, authority, auth, b)
+            row.checked(templates, Some(result), &context, &authority, &auth, &b)
                 .is_none()
         );
         let mut different = expected.effects[0].clone();
@@ -1245,7 +1248,7 @@ mod tests {
         let mut foreign = Commitment::new(context);
         foreign.append(EffectRef::from(&different)).unwrap();
         assert!(
-            row.checked(templates, Some(foreign), context, authority, auth, b)
+            row.checked(templates, Some(&foreign), &context, &authority, &auth, &b)
                 .is_none()
         );
         let QuantityKindInput::Transfer(mut wrong) = t else {
@@ -1257,10 +1260,10 @@ mod tests {
             row.checked(
                 templates,
                 None,
-                context,
-                authority,
-                auth,
-                QuantityKindInput::Transfer(wrong)
+                &context,
+                &authority,
+                &auth,
+                &QuantityKindInput::Transfer(wrong)
             )
             .is_none()
         );
@@ -1273,10 +1276,10 @@ mod tests {
             row.checked(
                 templates,
                 Some(prefix),
-                context,
-                authority,
-                auth,
-                QuantityKindInput::Burn(wrong)
+                &context,
+                &authority,
+                &auth,
+                &QuantityKindInput::Burn(wrong)
             )
             .is_none()
         );

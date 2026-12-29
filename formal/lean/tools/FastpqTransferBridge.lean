@@ -1,5 +1,5 @@
-import Iroha.Isi.Asset.NumericTransfer
-import Fastpq.Security.Payment
+import FastpqTransferAuthority
+import Fastpq.Security.BlockReader
 
 /-! Independent replay of the registered ordinary transfer handler beside
 the two-update AIR. The caller supplies the authenticated initial World,
@@ -20,7 +20,7 @@ def inspect (a : AccountId) (s : AssetKey) (t : AccountId) (q : Nat) :
     Prog Numeric.State Plan := do
   let dst := AssetKey.mk t s.definition .global
   let _ ← read (fun w => transferOwner w a s)
-  let p ← prepare a s dst q false (ordinaryReceive a dst q) .payment none
+  let p ← prepare a s dst q true (ordinaryReceive a dst q) .payment none
   let hash ← read (fun w => lookup w.fam.callHash .policy)
   wrap a hash p
   return p
@@ -28,7 +28,7 @@ def inspect (a : AccountId) (s : AssetKey) (t : AccountId) (q : Nat) :
 def Execution (a : AccountId) (s : AssetKey) (t : AccountId) (q : Nat) (w : W) (p : Plan) (v : W) :=
   let dst := AssetKey.mk t s.definition .global
   ∃ key m hash, transferOwner w a s = .ok key ∧
-    Prepared a s dst q false (ordinaryReceive a dst q) .payment none w p m ∧
+    Prepared a s dst q true (ordinaryReceive a dst q) .payment none w p m ∧
     lookup m.fam.callHash .policy = .ok hash ∧
     Transcript.Wrapped transcriptLens maintenanceLens a hash [p.toTranscript] (applyPlan p false) m () v
 
@@ -69,8 +69,10 @@ theorem sameUpdates_iff (x y) : sameUpdates x y = true ↔ x = y := by
     cases hx : x i <;> cases hy : y i <;> simp_all only
   · rintro rfl; exact fun i => ⟨rfl,fun j => ⟨rfl,rfl⟩⟩
 
-def Matches (c : Context) (w : W) (s : AssetKey) (t : AccountId) (p : Plan) (e : Entry) :=
-  (Routing.resolve w.fam.routing w.ledger s).toOption = some p.source ∧
+/-- The plan supplies the actual debit key. A bare source can resolve to
+a different scope after routing. The proof below recovers the resolution
+from preparation rather than requiring equality to the unhinted key. -/
+def Matches (c : Context) (s : AssetKey) (t : AccountId) (p : Plan) (e : Entry) :=
   p.source.account = s.account ∧ p.destination.account = t ∧
   p.source.definition = s.definition ∧ p.destination.definition = s.definition ∧
   e.asset = c.asset s.definition ∧ e.first.path = c.path p.source ∧
@@ -81,7 +83,7 @@ def Matches (c : Context) (w : W) (s : AssetKey) (t : AccountId) (p : Plan) (e :
   amount e.second.before = p.delta.beforeDestination ∧
   amount e.second.afterValue = p.delta.afterDestination
 
-instance (c w s t p e) : Decidable (Matches c w s t p e) := by
+instance (c s t p e) : Decidable (Matches c s t p e) := by
   unfold Matches
   infer_instance
 
@@ -99,7 +101,7 @@ def check (c : Context) (a : AccountId) (s : AssetKey) (t : AccountId) (q : Nat)
   | .ok (p,_) =>
     match e.kind with
     | .transfer =>
-      decide (Matches c w s t p e) &&
+      decide (Matches c s t p e) &&
       (EffectExecution.applyEntry (beforeState e) e).isSome &&
       sameUpdates src.statement.updates (pair c.hash e)
     | _ => false
@@ -107,7 +109,7 @@ def check (c : Context) (a : AccountId) (s : AssetKey) (t : AccountId) (q : Nat)
 /-- Acceptance is exactly a successful plan with these matching rows. -/
 theorem replay_iff {c a s t q w e src} : check c a s t q w e src = true ↔
     ∃ p v afterState, (inspect a s t q).run w = .ok (p,v) ∧
-      Matches c w s t p e ∧ e.kind = .transfer ∧
+      Matches c s t p e ∧ e.kind = .transfer ∧
       EffectExecution.applyEntry (beforeState e) e = some afterState ∧
       src.statement.updates = pair c.hash e := by
   constructor
@@ -140,9 +142,16 @@ structure Admitted (c : Context) (a : AccountId) (s : AssetKey) (t : AccountId) 
     (w : W) (e : Entry) (p : Plan) (v x y : W) : Prop where
   run : (Transfer.exec a s t q).run w = .ok ((),v)
   recorded : (inspect a s t q).run w = .ok (p,v)
-  matched : Matches c w s t p e
+  matched : Matches c s t p e
   transfer : e.kind = .transfer
-  resolved : Routing.resolve w.fam.routing w.ledger s = .ok p.source
+  submitted : sourceAuthority w a s = true
+  initial : ∃ key, Routing.resolve w.fam.routing w.ledger s = .ok key ∧
+    sourceAuthority w a key = true
+  resolved : ∃ admitted hint,
+    (ordinaryReceive a ⟨t,s.definition,.global⟩ q).run w = .ok ((),admitted) ∧
+    Routing.sourceHint admitted.fam.routing admitted.ledger s = .ok hint ∧
+    Routing.resolve admitted.fam.routing admitted.ledger s hint = .ok p.source ∧
+    sourceAuthority admitted a p.source = true
   authorized : sourceAuthority w a p.source = true
   positive : 0 < q
   quantity : amount e.amount = q
@@ -163,24 +172,30 @@ theorem authorized {c a s t q w e src} (ok : check c a s t q w e src = true) :
     ∃ p v x y, Admitted c a s t q w e p v x y := by
   obtain ⟨p,v,_,recorded,hm,kind,_,_⟩ := replay_iff.mp ok
   have hv := (faithful a s t q w v).mpr ⟨p,recorded⟩
-  obtain ⟨k,hk,ha⟩ := Transfer.authority _ _ _ _ _ _ hv
-  have key := hm.1
-  rw [hk] at key
-  have eq : k = p.source := Option.some.inj key
-  subst k
-  obtain ⟨_,m,_,_,prep,_,wrapped⟩ := (inspect_ok ..).mp recorded
-  obtain ⟨_,_,_,_,_,_,_,_,_,finish⟩ := prep
+  have initial := Transfer.authority _ _ _ _ _ _ hv
+  obtain ⟨_,m,_,owner,prep,_,wrapped⟩ := (inspect_ok ..).mp recorded
+  have ha := TransferAuthority.preworld owner prep
+  obtain ⟨_,admitted,⟨srcKey,dstKey⟩,_,_,receive,checked,_,_,finish⟩ := prep
+  obtain ⟨movement,permission⟩ := (routedMovement_ok ..).mp checked
+  obtain ⟨hint,read,chosen⟩ := TransferAuthority.routed movement
+  change Routing.resolve admitted.fam.routing admitted.ledger s hint = .ok srcKey at chosen
+  have final : p.source = srcKey := (prepared_endpoints finish).1
+  rw [← final] at chosen
+  have pass : sourceAuthority admitted a p.source = true := by
+    rw [final]
+    exact permission rfl
   have hq := (prepared_endpoints finish).2.2
   obtain ⟨_,_,_,_,_,_,body,_⟩ := wrapped
   obtain ⟨_,_,x,y,_,_,_,moveOk,_⟩ := applyPlan_window body
   have bal := aligned_of_run moveOk
   obtain ⟨supply,move⟩ := principal_conservation moveOk
-  obtain ⟨_,_,_,_,_,_,_,_,_,am,bs,asrc,bd,ad⟩ := id hm
+  obtain ⟨_,_,_,_,_,_,_,_,am,bs,asrc,bd,ad⟩ := id hm
   obtain ⟨hb,sub,dest,add⟩ := id bal
   have source : x.ledger.amount p.source = p.delta.beforeSource := by simp [Ledger.amount,hb]
   have debit := checkedSub_eq_some.mp sub
   have credit := (checkedAdd_eq_some.mp add).2
-  refine ⟨p,v,x,y,hv,recorded,hm,kind,hk,ha,Nat.pos_of_ne_zero (Transfer.positive hv),am.trans hq,
+  refine ⟨p,v,x,y,hv,recorded,hm,kind,TransferAuthority.submitted owner,initial,
+    ⟨admitted,hint,receive,read,chosen,pass⟩,ha,Nat.pos_of_ne_zero (Transfer.positive hv),am.trans hq,
     Transfer.conservation _ _ _ _ _ _ hv,moveOk,hq ▸ bal,supply,?_,?_,?_,?_,?_⟩
   · exact source.trans bs.symm
   · rw [bd,asrc,dest]
@@ -226,7 +241,7 @@ theorem witness {profile : Verifier.Profile Base Extension} {src : Checked}
   have debit := LedgerRows.leaves run 0
   have credit := LedgerRows.leaves run 1
   rw [updates] at debit credit
-  obtain ⟨_,_,_,_,_,_,left,right,_⟩ := admitted.matched
+  obtain ⟨_,_,_,_,_,left,right,_⟩ := admitted.matched
   refine ⟨p,v,x,y,admitted,valid,⟨run⟩,?_,?_,?_,?_,?_,?_,LedgerRows.final_root run⟩
   · rw [← left]; exact debit.1
   · rw [← left]; exact debit.2
@@ -376,7 +391,7 @@ theorem admission {src : StatementBinding.Source} {u : Public} {c a s t q w e p 
     (roots : src.fixed.statement.roots = u.roots) :
     TransferAdmission.gate (request u c w a p e) src = true := by
   obtain ⟨_,_,_,_,_,_,exec,updates⟩ := replay_iff.mp ok
-  obtain ⟨_,_,_,sd,dd,inc,left,right,alias,_⟩ := ad.matched
+  obtain ⟨_,_,sd,dd,inc,left,right,alias,_⟩ := ad.matched
   have pos : 0 < units e.amount := by
     apply Nat.pos_of_ne_zero
     intro zero
@@ -433,7 +448,7 @@ theorem admitted_witness {profile : Verifier.Profile Base Extension}
 
 /-- The resolver may choose a scope for a global source. An explicit
 data space must survive resolution unchanged. -/
-theorem scope_preserved {s l k r} (ok : Routing.resolve s l k = .ok r) :
+theorem scope_preserved {s l k hint r} (ok : Routing.resolve s l k hint = .ok r) :
     (asset k).scope = none ∨ (asset k).scope = (asset r).scope := by
   rcases k with ⟨a,d,_ | space⟩
   · exact .inl rfl
@@ -477,10 +492,11 @@ theorem authenticated_witness {profile : Verifier.Profile Base Extension}
   refine ⟨p,v,x,y,ad,(AuthenticatedExecution.prepared_iff ..).mp ?_,wit⟩
   rw [AuthenticatedExecution.prepared,Bool.and_eq_true,Bool.and_eq_true,action,
     EffectSelection.binding_iff]
-  obtain ⟨_,sa,da,sd,_⟩ := ad.matched
+  obtain ⟨sa,da,sd,_⟩ := ad.matched
+  obtain ⟨_,_,_,_,resolved,_⟩ := ad.resolved
   obtain ⟨h₁,h₂,h₃,h₄,h₅,h₆,h₇,h₈,h₉⟩ := record p v ad.recorded
   exact ⟨⟨block,signed⟩,h₁,h₂,h₃,h₄,h₅,h₆,h₇,h₈,h₉,
-    congrArg AccountId.id sa.symm,congrArg AssetDefId.id sd.symm,scope_preserved ad.resolved,
+    congrArg AccountId.id sa.symm,congrArg AssetDefId.id sd.symm,scope_preserved resolved,
     congrArg AccountId.id da.symm,ad.quantity.symm⟩
 
 #check scope_preserved
@@ -543,5 +559,124 @@ theorem payment_witness {profile : Verifier.Profile Base Extension}
 
 #check payment_witness
 #print axioms payment_witness
+
+/-- Match the independently priced signed call with the concrete plan.
+The header supplies creation time. The original policy supplies custody.
+The checks refer to the same selected entry and its routed data space. -/
+theorem funded_payment_witness {profile : Verifier.Profile Base Extension}
+    {program : AirEvaluator.Program n} {sheet : ConcreteAir.Sheet}
+    {src : StatementBinding.Source} {r : Columns}
+    (air : Witness profile program sheet src.fixed.statement r)
+    {u : Public} {c a s t q w e} (ok : check c a s t q w e src.fixed = true)
+    (eligiblePlan : eligible u a s t q w)
+    (ident : src.identity = u.identity) (caller : src.caller = some u.context)
+    (roots : src.fixed.statement.roots = u.roots)
+    (d : AuthenticatedExecution.Evidence) (raw : NoritoProof.Bytes)
+    (text : Payment.Text) (metadata : d.tx.payload.metadata.all (Payment.accepts text) = true)
+    (wire : SignedWire.read (Payment.environment raw d.env) raw = some d.tx)
+    (block : AuthenticatedExecution.custody d = true)
+    (action : d.action = ⟨asset s,t.id,q⟩)
+    (signed : TransactionAuth.check (Payment.environment raw d.env) d.tx d.block.source.network
+      d.origin.leaf.entry.hash a.id ⟨asset s,t.id,q⟩ = true)
+    (record : ∀ p v, (inspect a s t q).run w = .ok (p,v) → selected d u c w a p e)
+    (f : FundedPayment.Context)
+    (network : f.fees.network = d.block.source.network)
+    (height : f.fees.height = d.block.source.height)
+    (clock : f.blockTime d.block.hash = some f.fees.timeMs)
+    (route : f.fees.route = some d.origin.tape.entry.dataSpace)
+    (privateFees : u.fee.enabled = f.fees.privateSponsorship)
+    (vault : u.fee.pair = FundedPayment.vault f)
+    (quoted : ValidationFee.admit f.fees d.tx = .accepted) :
+    ∃ p v x y, Admitted c a s t q w e p v x y ∧
+      FundedPayment.Corresponds f text raw d (request u c w a p e) profile program sheet src r := by
+  obtain ⟨p,v,x,y,ad,wit⟩ :=
+    payment_witness air ok eligiblePlan ident caller roots d raw text metadata wire block
+      action signed record
+  obtain ⟨gate,rows⟩ := Payment.every_witness.mpr wit
+  have bound : FundedPayment.Bound f d (request u c w a p e) :=
+    ⟨network,height,clock,route,privateFees,vault⟩
+  exact ⟨p,v,x,y,ad,FundedPayment.every_witness.mp
+    ⟨⟨gate,(FundedPayment.link_iff ..).mpr bound,quoted⟩,rows⟩⟩
+
+#check funded_payment_witness
+#print axioms funded_payment_witness
+
+/-- Check the selected transfer against the gated block row, published
+membership index and live account tables. The signature check and the
+fee quote use the candidate header's creation time. -/
+theorem origin_witness {profile : Verifier.Profile Base Extension}
+    {program : AirEvaluator.Program n} {sheet : ConcreteAir.Sheet}
+    {src : StatementBinding.Source} {r : Columns}
+    (air : Witness profile program sheet src.fixed.statement r)
+    {u : Public} {c a s t q w e} (ok : check c a s t q w e src.fixed = true)
+    (eligiblePlan : eligible u a s t q w)
+    (ident : src.identity = u.identity) (caller : src.caller = some u.context)
+    (roots : src.fixed.statement.roots = u.roots)
+    (d : AuthenticatedExecution.Evidence) (raw : NoritoProof.Bytes)
+    (text : Payment.Text) (metadata : d.tx.payload.metadata.all (Payment.accepts text) = true)
+    (wire : SignedWire.read (Payment.environment raw d.env) raw = some d.tx)
+    (o : PaymentOrigin.Context) (source : PaymentOrigin.check o raw d = true)
+    (block : AuthenticatedExecution.custody (PaymentOrigin.specialize o d) = true)
+    (action : d.action = ⟨asset s,t.id,q⟩)
+    (signed : TransactionAuth.check (Payment.environment raw (PaymentOrigin.environment o d.env))
+      d.tx d.block.source.network d.origin.leaf.entry.hash a.id ⟨asset s,t.id,q⟩ = true)
+    (record : ∀ p v, (inspect a s t q).run w = .ok (p,v) → selected d u c w a p e)
+    (network : o.funded.fees.network = d.block.source.network)
+    (height : o.funded.fees.height = d.block.source.height)
+    (clock : o.funded.blockTime d.block.hash = some o.funded.fees.timeMs)
+    (route : o.funded.fees.route = some d.origin.tape.entry.dataSpace)
+    (privateFees : u.fee.enabled = o.funded.fees.privateSponsorship)
+    (vault : u.fee.pair = FundedPayment.vault o.funded)
+    (quoted : ValidationFee.admit o.funded.fees d.tx = .accepted) :
+    ∃ p v x y, Admitted c a s t q w e p v x y ∧
+      PaymentOrigin.Corresponds o text raw d (request u c w a p e) profile program sheet src r := by
+  obtain ⟨p,v,x,y,ad,wit⟩ :=
+    funded_payment_witness air ok eligiblePlan ident caller roots (PaymentOrigin.specialize o d)
+      raw text metadata wire block action signed record o.funded network height clock route
+      privateFees vault quoted
+  obtain ⟨gate,rows⟩ := FundedPayment.every_witness.mpr wit
+  exact ⟨p,v,x,y,ad,PaymentOrigin.every_witness.mp ⟨⟨source,gate⟩,rows⟩⟩
+
+#check origin_witness
+#print axioms origin_witness
+
+/-- The numeric plan uses the ordinary signed transaction at the archived
+source position, with the frozen route and the matching prepared owner. -/
+theorem reader_witness {profile : Verifier.Profile Base Extension}
+    {program : AirEvaluator.Program n} {sheet : ConcreteAir.Sheet}
+    {src : StatementBinding.Source} {r : Columns}
+    (air : Witness profile program sheet src.fixed.statement r)
+    {u : Public} {c a s t q w e} (ok : check c a s t q w e src.fixed = true)
+    (eligiblePlan : eligible u a s t q w)
+    (ident : src.identity = u.identity) (caller : src.caller = some u.context)
+    (roots : src.fixed.statement.roots = u.roots)
+    (d : AuthenticatedExecution.Evidence) (raw : NoritoProof.Bytes)
+    (text : Payment.Text) (metadata : d.tx.payload.metadata.all (Payment.accepts text) = true)
+    (wire : SignedWire.read (Payment.environment raw d.env) raw = some d.tx)
+    (o : BlockReader.Context)
+    (source : PaymentOrigin.check (BlockReader.specialize o) raw d = true)
+    (bound : BlockReader.binding o d = true)
+    (block : AuthenticatedExecution.custody (PaymentOrigin.specialize o.origin d) = true)
+    (action : d.action = ⟨asset s,t.id,q⟩)
+    (signed : TransactionAuth.check (Payment.environment raw (PaymentOrigin.environment o.origin d.env))
+      d.tx d.block.source.network d.origin.leaf.entry.hash a.id ⟨asset s,t.id,q⟩ = true)
+    (record : ∀ p v, (inspect a s t q).run w = .ok (p,v) → selected d u c w a p e)
+    (network : o.origin.funded.fees.network = d.block.source.network)
+    (height : o.origin.funded.fees.height = d.block.source.height)
+    (clock : o.origin.funded.blockTime d.block.hash = some o.origin.funded.fees.timeMs)
+    (route : o.origin.funded.fees.route = some d.origin.tape.entry.dataSpace)
+    (privateFees : u.fee.enabled = o.origin.funded.fees.privateSponsorship)
+    (vault : u.fee.pair = FundedPayment.vault o.origin.funded)
+    (quoted : ValidationFee.admit o.origin.funded.fees d.tx = .accepted) :
+    ∃ p v x y, Admitted c a s t q w e p v x y ∧
+      BlockReader.Corresponds o text raw d (request u c w a p e) profile program sheet src r := by
+  obtain ⟨p,v,x,y,ad,h⟩ :=
+    origin_witness air ok eligiblePlan ident caller roots d raw text metadata wire
+      (BlockReader.specialize o) source block action signed record network height clock route
+      privateFees vault quoted
+  exact ⟨p,v,x,y,ad,BlockReader.promote bound h⟩
+
+#check reader_witness
+#print axioms reader_witness
 
 end Fastpq.Security.TransferBridge

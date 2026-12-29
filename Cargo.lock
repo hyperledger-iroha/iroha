@@ -4639,7 +4639,6 @@ dependencies = [
  "iroha_sumeragi",
  "iroha_version",
  "iroha_zkp_halo2",
- "iroha_zkp_poseidon",
  "iroha_zkp_vole",
  "ivm_abi",
  "kaigi_zk",

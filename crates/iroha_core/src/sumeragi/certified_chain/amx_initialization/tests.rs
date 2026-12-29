@@ -179,7 +179,36 @@ fn initial_prefix_decoder_refusal_reuses_original_genesis_body_raw_and_cumulativ
     );
     assert_eq!(chain.kura().canonical_query_reads_for_test(), reads);
     assert!(context.consumed_allocated_bytes() >= before);
+    // The completed original result itself must remain in prepaid backing
+    // when the later authority cannot be constructed.
+    let limit = budget.limit_bytes();
+    budget.set_limit_bytes(0);
+    let refused = context.with(|| reader.genesis_prefix_from_original(reader.genesis().clone()));
+    budget.set_limit_bytes(limit);
+    assert!(
+        matches!(refused, Err(ExecutionAttemptError::Deferred(local))
+        if local.allocation_refusal().is_some())
+    );
+    let initial = reader
+        .amx_prefix
+        .as_ref()
+        .expect("original genesis backing");
+    assert!(initial.schedules.belongs_to(&budget));
+    let committee = initial
+        .frame
+        .lock()
+        .committed()
+        .commitment()
+        .schedule
+        .current
+        .committee
+        .as_ptr();
     let prefix = context.with(|| reader.genesis_prefix()).unwrap();
+    assert_eq!(
+        prefix.tip.commitment().schedule.current.committee.as_ptr(),
+        committee
+    );
+    assert!(prefix.authority.funded_config().is_some());
     assert!(SharedSignedBlock::ptr_eq(
         prefix.tip.block(),
         reader.genesis()
@@ -224,6 +253,12 @@ fn original_policy_admission_preserves_real_pool_release_and_decoder_causes() {
     };
     assert_eq!(retained.reason(), ExecutionDeferral::AllocationUnavailable);
     assert!(retained.allocation_refusal().is_none());
+    assert!(matches!(
+        retained
+            .allocator_refusal()
+            .and_then(|cause| cause.buffer_error()),
+        Some(ChargedBufferError::Allocator { requested_bytes: 8 })
+    ));
     // A checked-arithmetic overflow carries no live ceiling: every node reaches it from the
     // same genesis bytes, so it is that genesis's completed rejection.
     assert!(matches!(
@@ -256,7 +291,8 @@ fn original_policy_admission_preserves_real_pool_release_and_decoder_causes() {
     assert!(retained.allocation_refusal().is_none());
     assert!(matches!(
         original_authentication_error(OriginalGenesisReadError::ForeignPool),
-        ExecutionAttemptError::Rejected(ChainReadError::ForeignGenesis)
+        ExecutionAttemptError::Deferred(local)
+        if local.reason() == ExecutionDeferral::LocalInvariantViolation
     ));
     drop(occupied);
 }

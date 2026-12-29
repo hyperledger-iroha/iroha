@@ -10,6 +10,7 @@ import Fastpq.Security.ExecutionPath
 import Fastpq.Security.AdmittedGame
 import Fastpq.Security.SignedWire
 import Fastpq.Security.Payment
+import Fastpq.Security.ReturnedPayment
 import Fastpq.Security.SymbolNames
 import Fastpq.Security.BooleanReplies
 import Fastpq.Security.ByteVerifier

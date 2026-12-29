@@ -23,16 +23,13 @@ use norito::codec::Encode as _;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
-/// An account literal for the original network.
-const CUSTODY: &str = "testQﾌDﾇSfWﾁrgｵNhﾌWqTtSGﾂﾋﾓﾛXﾋjｸ7ﾆm8Sd5ｵﾘfz1otRRｦxﾊﾄAﾂﾁﾄZBZNEﾜhG8R2K6";
-
 /// The chain discriminant of the original network.
 const DISCRIMINANT: u16 = 369;
 
 /// What identifies the second data space of [`NETWORK_TABLES`].
 const DATASPACE: [u8; 32] = [4; 32];
 
-/// Add a second data space with its own governed lane to [`Seat::new`].
+/// Add a second data space and a governed lane in it to [`Seat::new`].
 const NETWORK_TABLES: &str = r#"
 [nexus.governance]
 default_module = "parliament"
@@ -302,7 +299,7 @@ fn complete(table: &toml::Table) -> Config {
 fn typed_accounts_use_the_declared_network_and_reject_another_prefix() {
     let _ambient = ChainDiscriminantGuard::enter(753);
     let seat = Seat::network(1);
-    seat.set("oracle.slash_receiver", &format!("\"{CUSTODY}\""));
+    seat.set("oracle.slash_receiver", &format!("\"{}\"", validator(65).0));
     let table: toml::Table = fs::read_to_string(seat.config()).unwrap().parse().unwrap();
     node_view(&seat.config(), &table, &POLICIES).unwrap();
     let mut wrong = table;
@@ -426,11 +423,13 @@ fn both_forms(number: u8) -> [Seat; 2] {
     let custody = template::account(template::CUSTODY);
     [0, 1].map(|form| {
         let mut seat = Seat::network(number);
-        seat.text = seat.text.replace(
-            "[oracle]\n",
+        let account = &custody[form];
+        seat.text = template::replace_once(
+            &seat.text,
+            "[gov]\n",
             &format!(
-                "[oracle]\nreward_pool = \"{0}\"\nslash_receiver = \"{0}\"\n",
-                custody[form]
+                "[gov]\nbond_escrow_account = \"{account}\"\n\
+                 citizenship_escrow_account = \"{account}\"\n"
             ),
         );
         seat.write(&seat.text);
@@ -544,17 +543,17 @@ fn one_changed_number_names_exactly_its_section_and_no_value() {
     }
 }
 
-/// Each row changes one setting of a seat of the original network. The command must name the
-/// expected digests and no other, and it must name one exactly if the node's own digest moves.
-/// So a digest that loses one of these fields fails here.
+/// Each row changes one setting. The node's execution digest follows the State sections.
+/// The command also reports local crypto defaults separately.
 #[test]
 fn the_names_follow_the_node_s_own_digest_setting_by_setting() {
     const ORACLE: &[&str] = &["state.oracle"];
     const GOV: &[&str] = &["state.gov"];
     const NEXUS: &[&str] = &["state.nexus"];
     const NEXUS_AND_COMPLIANCE: &[&str] = &["state.nexus", "state.lane_compliance"];
+    const CRYPTO: &[&str] = &["config.crypto"];
     const LOCAL: &[&str] = &[];
-    let account = format!("\"{CUSTODY}\"");
+    let account = format!("\"{}\"", validator(65).0);
     let account = account.as_str();
     let rows = [
         ("oracle.history_depth", "65", ORACLE),
@@ -612,6 +611,11 @@ fn the_names_follow_the_node_s_own_digest_setting_by_setting() {
             "\"admin_managed\"",
             NEXUS,
         ),
+        (
+            "nexus.staking.restricted_validator_mode",
+            "\"stake_elected\"",
+            NEXUS,
+        ),
         ("nexus.hf_shared_leases.drain_grace_ms", "5001", NEXUS),
         ("nexus.axt.slot_length_ms", "2", NEXUS),
         ("nexus.axt.replay_retention_slots", "129", NEXUS),
@@ -623,6 +627,8 @@ fn the_names_follow_the_node_s_own_digest_setting_by_setting() {
         ("nexus.da.rotation.latency_decay", "0.5", NEXUS),
         ("nexus.compliance.audit_only", "false", NEXUS_AND_COMPLIANCE),
         ("nexus.compliance.enabled", "false", NEXUS_AND_COMPLIANCE),
+        ("crypto.default_hash", "\"sm3-256\"", CRYPTO),
+        ("crypto.sm2_distid_default", "\"other\"", CRYPTO),
         // No node commits to these, so the seats may differ in them.
         ("crypto.sm_intrinsics", "\"force-disable\"", LOCAL),
         ("gov.alias_frontier_telemetry", "false", LOCAL),
@@ -646,7 +652,11 @@ fn the_names_follow_the_node_s_own_digest_setting_by_setting() {
         let names = differing(&[output.clone(), seat.output()]).unwrap();
         assert_eq!(names, expected, "{path}");
         let moved = seat.node_digest(&mut state) != node;
-        assert_eq!(moved, !expected.is_empty(), "{path}");
+        assert_eq!(
+            moved,
+            expected.iter().any(|name| name.starts_with("state.")),
+            "{path}"
+        );
     }
 }
 
@@ -724,7 +734,8 @@ fn four_seats_of_the_network_agree_until_one_has_another_chain_or_other_crypto_t
             "\"00000000-0000-0000-0000-000000000000\"",
             "config.chain\n",
         ),
-        ("crypto.default_hash", "\"other\"", "config.crypto\n"),
+        ("crypto.default_hash", "\"sm3-256\"", "config.crypto\n"),
+        ("crypto.sm2_distid_default", "\"other\"", "config.crypto\n"),
     ] {
         last.set(path, value);
         outputs[3] = last.output();
@@ -732,18 +743,15 @@ fn four_seats_of_the_network_agree_until_one_has_another_chain_or_other_crypto_t
         assert_eq!(compare(&outputs).unwrap(), (expected.to_owned(), false));
     }
 
-    // Local generation defaults are compared separately from the execution policy.
+    // A seat without address literals can use a different discriminant.
     let mut outputs = four(SHARED);
     let last = Seat::new(4, SHARED);
-    for (path, value, expected) in [
-        ("chain_discriminant", "368", "config.chain\n"),
-        ("crypto.default_hash", "\"other\"", "config.crypto\n"),
-        ("crypto.sm2_distid_default", "\"other\"", "config.crypto\n"),
-    ] {
-        last.set(path, value);
-        outputs[3] = last.output();
-        assert_eq!(compare(&outputs).unwrap(), (expected.to_owned(), false));
-    }
+    last.set("chain_discriminant", "368");
+    outputs[3] = last.output();
+    assert_eq!(
+        compare(&outputs).unwrap(),
+        ("config.chain\n".to_owned(), false)
+    );
 }
 
 #[test]
@@ -1089,15 +1097,27 @@ fn an_omitted_setting_counts_as_its_default() {
 }
 
 #[test]
-fn policy_sections_refuse_node_local_staking_and_signing_policies() {
-    let seat = Seat::new(1, SHARED);
+fn retired_signing_and_monetary_staking_settings_are_refused() {
+    let seat = Seat::network(1);
+    seat.describe(None).expect("current settings are accepted");
+    let account = format!("\"{}\"", validator(65).0);
     for (path, value) in [
-        ("nexus.staking.unbonding_delay_ms", "1814400001"),
-        ("nexus.staking.max_slash_bps", "9999"),
         ("crypto.allowed_signing", "[\"ed25519\"]"),
+        ("nexus.staking.unbonding_delay_ms", "1814400000"),
+        ("nexus.staking.max_slash_bps", "9999"),
+        (
+            "nexus.staking.stake_asset_id",
+            "\"6TEAJqbb8oEPmLncoNiMRbLEK6tw\"",
+        ),
+        ("nexus.staking.stake_escrow_account_id", account.as_str()),
+        ("nexus.staking.slash_sink_account_id", account.as_str()),
     ] {
         seat.set(path, value);
-        assert!(seat.describe(None).is_err(), "{path}");
+        assert_eq!(
+            text_of(seat.describe(None)),
+            "the node refuses a policy setting; its --check-config says which",
+            "{path}"
+        );
     }
 }
 
@@ -1209,7 +1229,7 @@ fn the_old_files_with_the_table_give_the_outputs_of_the_new_ones() {
     let mut rows = validators();
     rows.push(template::account(template::CUSTODY));
     fs::write(&table, address_table(&rows)).unwrap();
-    let accounts = "oracle.reward_pool, oracle.slash_receiver";
+    let escrow = "gov.bond_escrow_account, gov.citizenship_escrow_account";
     let refusal = |request: &Request| {
         let text = text_of(run(request, "test build"));
         for literal in rows.concat() {
@@ -1222,7 +1242,7 @@ fn the_old_files_with_the_table_give_the_outputs_of_the_new_ones() {
     assert_eq!(
         refusal(&request),
         format!(
-            "accounts are in the form of the old release; name the converter's table with --addresses: {accounts}"
+            "accounts are in the form of the old release; name the converter's table with --addresses: {escrow}"
         )
     );
     request.addresses = Some(table.clone());
@@ -1265,7 +1285,7 @@ fn the_old_files_with_the_table_give_the_outputs_of_the_new_ones() {
     fs::write(&table, address_table(&rows[..4])).unwrap();
     assert_eq!(
         refusal(&request),
-        format!("the address table does not have the account in this setting: {accounts}")
+        format!("the address table does not have the account in this setting: {escrow}")
     );
     assert!(!old.home.path().join("other").exists());
 }
@@ -1554,8 +1574,8 @@ fn the_account_settings_are_named_without_a_value_and_listed_for_the_converter()
     let (text, _) = run(&request, "test build").unwrap();
     let expected = |form: &str| {
         format!(
-            "account-settings v1\n{form} oracle.reward_pool\n\
-             {form} oracle.slash_receiver\n\
+            "account-settings v1\n{form} gov.bond_escrow_account\n\
+             {form} gov.citizenship_escrow_account\n\
              other nexus.routing_policy.rules[].matcher.account\n"
         )
     };

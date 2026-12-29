@@ -134,6 +134,7 @@ fn recent_binding_cannot_resurrect_an_aborted_or_rebound_owner() {
     tx.rollback(&saved).unwrap();
     assert!(!tx.matches_existing_entry(b, &old));
     assert!(tx.existing_entry(b).unwrap().is_none());
+    assert_eq!(tx.existing_usage(b).unwrap(), None);
     let fresh = tx.open_entry(b).unwrap();
     assert!(!tx.matches_existing_entry(b, &old));
     assert!(tx.matches_existing_entry(b, &fresh));
@@ -234,7 +235,9 @@ fn physical_fee_fragments_reopen_the_same_entry_and_count_e_once() {
         owner.inner.binding.generation
     );
     assert_eq!(fee.owner_usage(&owner).unwrap(), first_usage);
+    assert_eq!(fee.existing_usage(hash).unwrap(), Some(first_usage));
     let final_usage = fee.replace_bundle(&same, &bundle).unwrap();
+    assert_eq!(fee.existing_usage(hash).unwrap(), Some(final_usage));
     assert_consistent(&fee);
     assert_eq!(final_usage.executed_entries, 1);
     assert_eq!(

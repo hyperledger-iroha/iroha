@@ -161,13 +161,10 @@ impl SourceQuotaTransaction<'_> {
             .ordinary
             .as_ref()
             .ok_or_else(|| "FASTPQ source journal is unavailable".to_owned())?;
-        let owner = ordinary
-            .existing_entry(hash)
+        let actual = ordinary
+            .existing_usage(hash)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "FASTPQ source has no retained producer invocation".to_owned())?;
-        let actual = ordinary
-            .owner_usage(&owner)
-            .map_err(|error| error.to_string())?;
         if actual
             != (SourceUsage {
                 executed_entries: 1,
@@ -201,7 +198,7 @@ impl SourceQuotaTransaction<'_> {
         journal
             .as_ref()
             .ok_or("quantity capture source journal is unavailable")?
-            .existing_entry(hash)
+            .existing_usage(hash)
             .map_err(|error| error.to_string())?
             .ok_or("quantity capture has no retained invocation")?;
         Ok(())

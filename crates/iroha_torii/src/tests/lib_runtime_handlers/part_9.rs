@@ -124,10 +124,10 @@ async fn one_external_operator_walk_passes_the_real_preauth_gate() {
         allow_nets: Vec::new(),
         scheme_limits: Vec::new(),
     });
-    let operator = "198.51.100.10".parse().expect("test client IP");
+    let operator: std::net::IpAddr = "198.51.100.10".parse().expect("test client IP");
     for request in 0..10_000 {
         drop(
-            gate.acquire(Some(operator), None)
+            gate.acquire(Some(operator.into()), None)
                 .await
                 .unwrap_or_else(|reason| {
                     panic!("one external operator was throttled at request {request}: {reason:?}")
@@ -1269,12 +1269,13 @@ async fn telemetry_handlers_ok() {
     super::Torii::sample_pin_registry_metrics(&app.state, &app.telemetry_handle())
         .expect("sample pin resource usage on an idle store");
     let headers = HeaderMap::new();
+    let probe = || axum::http::Request::new(axum::body::Body::empty());
     // Status root
     let resp = super::handler_status_root(
         State(app.clone()),
-        headers.clone(),
         None,
         axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+        probe(),
     )
     .await
     .expect("ok")
@@ -1282,12 +1283,12 @@ async fn telemetry_handlers_ok() {
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
     // Exact status probes
     let remote = axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-    let resp = super::handler_status_blocks(State(app.clone()), headers.clone(), remote)
+    let resp = super::handler_status_blocks(State(app.clone()), remote, probe())
         .await
         .expect("blocks status")
         .into_response();
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    let resp = super::handler_status_peers(State(app.clone()), headers.clone(), remote)
+    let resp = super::handler_status_peers(State(app.clone()), remote, probe())
         .await
         .expect("peers status")
         .into_response();
@@ -1295,8 +1296,8 @@ async fn telemetry_handlers_ok() {
     // Metrics
     let response = super::handler_metrics(
         State(app.clone()),
-        headers.clone(),
         axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+        probe(),
     )
     .await
     .expect("ok");

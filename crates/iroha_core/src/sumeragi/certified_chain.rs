@@ -108,6 +108,8 @@ use iroha_model_base::chain::ChainId;
 const MAX_PROPOSAL_BYTES: usize = 64 * 1024 * 1024;
 
 mod amx_initialization;
+mod amx_parent;
+pub(in crate::sumeragi) use amx_parent::AmxParentPrefix;
 mod archive_prefix;
 pub(in crate::sumeragi) mod artifacts;
 mod native_acquisition;
@@ -171,6 +173,7 @@ use query_projection::{
 mod terminal_selection;
 pub(crate) use artifacts::PrefixArtifacts;
 pub(super) use artifacts::{PrefixArtifactsError, PrefixArtifactsRead};
+pub(crate) use terminal_selection::AmxTerminalReceipt;
 
 /// Domain tag of a certified block id: `H(tag ‖ block_hash ‖ R)`.
 pub const CERTIFIED_BLOCK_ID_TAG: &[u8] = b"iroha/sumeragi/certified-block/v1";
@@ -1253,6 +1256,10 @@ impl AdmittedFrameRead {
     fn admit_slots(
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
+        if cfg!(all(test, sumeragi_core_mutation = "HC964")) {
+            // Restore separate slot admission in initialize_prepared.
+            return Ok(Self::default());
+        }
         let mut reservation = budget
             .try_reserve_layouts([
                 std::alloc::Layout::array::<CommittedBlock>(1).expect("one receipt slot"),
@@ -2366,6 +2373,44 @@ fn verify_availability_source(
     .map_err(availability_error)
 }
 
+// The admitted prefix and AMX proof reader both consume the same signed
+// context, original result, native configuration and funded authority graph.
+fn funded_genesis_authority(
+    tip: &CommittedBlock,
+    epoch: &ValidatorEpochContextV1,
+    validation: &mut EpochValidationScope,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<(schedule::ConsensusSchedule, PrefixAuthority), ExecutionAttemptError<ChainReadError>> {
+    if &tip.commitment().schedule.current != epoch {
+        return Err(ChainReadError::Committee {
+            height: GENESIS_HEIGHT,
+            reason: "genesis result context differs from its signed body".into(),
+        }
+        .into());
+    }
+    let schedule = schedule::ConsensusSchedule::from_genesis_outcome_with_validation(
+        &tip.commitment().schedule,
+        validation,
+    )
+    .map_err(|error| ChainReadError::Committee {
+        height: GENESIS_HEIGHT,
+        reason: error.to_string(),
+    })?;
+    let scheduled = schedule
+        .ready(GENESIS_HEIGHT)
+        .map_err(|error| ChainReadError::Committee {
+            height: GENESIS_HEIGHT,
+            reason: error.to_string(),
+        })?;
+    let authority = PrefixAuthority::Funded(funded_authority::FundedPrefixAuthority::admit(
+        scheduled,
+        GENESIS_HEIGHT,
+        validation,
+        budget,
+    )?);
+    Ok((schedule, authority))
+}
+
 fn genesis_prefix_authority(
     tip: &CommittedBlock,
     material: ValidatorEpochContextV1,
@@ -2578,6 +2623,7 @@ impl AdmittedPrefixInitialization {
             network,
             genesis,
             budget,
+            None,
         )?;
         self.budget = None;
         self.source = None;
@@ -2761,34 +2807,16 @@ impl CertifiedPrefix {
         Ok(slot)
     }
 
-    /// Construct directly in one exact original-pool slot without a complete prefix on the stack.
-    /// All authentication is shared with `new`; admission itself confers no source authority.
-    /// The immutable authority owns its exact epoch material, native configuration,
-    /// `PoP` credentials and fallible pairing backing in this original pool.
-    /// TODO(S8): decoded result/genesis graphs, schedule validation/advance and shared
-    /// validation error diagnostics still need physical custody. The cache is inline;
-    /// prepared SCCP metadata and RS16 scratch have original-pool owners. One-shot AMX
-    /// callers must migrate to retained initialization so later refusals keep earlier slots.
-    ///
-    /// # Errors
-    /// The original pool/allocator refuses the slot, or the same signed genesis and result
-    /// validation required by `new` does not complete.
-    pub(crate) fn new_admitted(
+    // The portable equivalence controls use the same retained initialization as
+    // historical readers. AMX supplies its own prepaid frame and signed policy.
+    #[cfg(test)]
+    fn new_admitted(
         chain_id: &ChainId,
         network: NetworkId,
         genesis: iroha_data_model::block::SharedSignedBlock,
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<iroha_allocation::ChargedBuffer<Self>, ExecutionAttemptError<ChainReadError>> {
-        let mut original = admit_verification_slot::<Self>(budget)?;
-        Self::initialize_admitted(
-            &mut original,
-            &mut AdmittedFrameRead::default(),
-            chain_id,
-            network,
-            genesis,
-            budget,
-        )?;
-        Ok(original)
+        AdmittedPrefixInitialization::default().complete(chain_id, network, genesis, budget)
     }
 
     // Both one-shot and retained readers initialize the same exact prepaid slot
@@ -2805,43 +2833,35 @@ impl CertifiedPrefix {
         network: NetworkId,
         genesis: iroha_data_model::block::SharedSignedBlock,
         budget: &iroha_allocation::AllocationBudget,
+        policy: Option<&mut iroha_data_model::sumeragi_finality::OriginalGenesisRead>,
     ) -> Result<(), ExecutionAttemptError<ChainReadError>> {
         if !original.belongs_to(budget) {
             return Err(ExecutionAttemptError::Deferred(
                 retained_query_authority::invariant(),
             ));
         }
-        let (epoch, instance, root_scope) = authenticate_genesis(&genesis, &network, chain_id)?;
+        let (epoch, instance, root_scope) = if let Some(policy) = policy {
+            if !genesis.belongs_to(budget)
+                || !iroha_data_model::block::SharedSignedBlock::ptr_eq(&genesis, policy.genesis())
+            {
+                return Err(ExecutionAttemptError::Deferred(
+                    retained_query_authority::invariant(),
+                ));
+            }
+            let authenticated = authenticate_genesis_with(&genesis, &network, chain_id, || {
+                policy
+                    .authenticate()
+                    .map_err(amx_initialization::original_authentication_error)
+            })?;
+            schedule_custody::check_epoch(&authenticated.0)?;
+            authenticated
+        } else {
+            authenticate_genesis(&genesis, &network, chain_id)?
+        };
         let mut validation = EpochValidationScope::new();
         frame.initialize(genesis, GENESIS_HEIGHT, root_scope, &mut validation, budget)?;
-        if frame.committed().commitment().schedule.current != epoch {
-            return Err(ChainReadError::Committee {
-                height: GENESIS_HEIGHT,
-                reason: "genesis result context differs from its signed body".into(),
-            }
-            .into());
-        }
-        let schedule = schedule::ConsensusSchedule::from_genesis_outcome_with_validation(
-            &frame.committed().commitment().schedule,
-            &mut validation,
-        )
-        .map_err(|error| ChainReadError::Committee {
-            height: GENESIS_HEIGHT,
-            reason: error.to_string(),
-        })?;
-        let scheduled =
-            schedule
-                .ready(GENESIS_HEIGHT)
-                .map_err(|error| ChainReadError::Committee {
-                    height: GENESIS_HEIGHT,
-                    reason: error.to_string(),
-                })?;
-        let authority = PrefixAuthority::Funded(funded_authority::FundedPrefixAuthority::admit(
-            scheduled,
-            GENESIS_HEIGHT,
-            &mut validation,
-            budget,
-        )?);
+        let (schedule, authority) =
+            funded_genesis_authority(frame.committed(), &epoch, &mut validation, budget)?;
         let pointer = original.spare_capacity_mut()[0].as_mut_ptr();
         let tip = frame.take_committed();
         // SAFETY: the original exact backing has one aligned Self slot. All fallible work
@@ -2960,75 +2980,27 @@ impl CertifiedPrefix {
         self.finish_prefix_push(committed, artifacts, finish)
     }
 
-    /// Verify the same complete successor through exact slots admitted by the original pool.
-    /// The existing value-returning readers retain their original behavior; this consumer
-    /// keeps only a small charged owner on the active decoder caller stack.
-    ///
-    /// # Errors
-    /// Preserves the same continuity, decoder and certificate failures; exact slot admission
-    /// may defer without advancing this prefix or invoking the completion consumer.
-    pub(crate) fn push_admitted_with_finish<Output>(
+    // The portable controls exercise the same prepaid slots without prepared
+    // artifacts or an original authority owner. They never acquire verification
+    // authority from this caller-supplied slot budget.
+    #[cfg(test)]
+    fn push_admitted_with_finish<Output>(
         &mut self,
         block: iroha_data_model::block::SharedSignedBlock,
         budget: &iroha_allocation::AllocationBudget,
         finish: impl FnOnce(CertifiedPrefixStep) -> Output,
     ) -> Result<Output, ExecutionAttemptError<ChainReadError>> {
-        if self
-            .original_budget
-            .as_ref()
-            .is_some_and(|original| !original.same_pool(budget))
-        {
-            return Err(ExecutionAttemptError::Deferred(
-                retained_query_authority::invariant(),
-            ));
-        }
         let height = block.header().height().get();
         if self.prefix.tip.height.checked_add(1) != Some(height) {
             return Err(ChainReadError::Discontinuous { height }.into());
         }
-        #[cfg(all(test, sumeragi_core_mutation = "HC964"))]
-        let committed = read_frame_admitted(
-            block,
-            height,
-            self.root_scope,
-            &mut self.prefix.validation,
-            budget,
-        )?;
-        #[cfg(not(all(test, sumeragi_core_mutation = "HC964")))]
-        let committed = {
-            // One reservation funds both verification slots of this one-shot read, so a
-            // later refusal has no earlier slot of this operation whose refund could
-            // satisfy the release wait that refusal returns.
-            let mut original = AdmittedFrameRead::admit_slots(budget)?;
-            original.initialize(
-                block,
-                height,
-                self.root_scope,
-                &mut self.prefix.validation,
-                budget,
-            )?;
-            original.take_committed()
+        let mut advance = AdmittedPrefixPush {
+            frame: AdmittedFrameRead::admit_slots(budget)?,
+            ..AdmittedPrefixPush::default()
         };
-        self.finish_admitted_prefix_push(committed, finish)
+        advance.complete_with_finish(self, block, budget, finish)
     }
 
-    // The decoder has returned before its complete value moves through this small stage.
-    // Safe pop retains the original empty backing/charge through normal completion or unwind.
-    fn finish_admitted_prefix_push<Output>(
-        &mut self,
-        mut original: iroha_allocation::ChargedBuffer<CommittedBlock>,
-        finish: impl FnOnce(CertifiedPrefixStep) -> Output,
-    ) -> Result<Output, ExecutionAttemptError<ChainReadError>> {
-        let committed = original
-            .pop()
-            .expect("the private admitted reader returned one fully initialized frame");
-        let result = self.finish_prefix_push(committed, None, finish);
-        drop(original);
-        result
-    }
-
-    // These complete receipt/anchor values exist only after the original full decode returns.
-    // Splitting this stage changes neither prefix mutation nor verification/finish order.
     fn finish_prefix_push<Output>(
         &mut self,
         committed: CommittedBlock,
@@ -3043,8 +3015,8 @@ impl CertifiedPrefix {
         // A one-shot push retains no owner across refusal: an authority or RS16 scratch it
         // funded would be dropped on a later refusal and refund the very bytes that
         // refusal's release wait observes. Only the retained AdmittedPrefixPush funds them.
-        // TODO(S8): migrate one-shot admitted callers to AdmittedPrefixPush so successor
-        // authorities and RS16 scratch also keep original-pool custody on those paths.
+        // The native AMX parent reader owns a separate AdmittedPrefixPush for
+        // the duration of its attempt, including the original H2 artifacts.
         #[cfg(all(test, sumeragi_core_mutation = "HC963"))]
         let budget = self.original_budget.as_ref();
         #[cfg(not(all(test, sumeragi_core_mutation = "HC963")))]
@@ -3410,6 +3382,7 @@ pub struct CertifiedChain<'v, V: StateReadOnly + ?Sized> {
     // Only AMX transfers its actual constructor acquisition into this same reader. The
     // genesis body/control lives above; raw bytes and original source retire here after
     // the prefix/terminal graphs at the caller's existing scoped chain drop.
+    amx_prefix: Option<amx_initialization::AmxGenesisPrefix>,
     amx_genesis_authentication: Option<iroha_data_model::sumeragi_finality::OriginalGenesisRead>,
     amx_genesis_source: Option<native_acquisition::NativeCarrierAcquisition<'v>>,
 }
@@ -3502,6 +3475,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             terminal_probe: parking_lot::Mutex::new(None),
             proof_source_genesis: None,
             publish_signer_prefixes: false,
+            amx_prefix: None,
             amx_genesis_authentication: None,
             amx_genesis_source: None,
         }
@@ -3750,11 +3724,10 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         genesis: iroha_data_model::block::SharedSignedBlock,
     ) -> Result<VerifiedPrefix, ExecutionAttemptError<ChainReadError>> {
         let (_, epoch) = self.root.signed()?;
+        if let Some(original) = self.amx_prefix.as_ref() {
+            return original.initialize(genesis, epoch, self.root_scope);
+        }
         let mut validation = EpochValidationScope::new();
-        // AMX lends the same constructor body/bytes, but a partial result/authority graph
-        // still retires on failure under the unchanged cumulative decoder context.
-        // TODO(S6): retain completed genesis-result/authority stages in actual admitted
-        // owners before using this borrower as a release-driven Worker recovery job.
         let tip =
             read_frame_with_validation(genesis, GENESIS_HEIGHT, self.root_scope, &mut validation)?;
         match self.proof_source_genesis {
@@ -4029,7 +4002,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         if prefix.tip.height == height {
             let certificate = self
                 .verification_context()
-                .prepare_retained_native_certificate(prefix, &committed)?;
+                .prepare_retained_native_certificate(prefix, &committed, None)?;
             progress()?;
             return Ok(certificate.into_certified(committed));
         }
