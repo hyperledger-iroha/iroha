@@ -70,7 +70,24 @@ fn require_original_release(
         panic!("original pool release observation was lost: {original:?}");
     };
     assert!(registration.belongs_to(budget));
+    // A different owner of this State pool may already have returned credit.
+    // Check the actual notification source, independent of the observation time.
+    assert!(budget.is_source_of(release));
+    assert!(!AllocationBudget::new(budget.limit_bytes()).is_source_of(release));
     let mut wait = release.clone().wait_for_release(&mut registration);
+    let mut context = Context::from_waker(Waker::noop());
+    drop(held);
+    assert!(Pin::new(&mut wait).poll(&mut context).is_ready());
+}
+
+#[test]
+fn isolated_capacity_wait_stays_pending_until_its_own_pool_refunds() {
+    let budget = AllocationBudget::new(ReleaseRegistration::allocation_layout().size() + 1);
+    let (held, mut registration) = exhaust_original_budget(&budget);
+    let Err(AllocationRefusal::Capacity { release, .. }) = budget.try_reserve_bytes(1) else {
+        panic!("the isolated pool must be exhausted");
+    };
+    let mut wait = release.wait_for_release(&mut registration);
     let mut context = Context::from_waker(Waker::noop());
     assert!(Pin::new(&mut wait).poll(&mut context).is_pending());
     let other_budget = AllocationBudget::new(1);
@@ -88,12 +105,15 @@ fn original_state_capacity_refuses_before_clock_or_signing_and_preserves_retry_o
     let fixture = reader_fixture();
     let signer = signer(&fixture);
     let budget = fixture.state.query_view().execution_budget();
+    let concurrent = budget.try_reserve_bytes(1).unwrap();
     let (held, registration) = exhaust_original_budget(&budget);
     let mut clock = ClosedClock { calls: 0 };
     let error = signer
         .prepare_finalized_archive(&fixture.query, &mut clock, 200_000)
         .expect_err("original State capacity is occupied");
     assert_eq!(clock.calls, 0, "refuse before clock, fees or signing");
+    // Exercise a same-pool refund between refusal and the first poll.
+    drop(concurrent);
     require_original_release(error, &budget, held, registration);
     assert!(
         matches!(

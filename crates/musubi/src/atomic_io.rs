@@ -216,6 +216,29 @@ impl std::error::Error for AtomicWriteError {
             .map(|source| -> &(dyn std::error::Error + 'static) { source })
     }
 }
+/// Owns the exclusive lock for the lifetime of one command.
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub(crate) struct ProcessLock {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(unix)]
+    owner: u32,
+}
+
+#[cfg(unix)]
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain this open file description until exec,
+        // even with CLOEXEC. Only the acquiring process may explicitly unlock it.
+        if self.owner == std::process::id() {
+            let _ = rustix::io::retry_on_intr(|| {
+                rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock)
+            });
+        }
+    }
+}
+
 /// Trusted directory within which Musubi may atomically access project-state files.
 #[derive(Debug)]
 #[cfg(not(windows))]
@@ -314,13 +337,13 @@ impl AtomicWriteRoot {
     }
     /// Hold one nonblocking exclusive process lock beneath this exact anchored directory.
     ///
-    /// The lock name must be a single normal component. The retained file remains locked until
+    /// The lock name must be a single normal component. The retained guard holds the lock until
     /// dropped, allowing a caller to serialize an entire read/prepare/replace sequence.
     ///
     /// # Errors
     /// Rejects unsafe files, linked paths, changed directories, unsupported platforms and an
     /// already held lock. Lock records are empty owner-only regular files.
-    pub(crate) fn lock_exclusive(&self, name: &Path) -> Result<File, AtomicWriteError> {
+    pub(crate) fn lock_exclusive(&self, name: &Path) -> Result<ProcessLock, AtomicWriteError> {
         validate_relative_path(name)?;
         if name.components().count() != 1 {
             return Err(AtomicWriteError::new(
@@ -372,11 +395,15 @@ impl AtomicWriteRoot {
                         error.into(),
                     )
                 })?;
+            let lock = ProcessLock {
+                file,
+                owner: std::process::id(),
+            };
             let linked = rustix::fs::statat(&self.root_handle, name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|error| {
                     AtomicWriteError::io(name, "reinspect process lock path", error.into())
                 })?;
-            let opened = rustix::fs::fstat(&file).map_err(|error| {
+            let opened = rustix::fs::fstat(&lock.file).map_err(|error| {
                 AtomicWriteError::io(name, "reinspect held process lock", error.into())
             })?;
             if !same_descriptor_identity(&linked, &opened) {
@@ -387,12 +414,13 @@ impl AtomicWriteRoot {
                 ));
             }
             self.validate_root()?;
-            file.sync_all()
+            lock.file
+                .sync_all()
                 .map_err(|error| AtomicWriteError::io(name, "persist process lock", error))?;
             self.root_handle.sync_all().map_err(|error| {
                 AtomicWriteError::io(name, "persist process lock directory", error)
             })?;
-            Ok(file)
+            Ok(lock)
         }
         #[cfg(not(unix))]
         Err(AtomicWriteError::new(
@@ -2228,9 +2256,14 @@ mod tests {
         let root = super::AtomicWriteRoot::new(temporary.path()).expect("anchor");
         let name = std::path::Path::new("deployment.lock");
         let held = root.lock_exclusive(name).expect("first lock");
+        // A duplicate shares the lock just as a child between fork and exec does.
+        let inherited = held.file.try_clone().expect("duplicate descriptor");
         assert!(root.lock_exclusive(name).is_err());
         drop(held);
-        drop(root.lock_exclusive(name).expect("released lock"));
+        let next = root.lock_exclusive(name).expect("released lock");
+        drop(inherited);
+        assert!(root.lock_exclusive(name).is_err());
+        drop(next);
         assert!(
             root.lock_exclusive(std::path::Path::new("nested/lock"))
                 .is_err()

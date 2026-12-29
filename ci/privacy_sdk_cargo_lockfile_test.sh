@@ -4835,9 +4835,25 @@ grep -Fq -- '--no-deps' "${PYTHON_GUARD_PATH}"
 grep -Fq -- '--no-index' "${PYTHON_GUARD_PATH}"
 grep -Fq 'resolve_private_wheel' "${PYTHON_GUARD_PATH}"
 grep -Fq 'verify_installed_wheel' "${PYTHON_GUARD_PATH}"
-grep -Fq 'verify_privacy_python_wheel.py' "${PYTHON_GUARD_PATH}"
-[[ "$(grep -Fc '"${VENV_DIR}/bin/python" -I -B \' \
-  "${PYTHON_GUARD_PATH}")" -eq 2 ]]
+# Check the two wheel verifiers and the source pin separately. A count of
+# interpreter prefixes alone cannot identify which command lost isolation.
+"${TEST_PYTHON}" -I - "${PYTHON_GUARD_PATH}" <<'PY'
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1]).read_text()
+isolated = '"${VENV_DIR}/bin/python" -I -B'
+continued = isolated + ' \\\n'
+if source.count(continued) != 3:
+    raise SystemExit("privacy Python isolated invocation count changed")
+wheel = continued + '    "${SCRIPT_DIR}/verify_privacy_python_wheel.py"'
+for function in ("verify_installed_wheel", "preflight_private_wheel"):
+    if source.count(function + '() {\n  ' + wheel) != 1:
+        raise SystemExit(f"privacy Python interpreter isolation changed in {function}")
+pin = 'SOURCE_BEFORE_PIN="$(' + continued + '  "${SCRIPT_DIR}/python_native_source_delivery.py" pin --root "${ROOT_DIR}")"'
+if source.count(pin) != 1:
+    raise SystemExit("privacy Python interpreter isolation changed for the source pin")
+PY
 grep -Fq '"${VENV_DIR}/bin/python" -I -B -m pytest -q \' \
   "${PYTHON_GUARD_PATH}"
 grep -Fq '"${ROOT_DIR}/python/norito_py/src"' "${PYTHON_GUARD_PATH}"
