@@ -524,7 +524,7 @@
   "ParliamentUpgrade.UpgradeHistory": {
     "crates/iroha_core/src/runtime/change_set.rs::pub fn activate_due(": "12b1168138101aefd86533c0315d5b0850725de039b2d839572893ff60844c19",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn check_attestation(": "e8b2ba51cff57ee0a528a6cecd50e93d68c125ef35f93dcac2fd21e97427f6bf",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(": "7f05dc9839a0473d7c337c29c1c6fef546619544f2a61efc4780142f16f83559",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(": "24fc17d895c7eb8005db4beb918998c187f86b8c40a2ddc78cf978030ed095ad",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn record_attestation(": "e885cbedbf8026d51589d5b937f7f40c4a2cde84209e9a44c54f4c2344f0b59b",
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn enact(": "d8cfff67281d059b731ca77d99c0f9740e352f6edfb4b5c1194ec93c4f5291e0"
   },
