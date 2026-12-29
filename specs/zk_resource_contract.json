@@ -23873,6 +23873,16 @@
         ]
       },
       {
+        "reason": "Torii checks the first few HTTP media parameter names directly and indexes additional names in a tree. This threshold only selects how duplicate names are detected. All parameters are validated regardless of the threshold.",
+        "path": "crates/iroha_torii/src/utils.rs",
+        "symbols": [
+          "INLINE_NAMES"
+        ],
+        "exprs": {
+          "INLINE_NAMES": "8"
+        }
+      },
+      {
         "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind. The largest piece of a buffered tenant response handed to the HTTP writer at once splits a body and refuses nothing. A VPN quote is valid a short time before its signature, and its id is chosen anew a few times until an address slot is free; the client can ask again, and the ledger judges the lease by its own rules.",
         "files": [
           {

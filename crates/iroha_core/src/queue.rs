@@ -6345,12 +6345,12 @@ impl Queue {
         )
     }
     fn oldest_queued_tx_age_ms(&self) -> u64 {
-        // A resident ballot waits for its window and its block budget, not for ordinary
-        // capacity: its age never saturates ordinary admission.
+        // Ballots wait for their own window and block budget. Only ordinary residents
+        // contribute to ordinary age pressure.
         let Some(enqueued_at_ms) = self
             .pending_order
             .lock()
-            .front_where(|entry| entry.partition == ResidentPartition::Ordinary)
+            .ordinary_front()
             .map(|entry| entry.enqueued_at_ms)
         else {
             return 0;
