@@ -59,7 +59,7 @@ adds:
   line; package versions derive from `git describe`)
 - GitHub Actions modernized: Node 24 runners, actions pinned to commit
   SHA, pip dependencies hash-locked, shared vcpkg deps cache job
-- **OpenSSF Scorecard** + **SECURITY.md** + Dependabot; branch
+- **SECURITY.md** + Dependabot; branch
   protection on `iroha1-main`
 - Load-test stack migrated from `locustio` to `locust` 2.x
 
@@ -90,7 +90,6 @@ The rest of this README describes the upstream project and remains valid.
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/960/badge)](https://bestpractices.coreinfrastructure.org/projects/960)
-[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/baziorek/iroha1-cpp/badge)](https://securityscorecards.dev/viewer/?uri=github.com/baziorek/iroha1-cpp)
 
 Iroha is a straightforward distributed ledger technology (DLT), inspired by Japanese Kaizen principle — eliminate excessiveness (muri).
 Iroha has essential functionality for your asset, information and identity management needs, at the same time being an efficient and trustworthy crash fault-tolerant tool for your enterprise needs.

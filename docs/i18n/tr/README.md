@@ -64,7 +64,7 @@ bu fork şunları ekler:
 - Modernize GitHub Actions: Node 24 runner'ları, commit SHA'sına
   sabitlenmiş action'lar, hash-kilitli pip bağımlılıkları, paylaşılan
   vcpkg bağımlılık önbellek job'u
-- **OpenSSF Scorecard** + **SECURITY.md** + Dependabot;
+- **SECURITY.md** + Dependabot;
   `iroha1-main` üzerinde branch protection
 - Yük testi yığını `locustio`'dan `locust` 2.x'e taşındı
 
@@ -97,7 +97,6 @@ korur.
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/960/badge)](https://bestpractices.coreinfrastructure.org/projects/960)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/baziorek/iroha1-cpp/badge.svg?branch=iroha1-main)](https://scorecard.dev/viewer/?uri=github.com/baziorek/iroha1-cpp)
 
 Iroha, Japon Kaizen ilkesinden — aşırılığın (muri) ortadan kaldırılması —
 ilham alan sade bir dağıtık defter teknolojisidir (DLT). Iroha,

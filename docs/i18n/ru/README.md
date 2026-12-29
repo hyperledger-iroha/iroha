@@ -62,7 +62,7 @@
 - Модернизированные GitHub Actions: раннеры Node 24, действия
   привязаны к SHA коммитов, pip-зависимости с хэшами, общий job
   кэша зависимостей vcpkg
-- **OpenSSF Scorecard** + **SECURITY.md** + Dependabot; branch
+- **SECURITY.md** + Dependabot; branch
   protection на `iroha1-main`
 - Стек нагрузочного тестирования переведён с `locustio` на `locust` 2.x
 
@@ -94,7 +94,6 @@
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/960/badge)](https://bestpractices.coreinfrastructure.org/projects/960)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/baziorek/iroha1-cpp/badge.svg?branch=iroha1-main)](https://scorecard.dev/viewer/?uri=github.com/baziorek/iroha1-cpp)
 
 Iroha — это простая технология распределённых реестров (DLT), вдохновлённая
 японским принципом кайдзэн — устранением избыточности (muri).

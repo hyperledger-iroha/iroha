@@ -62,7 +62,7 @@
 - モダナイズされた GitHub Actions: Node 24 ランナー、アクションを
   コミット SHA にピン留め、pip 依存をハッシュロック、共有 vcpkg
   依存キャッシュジョブ
-- **OpenSSF Scorecard** + **SECURITY.md** + Dependabot。
+- **SECURITY.md** + Dependabot。
   `iroha1-main` にブランチ保護
 - 負荷テストスタックを `locustio` から `locust` 2.x に移行
 
@@ -94,7 +94,6 @@
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/960/badge)](https://bestpractices.coreinfrastructure.org/projects/960)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/baziorek/iroha1-cpp/badge.svg?branch=iroha1-main)](https://scorecard.dev/viewer/?uri=github.com/baziorek/iroha1-cpp)
 
 Iroha は、日本のカイゼンの原則 — 過剰さ（muri）の排除 — に触発された、
 シンプルな分散型台帳技術（DLT）です。Iroha は、資産・情報・
