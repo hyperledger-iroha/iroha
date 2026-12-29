@@ -1,9 +1,9 @@
 {
   "version": 2,
-  "generated_unix_ms": 1798552183000,
-  "generator_commit": "1cb7b8b3a995cce22d545471fffd312cca56bf4e",
+  "generated_unix_ms": 1798553139000,
+  "generator_commit": "9b834818f851c3ab4d4873d4e2b67f31f325d88e",
   "generator_dirty": false,
-  "generator_source_sha256_hex": "f14e633be69bdef78f87898b36fc549f9371d6fda1faab09fbfdd8200567c7df",
+  "generator_source_sha256_hex": "9cc5c99ac2b803dc825f49c013a71f9248db628829c1c8ef322ccd56b15c8758",
   "artifact": {
     "path": "torii.json",
     "bytes": 4979597,
