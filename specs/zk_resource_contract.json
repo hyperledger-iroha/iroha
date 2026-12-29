@@ -29736,6 +29736,26 @@
         }
       },
       {
+        "path": "crates/iroha_torii/src/routing/collection_sources.rs",
+        "reason": "The read-only transaction history path reserves up to 64 KiB of the existing request allocation for a short page and its continuation. Encoding still pays actual costs under the original response cap. This reserve only affects local paging.",
+        "symbols": [
+          "HISTORY_CONTINUATION_RESERVE"
+        ],
+        "exprs": {
+          "HISTORY_CONTINUATION_RESERVE": "64 * 1024"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs",
+        "reason": "The retained snapshot parser sizes its fixed scratch buffer to the longest accepted enum tag, retain_and_cancel. This width follows the closed tag vocabulary and has no independent effect on transaction or proof size.",
+        "symbols": [
+          "MAX_TAG_BYTES"
+        ],
+        "exprs": {
+          "MAX_TAG_BYTES": "\"retain_and_cancel\".len()"
+        }
+      },
+      {
         "path": "crates/iroha_torii/src/routing/collection_sources/account_aliases.rs",
         "reason": "Conservative byte accounting for the optional account-alias collection join. ALIAS_TRANSIENT_BYTES reserves room under the original admitted scratch owner for temporary canonical literals, scope and permission selectors; MAX_SCOPE_BYTES bounds one scope string from two already bounded Names and its separator. Scratch exhaustion refuses the read, while alias visibility and SNS decoding keep their original authority. The canonical Name ceiling is separately listed; these derived local projection allowances are not independent transaction or block limits.",
         "symbols": [
