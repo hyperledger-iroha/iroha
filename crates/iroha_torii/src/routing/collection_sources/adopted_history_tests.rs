@@ -165,6 +165,10 @@ async fn exact_account_queries_never_read_the_previous_block() {
 #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
     use crate::history_producer::HistoryProducerOwner as Owner;
+    // The server already owns these before admitting a request. Constructing the
+    // telemetry World inside the one-byte scope would fail before the first read.
+    let telemetry = MaybeTelemetry::for_tests();
+    let visibility = DataspaceReadVisibility::all_for_tests();
     for movements in [false, true] {
         let (store, history) = AdoptedTairaStore::with_history();
         let sender = history.sender.to_string();
@@ -173,20 +177,11 @@ async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
         } else {
             CollectionTarget::AccountTransactions(sender)
         };
-        // Telemetry builds its own World. Only the history reader should spend
-        // the request's decode budget, including the one-byte refusal below.
-        let telemetry = MaybeTelemetry::for_tests();
-        let visibility = DataspaceReadVisibility::all_for_tests();
+        let read_page = |query| {
+            execute_collection_local(None, store.state(), &target, query, &telemetry, &visibility)
+        };
         let read = |owner: &Owner, query| {
-            let result = execute_collection_local(
-                None,
-                store.state(),
-                &target,
-                query,
-                &telemetry,
-                &visibility,
-            );
-            owner.physical_scope(|| futures::FutureExt::now_or_never(result).unwrap())
+            owner.physical_scope(|| futures::FutureExt::now_or_never(read_page(query)).unwrap())
         };
         let measured = Owner::for_test();
         let exact = read(
@@ -224,9 +219,9 @@ async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
             _ => assert_eq!(prepared.resume_position(), Some((6, 0))),
         }
         store.kura().reset_canonical_query_reads_for_test();
-        let tail = page(store.state(), &target, next).await.unwrap();
+        let tail = read_page(next).await.unwrap();
         assert_eq!(store.kura().canonical_query_reads_for_test().0, 1);
-        let expected = page(store.state(), &target, query).await.unwrap();
+        let expected = read_page(query).await.unwrap();
         assert!(tail.next_cursor.is_none());
         assert_eq!(heights(&tail.items), [5]);
         assert_eq!([first.items.clone(), tail.items].concat(), expected.items);
