@@ -9,9 +9,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from client_test_support import torii_package_root
 
 # Load the standard-library module without the package's HTTP imports.
-MODULE_PATH = Path(__file__).resolve().parents[1] / "account_id_commitment.py"
+MODULE_PATH = torii_package_root() / "account_id_commitment.py"
 MODULE_SPEC = importlib.util.spec_from_file_location(
     "iroha_torii_client_account_id_commitment_test_module", MODULE_PATH
 )

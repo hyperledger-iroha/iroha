@@ -24,7 +24,6 @@ LITERAL_BY_CANONICAL = {data: literal for literal, data in BY_LITERAL.items()}
 
 @pytest.fixture
 def staking(monkeypatch):
-    from iroha_python import address
     from iroha_python import validator_staking as staking
 
     monkeypatch.setattr(

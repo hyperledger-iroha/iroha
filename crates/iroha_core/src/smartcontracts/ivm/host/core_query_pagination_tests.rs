@@ -440,42 +440,46 @@ fn dispatched_failed_query_consumes_its_fail_closed_reserve() {
         LiveQueryStore::start_test(),
     );
     let view = state.view();
-    let mut host = CoreHostImpl::new(fixture_account("alice"));
-    host.set_query_state(&view);
-    let code = [
-        ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY)
-            .to_le_bytes(),
-        ivm::encoding::wide::encode_halt().to_le_bytes(),
-    ]
-    .concat();
-    let mut vm = IVM::new(10_000);
-    vm.load_program_for_profile(
-        &build_program(&code),
-        crate::ivm_test_support::declared_profile(&build_program(&code)),
-    )
-    .expect("load query program");
-    let request = QueryRequest::Continue(ForwardCursor {
-        query: "ivm-cursor".to_owned(),
-        cursor: nonzero!(1_u64),
-        gas_budget: None,
-    });
-    let request_bytes = norito::to_bytes(&request).expect("encode query request");
-    let request_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &request_bytes);
-    vm.set_register(10, request_ptr);
-    let error = vm
-        .run_with_host(&mut host)
-        .expect_err("continuation queries are rejected");
-    assert!(matches!(
-        (&(error), &(ivm::VMError::Trap(VmTrap::PermissionDenied))),
-        (
-            ivm::VMError::Trap(VmTrap::PermissionDenied),
-            ivm::VMError::Trap(VmTrap::PermissionDenied)
+    for number in EXECUTE_QUERY_SYSCALLS {
+        let mut host = CoreHostImpl::new(fixture_account("alice"));
+        host.set_query_state(&view);
+        let code = [
+            ivm::encoding::wide::encode_scall(number).to_le_bytes(),
+            ivm::encoding::wide::encode_halt().to_le_bytes(),
+        ]
+        .concat();
+        let mut vm = IVM::new(10_000);
+        let program = build_program(&code);
+        vm.load_program_for_profile(
+            &program,
+            crate::ivm_test_support::declared_profile(&program),
         )
-    ));
-    assert_eq!(
-        vm.remaining_gas(),
-        0,
-        "an unmetered query failure must not refund host work"
-    );
-    assert_eq!(vm.register(10), request_ptr, "no output may be published");
+        .expect("load query program");
+        let request = QueryRequest::Continue(ForwardCursor {
+            query: "ivm-cursor".to_owned(),
+            cursor: nonzero!(1_u64),
+            gas_budget: None,
+        });
+        let request_bytes = norito::to_bytes(&request).expect("encode query request");
+        let request_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &request_bytes);
+        vm.set_register(10, request_ptr);
+        let error = vm
+            .run_with_host(&mut host)
+            .expect_err("continuation queries are rejected");
+        assert!(matches!(
+            (&(error), &(ivm::VMError::Trap(VmTrap::PermissionDenied))),
+            (
+                ivm::VMError::Trap(VmTrap::PermissionDenied),
+                ivm::VMError::Trap(VmTrap::PermissionDenied)
+            )
+        ));
+        assert_eq!(
+            vm.remaining_gas(),
+            0,
+            "an unmetered query failure must not refund host work"
+        );
+        assert_eq!(vm.register(10), request_ptr, "no output may be published");
+        assert_eq!(vm.syscall_reserved_gas(), 0);
+        assert!(host.queued.is_empty());
+    }
 }

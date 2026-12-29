@@ -33,6 +33,30 @@ def test_repository_target_inventory() -> None:
     assert TARGET_INVENTORY.check_metadata(metadata) == []
 
 
+def test_iroha_rustdoc_preserves_both_public_libraries() -> None:
+    """Reserve doc/iroha for the client and doc/iroha_cli for the CLI implementation."""
+    client = tomllib.loads((ROOT / "crates/iroha/Cargo.toml").read_text())
+    cli = ROOT / "crates/iroha_cli"
+    implementation = tomllib.loads((cli / "Cargo.toml").read_text())
+    executables = tomllib.loads((cli / "bins/Cargo.toml").read_text())
+    assert client["package"]["name"] == "iroha"
+    assert client.get("lib", {}).get("name", "iroha") == "iroha"
+    assert client.get("lib", {}).get("doc", True)
+    assert implementation["lib"]["name"] == "iroha_cli"
+    assert implementation["lib"].get("doc", True)
+
+    launcher, = (target for target in executables["bin"] if target["name"] == "iroha")
+    assert launcher.get("doc", True) is False
+    assert launcher.get("test", True) is True
+    assert launcher["required-features"] == ["cli"]
+    # Any new API or example in the entry point requires a fresh documentation decision.
+    assert (cli / "bins" / launcher["path"]).read_text().split() == (
+        "//! Iroha client CLI executable.\n"
+        "fn main() -> std::process::ExitCode { "
+        "iroha_cli::main_entry(iroha_core::compiled_build_metadata!()) }"
+    ).split()
+
+
 def test_kaigi_hub_keeps_its_declared_owner_behind_hub_cli() -> None:
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
     owner = ("iroha_kaigi_route", "kaigi-hub")
@@ -52,26 +76,46 @@ def test_kaigi_hub_keeps_its_declared_owner_behind_hub_cli() -> None:
     assert any("unreviewed binary owners are declared" in e and "unreviewed-hub" in e for e in errors)
 
 
-def test_kaigi_loopback_relay_requires_both_test_and_tool_features() -> None:
+def test_kaigi_loopback_worker_requires_both_qualification_features() -> None:
+    """Neither opt-in by itself may build the isolated relay worker."""
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
     owner = ("soranet-relay", "soranet-relay-loopback")
     package = next(p for p in metadata["packages"] if p["name"] == owner[0])
-    binary = next(t for t in package["targets"] if t["name"] == owner[1] and "bin" in t["kind"])
-    required = {"loopback-testing", "dev-tools"}
-    assert set(binary["required-features"]) == required
+    worker = next(t for t in package["targets"] if t["name"] == owner[1])
+    node = next(n for n in metadata["resolve"]["nodes"] if n["id"] == package["id"])
+    features = {"loopback-testing", "dev-tools"}
+    assert not features.intersection(node["features"])
+    assert set(worker["required-features"]) == features
+    assert Path(worker["src_path"]) == ROOT / "tools/soranet-relay/src/bin/soranet-relay-loopback.rs"
+    assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
     assert owner in TARGET_INVENTORY.EXPECTED_DECLARED_BINS
-    assert owner not in TARGET_INVENTORY.EXPECTED_DEFAULT_BINS
+    assert TARGET_INVENTORY.check_metadata(metadata) == []
 
-    node = next(row for row in metadata["resolve"]["nodes"] if row["id"] == package["id"])
-    defaults = node["features"]
-    assert required.isdisjoint(defaults)
-    for feature in required:
-        node["features"] = [*defaults, feature]
+    # The owner, declared count and default set all survive a lost prerequisite.
+    for remaining in sorted(features):
+        worker["required-features"] = [remaining]
+        assert TARGET_INVENTORY.resolved_default_bins(metadata) == TARGET_INVENTORY.EXPECTED_DEFAULT_BINS
+        errors = TARGET_INVENTORY.check_metadata(metadata)
+        assert any("requires both" in error and repr(owner) in error for error in errors)
+
+    # dev-tools also selects three other relay utilities.
+    worker["required-features"] = sorted(features)
+    original = node["features"]
+    for feature in sorted(features):
+        node["features"] = [*original, feature]
         assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
-    node["features"] = [*defaults, *sorted(required)]
-    assert owner in TARGET_INVENTORY.resolved_default_bins(metadata)
+    node["features"] = [*original, *sorted(features)]
+    added = {
+        owner,
+        ("soranet-relay", "soranet-popctl"),
+        ("soranet-relay", "soranet_admission_token"),
+        ("soranet-relay", "soranet_vpn_settlement"),
+    }
+    assert TARGET_INVENTORY.resolved_default_bins(metadata) == TARGET_INVENTORY.EXPECTED_DEFAULT_BINS | added
     errors = TARGET_INVENTORY.check_metadata(metadata)
-    assert any("non-shipping binaries enabled by default" in e and repr(owner) in e for e in errors)
+    for binary in added:
+        assert any("non-shipping binaries enabled by default" in e and repr(binary) in e for e in errors)
+    assert any(f"default binary count {DEFAULTS + 4} exceeds {DEFAULTS}" in e for e in errors)
 
 
 def test_operator_and_adoption_tools_require_their_own_build_selection() -> None:

@@ -193,9 +193,18 @@ pub(super) fn private_directory() -> tempfile::TempDir {
 /// Private directory with a path short enough for a Unix socket address.
 #[cfg(unix)]
 pub(super) fn socket_directory() -> tempfile::TempDir {
-    crate::tests::private_test_tempdir_in(
+    let directory = crate::tests::private_test_tempdir_in(
         std::fs::canonicalize(std::env::temp_dir()).expect("canonical temporary directory"),
+    );
+    // On macOS the socket inherits its directory's group. Match the backend's
+    // peer credentials even if the temporary root has another group.
+    std::os::unix::fs::chown(
+        directory.path(),
+        None,
+        Some(rustix::process::getegid().as_raw()),
     )
+    .expect("set backend socket fixture group");
+    directory
 }
 
 #[cfg(unix)]

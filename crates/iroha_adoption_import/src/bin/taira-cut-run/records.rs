@@ -30,7 +30,7 @@ use iroha_data_model::sumeragi_finality::{
     },
 };
 use iroha_fs::PrivateDirectory;
-use std::num::NonZeroUsize;
+use std::{io::Write as _, num::NonZeroUsize};
 
 /// What the operator names for this step.
 pub(super) struct RecordsStep<'a> {
@@ -47,7 +47,10 @@ pub(super) fn run(step: &RecordsStep<'_>) -> Result<()> {
     node_directory(step.node, step.archive)?;
     let height = last_height(step.height)?;
     let maximum = copy_limit(step.config, step.copy)?;
-    println!("STORE_COPY is another folder than the store that SEAT_CONFIG names.");
+    writeln!(
+        std::io::stdout().lock(),
+        "STORE_COPY is another folder than the store that SEAT_CONFIG names."
+    )?;
     leftovers::refuse_old_archive(
         step.copy,
         old_archive_name(step.config)?.as_deref(),
@@ -71,7 +74,7 @@ pub(super) fn run(step: &RecordsStep<'_>) -> Result<()> {
     let epoch = &last.commitment().schedule.current.authorization;
     let ends = epoch_line(epoch.first_height, epoch.last_height);
     for line in [first, second, third, ends, result] {
-        println!("{line}");
+        writeln!(std::io::stdout().lock(), "{line}")?;
     }
     Ok(())
 }
@@ -106,7 +109,7 @@ pub(super) fn decode(
     foundation: UpgradeCheckpointV1,
     (maximum, budget): (NonZeroUsize, &AllocationBudget),
 ) -> Result<[String; 4]> {
-    eprintln!("Reading ARCHIVE and the records of STORE_COPY from block 1 to block {height}.");
+    diagnostic!("Reading ARCHIVE and the records of STORE_COPY from block 1 to block {height}.");
     let origin = proof(&archive.join(HISTORY), 1)
         .and_then(|genesis| Ok(TairaOriginV1::authenticate(&genesis)?))
         .map_err(|error| format!("ARCHIVE is not usable at block 1: {error}"))?;

@@ -51,6 +51,7 @@ use iroha_data_model::{
 use iroha_fs::{PrivateDirectory, PublishMode};
 use std::{
     fmt::Write as _,
+    io::Write as _,
     time::{Duration, Instant},
 };
 
@@ -85,7 +86,7 @@ pub(super) fn run(
         .map_err(|error| format!("cannot open LOCAL as a private folder: {error}"))?;
     let signed = Signed::open(&local, places.archive, signed::own_program()?)?;
     for line in signed.lines() {
-        println!("{line}");
+        writeln!(std::io::stdout().lock(), "{line}")?;
     }
     let cut = &signed.choices().source;
     let live = RecordPlaces::read(places.config)?;
@@ -101,11 +102,14 @@ pub(super) fn run(
     let old = done.copies().to_vec();
     let ordered = done.count() > 0 || guard::ordered_in(&run, cut.height);
     if let Some(warning) = alive(signed.checked(), done.count(), ordered, signed::now_ms()?)? {
-        eprintln!("{warning}");
+        diagnostic!("{warning}");
     }
     let proof_of_a = shared_proof(proof_of_a, cut.height)?;
     old_records(places, cut)?;
-    println!("The old records of this seat are complete up to the last old block.");
+    writeln!(
+        std::io::stdout().lock(),
+        "The old records of this seat are complete up to the last old block."
+    )?;
     let history = places.archive.join(HISTORY);
     // The walk through the archive, the conversion and the comparison of A and value 2.
     let converted = convert::reproduce(
@@ -121,13 +125,16 @@ pub(super) fn run(
         signed.signed_choices(),
     )?;
     let mut source = Source::open(places, &signed, converted.bytes())?;
-    println!("State, settings and lanes of this seat equal the signed choices.");
+    writeln!(
+        std::io::stdout().lock(),
+        "State, settings and lanes of this seat equal the signed choices."
+    )?;
     // STORE is locked here, so none of them belongs to a program that still runs. The names differ
     // between the seats.
     for line in old_copies(old, cut.height, |height| {
         pair.read(height).is_ok_and(|proof| proof.is_some())
     }) {
-        eprintln!("{line}.");
+        diagnostic!("{line}.");
     }
     let takes = fits::ask(places, &live.records, &source.store, |seat| {
         fits::size(&source, converted.bytes(), ordered, seat)
@@ -145,7 +152,7 @@ pub(super) fn run(
         done.execute(&mut source, &pair)?;
         locked::look_here(&mut source, &live, signed.allowed())?;
         for line in final_lines(&pair, signed.sha256())? {
-            println!("{line}");
+            writeln!(std::io::stdout().lock(), "{line}")?;
         }
         return Ok(());
     }
@@ -176,9 +183,9 @@ pub(super) fn run(
     let (proof_a, lines) = also(tried, || {
         locked::look_here(&mut source, &live, signed.allowed())
     })?;
-    println!("proof_a={}", hex::encode(proof_a));
+    writeln!(std::io::stdout().lock(), "proof_a={}", hex::encode(proof_a))?;
     for line in lines.lines() {
-        println!("{line}");
+        writeln!(std::io::stdout().lock(), "{line}")?;
     }
     let trial = sha256(lines.as_bytes());
     run.write_atomic(
@@ -187,7 +194,11 @@ pub(super) fn run(
         PublishMode::Replace,
     )
     .map_err(|error| format!("cannot write {PLAN} in RUN: {error}"))?;
-    println!("{}", ready(signed.sha256(), proof_a, &lines));
+    writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        ready(signed.sha256(), proof_a, &lines)
+    )?;
     Ok(())
 }
 
@@ -476,7 +487,7 @@ pub(super) fn trials(
         } else {
             &both
         };
-        eprintln!(
+        diagnostic!(
             "Before a vote at the {name} time this seat needs {} ms for the execution and {} ms \
              for the context record and the FASTPQ source, together {} ms.",
             slowest.execution.as_millis(),
@@ -487,7 +498,7 @@ pub(super) fn trials(
             .fast_enough(slowest.took())
             .map_err(|error| format!("at the {name} time: {error}"))?;
         if let Some(warning) = close {
-            eprintln!("{warning}");
+            diagnostic!("{warning}");
         }
         describe(&mut text, "with the first transaction", &one);
         describe(&mut text, "with both transactions, NOT A+2", &both);

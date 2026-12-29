@@ -175,7 +175,7 @@ Launcher and daemon content checks overlap within each process. Both complete
 before admission, with independent native custody and launcher-first error reporting.
 The genesis generator, daemon preflight and each validator still build and check
 their own release catalog. Service and Stock projections reuse equal lists within
-one build. A private pool of at most six workers validates and hashes independent
+one build. A private pool of at most eight workers validates and hashes independent
 descriptors. Publication and error selection follow the original owner order,
 including when workers are unavailable and the same checks run serially.
 

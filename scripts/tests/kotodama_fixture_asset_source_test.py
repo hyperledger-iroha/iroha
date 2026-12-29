@@ -188,7 +188,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_toolchain/src/koto_test_driver_tests.rs',
-        'd76673958aefd69e319cab52487682e38e891e71e1c2b02888147da89cae5e5b',
+        '874dabe4e7cd9dfe6fe62c4f9c36a50d894cccbfb08e6f9f1c8d973ad11f8c5e',
         (
             AssetSpec('001.ko', 'e005c7a50dbd95fc718ff68174019a8313a923d497efe1eab9dbfb3f161e9d52', 892, True),
             AssetSpec('002.ko', '63961644f937f1cc2e56f76506f3578fc93067ce0da0da17203855519f13394d', 217, True),
@@ -350,6 +350,11 @@ SOURCE_REQUIRED_FRAGMENTS = {
         b'test::assert_eq(actual: test::invoke_kotoage(kotoage: "any", arguments: { x: 40 }), expected: 82);',
         b'.alloc_input_tlv(&make_tlv(PointerType::Blob, b"merchant@banka.retailnet"))',
         b'DomainId::try_new("currency", "retailnet").expect("asset domain")',
+        # Nested includes retain their source location. Malformed and unowned
+        # test fragments must still produce diagnostics during target discovery.
+        b'assert_eq!(suite.tests[0].path, fragment.canonicalize().unwrap());',
+        b'temp.write("tests/bad.test.ko", "module Broken {");',
+        b'assert!(error.render_human().contains("orphan.ko"));',
         b'fn typed_argument_records_are_checked_against_the_target_schema_at_compile_time()',
         b'"{ until: 12, extra: false }",',
         b'assert_eq!(diagnostic.code, "E_TEST_ARGUMENT_RECORD", "{diagnostic:?}");',

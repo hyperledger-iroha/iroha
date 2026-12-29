@@ -1101,7 +1101,8 @@ class AndroidIntegratedWorkerTests(unittest.TestCase):
             OperatorDenylistCustody(directory, descriptors[0]).initialize(denylist)
         arguments = {}
         if candidate is not None:
-            path = directory.parent / (directory.name + "-candidate.json")
+            staging = stack.enter_context(tempfile.TemporaryDirectory(dir=directory.parent))
+            path = Path(staging) / "candidate.json"
             path.write_bytes(candidate); path.chmod(0o644)
             arguments["denylist_fd"] = os.open(path, os.O_RDONLY)
             stack.callback(os.close, arguments["denylist_fd"])
@@ -1301,7 +1302,8 @@ class AndroidIntegratedWorkerTests(unittest.TestCase):
 
     def test_inherited_denylist_candidate_follows_rollback_rules(self):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
-            directory = Path(temporary).resolve()
+            directory = Path(temporary).resolve() / "custody"
+            directory.mkdir(mode=0o700)
             config, request, chain = self.fixture(directory)
             leaf_spki = spki_sha256(chain[0]).hex()
             current = b'{"version":1,"sequence":2,"entries":[]}'
@@ -1323,6 +1325,8 @@ class AndroidIntegratedWorkerTests(unittest.TestCase):
                     self.assertEqual(custody.active().sequence, 3)
             absent = self.actual_owner(config, directory, stack, initialize=False, denylist=None)
             self.assertIsNone(absent.denylist_offer)
+            stack.close()
+            self.assertEqual(list(directory.parent.iterdir()), [directory])
 
     def test_android_configuration_cannot_select_retired_or_unqualified_inputs(self):
         with tempfile.TemporaryDirectory() as temporary:

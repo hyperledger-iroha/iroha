@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "4408e71673adbdadcd17e3ffeafe1462030a9144fe8a82b1572ecd7b25bb40e0"
+    "221e98b9508ea2fa79670748f4a60e6516fbf6533534da75e9cf0989f86d1148"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -154,6 +154,7 @@ HOSTILE_CARGO_ENVIRONMENT = frozenset(
 FORBIDDEN_FEATURES = (
     'irohad_lib feature "mutation-testing"',
     'iroha feature "test-fixtures"',
+    'iroha_core feature "taira-cut"',
     'iroha_core feature "iroha-core-tests"',
     'iroha_core_zk feature "test-utils"',
     'iroha_core_privacy feature "test-utils"',
@@ -3278,6 +3279,8 @@ def feature_graph(
         "normal,build,features",
         "--prefix",
         "none",
+        "--format",
+        "{p}|{f}",
     ]
     if not default_features:
         command.append("--no-default-features")
@@ -3296,13 +3299,40 @@ def feature_graph(
         raise RuntimeError(
             f"cargo tree failed for {package}:\n{completed.stdout}{completed.stderr}"
         )
+    if package not in _resolved_graph_features(completed.stdout):
+        raise RuntimeError(f"missing resolved Cargo package {package}")
     return completed.stdout
+
+
+def _resolved_graph_features(graph: str) -> dict[str, set[str]]:
+    """Collect actual Cargo feature sets, including forwards without a printed edge."""
+
+    packages: dict[str, set[str]] = {}
+    for line in graph.splitlines():
+        if not line.strip():
+            continue
+        if re.fullmatch(r'[\w-]+ feature "[^"]+"(?: \(\*\))?', line):
+            continue
+        row = re.fullmatch(r'([\w-]+) v[^|]+\|([^|\s]*)(?: \(\*\))?', line)
+        if row is None:
+            raise RuntimeError(f"invalid resolved Cargo feature row: {line!r}")
+        package, features = row.groups()
+        active = packages.setdefault(package, set())
+        if features:
+            active.update(features.split(","))
+    return packages
 
 
 def forbidden_features_in_graph(graph: str) -> tuple[str, ...]:
     """Return development-only feature markers present in a Cargo graph."""
 
-    return tuple(feature for feature in FORBIDDEN_FEATURES if feature in graph)
+    resolved = _resolved_graph_features(graph)
+    present = []
+    for marker in FORBIDDEN_FEATURES:
+        package, _, feature = marker.partition(' feature "')
+        if marker in graph or feature.removesuffix('"') in resolved.get(package, ()):
+            present.append(marker)
+    return tuple(present)
 
 
 def unauthorized_root_features_in_graph(
@@ -3320,6 +3350,17 @@ def unauthorized_root_features_in_graph(
             graph,
         )
     }
+    resolved = _resolved_graph_features(graph).get(package, set())
+    # Torii's reviewed schema and telemetry aggregates activate implicit Cargo
+    # dependency features. Neither the root declaration nor an explicit edge
+    # may select those names independently.
+    implicit: set[str] = set()
+    if package == "iroha_torii":
+        if "schema" in resolved:
+            implicit.update(("iroha_schema", "iroha_schema_gen"))
+        if "telemetry" in resolved:
+            implicit.add("iroha_telemetry")
+    active.update(resolved.difference(implicit))
     return tuple(sorted(active.difference(allowed)))
 
 

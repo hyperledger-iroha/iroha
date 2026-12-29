@@ -23,6 +23,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Sequence, Tuple, Union
 
+from ._account_id import (
+    AccountIdLayoutError,
+    account_curve_for_wire_tag,
+    account_curve_wire_tag,
+)
+from ._public_key_multihash import _PUBLIC_KEY_SHAPES, decode_canonical_public_key_multihash
 from .account_id_commitment import (
     AccountIdCommitmentInputError,
     AccountIdCommitmentMember,
@@ -30,12 +36,6 @@ from .account_id_commitment import (
     algorithm_of_curve_id,
     multisig_preimage,
 )
-from ._account_id import (
-    AccountIdLayoutError,
-    account_curve_for_wire_tag,
-    account_curve_wire_tag,
-)
-from ._public_key_multihash import _PUBLIC_KEY_SHAPES, decode_canonical_public_key_multihash
 
 # Largest structurally valid public-key payload (Rust ``MAX_PUBLIC_KEY_PAYLOAD_BYTES``).
 MAX_WITNESS_PUBLIC_KEY_BYTES = 2 + 0xFFFF // 8 + 65

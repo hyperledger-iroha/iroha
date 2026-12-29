@@ -5,17 +5,11 @@ from __future__ import annotations
 import copy
 import json
 import pickle
-import sys
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-from iroha_torii_client.list_query import (  # noqa: E402  (import depends on sys.path mutation)
+from iroha_torii_client.list_query import (
     AGGREGATE_MAX_GROUP_BY,
     AGGREGATE_MAX_METRICS,
     FILTER_MAX_DEPTH,

@@ -962,6 +962,87 @@ fn discover_suite_links_inline_and_matching_standalone_tests() {
     assert_eq!(public_names, names);
 }
 #[test]
+fn target_and_standalone_discovery_agree_on_nested_test_fragments() {
+    let temp = TestTempDir::new();
+    let target = temp.write("app.ko", r#"seiyaku App { include "entry.ko"; }"#);
+    temp.write(
+        "entry.ko",
+        "view fn current() authorize(anyone) -> int ensures(result == 7) { 7 }",
+    );
+    let standalone = temp.write(
+        "tests/unit.test.ko",
+        r#"module Tests { koto_test { target: "../app.ko" } include "checks.ko"; }"#,
+    );
+    temp.write("tests/checks.ko", r#"include "nested/values.ko";"#);
+    let fragment = temp.write(
+        "tests/nested/values.ko",
+        "#[test] fn smoke() { test::assert(true); }",
+    );
+    for input in [&standalone, &target] {
+        let suite = discover_suite(input).expect("discover included tests");
+        assert_eq!(suite.tests.len(), 1);
+        assert_eq!(suite.tests[0].name, "smoke");
+        assert_eq!(suite.tests[0].path, fragment.canonicalize().unwrap());
+        assert!(
+            compile_suite(&suite, false)
+                .expect("compile")
+                .runtime
+                .is_some()
+        );
+    }
+    assert!(discover_suite(&fragment).is_err());
+}
+
+#[test]
+fn target_discovery_keeps_plain_modules_and_diagnoses_invalid_sources() {
+    let temp = TestTempDir::new();
+    let target = temp.write("app.ko", "seiyaku App { fn foo() {} }");
+    temp.write(
+        "tests/plain.ko",
+        r#"module Plain { koto_test { target: "../app.ko" } #[test] fn smoke() {} }"#,
+    );
+    assert_eq!(discover_test_names(&target).unwrap(), ["smoke"]);
+    temp.write("tests/bad.test.ko", "module Broken {");
+    assert!(matches!(
+        discover_suite(&target),
+        Err(SuiteError::Diagnostics(_))
+    ));
+}
+
+#[test]
+fn target_discovery_separates_sibling_suites_and_rejects_unowned_fragments() {
+    let temp = TestTempDir::new();
+    let foo = temp.write("foo.ko", "seiyaku Foo { fn first() {} }");
+    let bar = temp.write("bar.ko", "seiyaku Bar { fn second() {} }");
+    temp.write(
+        "tests/foo.test.ko",
+        r#"module FooTests { koto_test { target: "../foo.ko" } include "foo.inc.ko"; }"#,
+    );
+    temp.write("tests/foo.inc.ko", r#"include "parts/foo.ko";"#);
+    temp.write("tests/parts/foo.ko", "#[test] fn from_foo() { first(); }");
+    temp.write(
+        "tests/bar.test.ko",
+        r#"module BarTests { koto_test { target: "../bar.ko" } #[test] fn from_bar() { second(); } }"#,
+    );
+    for (input, name) in [(&bar, "from_bar"), (&foo, "from_foo")] {
+        assert_eq!(discover_test_names(input).unwrap(), [name]);
+        let suite = discover_suite(input).expect("select one target");
+        assert!(
+            compile_suite(&suite, false)
+                .expect("compile")
+                .runtime
+                .is_none()
+        );
+    }
+    temp.write("tests/orphan.ko", "#[test] fn orphan() {}");
+    for input in [&bar, &foo] {
+        let Err(SuiteError::Diagnostics(error)) = discover_suite(input) else {
+            panic!("an unowned fragment must remain a source-unit error");
+        };
+        assert!(error.render_human().contains("orphan.ko"));
+    }
+}
+#[test]
 fn discover_suite_from_standalone_input_uses_target_program() {
     let temp = TestTempDir::new();
     temp.write(

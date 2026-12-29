@@ -88,6 +88,23 @@ fn spawn_lite_smoke_renders_frames() {
     );
 }
 #[test]
+fn redirected_run_skips_audio_even_with_an_explicit_player() {
+    let _serial = crate::serial_guard();
+    // Opening the player would fail the run before the first observation.
+    let output = run_headless(
+        &[
+            "--spawn-lite",
+            "--intro",
+            "--midi-player",
+            "./nonexistent-monitor-test-player",
+            "--midi-file",
+            "ignored.mid",
+        ],
+        1,
+    );
+    assert!(output.starts_with("[headless] DEMO"), "{output}");
+}
+#[test]
 fn headless_max_frames_triggers_auto_exit() {
     let _serial = crate::serial_guard();
     // Even a one-frame live capture waits for the first observation.

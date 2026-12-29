@@ -9,9 +9,17 @@ from iroha_python import KotodamaQuantity
 from iroha_python.crypto import public_key_multihash
 from iroha_python.staking_instructions import (
     StakingDelegationTermsV1,
+)
+from iroha_python.staking_instructions import (
     build_bond_public_lane_stake_instruction as bond,
+)
+from iroha_python.staking_instructions import (
     build_claim_public_lane_rewards_instruction as claim,
+)
+from iroha_python.staking_instructions import (
     build_finalize_public_lane_unbond_instruction as finalize,
+)
+from iroha_python.staking_instructions import (
     build_register_public_lane_validator_instruction as register,
 )
 from iroha_python.validator_staking import (

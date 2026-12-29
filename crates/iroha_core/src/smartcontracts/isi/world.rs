@@ -14820,8 +14820,8 @@ pub mod isi {
     }
     /// The checks of both preparations above. `staking_algorithm` extends the committed list.
     ///
-    /// The instruction catalog in `formal/lean` names [`prepare_peer_identity_with_pop`], but the
-    /// rules that its models copy stand here. Pin this function too before a refresh.
+    /// The instruction catalog in `formal/lean` pins these shared checks and the separate
+    /// entry points for ordinary registration and bonded staking candidates.
     #[allow(clippy::too_many_arguments)]
     fn prepare_peer_identity(
         peer_id: PeerId,

@@ -139,6 +139,14 @@ mod tests {
         }
         required.historical = required.live.clone();
         let target = stage_genesis_stakes(&regs, &required).unwrap();
+        // A fifth seat that actually served cannot disappear from the stake import.
+        let mut served = required.clone();
+        let fifth = KeyPair::from_seed(vec![5; 32], Algorithm::BlsNormal);
+        served.historical.insert(fifth.public_key().clone(), 100);
+        assert_eq!(
+            stage_genesis_stakes(&regs, &served),
+            Err(TransitionError::Election)
+        );
         let mut changed = target.clone();
         changed[0].share.lots = BTreeMap::from([(2, Quantity::one())]);
         assert!(reconcile_genesis_stakes(&regs, &required, &changed).is_err());

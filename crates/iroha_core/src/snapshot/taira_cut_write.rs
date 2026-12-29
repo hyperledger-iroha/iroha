@@ -422,7 +422,7 @@ mod tests {
             },
             taira_fixture::{Startup, configured_kura, store_adopted_journal},
         },
-        query::native_context_archive::NativeContextArchive,
+        query::native_context_archive::{NativeContextArchive, process_crash::record_names},
         state::{World, native_execution_tip::taira_fixture::AdoptedTairaStore},
         sumeragi::{
             certified_chain::taira_suffix_fixture::PARENT_WORLD,
@@ -652,11 +652,7 @@ mod tests {
         .unwrap();
 
         let folder = root.join("native-contexts");
-        let name = format!(
-            "{:020}-{}.nrt",
-            context.height,
-            hex::encode(context.block.as_ref())
-        );
+        let (name, _) = record_names(context.height, context.block);
         std::fs::remove_file(folder.join(name)).unwrap();
         assert!(read_record().is_err());
         assert!(restore().is_err(), "the record of the last block is needed");

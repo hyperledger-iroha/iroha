@@ -46,6 +46,11 @@ EXPECTED_DEFAULT_BINS = frozenset(
         ("soranet-relay", "soranet-relay"),
     }
 )
+# The isolated Kaigi worker needs both opt-ins, even when either alone
+# would keep it out of the shipping set.
+LOOPBACK_WORKER = ("soranet-relay", "soranet-relay-loopback")
+LOOPBACK_FEATURES = frozenset({"dev-tools", "loopback-testing"})
+
 # Operator commands, generators, probes and evidence tools retain explicit ownership.
 EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
     {
@@ -141,7 +146,7 @@ EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
         ("sorafs_orchestrator", "taikai_viewer"),
         ("soranet-handshake-harness", "soranet-handshake-harness"),
         ("soranet-relay", "soranet-popctl"),
-        ("soranet-relay", "soranet-relay-loopback"),
+        LOOPBACK_WORKER,
         ("soranet-relay", "soranet_admission_token"),
         ("soranet-relay", "soranet_vpn_settlement"),
         ("telemetry-schema-diff", "telemetry-schema-diff"),
@@ -273,6 +278,16 @@ def check_metadata(metadata: dict[str, Any]) -> list[str]:
             f"declared binary count {len(declared)} differs from the expected "
             f"{EXPECTED_DECLARED_BIN_COUNT} in the reviewed first-release inventory"
         )
+
+    for package in metadata["packages"]:
+        if package["name"] != LOOPBACK_WORKER[0] or package["id"] not in metadata["workspace_members"]:
+            continue
+        for target in package["targets"]:
+            if "bin" in target["kind"] and target["name"] == LOOPBACK_WORKER[1]:
+                if set(target.get("required-features") or ()) != LOOPBACK_FEATURES:
+                    errors.append(
+                        f"{LOOPBACK_WORKER!r} requires both dev-tools and loopback-testing exclusively"
+                    )
 
     forbidden = sorted(
         target

@@ -4,18 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
-import sys
-from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
 import requests
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-from iroha_torii_client import (  # noqa: E402
+from iroha_torii_client import (
     ToriiCanonicalRequestAuth,
     ToriiClient,
     canonical_network_request_signature_message,
@@ -125,7 +118,9 @@ def test_attachment_lifecycle_signs_exact_network_path_and_body_one_shot() -> No
         ("DELETE", "/v1/zk/attachments/att%2F1", b""),
     ]
     assert len(session.calls) == len(messages) == len(expected)
-    for call, message, (method, path, body) in zip(session.calls, messages, expected):
+    for call, message, (method, path, body) in zip(
+        session.calls, messages, expected, strict=True
+    ):
         assert call["method"] == method
         assert call["url"] == f"https://torii.example{path}"
         assert call["allow_redirects"] is False

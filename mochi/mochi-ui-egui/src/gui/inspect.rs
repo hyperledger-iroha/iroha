@@ -873,7 +873,7 @@ mod tests {
             },
             &mut links,
         );
-        assert_eq!(links, [input.clone()]);
+        assert_eq!(links.as_slice(), std::slice::from_ref(&input));
         assert_eq!(
             inspector.events.back().unwrap().transaction.as_deref(),
             Some(input.as_str())

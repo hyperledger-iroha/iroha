@@ -13,8 +13,12 @@ use ratatui::{
 };
 
 use super::{
-    AppState, MONITOR_THEME as THEME, PeerHealth, PeerSlot, analysis::Assessment, consensus::Lane,
-    fee_amount, fetch::PeerSnapshot, panel_block, render_gas_trend,
+    AppState, MONITOR_THEME as THEME, PeerHealth, PeerSlot,
+    analysis::Assessment,
+    consensus::{Lane, Round},
+    fee_amount,
+    fetch::PeerSnapshot,
+    panel_block, render_gas_trend,
 };
 
 const UNKNOWN: &str = "—";
@@ -569,7 +573,7 @@ impl Route<'_> {
             .or_else(|| self.schedule.and_then(|s| s.dataspace_alias.as_deref()))
     }
 
-    fn append(&self, report: &mut Report, id: u32) {
+    fn append(&self, report: &mut Report, id: u32, global: Option<&Round>) {
         let alias = self
             .catalog
             .map(|c| c.lane_alias.as_str())
@@ -582,40 +586,82 @@ impl Route<'_> {
             },
             |c| c.sealed,
         );
-        let halted = self.certificate.is_some_and(|c| c.halted);
         let mut label = format!("Lane {id}");
         if !alias.is_empty() {
             label.push_str("  ");
             label.push_str(alias);
         }
-        if halted {
-            label.push_str("  HALTED");
+        if let Some(lane) = self.certificate {
+            label.push_str("  ");
+            label.push_str(lane.state(global));
+        } else if id == 0 {
+            label.push_str("  Global route");
         }
         if sealed {
             label.push_str("  SEALED");
         }
-        if self
-            .certificate
-            .is_some_and(|c| c.committed_height.is_none())
-        {
-            label.push_str("  No local instance");
-        }
         report.heading(
             label,
-            if halted || sealed {
+            if sealed || self.certificate.is_some_and(|c| c.issue(global).is_some()) {
                 THEME.danger
             } else {
                 THEME.title
             },
         );
-        report.fields([
-            (
-                "Certified tip",
-                value(self.certificate.and_then(|c| c.committed_height)),
-            ),
-            ("Merged", value(self.certificate.map(|c| c.merged))),
-            ("Backlog TEU", value(self.queue.map(|q| q.backlog))),
-        ]);
+        if let Some(lane) = self.certificate {
+            if let Some(round) = &lane.instance {
+                if let Some(reason) = &round.halted {
+                    report.heading(format!("Halted · {reason}"), THEME.danger);
+                }
+                report.fields([
+                    ("Round", round.height.to_string()),
+                    ("View", round.view.to_string()),
+                    (
+                        "Leader",
+                        round.leader.as_deref().map_or_else(|| UNKNOWN.into(), key),
+                    ),
+                    (
+                        "Role",
+                        if round.signer.is_none() {
+                            "Observer"
+                        } else if round.abstaining {
+                            "Abstaining"
+                        } else {
+                            "Validator"
+                        }
+                        .into(),
+                    ),
+                ]);
+                report.fields([
+                    ("Certified tip", round.committed_height.to_string()),
+                    ("Applied", round.applied_height.to_string()),
+                    ("Merged", lane.merged.to_string()),
+                ]);
+            } else {
+                report.fields([("Merged", lane.merged.to_string())]);
+            }
+            report.fields([
+                ("Active from global", lane.active_from.to_string()),
+                (
+                    "Last merge at global",
+                    value((lane.merged > 0).then_some(lane.merged_at)),
+                ),
+                ("Rescued", lane.rescued.to_string()),
+                ("Committee", lane.committee_size.to_string()),
+                ("Incarnation", lane.incarnation_prefix()),
+            ]);
+            if let Some(height) = lane.closing {
+                report.fields([("Closing at global", height.to_string())]);
+            }
+        } else if id != 0 {
+            report.fields([
+                ("Certified tip", UNKNOWN.into()),
+                ("Merged", UNKNOWN.into()),
+            ]);
+        }
+        if let Some(queue) = self.queue {
+            report.fields([("Backlog TEU", queue.backlog.to_string())]);
+        }
         if let Some(s) = self.schedule {
             // The scheduler gauge may reflect capped pending work. It is
             // distinct from execution totals and from lane certification.
@@ -660,8 +706,10 @@ fn data_spaces_report(report: &mut Report, snapshot: &PeerSnapshot, sample: &Ass
             format!("Lane certificates unavailable · {reason}"),
             THEME.warning,
         );
+    } else if matches!(snapshot.details.lanes.as_deref(), Some([])) {
+        report.heading("No Sumeragi lane records reported", THEME.muted);
     }
-    for lane in &snapshot.details.lanes {
+    for lane in snapshot.details.lanes() {
         spaces
             .entry(lane.dataspace)
             .or_default()
@@ -703,9 +751,18 @@ fn data_spaces_report(report: &mut Report, snapshot: &PeerSnapshot, sample: &Ass
         } else {
             format!("Data space {id}  {alias}")
         };
-        report.heading(format!("{name}  ·  {count} {unit}"), THEME.accent);
+        let mut heading = format!("{name}  ·  {count} {unit}");
+        if snapshot.details.lanes.is_some() {
+            let local = lanes
+                .values()
+                .filter(|route| route.certificate.is_some_and(|c| c.instance.is_some()))
+                .count();
+            let noun = if local == 1 { "instance" } else { "instances" };
+            heading.push_str(&format!("  ·  {local} local {noun}"));
+        }
+        report.heading(heading, THEME.accent);
         for (lane, route) in lanes {
-            route.append(report, lane);
+            route.append(report, lane, snapshot.details.global.as_ref());
         }
     }
 }
@@ -721,7 +778,6 @@ mod tests {
     use super::*;
     use crate::{
         ascii,
-        consensus::Round,
         fetch::{PeerUpdate, StatusPayload},
     };
     use iroha_torii_shared::status::SumeragiConsensusStatus;
@@ -943,13 +999,17 @@ mod tests {
             }),
             ..Default::default()
         };
-        snapshot.details.lanes.push(Lane {
+        snapshot.details.lanes = Some(vec![Lane {
             lane: 2,
             dataspace: 5,
             merged: 7,
-            committed_height: Some(9),
-            halted: true,
-        });
+            instance: Some(Round {
+                committed_height: 9,
+                halted: Some("Driver anomaly".into()),
+                ..Round::default()
+            }),
+            ..Lane::default()
+        }]);
         let mut app = app_with(snapshot);
         let text = screen(&app, 80, 19, render_data_spaces);
         for label in [

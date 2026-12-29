@@ -16,6 +16,31 @@ def test_every_suite_has_real_archive_cases():
         assert any("proof_bytes_match" not in name for name in names)
 
 
+def test_model_archive_selects_the_original_taira_attestation():
+    files = replay.sources(*replay.SUITES["model"])
+    assert (
+        "original_taira_attestation_checks_pinned_genesis_and_current_certificate_separately"
+        in replay.cases(files)
+    )
+
+
+def test_import_archive_selects_transition_authority_and_seat_obligations():
+    files = replay.sources(*replay.SUITES["import"])
+    assert {
+        "a_block_that_the_held_epoch_did_not_finalize_passes_only_with_its_own_entry",
+        "a_chosen_account_without_an_office_has_no_duty",
+        "a_chosen_validator_in_office_keeps_its_duty_until_the_later_height",
+        "an_account_that_really_served_still_stops_the_import_of_the_stakes",
+    } <= set(replay.cases(files))
+
+
+def test_core_archive_replays_the_adopted_floor_separately_from_ordinary_pages():
+    files = replay.sources(*replay.SUITES["core"])
+    selected = replay.cases(files)
+    assert "adopted_transaction_pages_respect_the_archive_floor" in selected
+    assert "transaction_page_resumes_with_one_physical_read_per_height" not in selected
+
+
 def test_archive_cases_refuse_invalid_or_repeated_markers(tmp_path):
     fixture = tmp_path / "sample.rs"
     for content in ("", replay.MARKER, (replay.MARKER + "\nfn sample() {}\n") * 2):

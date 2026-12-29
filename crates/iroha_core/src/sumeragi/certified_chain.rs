@@ -2147,19 +2147,6 @@ impl PrefixVerifierContext {
     }
 }
 
-#[cfg(test)]
-fn verify_boundary_source(
-    certified: &CommittedBlock,
-    parent: &CommittedBlock,
-    authority: AuthorityRef<'_>,
-) -> Result<(), ChainReadError> {
-    verify_projected_boundary_source(
-        &CheckedFrameRef::from_original(certified),
-        &ParentProjection::from_original(parent),
-        authority,
-    )
-}
-
 fn verify_projected_boundary_source(
     certified: &CheckedFrameRef<'_>,
     parent: &ParentProjection,

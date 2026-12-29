@@ -410,7 +410,7 @@ async fn portable_status_uses_certified_cut_and_requires_every_suffix_body() {
         .spawn(crate::snapshot::tests::transferred_checkpoint_fixture)
         .unwrap()
         .join()
-        .unwrap();
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
     let state = &fixture.restored;
     let local = checked_peer_id();
     let mut peers = state.world.peers.block();

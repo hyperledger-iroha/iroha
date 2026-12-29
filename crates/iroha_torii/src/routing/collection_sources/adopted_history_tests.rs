@@ -205,7 +205,7 @@ async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
             .clone()
             .expect("must preserve the unexamined carrier");
         let limits = collection_limits();
-        let next = query.cursor(cursor);
+        let next = query.clone().cursor(cursor);
         let prepared = collections::prepare(target.spec(), target.scope(), &next, &limits).unwrap();
         match target {
             CollectionTarget::AccountHistory(_) => {
@@ -216,7 +216,7 @@ async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
         store.kura().reset_canonical_query_reads_for_test();
         let tail = page(store.state(), &target, next).await.unwrap();
         assert_eq!(store.kura().canonical_query_reads_for_test().0, 1);
-        let expected = page(store.state(), &target, query.clone()).await.unwrap();
+        let expected = page(store.state(), &target, query).await.unwrap();
         assert!(tail.next_cursor.is_none());
         assert_eq!(heights(&tail.items), [5]);
         assert_eq!([first.items.clone(), tail.items].concat(), expected.items);

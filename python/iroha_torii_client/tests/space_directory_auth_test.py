@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -15,18 +13,13 @@ from client_test_support import (
     app_api_transaction_draft,
     canonical_hash,
 )
-from sumeragi_exact_json_test_support import RecordingSession, StubResponse
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-from iroha_torii_client import (  # noqa: E402
+from iroha_torii_client import (
     ToriiCanonicalRequestAuth,
     ToriiClient,
     ToriiLocalSigningContext,
     build_canonical_request_headers,
 )
+from sumeragi_exact_json_test_support import RecordingSession, StubResponse
 
 GOVERNANCE_NETWORK_ID = canonical_hash(0xA5)
 

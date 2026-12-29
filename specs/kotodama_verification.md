@@ -492,8 +492,24 @@ A `loop-step` obligation starts from an arbitrary state of its own and may be re
 `formal/lean/Kotodama` contains the same logic in Lean, the same certificate checker as a Lean
 function, and the theorem that a checked certificate implies the obligation in every model
 (`Kotodama.check_sound`). `koto verify --emit-lean` writes the theorems for each function to a
-file, with separate files for bytecode comparisons. `koto verify --lean` replays the exports with
-the pinned Lean version. To bound the depth of Lean's command snapshots, the runner starts
+file, with separate files for bytecode comparisons. Export names use ASCII letters,
+digits and underscores. Compare sanitized stems without regard to ASCII case. The first
+ordinary stem is retained. Repeated stems, reserved `KotoUnit_` stems, stems without
+an initial letter and stems over 250 bytes receive a `KotoUnit_` prefix, the zero-based
+report unit index, an underscore and at most 200 bytes of the stem. This keeps module
+names distinct for one invocation even on case-insensitive filesystems.
+When both outputs are requested, the verifier resolves existing path prefixes
+and rejects a `--report` path that matches any planned Lean file, ignoring
+ASCII case. Before writing either output it also checks the directory identities
+on the destination volume. This may create an empty export directory. For a
+non-ASCII report filename in that directory it compares names in a temporary
+child directory using the filesystem’s own normalization rules.
+`koto verify --lean` replays the exports with
+the pinned Lean version. Before writing or replaying any file, both commands require a
+certificate with at least one node and a nonblank Lean export for each proved obligation.
+Unproved obligations carry neither. A checked Lean result covers the exported certificates.
+The command still fails when any obligation is unproved. With no certificates the Lean
+check reports `not_run`. To bound the depth of Lean's command snapshots, the runner starts
 a new batch at the next independent theorem after 8 MiB of certificate text. A single large
 theorem stays together. Each batch gets the same imports and options, and every batch must
 succeed. The original exported files stay intact. The native kernel and the Lean checker
@@ -667,8 +683,9 @@ checks every public entry under the non-ZK C10 ABI V1 or C10 runtime lifecycle p
 
 The checker records `scope`, `outcomes`, `limit`, the active
 `ivm::gas::schedule_hash()`, the named [prepared-call inputs](../crates/ivm/src/gas/prepared.rs)
-and `pricing_hash`. These additional inputs cover native charges, memory dimensions,
-argument decoding, table and record limits, state scan and codec bounds,
+and `pricing_hash`. The 51 named inputs include native transfer, registration,
+trigger, unregistration and metadata charges, the canonical JSON byte limit,
+memory dimensions, argument decoding, table and record limits, state scan and codec bounds,
 numeric frame widths, utility costs and the epoch seed quote. Compute Iroha
 Hash over the ASCII domain `kotodama-prepared-pricing-v1`, one zero byte and
 the raw 32-byte schedule hash, followed by one record per input in the exact
@@ -698,11 +715,24 @@ requiring a following word. Other edges into the following code still need
 bounds. A direct call to a declared callable adds its frame, table validation and
 body cost on every invocation, followed by the continuation. This relies on strict
 return integrity. Acyclic backward jumps are allowed. Cycles are rejected except for
-a checked single-entry counted loop with literal zero initialization, an integer
-less-than test against a nonnegative literal N, a unique checked increment by one,
-a straight-line body and a single backedge. The checker rules out alternate entries,
-other index writes, stores, nonnumeric syscalls and nested control flow in that body.
-It counts N full iterations and the final test.
+the following checked loop shapes.
+
+A counted loop starts at literal zero and compares the saved integer with a
+nonnegative literal N. Each successful backedge must advance it by one.
+The checker traces the sole index write through uninterrupted zero-immediate
+register copies to a trapping integer add. It excludes the zero, link,
+host argument and reserved registers from the saved index. The body may
+use numeric calls, input publication and scoped transfers. Each iteration
+pays every quote, including each publication and transfer. A transfer quote
+establishes no claim about authorization, available funds or settlement.
+
+The only allowed branch in that body goes directly to the guard's exit.
+A break can precede or follow the increment. It costs at most the full
+iteration. The unconditional backedge can precede other blocks that the
+exit skips. Paths entering those blocks must pay their separate prices.
+The checker counts N full iterations and the final test, then charges the
+continuation once. Alternate entries, other index writes, stores, calls
+to other functions and nested loops preclude this summary.
 
 Normal-return checking also recognizes the compiler's raw page-unpacking
 loop. It follows the successful scan count from r12 through register copies,
@@ -713,8 +743,21 @@ read. They preserve the ranking registers. Stores cannot alter the rank.
 The checker charges up to 64 iterations plus the final comparison. It uses a
 smaller literal request only when the register assignment dominates the scan,
 including both paths around optional cursor publication. This reduction
-applies to unpacking. The scan itself can still examine 64 tombstones. Alternate
-entries and unrecognized control flow, recursion, other indirect transfers,
+applies to unpacking. The scan itself can still examine 64 tombstones.
+
+A separate normal-return bound covers straight-line reductions with a
+`BGE` exit guard, an unconditional backedge and at least one trapping
+`INT_ADD` per iteration. Only immediate addition, word addition and
+multiplication, literal loads and 64-bit loads may accompany the additions.
+Each call must directly follow the assignment of zero to the failure-mode
+register. A successful addition publishes a fresh integer envelope. Neither
+the input nor the heap cursor can rewind in this subset. For k additions,
+at most ⌊(65,536 + 1,048,576) / (39 × k)⌋ complete iterations fit. The
+checker includes the last guard. It never trusts a guest list length as a
+trip count. Status-mode errors can continue without allocating and are
+excluded.
+
+Alternate entries and unrecognized control flow, recursion, other indirect transfers,
 invalid edges, missing prices and overflow prevent a bound.
 
 The root also pays for its frame, result-table reservation and validation of both
@@ -758,9 +801,31 @@ Each bound excludes the separately charged `SCALL` instruction. A returned
 | Data space proof verification | 1,048,640 |
 | AXT anchored spend staging | 1,048,592 |
 | Account alias resolution, parameter lookup and contract instance lookup, each a single result | 2,098,402 each |
+| Subscription billing, including optional payment and renewal | 2,097,860 |
+| Subscription usage, including one state write | 1,048,640 |
 
-These 15 operations still have no input-independent peak bound. AXT
-commit, subscription billing and subscription usage remain unsupported.
+These 17 operations still have no input-independent peak bound.
+AXT commit remains unsupported.
+
+The [Core return proof](../formal/lean/Kotodama/CoreReturn.lean) assumes
+the selected C10 or lifecycle handler, accurate measurements and retained
+effects. It counts complete NFT registration and transfer pairs and
+charges each AXT argument even when pointers alias. Each singular result
+pays for one item and its serialized bytes. In a one-MiB envelope a
+seven-byte header and 32-byte digest leave at most 1,048,537 payload bytes.
+The conservative table maxima need not be encodable.
+
+The [ordered return proof](../formal/lean/Kotodama/ReturnBudget.lean)
+includes billing and usage. Assume the specified successful replies,
+public registers, healthy preparation and logging and no intervening
+debits. The empty trace needs zero gas. Given a measured debit `d`, a
+preparation minimum `m` and a suffix requirement `r`, the step needs
+`5 + max(m, d + r)` before SCALL. After the five-unit opcode, preparation
+reserves the remainder once it reaches 1 for ordinary direct calls, 1,000
+for the three singular lookups or 4,096 for subscriptions. Two skipped
+bills need 4,256 gas and spend 310 including both opcodes. This threshold
+assumes the supplied trace. It cannot predict the chosen branches or
+establish a normal return or settlement.
 
 Subscription billing and usage update bounded NFT metadata. A valid input
 can grow beyond the document limit. For the unselected Oracle profile,
@@ -770,8 +835,17 @@ refusal defers execution without a completed verdict. Either error discards
 the instructions staged by that syscall and preserves the previous queue.
 The selected C10 and lifecycle definitions still use a constructor that can
 panic on either failure. Changing those definitions requires a governed
-replacement. No subscription return price or release qualification follows
-from the Oracle handling.
+replacement.
+
+The [selected-profile return proof](../formal/lean/Kotodama/SubscriptionReturn.lean)
+assumes successful construction of each final canonical document, faithful
+branch selection, successful queue retention and accurate meter readback.
+It bounds the charge after refund. Core requires at least 4,096 gas after
+the opcode and reserves the entire available balance. A successful call
+retains only the measured effect charges. In the two tracked trigger
+images the frame and instructions add 41, giving bounds of 2,097,901 for
+billing and 1,048,681 for usage. Neither bound guarantees sufficient peak
+funding, successful serialization, recovery from a panic or ledger settlement.
 
 The separate [subscription model](../formal/lean/Kotodama/SubscriptionBudget.lean)
 checks the attempted instruction charges for that Oracle candidate.
@@ -782,9 +856,12 @@ the attempted charge is at most 2,097,860. With healthy output retention
 and successful host checks, execution after the opcode needs the larger
 of 4,096 and the attempted charge. A successful call refunds all excess.
 An underfunded preflight consumes the reserve and discards the staged
-instructions. A sticky output failure can leave an internal prefix, but
-prevents export. The proof assumes faithful host decisions and prices.
-It excludes panic unwind, authorization, calendar arithmetic and settlement.
+instructions. Core checks a sticky output failure before the action
+result and gas preflight. On failure the stage guard restores the exact
+pre-call queue, discarding even writes retained before the failure.
+The sticky fault prevents export. The proof assumes append-only effects,
+faithful host decisions, prices and counter restoration. It excludes
+panic unwind, authorization, calendar arithmetic and settlement.
 
 The [subscription entry guard](../formal/lean/Kotodama/SubscriptionEntry.lean) covers
 the case where output measurement or queue reservation has already failed.
@@ -823,6 +900,124 @@ callback unwind restores the saved output registers, clears the reserve
 and resumes the panic. The model excludes process abort, rollback of
 unrelated effects, publication and ledger settlement.
 
+**Caller-dependent traces.** The [finite trace model](../formal/lean/Kotodama/TraceBudget.lean)
+starts at the lesser of the signed gas budget and the block work allowance.
+It includes the five-unit instruction charge before each reserved dispatch,
+then passes only the post-refund balance to the next event. A trap ends the
+trace. A local failure has no row, even after earlier successful calls.
+A business row requires a successful trace, successful publication and no
+abandonment. For a funded row with a positive charge, the receipt basis
+equals the block increment. Adding the priced unused signed allowance to
+the charge recovers the price at the signed ceiling, including controller gas.
+
+These statements assume a faithful finite sequence of atomic debits,
+the dispatch hypotheses above and the [direct fee assumptions](../formal/lean/Kotodama/DirectBudget.lean).
+Each nested cost belongs to exactly one callback. Host measurements,
+physical rollback, termination and finality require separate evidence.
+If a reachable prefix leaves enough to reserve all remaining gas, an
+unmetered body trap can consume the full effective budget. An explicit
+zero charge for that same trap refunds the reserve. A caller-dependent
+bound cannot justify an input-independent `--max-ivm-gas` certificate.
+
+**Oracle queues that reserve the remaining gas.** In the
+[Oracle trace model](../formal/lean/Kotodama/OracleTrace.lean),
+`dynamic_step` accounts for the five-unit SCALL before Core checks
+its minimum. Batch application and controlled lock opening need 16
+remaining units. Asset controls and account recovery need one.
+Below that minimum, preparation leaves the post-opcode balance intact.
+Once admitted, Core rejects a decoded empty batch and consumes the reserve.
+A valid request that exceeds its reserve also consumes it. On success
+the callback pays only the measured debit, including the full custody
+TLV for lock opening. For a two-leg batch a budget of 20 leaves 15,
+21 leaves zero on rejection and 365 pays for both legs exactly.
+The result assumes public decoded requests, healthy dispatch, correct
+native charges and lengths, no open transfer batch and no independent
+failure. It does not cover other profiles or establish ledger settlement.
+
+**Oracle native price records.** The [record proof](../formal/lean/Kotodama/NativeQueue.lean)
+connects the base, argument register and per-byte rate of each formula-18
+row to the quote. The formal workflow compares all 51 rows against the
+compiled candidate registry, in numeric ABI order. After a successful
+lookup, a zero document pointer contributes no bytes. Flat-price document
+calls refund the full byte reserve on success. A metadata write retains
+only its canonical stored bytes in addition to the base. A Boolean write
+costs 68 or 69. NFT minting costs 200 plus 180 only for a separate transfer.
+The proof assumes the host reports the right payload lengths, the stored
+metadata fits its envelope, the branch is correct and the meter returns
+the sum of the queued instruction prices. Dynamic queues use separate rules.
+
+**Ordered Oracle queues.** For a fixed sequence of successful formula-18
+callbacks, let `q` be the current quote and `a` the sum of the prices of
+the actual instructions in its queue. The [Oracle trace proof](../formal/lean/Kotodama/OracleTrace.lean)
+gives the exact initial threshold `5 + max(q, a + threshold(rest))` and the
+net debit `5 + a + debit(rest)`. Both functions return zero on an empty list.
+A mint for the current owner followed by enabling a toggle needs 385 and
+spends 278. Reversing those calls needs 458 and spends the same amount.
+A shorter budget can pay the SCALL and then fail the quote without running
+the body. After a funded prefix, a metered body trap keeps its charge,
+including an explicit zero. An unmetered trap keeps the full reservation.
+A host deferral or an above-quote reply produces no fee row.
+
+This result assumes the supplied argument lengths, conditional transfers
+and callback meters, public dispatch with healthy logging and capture, and
+the direct fee assumptions above. The ceiling identity prices unused gas.
+It does not establish a monetary transfer, selection of the Oracle profile,
+measurement by the Rust host or the set of traces a contract can reach.
+The [Core probe](../crates/iroha_core/src/smartcontracts/ivm/host/oracle_gas_tests.rs)
+uses two one-gas moves between callbacks. After the root prologue its
+thresholds are 385 and 460 respectively. The first order can pay for both
+moves out of the unused mint reservation. The second must pay them before
+reserving the mint. The protected return is measured separately.
+
+For both orders, `restaged_balance` gives the outcome and remaining gas
+for every opening balance within the cap. A balance below five cannot
+pay for the first opcode. Starting with enable, 5 through 73 pay only
+for that opcode. At 74 the first move spends the last unit. From 75
+through 79 both moves finish and the mint opcode cannot run. From 80
+through 459 the mint opcode runs but its reservation fails. Starting
+with mint, 5 through 384 pay only for the opcode. Either successful
+body spends 280, including the two moves. These results assume the
+specified replies whenever a callback runs.
+
+For either underfunded order, `restaged_rejection` carries the cost of a
+successful opening into the direct rejection rule. With enable first, the
+body adds 74 gas at an opening balance of 74 and 75 gas at balances of 75
+through 79. The trap prevents the protected return and any later work.
+The direct fee model accounts for controller gas separately.
+
+For a successful opening that leaves `v` gas, `restaged_return` includes
+the protected return as a list of ordinary debits in execution order.
+If they sum to `s`, the trace succeeds exactly when
+`v ≥ max(peak, 280 + s)`, where the body peak is 385 or 460. The VM leaves
+`v - 280 - s`. With fitting output and no local abandonment, the direct
+row counts opening work, 280, `s` and controller gas once each. If the body
+succeeds but the return runs short, the first unaffordable debit traps
+without consuming the remaining gas. The rejection rule sees opening work,
+280 and only the completed return debits. These results assume no other
+return fault or reservation.
+
+The Core fixture's eight return instructions cost 15. Checking the Unit node
+and result word costs another 1 and 8. With this 24-gas return, either body
+peak leaves enough to finish. The short-return result covers longer
+postludes under the same assumptions.
+
+The [qualification script](../scripts/qualify_kotodama.py) requires the
+seven Core gas probes, ten Oracle admission, reading and setup checks, and
+the formal workflow's installed and Oracle pricing tests. These include
+all eight installed schedule mutation tests, the prepared-call bounds and
+the Lean export collision checks. The script also runs new cases that match
+the same module filters. A longer test name cannot replace a required case.
+
+The native queue probe compares all 68 input variants with the expected
+ordered instructions, frame and authority, including recovery approval
+and cancellation at the same price. The controlled lock probe checks the
+opening and the custody account returned for the submitted key. Each
+ledger query number runs through direct dispatch and SCALL. The tests
+compare the response to a separate ledger query, check the net charge
+and require an unmetered continuation failure to retain its reservation.
+The host tests also include lightweight dispatch, preparation and codec
+checks. These have narrower scope than a successful ledger execution.
+
 JSON and schema operations with bounded responses use their codec input and
 output caps. A JSON-valued lookup allows a complete pointer region for both
 the input object and its returned value. All JSON getters include the extra
@@ -844,9 +1039,16 @@ error. Only the normal-return checker accepts these operations. It charges
 `STATE_GET` at the V1 path and value caps. For `STATE_VALUE_ENCODE` and
 `STATE_VALUE_DECODE` it requires an unskippable literal schema. It accounts for
 the schema, table, record, embedded pointer envelopes and separate sum and list
-allocations, including repeated aliases at list capacity. On normal return, the
-authority, contract subject, chain, contract address and entrypoint sysvars fit
-in a VM region. The V1 state scan bound in `ivm::state_scan` includes both
+allocations, including repeated aliases at list capacity.
+
+For authority and contract subject reads, the fixed account commitment
+gives Core an exact Norito length before reservation. An absent subject
+traps before reservation. A contract address is absent or a fixed-length
+V1 literal. One whole VM region therefore covers the preflight and the
+return for each of these reads. The chain and entrypoint strings have this
+bound only after successful publication.
+
+The V1 state scan bound in `ivm::state_scan` includes both
 cursors, the map path, schema, instance, bounded response and up to 64
 canonical physical keys, including tombstones. Event capture uses the most
 expensive admitted payload declaration. It charges the canonical schema,
@@ -991,8 +1193,27 @@ for finite prefixes, early failure and completed iterations from a fixed
 limit, single entry at zero, preservation of the ranking registers, checked
 progress on every successful backedge and locally bounded work. Its cost
 includes the final test. The Rust recognizers must establish those hypotheses
-from admitted instructions. A page price justified only for normal returns
-still gives no reservation or trap guarantee.
+from admitted instructions. [Counter progress](../formal/lean/Kotodama/LoopProgress.lean)
+covers the reverse register trace, early breaks, skipped blocks and the
+shared continuation given faithful register and branch semantics.
+The [counted budget](../formal/lean/Kotodama/CountedBudget.lean) derives
+the saved register range, zero initialization, one incoming backedge,
+absence of direct side entries and the common exit from the projected
+Rust scan. The projected increment guard supplies the five setup words
+for trapping addition by one and the reverse copy trace to its result.
+Given a successful call, the saved counter advances once. This assumes
+faithful decoding, complete direct edges, no indirect entry and a body
+split at its sole counter write. The other operations must preserve the
+counter and its represented integer.
+A break reaches the common exit before exhaustion. With successful tests
+and either a successful break or a complete iteration at each smaller
+index, an exiting visit exists. Given a checked quote and a closed price
+graph within the gas ceiling, replay from full funding deducts the
+visit's spend and the continuation's spend once each. The continuation
+can still trap. Local price coverage and host effects remain assumptions.
+[Reduction costs](../formal/lean/Kotodama/ReductionBudget.lean) assume
+fresh publication, monotone cursors and locally bounded debits. A price
+justified only for normal returns gives no reservation or trap guarantee.
 
 ## 8. Ledger operations
 
@@ -1617,6 +1838,10 @@ python3 scripts/qualify_kotodama.py ../kotodama-evidence \
 The script builds `iroha3d`, `kagami` and `koto` with ordinary features and
 the native bundle profile (`--locked --profile deploy`). It checks Cargo's
 reported optimization level and debug assertions for each executable.
+For each selected program and test, the Cargo artifact must identify the
+expected workspace source and target kind. Its executable must be a regular
+file under the requested target directory, listed exactly once among that
+artifact’s outputs. The gate rejects duplicate JSON keys and path aliases.
 It recomputes the single-file graph and source hashes, toolchain fingerprint
 and image hash from the exact `drain.ko`, `koto` and reported bytes. It checks
 the ABI header, compiler policy, C10 profile and pricing inputs against reviewed
@@ -1627,29 +1852,63 @@ It checks Lean certificates for the [driver](../integration_tests/tests/threshol
 and its [conditional liveness theorem](kotodama_liveness.md), compares the
 deployed image with the proof, and requires a prepared normal-return bound
 within the signed 10,000,000 gas budget. Both entries must have a reachable
-success case. The script reconciles the reported totals with the individual
-source, bytecode and progress certificates. It publishes locally at the largest
-reported entry bound and compares every byte. Publication checks the exact
+success case. The script compares the verifier's JSON output byte for byte
+with a freshly written regular report file. It checks the four assumptions,
+checker versions and all 20 expected obligations independently of reported
+totals. Two establish conditional progress and driver readiness, two cover
+initialization, four cover `tick` and six per entry compare the bytecode.
+Each summary must identify the expected claim, contain a positive node count
+and a canonical certificate digest, and have no counterexample or failure
+detail. These checks identify the evidence. The kernel and Lean perform the
+proof checks. The script publishes locally at the largest reported entry
+bound and compares every byte. Publication checks the exact
 proof digest and the manifest's domain-separated code hash, ABI, features
 and contract name. Duplicate keys in the proof or manifest fail the gate.
 A second build using the same
 cache and one unit less must reject with `E_GAS_BOUND` and leave neither an
-image nor a manifest at the requested output paths. The independently checked receipt
+image nor a manifest at the requested output paths. The diagnostic must
+identify the same source, normal-return scope, reduced limit and both proved
+entry bounds. An unsupported calculation can produce the same error code
+and fails this check. The independently checked receipt
 reports whole-transaction gas. Do not compare that number directly to the
 prepared-call bound.
 
+The runner checks exact test names before execution. It requires 17 ABI
+and pointer policy cases, nine private call execution regressions, seven
+compiler probes, 13 ledger and progress checks, one cross-file test and
+two private call gas checks. It also requires six CLI verification cases.
+The module filters also pick up new cases.
+An unrelated test in the same module cannot fill a missing requirement.
+The Core selection includes all eleven output measurement cases, including
+refused and interrupted queues, child rollback and retry. A separate billing
+case must discard all five staged instructions when the reserve is short.
+Seven additional pointer tests cover constructor typing, specialized
+calls and signed AXT spend arguments. Two Core cases require refusal
+of an unverified claim and one redemption of a signed contract after
+restart. These use a certified test chain inside Core.
+
 The host cases exercise signed calls, charged rollback, exhaustion and
-sponsorship. The network cases require real validator processes. The paid
-scenario uses four permissioned validators, a base fee of one plus 0.00005
-per unit of gas and a genesis block gas budget matching the signed limit. It checks progress and terminal
-rollback, escrow principal, receipts, supply and certified output agreement.
-Replay from genesis checks the deposit, release and charged duplicate release
-against the World views on both sides of each block. The paid fixture uses
-an existing controller and a gas limit of 10,000,000. Its signed fee cap must
-be exactly 501, independent of the check that the burn plus the unused amount
-equals that cap. The checker requires eight ordered calls with distinct marked
-transaction hashes and canonical amounts, followed by three replay records at
-the same final height. The retained replay fixture accepts up to height 32.
+sponsorship. The paid scenario uses two independent networks of four real
+permissioned validators. Both charge one plus 0.00005 per unit of gas with
+a genesis block gas budget matching the signed limit. The first checks
+progress, terminal rollback and release of ten units from escrow. On a fresh
+ledger the payer deposits three against a target of ten and cancels through
+`refund`. The contract returns three units of principal and retains the
+funded amount as history. Both terminal actions reject a charged duplicate.
+
+Both networks restart all validators after deposit and again after rejection.
+They recheck the certified receipts, payer and sink balances, supply, principal
+and all nine escrow fields. Strict replay from each stopped store checks the
+deposit, closure and charged retry against adjacent World views and the original
+signed genesis. The four stores must agree on all three blocks and settlements.
+The runner requires eight ordered paid calls for progress and release and four
+for cancellation, with distinct marked transaction hashes, canonical amounts
+and three replay rows per network. The retained replay limit is height 32.
+The direct calls use an existing controller and a gas limit of 10,000,000.
+The signed fee ceiling must equal 501 and independently match the burn plus
+unused capacity. This remainder establishes neither reserved funds nor a
+credit to the payer.
+
 The counter test requires two signed calls in each of two distinct certified
 blocks. The first pair shares key 7 and the second writes keys 8 and 9.
 Each voter must apply both calls and report the exact counter values,
@@ -1664,11 +1923,27 @@ requires the signed RS16
 transport test. Four validators finalize paid work while inbound traffic
 to an observer is held for at least one second. The original observer must
 acquire signed rows, apply that block and agree on the ledger after release.
-This tests delayed application at the observer. Validator fault injection
-belongs to the deterministic simulator. The report records selection of this
-Unix-only case, the Git revision, source and lockfile
+A separate Unix case holds the observer while four voters apply a paid
+`tick` to the verified driver. The earliest initialization is at height 5,
+after genesis, upload, registration and deployment. The next block must
+contain the tick. The measured second starts after validator
+settlement. The original observer must then catch up within the same
+60-second deadline. Replay from all five stopped stores must agree on the
+two adjacent calls, block identity, receipts, balances and the transition
+of `pending` from 2 to 1. Validator fault injection belongs to the
+deterministic simulator. The report records the Git revision, source and lockfile
 digests, stage and hashes of the test inventories. The inventories identify
-selected, filtered and normally ignored cases separately.
+selected, filtered and normally ignored cases separately. The runner
+checks the row counts and unique names in each listing. It recomputes the
+selection from the complete listing, checks each serial start and result
+against the final successes, and reconciles the filtered count. The normally
+ignored IvmProved refusal must run in the mandatory network suite.
+
+The runner hashes each inventory and the exact transcript it validated.
+It keeps the image and manifest digests from the successful build and checks
+them again after the underfunded build. Before reporting success it rereads
+the proof, logs, inventories and published artifacts. Missing, redirected or
+changed files fail the run. Both underfunded output paths must remain absent.
 
 Read `qualification.json` together with the proof and transcripts. A passing
 run identifies the tested inputs and binaries on that machine. Its scope is

@@ -1142,18 +1142,22 @@ def test_x509_fixture_uses_exact_request_action_statement_and_original_occurrenc
             _frame(_encode_fields(changed), request_schema, 0)))
     changed_context = context.copy()
     changed_context[2] = _encode_fields([row.transaction_intent_digest])
-    changed_statement = statement.copy(); changed_statement[0] = _encode_fields(changed_context)
-    changed = request.copy(); changed[0] = _encode_fields(changed_statement)
+    changed_statement = statement.copy()
+    changed_statement[0] = _encode_fields(changed_context)
+    changed = request.copy()
+    changed[0] = _encode_fields(changed_statement)
     _assert_row_rejected(bundle, 5, replace(row, submit_proof_instruction_norito=
         _frame(_encode_fields(changed), request_schema, 0)))
     unsigned = _fields(row.unsigned_transaction_payload_norito, 9)
     for field in (1, 2, 3, 6, 7, 8):
         changed_unsigned = unsigned.copy()
-        value = bytearray(changed_unsigned[field]); value[-1] ^= 1
+        value = bytearray(changed_unsigned[field])
+        value[-1] ^= 1
         changed_unsigned[field] = bytes(value)
         _assert_row_rejected(bundle, 5, replace(row, unsigned_transaction_payload_norito=_encode_fields(changed_unsigned)))
     for field in ("transaction_intent_projection_norito", "transaction_intent_digest"):
-        value = bytearray(getattr(row, field)); value[-1] ^= 1
+        value = bytearray(getattr(row, field))
+        value[-1] ^= 1
         _assert_row_rejected(bundle, 5, replace(row, **{field: bytes(value)}))
     fields = _fields(row.unsigned_transaction_payload_norito, 9)
     fields[8] = b"\x00"

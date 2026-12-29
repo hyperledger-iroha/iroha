@@ -1525,6 +1525,30 @@ echo '{"singular": {"type": "FindParameters"}}' | iroha ledger query stdin
 echo '{"iterable": {"type": "FindAccountIds", "params": {"limit": 10}}}' | iroha ledger query stdin
 ```
 
+### Export registered triggers
+
+Use the authorized reader on its own host. Capture the frames in a new private
+directory and keep the file there. The export includes executable content.
+
+```bash
+umask 077
+capture=$(mktemp -d) || exit 1
+iroha --config "$READER_CONFIG" -o json trigger export \
+  --expected-count "$REGISTERED_COUNT" > "$capture/triggers.json" || exit 1
+```
+
+The signed `FindTriggers` query uses stored cursors and bounded counting.
+`--fetch-size` controls the page size (default 100). The CLI buffers all pages
+before printing one JSON array of canonical base64 Trigger frames for
+`trigger_lifecycle_preflight`. A denied read or incomplete page fails the
+export. Discard any capture from a failed command.
+
+Omit `--expected-count` to collect an initial inventory. Before qualification,
+independently authenticate the block height and hash shared by the export
+and Parameters. Verify the count, entries and executable references against
+the data, pipeline, Time and ByCall stores at that block. A successful query
+alone cannot establish completeness.
+
 ### Stream events
 
 `--timeout` is a deadline for the whole subscription, not an idle timeout. Use

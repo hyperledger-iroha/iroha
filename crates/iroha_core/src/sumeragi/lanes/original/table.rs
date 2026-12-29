@@ -54,7 +54,7 @@ use crate::{
         durable_record_codec::field_range,
         lanes::{
             lane_genesis_hash, lane_genesis_result,
-            store::{LaneFrameRead, frame_name},
+            store::{LOCK_NAME, LaneFrameRead, frame_name, is_temporary_file},
         },
     },
 };
@@ -449,8 +449,8 @@ fn require_exact_heights(folder: &Path, tip: u64) -> Result<(), String> {
     }
     let mut heights = BTreeSet::new();
     for name in names(folder)? {
-        // The original store marks unfinished writes with this exact lowercase byte suffix.
-        if name == ".custody.lock" || name.as_bytes().ends_with(b".tmp") {
+        // The store's own lock and an unfinished write that the original release left behind.
+        if name == LOCK_NAME || is_temporary_file(&name) {
             continue;
         }
         let height = name

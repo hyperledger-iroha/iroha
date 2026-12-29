@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import base64
 import copy
-from dataclasses import asdict
 import json
+from dataclasses import asdict
 from typing import Any, Callable
 
 import pytest
 import requests
 from iroha_torii_client import client_status_models as canonical_models
 from iroha_torii_client.client import canonical_request_message
-import iroha_python
 from requests.adapters import HTTPAdapter
 
+import iroha_python
 from iroha_python import (
     NetworkId,
     OperatorSigningContext,

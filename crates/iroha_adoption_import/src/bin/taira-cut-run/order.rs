@@ -9,7 +9,10 @@ use super::{
     board::{Board, Phase, Report},
     digest,
 };
-use std::{io::BufRead, time::Duration};
+use std::{
+    io::{BufRead, Write},
+    time::Duration,
+};
 
 /// Longer than the time between two reports of a seat.
 const BETWEEN_READS: Duration = Duration::from_secs(5);
@@ -17,10 +20,17 @@ const TYPED_LIMIT: u64 = 200;
 
 pub(super) fn run(board: &Path) -> Result<()> {
     let board = Board::open(board)?;
-    let choices = give(&board, &mut std::io::stdin().lock(), || {
-        std::thread::sleep(BETWEEN_READS);
-    })?;
-    println!(
+    let choices = give(
+        &board,
+        &mut std::io::stdout(),
+        &mut std::io::stdin().lock(),
+        || {
+            std::thread::sleep(BETWEEN_READS);
+        },
+    )?;
+    // The order has already been recorded, even if the last line cannot be shown.
+    let _ = writeln!(
+        std::io::stdout().lock(),
         "ordered: every seat now hands in its transactions. choices={}\n\
          From here there is only a way forward. Watch the four `vote` programs until each \
          says `done`.",
@@ -32,6 +42,7 @@ pub(super) fn run(board: &Path) -> Result<()> {
 /// Check, ask and create the order. `wait` passes the time between two reads.
 pub(super) fn give(
     board: &Board,
+    prompt: &mut impl Write,
     typed: &mut impl BufRead,
     mut wait: impl FnMut(),
 ) -> Result<[u8; 32]> {
@@ -54,13 +65,15 @@ pub(super) fn give(
     if board.ordered(&choices)? {
         return Err("the order was given already".into());
     }
-    println!(
+    writeln!(
+        prompt,
         "All four seats are idle at the last old block. They have signed only timeouts.\n\
          signed choices: {}\n\
          After this step there is only a way forward: the old release can never run again.\n\
          Type the digest of the signed choices from your own record, then press Enter:",
         hex::encode(choices)
-    );
+    )?;
+    prompt.flush()?;
     let mut line = String::new();
     std::io::Read::take(&mut *typed, TYPED_LIMIT).read_line(&mut line)?;
     if digest(line.trim()).ok() != Some(choices) {

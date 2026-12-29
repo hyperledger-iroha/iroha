@@ -763,7 +763,8 @@ normalization, quotient-trial, remainder, and probe cells explicitly. Thus a
 backend cannot make an uncharged algorithmic pass by selecting a different
 bigint representation.
 
-Release calibration uses `cargo bench -p ivm --bench gas_calibration`. The
+Release calibration runs the locked `ivm` benchmark `gas_calibration` with
+the sample size and named baseline in `numeric_v1_calibration.yml`. The
 `ivm-numeric-limb-cal` benchmark pins the formula's work denominator in every
 benchmark ID for one through eight input limbs, products through sixteen
 limbs, division/remainder, scale-28 rounded division, and minimum/maximum
@@ -787,8 +788,8 @@ gas-formula version/hash, and regenerating gas goldens before release—it MUST
 NOT be hidden by a hardware-specific implementation. The first-release
 reference-calibration target is Apple M1 Ultra (`Mac13,2`, arm64). The
 first-release slowest supported tier is AWS Graviton3 `c7g.4xlarge`
-(`Neoverse-V1`, 16 logical CPUs, Linux arm64). Both profiles use Rust 1.93.1
-(`01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf`, 2026-02-11). Release records
+(`Neoverse-V1`, 16 logical CPUs, Linux arm64). Both profiles use Rust 1.99.1
+(`58cf8f9c35b355199727627d07ae34a4e2846d67`, 2026-10-13). Release records
 MUST retain the complete Criterion output for both profiles alongside the
 build artifacts. This specification does not claim calibration has completed
 unless both archived outputs are present for the exact candidate SHA. Machines
@@ -829,11 +830,21 @@ only and MUST NOT satisfy this gate. Candidate tag publication must not proceed
 unless the archive contains passing reference and slowest-tier bundles for the
 exact release SHA and both attestations and read-back digests verify.
 
-`scripts/check_numeric_v1_calibration.py` requires one of the two structured,
-profile-qualified host records, binds the report to a digest of every consumed Criterion estimate,
-applies the harness adjustment, normalizes every declared work/gas denominator,
-applies the 25% margin, and fails when factor `4` is insufficient. Neither
-profile can substitute for the other.
+`scripts/check_numeric_v1_calibration.py` checks one required host profile per
+run. It requires the exact 33 numeric workloads, including their formula
+denominators, plus `ADD`, `MUL`, `DIVU` and `EMPTY_HARNESS`. Each Criterion
+`new` record must match its saved `numeric-v1-release` copy byte for byte.
+The checker verifies the workload identity and recomputes the median from
+100 elapsed-time and iteration-count pairs. The report hashes the paths and
+bytes of the same estimates used for evaluation. The archive manifest covers
+the complete raw evidence.
+
+After the harness adjustment, the checker divides the median by the pinned
+work or gas denominator and normalizes it to the adjusted time for one `ADD`.
+It compares the decimal measurements exactly before rounding report values.
+With the 25% safety margin, the limit is `4` per work unit and `1` per gas
+unit. The entry measurement covers the combined 391-gas boundary. It cannot
+isolate the dispatch cost from the seven-byte header charge.
 
 The fixed entry charge includes bounded register-contract checks (required-zero
 registers, failure mode, and rounding tag). It is not followed by hidden fixed
@@ -1138,11 +1149,13 @@ Merge and release require:
   parity against both backends a mandatory gate before that backend is
   supported.
 
-The `workspace_release.yml` workflow is the exact-source full-workspace gate.
-It runs for main-branch and `v*` tag pushes and also supports manual and
-same-commit reusable invocation. Every job verifies that its checkout and the
-workflow definition resolve to the triggering SHA, pins Rust 1.93.1, and runs
-the locked format, build, test, or strict all-target/all-feature Clippy phase.
+The `workspace_release.yml` workflow requires a locked, offline workspace
+build with Rust 1.99.1 after fetching dependencies. The build job checks that
+the checkout and workflow resolve to the triggering commit. It runs nightly,
+on pushes to main and `v*` tags, and on manual or reusable invocations.
+Formatting, tests, documentation, coverage, Clippy and fuzz diagnostics run
+nightly or with `run_diagnostics`. Their failures can leave the workflow green.
+Review each required qualification result separately.
 
 The dedicated `numeric_v1_fuzz.yml` gate runs the `numeric_v1` libFuzzer
 target for pull requests that touch the numeric corridor, every push to the
@@ -1151,7 +1164,7 @@ The target combines raw envelope/frame decoding, structure-aware corruption of
 valid envelopes, canonical round trips, exact-arithmetic metamorphic checks,
 all rounding modes, quantity-domain invariants, and randomized staged
 out-of-gas budgets that assert result-publication atomicity.
-It installs `cargo-fuzz 0.13.2`, selects `nightly-2025-05-08`, and invokes
+It installs `cargo-fuzz 0.13.2`, selects `nightly-2026-10-23`, and invokes
 `scripts/fuzz_smoke.sh --strict --numeric-v1-only`. Strict mode rejects a
 missing or mismatched Cargo, rustup, nightly, or cargo-fuzz prerequisite and
 propagates every target failure; it may never report a skipped fuzz run as a

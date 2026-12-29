@@ -176,6 +176,21 @@ finally:
     os.close(directory_fd)
 PY
 
+verify_summary_input() {
+  local entry object
+  if [[ -L "${ROOT_DIR}/artifacts" || -L "${ROOT_DIR}/artifacts/android" || \
+        ! -f "${ROOT_DIR}/${SUMMARY_REL}" || -L "${ROOT_DIR}/${SUMMARY_REL}" ]]; then
+    echo "[android-codegen] error: checked-in Android parity summary is not regular" >&2
+    return 1
+  fi
+  entry="$(git -C "${ROOT_DIR}" ls-tree "${HEAD_TREE}" -- "${SUMMARY_REL}")" || return 1
+  object="$(git -C "${ROOT_DIR}" hash-object --no-filters -- "${SUMMARY_REL}")" || return 1
+  if [[ "${entry}" != "100644 blob ${object}"$'\t'"${SUMMARY_REL}" ]]; then
+    echo "[android-codegen] error: parity summary must match the committed regular file" >&2
+    return 1
+  fi
+}
+
 validate_regular_tree() {
   local root="$1"
   local purpose="$2"
@@ -441,10 +456,6 @@ run_replay "${FIRST_SOURCE}" "${FIRST_TARGET}" "${FIRST_STAGE}"
 run_replay "${SECOND_SOURCE}" "${SECOND_TARGET}" "${SECOND_STAGE}"
 
 validate_regular_tree "${ROOT_DIR}/${DOCS_REL}" "checked-in Android generated documentation"
-if [[ ! -f "${ROOT_DIR}/${SUMMARY_REL}" || -L "${ROOT_DIR}/${SUMMARY_REL}" ]]; then
-  echo "[android-codegen] error: checked-in Android parity summary is not regular" >&2
-  exit 1
-fi
 
 if ! diff -ru "${FIRST_STAGE}/generated" "${SECOND_STAGE}/generated" >/dev/null; then
   diff -ru "${FIRST_STAGE}/generated" "${SECOND_STAGE}/generated" >&2 || true
@@ -463,6 +474,7 @@ if ! diff -ru "${ROOT_DIR}/${DOCS_REL}" "${FIRST_STAGE}/generated" >/dev/null; t
   echo "[android-codegen] error: checked-in Android generated documentation is stale" >&2
   exit 1
 fi
+verify_summary_input
 if ! cmp -s "${ROOT_DIR}/${SUMMARY_REL}" "${FIRST_STAGE}/codegen_parity_summary.json"; then
   diff -u "${ROOT_DIR}/${SUMMARY_REL}" \
           "${FIRST_STAGE}/codegen_parity_summary.json" >&2 || true

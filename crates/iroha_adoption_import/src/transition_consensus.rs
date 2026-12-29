@@ -88,6 +88,19 @@ fn include(
     }
 }
 
+// Election alone confers no office. Extend only seats in the next committee.
+fn extend_live(
+    live: &mut BTreeMap<PublicKey, u64>,
+    chosen: &[ValidatorCommitteeMemberV1],
+    last_height: u64,
+) {
+    for member in chosen {
+        if let Some(until) = live.get_mut(member.validator.public_key()) {
+            *until = (*until).max(last_height);
+        }
+    }
+}
+
 fn npos(outcome: &ScheduleOutcome) -> Result<(), TransitionError> {
     if outcome.current.mode != ConsensusMode::Npos
         || outcome.current.network_id.as_bytes() != &TAIRA_NETWORK_ID_V1
@@ -334,13 +347,7 @@ impl TransitionConsensus {
             next.epoch
                 .validate_preparation(frozen)
                 .map_err(|_| TransitionError::Election)?;
-            // Any account with a small stake can be chosen. Without an office its registration
-            // ends with the cut, so only a member of the next committee keeps a duty.
-            for member in &frozen.committee {
-                if let Some(until) = obligations.live.get_mut(member.validator.public_key()) {
-                    *until = (*until).max(frozen.last_height);
-                }
-            }
+            extend_live(&mut obligations.live, &frozen.committee, frozen.last_height);
         }
         for (member, until) in &obligations.live {
             let historical = obligations.historical.entry(member.clone()).or_default();

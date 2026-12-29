@@ -5,12 +5,13 @@ import copy
 import hashlib
 import json
 import re
-import sys
 from collections import UserDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
+import iroha_torii_client as torii_module
+import iroha_torii_client.client as client_module
 import pytest
 import requests
 from client_test_support import (
@@ -26,19 +27,7 @@ from client_test_support import (
 from client_test_support import (
     sponsor_fee_payment as _sponsor_fee_payment,
 )
-from sumeragi_exact_json_test_support import (
-    RecordingSession,
-    StubResponse,
-)
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-import iroha_torii_client as torii_module  # noqa: E402
-import iroha_torii_client.client as client_module  # noqa: E402
-from iroha_torii_client.errors import ToriiUnavailableError  # noqa: E402
-from iroha_torii_client import (  # noqa: E402  (import depends on sys.path mutation)
+from iroha_torii_client import (
     ContractCallDraftIntent,
     ContractCallResponse,
     ContractOperationReceipt,
@@ -62,8 +51,14 @@ from iroha_torii_client import (  # noqa: E402  (import depends on sys.path muta
     canonical_network_request_signature_message,
     contract_payload_digest_hex,
 )
-from iroha_torii_client.mock import ToriiMockServer  # noqa: E402
+from iroha_torii_client.errors import ToriiUnavailableError
+from iroha_torii_client.mock import ToriiMockServer
+from sumeragi_exact_json_test_support import (
+    RecordingSession,
+    StubResponse,
+)
 
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 CANONICAL_LARGE_FRACTION = "18446744073709551616.25"
 OFFLINE_NETWORK_ID = _canonical_hash(0x91)
 CANONICAL_ASSET_ID = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
@@ -3488,7 +3483,10 @@ def test_pipeline_status_parser_rejects_retired_detail_fields(
 
 @pytest.mark.parametrize("scope", ["global", "local"])
 def test_pipeline_status_state_applied_needs_block_height(scope: str) -> None:
-    from iroha_torii_client.client import PipelineTransactionStatus, PipelineTransactionStatusResponse
+    from iroha_torii_client.client import (
+        PipelineTransactionStatus,
+        PipelineTransactionStatusResponse,
+    )
 
     payload = {
         "hash": "cd" * 32,

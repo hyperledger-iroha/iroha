@@ -273,3 +273,52 @@ def test_external_source_is_captured_before_compile_and_bound_after(tmp_path, st
     else:
         selected = custody.consumed_source_projection(metadata, root, before, before, receipts, 'iroha_js_host')
         assert selected[key] == before[key]
+
+
+@pytest.mark.parametrize('change,reason', [
+    ('missing', 'original regular file'),
+    ('leaf-alias', 'original regular file'),
+    ('parent-alias', 'alias or non-directory'),
+    ('changed', 'source/generated projection differs'),
+])
+def test_retained_dep_info_still_requires_the_generated_cargo_input(tmp_path, change, reason):
+    """A retained receipt and a backup cannot replace the compiler's OUT_DIR input."""
+    root = tmp_path / 'checkout'
+    target = root / 'target/qualification/cargo'
+    generated = target / 'debug/build/kotodama_lang-fixture/out/kotodama_v1_lexical.rs'
+    generated.parent.mkdir(parents=True)
+    generated.write_bytes(b'// generated A')
+    retained = root / 'target/qualification/artifact/dep-info'
+    retained.mkdir(parents=True)
+    library = target / 'debug/libfixture.rlib'
+    library.write_bytes(b'inert compiler output')
+    rule = target / 'debug/fixture.d'
+    rule.write_text(f'{library.name}: {generated.relative_to(root).as_posix()}\n')
+    message = {'reason': 'compiler-artifact', 'package_id': 'fixture',
+               'target': {'name': 'fixture', 'kind': ['rlib']}, 'filenames': [str(library)]}
+
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    receipt = custody.reconcile(message, root, {}, retained, digest, target)
+    dep, = receipt['dep_info']
+    assert dep['matched_originals'] == []
+    assert dep['actual_generated_outputs'] == [{
+        'path': str(generated), 'sha256': digest(generated),
+        'custody': 'actual generated output; no source-before claim',
+    }]
+    args = ([message], [receipt], root, {}, target, retained, digest)
+    custody.verify_dep_info(*args)
+
+    backup = tmp_path / 'backup'
+    if change == 'parent-alias':
+        generated.parent.rename(backup)
+        generated.parent.symlink_to(backup, target_is_directory=True)
+    else:
+        generated.rename(backup)
+        if change == 'leaf-alias':
+            generated.symlink_to(backup)
+        elif change == 'changed':
+            generated.write_bytes(b'// generated B')
+    with pytest.raises(RuntimeError, match=reason):
+        custody.verify_dep_info(*args)

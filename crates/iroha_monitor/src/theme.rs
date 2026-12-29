@@ -7,9 +7,23 @@ use tokio::{
     time::{Duration, sleep},
 };
 
-pub struct ThemeIntro;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", feature = "linux-builtin-synth")
+))]
+use maudio::device::DeviceOps as _;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MusicStatus {
+    On,
+    Off,
+    Unavailable,
+}
+
 pub enum ThemePlayback {
     Silent,
+    Unavailable,
     #[cfg(any(
         target_os = "macos",
         target_os = "windows",
@@ -18,56 +32,107 @@ pub enum ThemePlayback {
     Ensemble(maudio::device::Device<f32>),
     Midi(Child),
 }
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct ThemeOptions {
     pub animate: bool,
     pub audio: bool,
     pub midi_player: Option<String>,
     pub midi_file: Option<String>,
 }
-impl ThemeIntro {
-    pub fn new() -> Self {
-        Self
-    }
+impl ThemeOptions {
     #[allow(clippy::future_not_send)]
-    pub async fn play(&self, options: ThemeOptions) -> Result<ThemePlayback> {
-        Self::play_with(options, start_ensemble).await
+    pub async fn play(&self) -> Result<ThemePlayback> {
+        self.play_with(start_ensemble).await
     }
     async fn play_with(
-        options: ThemeOptions,
+        &self,
         start: impl FnOnce() -> Result<ThemePlayback>,
     ) -> Result<ThemePlayback> {
-        let playback = if !options.audio {
+        let playback = if self.audio {
+            self.start_audio(start)?
+        } else {
             ThemePlayback::Silent
-        } else if let Some(player) = options.midi_player {
-            let path = match options.midi_file {
-                Some(path) => path,
+        };
+        if self.animate {
+            render_ascii_intro().await?;
+        }
+        Ok(playback)
+    }
+    fn start_audio(&self, start: impl FnOnce() -> Result<ThemePlayback>) -> Result<ThemePlayback> {
+        if let Some(player) = &self.midi_player {
+            let path = match &self.midi_file {
+                Some(path) => path.clone(),
                 None => etenraku::write_demo_midi_file().wrap_err("write theme midi")?,
             };
-            ThemePlayback::Midi(
+            Ok(ThemePlayback::Midi(
                 tokio::process::Command::new(player)
                     .arg(path)
                     .kill_on_drop(true)
                     .spawn()
                     .wrap_err("spawn midi player")?,
-            )
+            ))
         } else {
-            start().unwrap_or_else(|err| {
-                eprintln!("iroha_monitor: theme audio disabled ({err:?})");
-                ThemePlayback::Silent
-            })
-        };
-        if options.animate {
-            render_ascii_intro().await?;
+            // Keep monitoring usable without a device. The footer offers a retry.
+            Ok(start().unwrap_or(ThemePlayback::Unavailable))
         }
-        Ok(playback)
     }
 }
 impl ThemePlayback {
+    pub fn status(&mut self) -> MusicStatus {
+        match self {
+            Self::Silent => MusicStatus::Off,
+            Self::Unavailable => MusicStatus::Unavailable,
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", feature = "linux-builtin-synth")
+            ))]
+            Self::Ensemble(device) => {
+                if device.is_started() {
+                    MusicStatus::On
+                } else {
+                    MusicStatus::Off
+                }
+            }
+            Self::Midi(child) => match child.try_wait() {
+                Ok(None) => MusicStatus::On,
+                Ok(Some(_)) => MusicStatus::Off,
+                Err(_) => MusicStatus::Unavailable,
+            },
+        }
+    }
+
+    pub async fn toggle(&mut self, options: &ThemeOptions) {
+        // Pause the callback in place so the score and room tails resume together.
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", feature = "linux-builtin-synth")
+        ))]
+        if let Self::Ensemble(device) = self {
+            let result = if device.is_started() {
+                device.device_stop()
+            } else {
+                device.device_start()
+            };
+            if result.is_err() {
+                *self = Self::Unavailable;
+            }
+            return;
+        }
+        if self.status() == MusicStatus::On {
+            self.stop().await;
+        } else {
+            *self = options
+                .start_audio(start_ensemble)
+                .unwrap_or(Self::Unavailable);
+        }
+    }
+
     #[allow(clippy::future_not_send)]
     pub async fn stop(&mut self) {
         match std::mem::replace(self, Self::Silent) {
-            Self::Silent => {}
+            Self::Silent | Self::Unavailable => {}
             #[cfg(any(
                 target_os = "macos",
                 target_os = "windows",
@@ -105,10 +170,11 @@ async fn render_ascii_intro() -> Result<()> {
     for _ in 0..6 {
         print!("\x1b[2J\x1b[H");
         let frame = anim.frame(72);
+        // Raw mode needs an explicit carriage return between rows.
         for line in frame {
-            println!("{line}");
+            println!("{line}\r");
         }
-        println!("\n   ♪  Etenraku  ·  越天楽  ♪   ");
+        println!("\r\n   ♪  Etenraku  ·  越天楽  ♪   \r");
         stdout.flush().wrap_err("flush intro")?;
         sleep(Duration::from_millis(140)).await;
         anim.advance();
@@ -122,13 +188,11 @@ mod tests {
 
     #[tokio::test]
     async fn intro_renders_without_audio() {
-        let playback = ThemeIntro::play_with(
-            ThemeOptions {
-                animate: true,
-                ..ThemeOptions::default()
-            },
-            || panic!("a muted intro must not open a device"),
-        )
+        let playback = ThemeOptions {
+            animate: true,
+            ..ThemeOptions::default()
+        }
+        .play_with(|| panic!("a muted intro must not open a device"))
         .await
         .expect("play intro");
         assert!(matches!(playback, ThemePlayback::Silent));
@@ -136,17 +200,15 @@ mod tests {
 
     #[tokio::test]
     async fn intro_survives_synth_start_failure() {
-        let playback = ThemeIntro::play_with(
-            ThemeOptions {
-                animate: true,
-                audio: true,
-                ..ThemeOptions::default()
-            },
-            || Err(eyre::eyre!("no device")),
-        )
+        let mut playback = ThemeOptions {
+            animate: true,
+            audio: true,
+            ..ThemeOptions::default()
+        }
+        .play_with(|| Err(eyre::eyre!("no device")))
         .await
         .expect("intro should ignore soft-synth failure");
-        assert!(matches!(playback, ThemePlayback::Silent));
+        assert_eq!(playback.status(), MusicStatus::Unavailable);
     }
 
     #[cfg(any(
@@ -155,25 +217,25 @@ mod tests {
         all(target_os = "linux", feature = "linux-builtin-synth")
     ))]
     #[tokio::test]
-    async fn background_music_drives_a_device_without_a_player_and_stops() {
+    async fn background_music_pauses_and_resumes_the_same_device() {
         use maudio::{backend::Backend, context::ContextBuilder, device::DeviceOps as _};
         let context = ContextBuilder::new()
             .preferred_backends([Backend::Null])
             .build()
             .unwrap();
-        let mut playback = ThemeIntro::play_with(
-            ThemeOptions {
-                audio: true,
-                ..ThemeOptions::default()
-            },
-            || {
+        let options = ThemeOptions {
+            audio: true,
+            ..ThemeOptions::default()
+        };
+        let mut playback = options
+            .play_with(|| {
                 Ok(ThemePlayback::Ensemble(crate::synth::start_output(Some(
                     &context,
                 ))?))
-            },
-        )
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!(playback.status(), MusicStatus::On);
         let ThemePlayback::Ensemble(device) = &playback else {
             panic!("expected live output");
         };
@@ -187,6 +249,20 @@ mod tests {
         .await
         .expect("the callback should stream PCM");
         assert!(!device.data_callback_panicked());
+        playback.toggle(&options).await;
+        assert_eq!(playback.status(), MusicStatus::Off);
+        progress.clear();
+        sleep(Duration::from_millis(70)).await;
+        assert!(!progress.peek());
+        playback.toggle(&options).await;
+        assert_eq!(playback.status(), MusicStatus::On);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !progress.peek() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the same callback should resume");
         playback.stop().await;
         assert!(matches!(playback, ThemePlayback::Silent));
         progress.clear();

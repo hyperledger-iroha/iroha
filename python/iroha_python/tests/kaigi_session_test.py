@@ -104,7 +104,8 @@ def test_media_key_ids_come_from_the_complete_public_key() -> None:
     assert KaigiMediaKeyIdV1(media_key.value) == media_key
     for invalid in ("", "not a key", public_key.lower()):
         _assert_refused(
-            KaigiProofErrorCodeV1.INVALID_INPUT, lambda: KaigiMediaKeyIdV1.of(invalid)
+            KaigiProofErrorCodeV1.INVALID_INPUT,
+            lambda invalid=invalid: KaigiMediaKeyIdV1.of(invalid),
         )
     with pytest.raises(ValueError, match="marker"):
         KaigiMediaKeyIdV1(bytes(32))
@@ -162,19 +163,25 @@ def test_claims_need_the_key_of_the_deposit() -> None:
 def test_values_that_the_ledger_always_refuses_are_refused_locally() -> None:
     invalid = KaigiProofErrorCodeV1.INVALID_STATEMENT
     for window in _FIXTURE["refused_claim_windows_ms"]:
-        _assert_refused(invalid, lambda: _tariff(window=window))
+        _assert_refused(invalid, lambda window=window: _tariff(window=window))
     for price in _FIXTURE["refused_prices"]:
-        _assert_refused(invalid, lambda: _tariff(price=price))
+        _assert_refused(invalid, lambda price=price: _tariff(price=price))
     _tariff(window=KAIGI_CLAIM_WINDOW_MIN_MS_V1)
     _tariff(window=KAIGI_CLAIM_WINDOW_MAX_MS_V1)
     with _voucher_key() as key:
         for amount in _FIXTURE["refused_deposits"]:
             _assert_refused(
-                invalid, lambda: KaigiSessionCallsV1.fund_usage(_CALL, _tariff(), key, amount)
+                invalid,
+                lambda amount=amount: KaigiSessionCallsV1.fund_usage(
+                    _CALL, _tariff(), key, amount
+                ),
             )
         for amount in _FIXTURE["refused_top_ups"]:
             _assert_refused(
-                invalid, lambda: KaigiSessionCallsV1.top_up_usage(_CALL, _tariff(), key, amount)
+                invalid,
+                lambda amount=amount: KaigiSessionCallsV1.top_up_usage(
+                    _CALL, _tariff(), key, amount
+                ),
             )
     _assert_refused(
         invalid,
@@ -272,5 +279,5 @@ def test_every_altered_torii_answer_is_refused() -> None:
         read = _call_view if negative["read"] == "call" else _participation
         _assert_refused(
             KaigiProofErrorCodeV1.INVALID_STATEMENT,
-            lambda: read(**{negative["field"]: negative["value"]}),
+            lambda read=read, negative=negative: read(**{negative["field"]: negative["value"]}),
         )

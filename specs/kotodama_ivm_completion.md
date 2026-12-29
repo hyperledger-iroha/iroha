@@ -890,6 +890,13 @@ across declaration orders, branches, tuple permutations, mutable aliases and
 source files using the Rust test harnesses. It also requires the ABI and
 metering regressions, exact pricing and proof identities, and strict replay
 of applied and rejected escrow calls with reconciliation of signed fee limits.
+The delayed observer check requires a hold of at least one second within
+the original 60-second deadline. It checks the producer's integer ranges
+and requires an audit line for each admitted row plus separate custody and
+application records. A separate Unix test holds a nonvoting observer
+through a paid call of the verified driver, checks recovery in the same
+process and replays all five stores. The host selection requires exact
+behavior test names as well as dispatch coverage for the ABI registry.
 Native bundle checks separately exercise the packaged compiler with two
 distinct callers. A passing local report covers the selected scenarios on
 one host. Close the following work against one

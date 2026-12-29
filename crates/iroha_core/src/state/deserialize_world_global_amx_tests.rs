@@ -136,6 +136,7 @@ fn global_amx_snapshot_requires_original_canonical_bytes_and_complete_cell_frami
     let pool = AllocationBudget::new(1 << 20);
     let plain = Cell::new(SumeragiAmxState::default());
     let field = json::to_json(&plain).unwrap();
+    // Use the production lexical index so the typed AMX decoder sees duplicate keys.
     for bad in [
         field.replacen('{', "{ ", 1),
         field.replace("\"revert\":null,", ""),
@@ -146,7 +147,7 @@ fn global_amx_snapshot_requires_original_canonical_bytes_and_complete_cell_frami
     ] {
         assert_ne!(bad, field);
         let raw = format!("{{\"sumeragi_amx\":{bad}}}");
-        let mut map = SnapshotJsonMap::parse(&raw, "world").unwrap();
+        let mut map = SnapshotJsonMap::parse_world_fixture(&raw).unwrap();
         assert!(matches!(
             take_global_amx(&mut map, &pool),
             Err(StateRestoreError::Serialization(_))
@@ -155,7 +156,7 @@ fn global_amx_snapshot_requires_original_canonical_bytes_and_complete_cell_frami
         assert_eq!(pool.reserved_bytes(), 0);
     }
     let raw = format!("{{\"sumeragi_amx\":{field}}}");
-    let mut map = SnapshotJsonMap::parse(&raw, "world").unwrap();
+    let mut map = SnapshotJsonMap::parse_world_fixture(&raw).unwrap();
     let restored = take_global_amx(&mut map, &pool).unwrap();
     assert_eq!(json::to_json(&restored).unwrap(), field);
     assert!(map.is_empty());

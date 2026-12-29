@@ -1076,7 +1076,7 @@ mod adopted_history_tests;
 mod transaction_page_tests {
     use super::*;
     use crate::{
-        state::{StateReadOnly, World},
+        state::{State, StateReadOnly, World},
         sumeragi::{
             certified_chain::AdoptedTairaStore,
             test_chain::{CertifiedTestChain, TestChainConfig},
@@ -1084,13 +1084,33 @@ mod transaction_page_tests {
     };
     use std::ops::ControlFlow;
 
+    fn three_block_chain() -> CertifiedTestChain {
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        chain.commit(Vec::new());
+        chain.commit(Vec::new());
+        chain
+    }
+
     #[test]
     fn transaction_page_resumes_with_one_physical_read_per_height() {
+        let chain = three_block_chain();
+        assert_page_resumption(chain.state(), chain.kura(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+    fn adopted_transaction_pages_respect_the_archive_floor() {
         let store = AdoptedTairaStore::new(3, 3);
-        let view = store.state().view();
+        assert_page_resumption(store.state(), store.kura(), store.last_archived());
+    }
+
+    fn assert_page_resumption(state: &State, kura: &Kura, last_archived: u64) {
+        let view = state.view();
         let source = view.canonical_history();
-        let checkpoints = store.kura().history_checkpoints();
-        let first = store.kura().first_readable_height();
+        let checkpoints = kura.history_checkpoints();
+        let first = kura.first_readable_height();
+        assert_eq!(first.get() as u64, last_archived + 1);
         let tip = first.get() + 2;
         // Refuse the second body both within a page and on its cold ancestry.
         for last in [tip, tip - 1] {
@@ -1122,7 +1142,7 @@ mod transaction_page_tests {
             // Exact, adjacent single-height requests must not reread the child.
             for height in (first.get()..tip).rev() {
                 let at = NonZeroUsize::new(height).unwrap();
-                store.kura().reset_canonical_query_reads_for_test();
+                kura.reset_canonical_query_reads_for_test();
                 let exhausted = source
                     .visit_transaction_page_from_checkpoints(
                         at,
@@ -1135,28 +1155,24 @@ mod transaction_page_tests {
                     )
                     .unwrap();
                 assert!(exhausted);
-                assert_eq!(store.kura().canonical_query_reads_for_test().0, 1);
+                assert_eq!(kura.canonical_query_reads_for_test().0, 1);
             }
             assert!(
                 visited
                     .into_iter()
                     .eq((first.get()..=last).rev().map(|n| n as u64))
             );
-            assert!(checkpoints.candidates(1, store.last_archived()).is_empty());
+            assert!(checkpoints.candidates(1, last_archived).is_empty());
         }
         // Deterministically metered readers still begin at the original tip.
-        store.kura().reset_canonical_query_reads_for_test();
+        kura.reset_canonical_query_reads_for_test();
         source.executed_receipt(first, |_, _| Ok(())).unwrap();
-        assert_eq!(store.kura().canonical_query_reads_for_test().0, 3);
+        assert_eq!(kura.canonical_query_reads_for_test().0, 3);
     }
 
     #[test]
     fn transaction_page_parent_identity_does_not_replace_the_body() {
-        let mut chain =
-            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
-        chain.commit(Vec::new());
-        chain.commit(Vec::new());
-        let store = crate::kura::tests::CanonicalQueryStore::from_chain(chain);
+        let store = crate::kura::tests::CanonicalQueryStore::from_chain(three_block_chain());
         let view = store.state.view();
         let source = view.canonical_history();
         let child = NonZeroUsize::new(3).unwrap();

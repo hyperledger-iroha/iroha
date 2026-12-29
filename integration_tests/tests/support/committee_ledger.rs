@@ -911,10 +911,16 @@ fn genesis() -> Result<NetworkBuilder> {
     fees::genesis(payout::genesis(committee_parliament::genesis(builder)?)?)
 }
 
+/// The fresh enactment test restarts all four peers without snapshots. Allow
+/// each to replay both votes and several hundred blocks before Torii is ready.
+fn enactment_network() -> Result<NetworkBuilder> {
+    Ok(genesis()?.with_peer_startup_timeout(WAIT))
+}
+
 /// Enact both decisions on a fresh ledger, then require every restarted validator to agree.
 pub(super) async fn run() -> Result<()> {
     init_instruction_registry();
-    let network = sandbox::build_network_or_skip(genesis()?, "validation-fee-enactment")
+    let network = sandbox::build_network_or_skip(enactment_network()?, "validation-fee-enactment")
         .ok_or_else(|| eyre!("validation-fee enactment requires four real peers"))?;
     let result = Box::pin(exercise(&network)).await;
     let shutdown = shutdown_all_cleanly(&network).await;
@@ -979,7 +985,8 @@ fn fee_ledger_genesis_accepts_the_short_committee_epoch() -> Result<()> {
     use iroha_data_model::sumeragi_finality::authenticated_genesis;
 
     init_instruction_registry();
-    let network = genesis()?.build();
+    let network = enactment_network()?.build();
+    assert_eq!(network.peer_startup_timeout(), WAIT);
     let bundle = network.native_genesis_provisioning_bundle()?;
     let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
         bundle.chain_discriminant,

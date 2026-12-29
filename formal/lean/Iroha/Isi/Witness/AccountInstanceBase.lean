@@ -33,7 +33,7 @@ def verifyByte (b : Code.Bytes) : Option Code.Verified :=
 
 def instArtifacts : Code.State :=
   {codeState with
-    verify := ⟨fun _ => some 1, fun _ _ b => verifyByte b, fun _ _ _ => true⟩,
+    verify := {codeVerify with artifact := fun _ _ b => verifyByte b},
     code := fun k => if k = ⟨5, 6⟩ then some [6] else if k = ⟨5, 7⟩ then some [7] else none,
     manifests := fun k =>
       if k.space = 5 ∧ (k.hash = 6 ∨ k.hash = 7) then some ⟨instContent k.hash, some (11, 12)⟩ else none,
@@ -88,7 +88,7 @@ def instContext : Context :=
 
 /-- Retired code can be replaced, but missing code gives no exemption and an
 unregistered replacement is refused even when its predecessor was retired. -/
-theorem retired_predecessor_requires_admitted_replacement :
+theorem retired_predecessor_requires_complete_stamp_and_registered_replacement :
     let stamp := retiredStamps.headD (0, [])
     let prior : Code.Bytes := [0x49, 0x56, 0x4d, 0] ++ List.replicate (stamp.1 - 37) 0 ++ (1 :: stamp.2)
     let ctx := fun (b : Code.Bytes) =>

@@ -129,6 +129,7 @@ fn reseeded(schedule: &ScheduleOutcome, byte: usize) -> ScheduleOutcome {
 /// Nobody here can sign an archived block again. So the test turns the case round: the block is
 /// the real one, and the reader holds another epoch than the one that finalized it.
 #[cfg(feature = "native-successor")]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn a_block_that_the_held_epoch_did_not_finalize_passes_only_with_its_own_entry() {
     let origin = TairaOriginV1::authenticate(&proof(1)).unwrap();
@@ -193,6 +194,28 @@ fn strangers() -> Vec<ValidatorCommitteeMemberV1> {
         .to_vec()
 }
 
+#[test]
+fn a_frozen_election_only_extends_the_duty_of_an_incumbent() {
+    let mut chosen = strangers();
+    let mut live = BTreeMap::new();
+    for seed in 1..=4 {
+        let key = KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal);
+        live.insert(key.public_key().clone(), NEXT_LAST);
+        if seed == 1 {
+            chosen.push(ValidatorCommitteeMemberV1 {
+                validator: PeerId::new(key.public_key().clone()),
+                proof_of_possession: bls_normal_pop_prove(key.private_key()).unwrap(),
+            });
+        }
+    }
+    let mut expected = live.clone();
+    expected.insert(chosen[3].validator.public_key().clone(), FROZEN_LAST);
+    extend_live(&mut live, &chosen, FROZEN_LAST);
+    assert_eq!(live, expected);
+    extend_live(&mut live, &chosen, NEXT_LAST);
+    assert_eq!(live, expected);
+}
+
 /// The fixture cut with an open election. Block 3 belongs to epoch 1, and block 1 has chosen
 /// the committee of epoch 2: the first of the four validators and three strangers.
 fn with_an_open_election() -> TransitionConsensus {
@@ -254,6 +277,7 @@ fn with_an_open_election() -> TransitionConsensus {
     cut
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn a_chosen_account_without_an_office_has_no_duty() {
     let cut = with_an_open_election();
@@ -268,6 +292,7 @@ fn a_chosen_account_without_an_office_has_no_duty() {
     assert_eq!(obligations.historical, obligations.live);
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn a_chosen_validator_in_office_keeps_its_duty_until_the_later_height() {
     let cut = with_an_open_election();
@@ -282,6 +307,7 @@ fn a_chosen_validator_in_office_keeps_its_duty_until_the_later_height() {
 
 /// A committee that was only chosen does not stop the import of the stakes. A fifth account
 /// that signed a block of the original network still does.
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn an_account_that_really_served_still_stops_the_import_of_the_stakes() {
     let mut cut = with_an_open_election();

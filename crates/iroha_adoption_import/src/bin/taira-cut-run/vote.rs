@@ -33,7 +33,7 @@ use iroha_core::sumeragi::records::predecessor::Held;
 use iroha_fs::PrivateDirectory;
 use std::{
     collections::BTreeMap,
-    io::{BufRead as _, Read as _},
+    io::{BufRead as _, Read as _, Write as _},
     time::Duration,
 };
 
@@ -333,7 +333,7 @@ impl<'a> Round<'a> {
                 {
                     self.disputes.entry((seat, position)).or_insert_with(|| {
                         let line = dispute(seat, own, other);
-                        eprintln!("\n{line}\n");
+                        diagnostic!("\n{line}\n");
                         line
                     });
                 }
@@ -403,7 +403,8 @@ impl<'a> Round<'a> {
     fn print(&mut self, kind: Line, line: String) {
         let said = &mut self.said[kind as usize];
         if *said != line {
-            println!("{line}");
+            // The vote and the engine's shutdown must survive a closed progress pipe.
+            let _ = writeln!(std::io::stdout().lock(), "{line}");
             *said = line;
         }
     }
@@ -477,7 +478,7 @@ pub(super) fn enter<S: Signer>(
         if !guard.ordered() {
             return Err(error);
         }
-        eprintln!("WARNING: {error}. The order was given, so this seat goes on.");
+        diagnostic!("WARNING: {error}. The order was given, so this seat goes on.");
     }
     Ok((seat, guard))
 }
@@ -497,15 +498,16 @@ pub(super) fn run(
         .map_err(|error| format!("cannot open LOCAL as a private folder: {error}"))?;
     let signed = Signed::open(&local, places.archive, signed::own_program()?)?;
     for line in signed.lines() {
-        println!("{line}");
+        writeln!(std::io::stdout().lock(), "{line}")?;
     }
     let [first, second] = signed.checked().each_ref().map(|one| one.expires_ms);
-    println!(
+    writeln!(
+        std::io::stdout().lock(),
         "The transaction for A+1 ends at {}, the one for A+2 at {}. After `submit-first` go on \
          without a pause until both blocks are final.",
         utc_text(first),
         utc_text(second)
-    );
+    )?;
     let choices = signed.sha256();
     let archived = signed.choices().source.height;
     let live = RecordPlaces::read(places.config)?;
@@ -529,10 +531,10 @@ pub(super) fn run(
     if !known {
         // No lifetime is asked of a transaction whose block is final.
         if let Err(error) = ready(done.count()) {
-            eprintln!("{error}. This start ends, unless this seat already knows the order.");
+            diagnostic!("{error}. This start ends, unless this seat already knows the order.");
         }
         for line in check::planned(&run, choices, signed::now_ms()?) {
-            eprintln!("{line}");
+            diagnostic!("{line}");
         }
     }
     let converted = local
@@ -557,7 +559,7 @@ pub(super) fn run(
     });
     // Only the marks beside the records can tell for sure that the order was not given.
     if let (false, Err(error)) = (known, &takes) {
-        eprintln!("{error}. This start ends, unless this seat already knows the order.");
+        diagnostic!("{error}. This start ends, unless this seat already knows the order.");
     }
     let claim = Claim {
         choices,
@@ -586,7 +588,7 @@ pub(super) fn run(
     let ordered = guard.ordered();
     if ordered && !known {
         let reason = on_board.as_ref().err();
-        eprintln!(
+        diagnostic!(
             "This seat knows that the order was given, but BOARD does not hold it{}. This seat \
              goes on and writes the order there. All four seats must name the same BOARD: without \
              it they cannot see each other's result",
@@ -614,7 +616,7 @@ pub(super) fn run(
         }
     };
     for line in round.disputes() {
-        eprintln!("\nDuring this run: {line}");
+        diagnostic!("\nDuring this run: {line}");
     }
     if let Err(error) = ended {
         engine.abandon();
@@ -624,24 +626,28 @@ pub(super) fn run(
     engine.stop();
     for (name, made) in ["A+1", "A+2"].iter().zip(round.blocks()) {
         if let Some(made) = made {
-            println!(
+            writeln!(
+                std::io::stdout().lock(),
                 "{name} height={} block={} result={}",
                 made.height,
                 hex::encode(made.block),
                 hex::encode(made.result)
-            );
+            )?;
         }
     }
     for line in carried {
-        println!("{line}");
+        writeln!(std::io::stdout().lock(), "{line}")?;
     }
-    println!("done: all four seats hold the same A+1 and A+2. This seat has stopped.");
+    writeln!(
+        std::io::stdout().lock(),
+        "done: all four seats hold the same A+1 and A+2. This seat has stopped."
+    )?;
     Ok(())
 }
 
 /// Show a question on the screen and read one line. It is empty if nobody can answer.
 pub(super) fn typed(question: &str) -> Result<String> {
-    eprintln!("{question}");
+    writeln!(std::io::stderr().lock(), "{question}")?;
     let mut line = String::new();
     std::io::stdin()
         .lock()

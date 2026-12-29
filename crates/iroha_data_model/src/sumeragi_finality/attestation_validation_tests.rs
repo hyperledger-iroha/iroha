@@ -412,13 +412,24 @@ fn under_caller(
 }
 
 #[test]
+fn ordinary_attestation_does_not_supply_the_original_taira_genesis() {
+    let fixture = Fixture::new();
+    let statement = body(&fixture);
+    signed(&fixture, statement.clone())
+        .verify(CertifiedResultScope::TairaGlobal)
+        .unwrap();
+    assert!(taira_history::TairaOriginV1::authenticate(&statement.genesis_finality_proof).is_err());
+}
+
+#[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn original_taira_attestation_checks_pinned_genesis_and_current_certificate_separately() {
     use test_fixtures::taira_cut::{LAST_ARCHIVED, TairaCutFixture};
 
     const SCOPE: CertifiedResultScope = CertifiedResultScope::TairaGlobal;
     let fixture = Fixture::new();
     let mut statement = body(&fixture);
-    let bytes = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito");
+    let bytes = crate::archive_fixture::proof(1);
     statement.genesis_finality_proof =
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap();

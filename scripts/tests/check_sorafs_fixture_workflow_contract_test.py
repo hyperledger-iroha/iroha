@@ -1130,8 +1130,9 @@ def test_python_native_lane_requires_installed_packages_in_pytest_child(
     if not remove_binding:
         arguments = (tmp_path / "observed-arguments").read_text().splitlines()
         assert arguments[:5] == ["-m", "pytest", "-q", "-p", "no:cacheprovider"]
-        assert arguments[5:7] == ["--junitxml", str(tmp_path / "pytest.xml")]
-        assert arguments[7:] == [
+        assert arguments[5:7] == ["--import-mode=prepend", "--confcutdir=../iroha_torii_client/tests"]
+        assert arguments[7:9] == ["--junitxml", str(tmp_path / "pytest.xml")]
+        assert arguments[9:] == [
             "tests/cancel_asset_lock_v1_test.py",
             "tests/cancel_asset_lock_client_helpers_test.py",
             "tests/client_hard_cut_contract_test.py",
