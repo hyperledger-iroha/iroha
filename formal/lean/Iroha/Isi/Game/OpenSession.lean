@@ -80,6 +80,7 @@ def newSession (ctx : Ctx A) (scale : Nat) (a : OpenArgs) : Session where
   epoch := 0
   deadline := ⟨a.deadline, 0⟩
   checkpoint := none
+  simulation := []
   pending := none
   nextTick := 0
   commitments := []

@@ -16,10 +16,16 @@ def startGuards (ctx : Ctx A) (s : Session) : Guards :=
     (decide (s.players.length ≤ 255), .arithmetic),
     (ctx.mayRelay s, .policy) ]
 
-def started (ctx : Ctx A) (s : Session) (root : Nat) (deadline : Deadline) : Session :=
+def startImage (c : Crypto) (s : Session) : Option Bytes :=
+  if s.profile = c.stockProfile then c.initialStockState s.manifest s.players.length
+  else some s.simulation
+
+def started (ctx : Ctx A) (s : Session) (root : Nat) (image : Bytes) (deadline : Deadline) :
+    Session :=
   { s with
     rosterHash := ctx.crypto.rosterHash s.network s.id s.admission
     checkpoint := some ⟨⟨s.id, s.epoch, 0, ctx.crypto.initialTranscript s.network, root, false⟩, [], []⟩
+    simulation := image
     phase := .playing
     deadline := deadline
     commitments := s.players.map fun _ => none
@@ -29,27 +35,32 @@ def start (ctx : Ctx A) (id : Nat) : Prog (State A) Unit := do
   let s ← load id
   checkAll (startGuards ctx s)
   let root ← expect (ctx.crypto.initialRoot s.network s.manifest s.players.length) .policy
+  let image ← expect (startImage ctx.crypto s) .verification
   let d ← expect (ctx.deadline 300) .arithmetic
-  save ctx (started ctx s root d)
+  save ctx (started ctx s root image d)
 
 theorem start_ok {ctx : Ctx A} {id : Nat} {w w' : World (State A)} {u : Unit} :
     (start ctx id).run w = .ok (u, w') ↔
-      ∃ s root d, w.fam.sessions id = some s ∧ Passed (startGuards ctx s) ∧
+      ∃ s root image d, w.fam.sessions id = some s ∧ Passed (startGuards ctx s) ∧
         ctx.crypto.initialRoot s.network s.manifest s.players.length = some root ∧
-        ctx.deadline 300 = some d ∧ Savable ctx w.fam (started ctx s root d) ∧
-        w' = { w with fam := stored w.fam (sealed ctx (started ctx s root d)) } := by
+        startImage ctx.crypto s = some image ∧
+        ctx.deadline 300 = some d ∧ Savable ctx w.fam (started ctx s root image d) ∧
+        w' = { w with fam := stored w.fam (sealed ctx (started ctx s root image d)) } := by
   unfold start
   simp only [bind_ok_iff, load_ok, checkAll_ok, expect_ok_iff, save_ok]
   constructor
-  · rintro ⟨s, _, ⟨hs, rfl⟩, _, _, ⟨hg, rfl⟩, r, _, ⟨hr, rfl⟩, d, _, ⟨hd, rfl⟩, hv, rfl⟩
-    exact ⟨s, r, d, hs, hg, hr, hd, hv, rfl⟩
-  · rintro ⟨s, r, d, hs, hg, hr, hd, hv, rfl⟩
-    exact ⟨s, w, ⟨hs, rfl⟩, (), w, ⟨hg, rfl⟩, r, w, ⟨hr, rfl⟩, d, w, ⟨hd, rfl⟩, hv, rfl⟩
+  · rintro ⟨s, _, ⟨hs, rfl⟩, _, _, ⟨hg, rfl⟩, r, _, ⟨hr, rfl⟩,
+      image, _, ⟨hi, rfl⟩, d, _, ⟨hd, rfl⟩, hv, rfl⟩
+    exact ⟨s, r, image, d, hs, hg, hr, hi, hd, hv, rfl⟩
+  · rintro ⟨s, r, image, d, hs, hg, hr, hi, hd, hv, rfl⟩
+    exact ⟨s, w, ⟨hs, rfl⟩, (), w, ⟨hg, rfl⟩, r, w, ⟨hr, rfl⟩,
+      image, w, ⟨hi, rfl⟩, d, w, ⟨hd, rfl⟩, hv, rfl⟩
 
 theorem start_within (ctx : Ctx A) (id : Nat) : (start ctx id).Within Effects.tables := by
   unfold start
   exact .bind (load_within id) fun _ => .bind (checkAll_within _) fun _ =>
-    .bind (.expect _ _) fun _ => .bind (.expect _ _) fun _ => save_within rfl ctx _
+    .bind (.expect _ _) fun _ => .bind (.expect _ _) fun _ =>
+      .bind (.expect _ _) fun _ => save_within rfl ctx _
 
 /-- A full lobby may start before its deadline, a partial one only after it. -/
 theorem start_bounds {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
@@ -57,21 +68,23 @@ theorem start_bounds {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
     ∃ s, w.fam.sessions id = some s ∧ s.phase = .lobby ∧
       s.manifest.minPlayers ≤ s.players.length ∧
       (s.manifest.maxPlayers ≤ s.players.length ∨ s.deadline.height < ctx.height) := by
-  obtain ⟨s, r, d, hs, hg, _⟩ := start_ok.1 h
+  obtain ⟨s, r, image, d, hs, hg, _⟩ := start_ok.1 h
   simp only [startGuards, passed_cons, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,
     Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not, Nat.not_lt, Nat.not_le] at hg
   exact ⟨s, hs, hg.1.1.1, hg.1.1.2, hg.1.2⟩
 
 theorem start_permissionless (ctx : Ctx A) (id : Nat) (w : World (State A)) {s : Session}
-    {r : Nat} {d : Deadline} (hs : w.fam.sessions id = some s)
+    {r : Nat} {image : Bytes} {d : Deadline} (hs : w.fam.sessions id = some s)
     (hg : Passed (startGuards ctx s))
     (hr : ctx.crypto.initialRoot s.network s.manifest s.players.length = some r)
-    (hd : ctx.deadline 300 = some d) (hv : Savable ctx w.fam (started ctx s r d)) :
+    (hi : startImage ctx.crypto s = some image)
+    (hd : ctx.deadline 300 = some d) (hv : Savable ctx w.fam (started ctx s r image d)) :
     ∃ w', (start ctx id).run w = .ok ((), w') :=
-  ⟨_, start_ok.2 ⟨s, r, d, hs, hg, hr, hd, hv, rfl⟩⟩
+  ⟨_, start_ok.2 ⟨s, r, image, d, hs, hg, hr, hi, hd, hv, rfl⟩⟩
 
 isi "iroha.instruction.v1::game::StartGameSessionV1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for StartGameSessionV1"]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for StartGameSessionV1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn initial_stock_state_v1"]
   model := start
   characterization := [start_ok]
   effects := [start_within]
@@ -136,9 +149,13 @@ def checkpointMessage (c : Crypto) (s : Session) (signed : SignedCheckpoint) : N
 def checkpointReplay (c : Crypto) (s : Session) (signed : SignedCheckpoint) : Bool :=
   if s.profile = c.stockProfile then
     s.pending.all (fun old => decide (old.start < signed.body.tick)) &&
-    !signed.replay.isEmpty && decide (signed.replay.length ≤ 524288) &&
-    c.validStockPrefix s signed.body signed.replay
+    !signed.replay.isEmpty && decide (signed.replay.length ≤ 524288)
   else signed.replay.isEmpty
+
+/-- The transaction supplies the prefix. Only its successful replay supplies the stored image. -/
+def checkpointImage (c : Crypto) (s : Session) (signed : SignedCheckpoint) : Option Bytes :=
+  if s.profile = c.stockProfile then c.acceptStockCheckpoint s signed.body signed.replay
+  else some []
 
 def checkpointValid (ctx : Ctx A) (s : Session) (c : SignedCheckpoint) : Bool :=
   c.body.session == s.id && c.body.epoch == s.epoch &&
@@ -174,11 +191,12 @@ def checkpointDeadline (ctx : Ctx A) (s : Session) : Option Deadline :=
 /-- The successor: forced play resumes without its unresolved controls, and a terminal certificate of
 a playing session is sealed for proof. A challenge window stays fixed even when a terminal
 certificate arrives. -/
-def checkpointed (s : Session) (a : CheckpointArgs) (d : Deadline) : Session :=
+def checkpointed (s : Session) (a : CheckpointArgs) (image : Bytes) (d : Deadline) : Session :=
   let phase := if s.forced then .playing else s.phase
   { s with
     nextTick := a.checkpoint.body.tick
     checkpoint := some a.checkpoint
+    simulation := image
     pending := a.frontier
     commitments := if s.forced then s.commitments.map (fun _ => none) else s.commitments
     reveals := if s.forced then s.reveals.map (fun _ => none) else s.reveals
@@ -188,27 +206,31 @@ def checkpointed (s : Session) (a : CheckpointArgs) (d : Deadline) : Session :=
 def commitCheckpoint (ctx : Ctx A) (a : CheckpointArgs) : Prog (State A) Unit := do
   let s ← load a.id
   checkAll (checkpointGuards ctx s a)
+  let image ← expect (checkpointImage ctx.crypto s a.checkpoint) .verification
   let d ← expect (checkpointDeadline ctx s) .arithmetic
-  save ctx (checkpointed s a d)
+  save ctx (checkpointed s a image d)
 
 theorem commitCheckpoint_ok {ctx : Ctx A} {a : CheckpointArgs} {w w' : World (State A)} {u : Unit} :
     (commitCheckpoint ctx a).run w = .ok (u, w') ↔
-      ∃ s d, w.fam.sessions a.id = some s ∧ Passed (checkpointGuards ctx s a) ∧
-        checkpointDeadline ctx s = some d ∧ Savable ctx w.fam (checkpointed s a d) ∧
-        w' = { w with fam := stored w.fam (sealed ctx (checkpointed s a d)) } := by
+      ∃ s image d, w.fam.sessions a.id = some s ∧ Passed (checkpointGuards ctx s a) ∧
+        checkpointImage ctx.crypto s a.checkpoint = some image ∧
+        checkpointDeadline ctx s = some d ∧ Savable ctx w.fam (checkpointed s a image d) ∧
+        w' = { w with fam := stored w.fam (sealed ctx (checkpointed s a image d)) } := by
   unfold commitCheckpoint
   simp only [bind_ok_iff, load_ok, checkAll_ok, expect_ok_iff, save_ok]
   constructor
-  · rintro ⟨s, _, ⟨hs, rfl⟩, _, _, ⟨hg, rfl⟩, d, _, ⟨hd, rfl⟩, hv, rfl⟩
-    exact ⟨s, d, hs, hg, hd, hv, rfl⟩
-  · rintro ⟨s, d, hs, hg, hd, hv, rfl⟩
-    exact ⟨s, w, ⟨hs, rfl⟩, (), w, ⟨hg, rfl⟩, d, w, ⟨hd, rfl⟩, hv, rfl⟩
+  · rintro ⟨s, _, ⟨hs, rfl⟩, _, _, ⟨hg, rfl⟩, image, _, ⟨hi, rfl⟩,
+      d, _, ⟨hd, rfl⟩, hv, rfl⟩
+    exact ⟨s, image, d, hs, hg, hi, hd, hv, rfl⟩
+  · rintro ⟨s, image, d, hs, hg, hi, hd, hv, rfl⟩
+    exact ⟨s, w, ⟨hs, rfl⟩, (), w, ⟨hg, rfl⟩, image, w, ⟨hi, rfl⟩,
+      d, w, ⟨hd, rfl⟩, hv, rfl⟩
 
 theorem commitCheckpoint_within (ctx : Ctx A) (a : CheckpointArgs) :
     (commitCheckpoint ctx a).Within Effects.tables := by
   unfold commitCheckpoint
   exact .bind (load_within a.id) fun _ => .bind (checkAll_within _) fun _ =>
-    .bind (.expect _ _) fun _ => save_within rfl ctx _
+    .bind (.expect _ _) fun _ => .bind (.expect _ _) fun _ => save_within rfl ctx _
 
 /-- A checkpoint is signed by every original participant and never moves the history backwards. -/
 theorem commitCheckpoint_authority {ctx : Ctx A} {a : CheckpointArgs} {w w' : World (State A)}
@@ -217,7 +239,7 @@ theorem commitCheckpoint_authority {ctx : Ctx A} {a : CheckpointArgs} {w w' : Wo
       s.nextTick ≤ a.checkpoint.body.tick ∧
       ctx.crypto.joint s.profile s.players a.checkpoint.sigs
         (checkpointMessage ctx.crypto s a.checkpoint) = true := by
-  obtain ⟨s, d, hs, hg, _⟩ := commitCheckpoint_ok.1 h
+  obtain ⟨s, image, d, hs, hg, _⟩ := commitCheckpoint_ok.1 h
   simp only [checkpointGuards, passed_cons, checkpointValid, Bool.and_eq_true, beq_iff_eq,
     decide_eq_true_eq] at hg
   obtain ⟨_, _, _, ⟨⟨⟨⟨⟨_, h2⟩, h3⟩, _⟩, _⟩, h6⟩, _⟩ := hg
@@ -228,7 +250,7 @@ theorem commitCheckpoint_pending {ctx : Ctx A} {a : CheckpointArgs} {w w' : Worl
     (h : (commitCheckpoint ctx a).run w = .ok ((), w')) :
     ∃ s, w.fam.sessions a.id = some s ∧
       ∀ old, s.pending = some old → a.checkpoint.body.tick = old.start → a.frontier = some old := by
-  obtain ⟨s, d, hs, hg, _⟩ := commitCheckpoint_ok.1 h
+  obtain ⟨s, image, d, hs, hg, _⟩ := commitCheckpoint_ok.1 h
   refine ⟨s, hs, fun old ho ht => ?_⟩
   simp only [checkpointGuards, passed_cons, ho, Option.all_some, Bool.or_eq_true, bne_iff_ne,
     beq_iff_eq] at hg
@@ -241,22 +263,25 @@ theorem commitCheckpoint_stock {ctx : Ctx A} {a : CheckpointArgs} {w w' : World 
     (∀ old, s.pending = some old → old.start < a.checkpoint.body.tick) ∧
       a.checkpoint.replay.isEmpty = false ∧
       a.checkpoint.replay.length ≤ 524288 ∧
-      ctx.crypto.validStockPrefix s a.checkpoint.body a.checkpoint.replay = true := by
-  obtain ⟨t, d, ht, hg, _⟩ := commitCheckpoint_ok.1 h
+      ∃ image, ctx.crypto.acceptStockCheckpoint s a.checkpoint.body a.checkpoint.replay = some image ∧
+        (w'.fam.sessions s.id).map (·.simulation) = some image := by
+  obtain ⟨t, image, d, ht, hg, hi, _, _, rfl⟩ := commitCheckpoint_ok.1 h
   have he := Option.some.inj (ht.symm.trans hs)
   subst t
   simp only [checkpointGuards, passed_cons] at hg
   have hr := hg.2.2.2.2.2.2.2.1
   rw [checkpointReplay, if_pos hp] at hr
   simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at hr
-  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := hr
-  refine ⟨fun old ho => ?_, h2, h3, h4⟩
-  simpa [ho] using h1
+  obtain ⟨⟨h1, h2⟩, h3⟩ := hr
+  rw [checkpointImage, if_pos hp] at hi
+  refine ⟨fun old ho => ?_, h2, h3, image, hi, ?_⟩
+  · simpa [ho] using h1
+  · simp [stored, sealed, checkpointed]
 
 theorem commitCheckpoint_route {ctx : Ctx A} {a : CheckpointArgs} {w w' : World (State A)}
     (h : (commitCheckpoint ctx a).run w = .ok ((), w')) {s : Session}
     (hs : w.fam.sessions a.id = some s) : a.route.accepts ctx s = true := by
-  obtain ⟨t, d, ht, hg, _⟩ := commitCheckpoint_ok.1 h
+  obtain ⟨t, image, d, ht, hg, _⟩ := commitCheckpoint_ok.1 h
   have he := Option.some.inj (ht.symm.trans hs)
   subst t
   simp only [checkpointGuards, passed_cons] at hg
@@ -268,9 +293,10 @@ def commitGameCheckpoint (ctx : Ctx A) (a : GameCheckpointArgs) : Prog (State A)
 theorem commitGameCheckpoint_ok {ctx : Ctx A} {a : GameCheckpointArgs}
     {w w' : World (State A)} {u : Unit} :
     (commitGameCheckpoint ctx a).run w = .ok (u, w') ↔
-      ∃ s d, w.fam.sessions a.id = some s ∧ Passed (checkpointGuards ctx s a.dispatch) ∧
-        checkpointDeadline ctx s = some d ∧ Savable ctx w.fam (checkpointed s a.dispatch d) ∧
-        w' = { w with fam := stored w.fam (sealed ctx (checkpointed s a.dispatch d)) } :=
+      ∃ s image d, w.fam.sessions a.id = some s ∧ Passed (checkpointGuards ctx s a.dispatch) ∧
+        checkpointImage ctx.crypto s a.dispatch.checkpoint = some image ∧
+        checkpointDeadline ctx s = some d ∧ Savable ctx w.fam (checkpointed s a.dispatch image d) ∧
+        w' = { w with fam := stored w.fam (sealed ctx (checkpointed s a.dispatch image d)) } :=
   commitCheckpoint_ok (ctx := ctx) (a := a.dispatch)
 
 theorem commitGameCheckpoint_within (ctx : Ctx A) (a : GameCheckpointArgs) :
@@ -316,11 +342,12 @@ def commitStockCheckpoint (ctx : Ctx A) (a : StockCheckpointArgs) : Prog (State 
 theorem commitStockCheckpoint_ok {ctx : Ctx A} {a : StockCheckpointArgs}
     {w w' : World (State A)} {u : Unit} :
     (commitStockCheckpoint ctx a).run w = .ok (u, w') ↔
-      ∃ s d, w.fam.sessions a.id = some s ∧
+      ∃ s image d, w.fam.sessions a.id = some s ∧
         Passed (checkpointGuards ctx s a.dispatch) ∧
+        checkpointImage ctx.crypto s a.checkpoint = some image ∧
         checkpointDeadline ctx s = some d ∧
-        Savable ctx w.fam (checkpointed s a.dispatch d) ∧
-        w' = { w with fam := stored w.fam (sealed ctx (checkpointed s a.dispatch d)) } :=
+        Savable ctx w.fam (checkpointed s a.dispatch image d) ∧
+        w' = { w with fam := stored w.fam (sealed ctx (checkpointed s a.dispatch image d)) } :=
   commitCheckpoint_ok (ctx := ctx) (a := a.dispatch)
 
 theorem commitStockCheckpoint_within (ctx : Ctx A) (a : StockCheckpointArgs) :
@@ -341,7 +368,8 @@ theorem commitStockCheckpoint_selected {ctx : Ctx A} {a : StockCheckpointArgs}
     ctx.policy.stock ≠ .dormant ∧ s.profile = ctx.crypto.stockProfile ∧
       (∀ old, s.pending = some old → old.start < a.checkpoint.body.tick) ∧
       a.checkpoint.replay.isEmpty = false ∧ a.checkpoint.replay.length ≤ 524288 ∧
-      ctx.crypto.validStockPrefix s a.checkpoint.body a.checkpoint.replay = true := by
+      ∃ image, ctx.crypto.acceptStockCheckpoint s a.checkpoint.body a.checkpoint.replay = some image ∧
+        (w'.fam.sessions s.id).map (·.simulation) = some image := by
   have hp : ctx.policy.stock ≠ .dormant ∧ s.profile = ctx.crypto.stockProfile := by
     simpa [StockCheckpointArgs.dispatch, SessionRoute.accepts, Bool.and_eq_true, bne_iff_ne] using
       commitCheckpoint_route (ctx := ctx) (a := a.dispatch) h hs
@@ -353,7 +381,7 @@ theorem commitStockCheckpoint_protective {ctx : Ctx A} {a : StockCheckpointArgs}
     ∃ s, w.fam.sessions a.id = some s ∧ s.profile = ctx.crypto.stockProfile ∧
       (((s.phase = .playing ∨ (s.phase = .selecting ∧ ctx.passed s.deadline = false)) ∨
         s.phase = .commit) ∨ s.phase = .reveal) := by
-  obtain ⟨s, d, hs, hg, _⟩ := commitStockCheckpoint_ok.1 h
+  obtain ⟨s, image, d, hs, hg, _⟩ := commitStockCheckpoint_ok.1 h
   have hp := (commitStockCheckpoint_selected h hs).2.1
   simp only [checkpointGuards, passed_cons, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq,
     Bool.not_eq_true'] at hg
@@ -372,6 +400,8 @@ isi "iroha.instruction.v1::game::CommitStockCheckpointV1" where
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn verify_joint",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn verify_signature",
     "crates/iroha_data_model/src/game/stock.rs::pub fn stock_checkpoint_message_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn replay_checkpoint(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn accept_stock_checkpoint_v1",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn validate_stock_checkpoint_v1"]
   model := commitStockCheckpoint
   characterization := [commitStockCheckpoint_ok]

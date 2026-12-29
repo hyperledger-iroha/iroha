@@ -177,6 +177,8 @@ structure Session where
   epoch : Nat
   deadline : Deadline
   checkpoint : Option SignedCheckpoint
+  /-- Canonical state produced by the selected race adapter, empty before start. -/
+  simulation : Bytes
   pending : Option Frontier
   nextTick : Nat
   commitments : List (Option Nat)

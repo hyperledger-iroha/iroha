@@ -102,6 +102,10 @@ isi "iroha.instruction.v1::smart_contract_code::CommitContractDeployment" where
     "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
     "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn agrees_with(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn contract_upgrade_added_scalars(",
+    "crates/iroha_core/src/smartcontracts/code.rs::fn stored_artifact_has_retired_abi(",
+    "crates/iroha_core/src/runtime/retired_host_profile.rs::pub fn stamped_on(",
+    "crates/iroha_core/src/runtime/retired_host_profile.rs::const STAMPS:",
+    "crates/ivm_abi/src/metadata.rs::pub const MAGIC:",
     "crates/ivm_abi/src/upgrade.rs::pub fn validate_contract_upgrade<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::DeactivateContractInstance",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for SetContractAlias"]

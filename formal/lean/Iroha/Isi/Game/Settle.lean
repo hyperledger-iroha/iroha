@@ -26,9 +26,19 @@ def statementGuards (ctx : Ctx A) (s : Session) (p : Proof) (o : Outcome) : Guar
       decide (o.winners.Pairwise (· < ·)), .verification),
     (certificateMatches s p o, .verification) ]
 
-/-- Stock is checked against the complete selected session, including the signed prefix. -/
+/-- The Stock envelope has a 52-byte SCP1 commitment. Version and profile are checked
+in the common statement guards. The profile's size cap covers the entire encoding. -/
+def stockEnvelope (c : Crypto) (p : Proof) : Bool :=
+  p.payload.length == 52 && p.payload.take 4 == [83, 67, 80, 49] &&
+    decide (c.stockEnvelopeBytes p ≤ 1024)
+
+/-- Consensus charges for the declared race length and checks the retained race image.
+The public replay adapter remains separate from the consensus path. -/
 def verifiedHistory (c : Crypto) (s : Session) (p : Proof) (o : Outcome) : Bool :=
-  if s.profile = c.stockProfile then s.pending.isNone && c.verifyStockReplay p s o
+  if s.profile = c.stockProfile then
+    decide (o.tick + s.manifest.batchTicks ≤ u32Max ∧
+      s.nextTick ≤ o.tick + s.manifest.batchTicks ∧ s.phase = .proof ∧ s.pending = none ∧
+      stockEnvelope c p = true ∧ c.stockFromState s = some (p, o))
   else c.verifyHistory p s.manifest o (historyOf s)
 
 def settleGuards (ctx : Ctx A) (route : SessionRoute) (f : State A) (l : Ledger)
@@ -199,18 +209,34 @@ theorem settleStockSession_conserves {ctx : Ctx A} {id : Nat} {p : Proof} {o : O
     w'.ledger.supply = w.ledger.supply :=
   conserves (settleStockSession_within ctx id p o) h
 
-/-- Only live, selected Stock sessions qualify for protective completion. The relayer must use
-ML-DSA-65 and the retained replay must verify with no pending frontier. -/
+/-- Only selected Stock sessions awaiting proof qualify for protective completion. The relayer
+must use ML-DSA-65 and the declared result and proof must match the retained state exactly. -/
 theorem settleStockSession_authority {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
     {w w' : World (State A)} (h : (settleStockSession ctx id p o).run w = .ok ((), w')) :
     ∃ s, w.fam.sessions id = some s ∧ ctx.policy.stock ≠ .dormant ∧
       s.profile = ctx.crypto.stockProfile ∧ ctx.crypto.stockWallet ctx.relayer = true ∧
-      BoundStatement ctx s p o ∧ s.pending = none ∧ ctx.crypto.verifyStockReplay p s o = true := by
+      BoundStatement ctx s p o ∧ o.tick + s.manifest.batchTicks ≤ u32Max ∧
+      s.nextTick ≤ o.tick + s.manifest.batchTicks ∧ s.phase = .proof ∧ s.pending = none ∧
+      stockEnvelope ctx.crypto p = true ∧ ctx.crypto.stockFromState s = some (p, o) := by
   obtain ⟨s, hs, hr, ha, hb, hv⟩ := settle_authority (route := .stock) h
   have hp : ctx.policy.stock ≠ .dormant ∧ s.profile = ctx.crypto.stockProfile := by
     simpa [SessionRoute.accepts, Bool.and_eq_true, bne_iff_ne] using hr
   simp [Ctx.mayRelay, Crypto.authority, hp.2] at ha
-  exact ⟨s, hs, hp.1, hp.2, ha.2, hb, by simpa [verifiedHistory, hp.2] using hv⟩
+  exact ⟨s, hs, hp.1, hp.2, ha.2, hb, by
+    simpa only [verifiedHistory, if_pos hp.2, decide_eq_true_eq] using hv⟩
+
+/-- Agreement on a given session is a separate conformance obligation for the race engine.
+Under that hypothesis, an independent replay produces the same proof and result. -/
+theorem settleStockSession_replay {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)} {s : Session}
+    (h : (settleStockSession ctx id p o).run w = .ok ((), w'))
+    (hs : w.fam.sessions id = some s)
+    (agreement : ctx.crypto.stockFromReplay s = ctx.crypto.stockFromState s) :
+    ctx.crypto.stockFromReplay s = some (p, o) := by
+  obtain ⟨t, ht, _, _, _, _, _, _, _, _, _, he⟩ := settleStockSession_authority h
+  have same := Option.some.inj (ht.symm.trans hs)
+  subst t
+  exact agreement.trans he
 
 /-- Changing the entry asset cannot change the settlement of an admitted Stock session. -/
 theorem settleStockSession_entry_asset (ctx : Ctx A) (asset : Option AssetDefId) (id : Nat)
@@ -235,6 +261,12 @@ isi "iroha.instruction.v1::game::SettleStockSessionV1" where
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn replay_selected",
     "crates/iroha_core/src/runtime/stock_replay.rs::pub fn selected(",
     "crates/iroha_data_model/src/game/stock.rs::pub fn stock_source_commitment_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn settle_stock_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub(super) fn profile(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn validate_envelope(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_state(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_transcript(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_history(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",

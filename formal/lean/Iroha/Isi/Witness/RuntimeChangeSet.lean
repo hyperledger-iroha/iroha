@@ -16,7 +16,7 @@ def emptyLedger : Ledger := ⟨fun _ => none, fun _ => none, fun _ => 0, fun _ =
 def emptyAuthz : Authz := ⟨fun _ => [], fun _ => [], fun _ => none⟩
 
 def crypto : Crypto :=
-  ⟨fun _ => true, fun _ _ _ => true, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
+  ⟨fun _ => true, fun rule _ _ _ => rule == .committed, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
 
 def keys : Keys := ⟨fun _ => 1, fun _ _ => true, fun _ => true, fun _ => 5, fun _ => 9⟩
 
@@ -32,6 +32,14 @@ def baseState : State :=
     boundary := none, receipts := fun _ => none }
 
 def universalSet : ChangeSet := ⟨7, 1, .universal, 100, 3, 4, false, false, [], []⟩
+
+/-- A plan relying on an earlier engine installation has only the genesis admission path. -/
+theorem projected_engine_only_at_genesis :
+    let staged := {crypto with projects := fun rule _ _ _ => rule == .met}
+    let accepts := fun h => (enactGuards staged [] universalSet {baseState with height := h}).all Prod.fst
+    accepts 1 = true ∧ accepts 2 = false := by
+  decide +kernel
+
 def childSet (id : Nat) : ChangeSet := ⟨id, 1, .dataspace 3, 100, 3, 4, false, false, [], []⟩
 
 def scheduledRecord (cs : ChangeSet) : Record := ⟨cs, .scheduled, 0, 0, 0, ⟨1, 1, 1⟩, 2, []⟩
