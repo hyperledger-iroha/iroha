@@ -9524,6 +9524,8 @@ fn decode_world_fields_for_chain(
         String,
         iroha_data_model::governance::citizen_referendum::CitizenReferendumV1,
     > = take_required_table(&mut map, "citizen_referenda")?;
+    let economic_records: Storage<String, Vec<u8>> =
+        take_required_table(&mut map, "economic_records")?;
     let citizen_referendum_proposers: Storage<AccountId, String> =
         take_required_table(&mut map, "citizen_referendum_proposers")?;
     let private_swap_pools: Storage<
@@ -10019,6 +10021,7 @@ fn decode_world_fields_for_chain(
         kaigi_deposits,
         citizen_referenda,
         citizen_referendum_proposers,
+        economic_records,
         sccp_risk,
         sccp_release_at,
         priced_settlement_bundles,

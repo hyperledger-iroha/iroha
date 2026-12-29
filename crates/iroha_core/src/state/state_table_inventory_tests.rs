@@ -10362,6 +10362,59 @@ fn taira_inventory_pins_recovery_bindings_and_catalog_domains() {
     }
 }
 
+/// Economic operations have a governed table, distinct proposal and electorate digests,
+/// and a derived custody account. Each domain keeps its own role.
+#[test]
+fn parliament_economics_inventory_pins_exact_domain_roles() {
+    let owners = domain_owners();
+    let execute = "iroha.governance.economics.execute.v1";
+    for (literal, usage, path) in [
+        (
+            "iroha.governance.economics.v1",
+            Use::Name,
+            "crates/iroha_core/src/runtime/catalog/additions.rs",
+        ),
+        (
+            execute,
+            Use::Name,
+            "crates/iroha_data_model/src/isi/producer_finance.rs",
+        ),
+        (
+            execute,
+            Use::Name,
+            "crates/iroha_data_model/src/isi/registry/wire_ids.rs",
+        ),
+        (
+            "iroha.governance.economics.electorate.v1",
+            Use::Precondition,
+            "crates/iroha_data_model/src/governance/economics/authority.rs",
+        ),
+        (
+            "iroha.governance.proposal.economic_mandate.v1",
+            Use::Record,
+            "crates/iroha_data_model/src/governance_fingerprint.rs",
+        ),
+        (
+            "iroha:parliament:producer-finance:v1",
+            Use::Seed,
+            "crates/iroha_data_model/src/account/protocol_domains.rs",
+        ),
+    ] {
+        assert_eq!(
+            owners.get(literal),
+            Some(&DomainOwner::Other(usage)),
+            "{literal}"
+        );
+        let text = source(path);
+        let scan = scan_sources([(path, text.as_str())]);
+        assert_eq!(
+            scan.literal_uses.get(literal),
+            Some(&BTreeMap::from([(path.to_owned(), 1_usize)])),
+            "{literal}"
+        );
+    }
+}
+
 /// Each governed layout has a distinct wire name. The installed names keep their owners.
 #[test]
 fn governed_layout_successors_have_exact_instruction_name_owners() {

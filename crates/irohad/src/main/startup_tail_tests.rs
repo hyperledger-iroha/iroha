@@ -124,6 +124,43 @@ fn sumeragi_storage_restored_refuses_to_move_kura_or_retained_bodies() {
 fn check_config_flag_is_opt_in() {
     let args = Args::try_parse_from(["test", "--check-config"]).unwrap();
     assert!(args.startup.check_config);
+    assert!(!args.startup.managed_wait_for_generation);
+}
+#[test]
+fn managed_generation_wait_is_hidden_and_requires_an_explicit_json_config_check() {
+    const FLAG: &str = "--managed-wait-for-generation";
+    let config = format!("--config={}/peer0.toml", env!("CARGO_MANIFEST_DIR"));
+    let args = ["test", FLAG, &config, "--check-config", "--json"];
+    let parsed = Args::try_parse_from(args).unwrap();
+    assert!(parsed.startup.managed_wait_for_generation);
+    for missing in &args[2..] {
+        let error =
+            Args::try_parse_from(args.into_iter().filter(|arg| arg != missing)).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+    let help = Args::try_parse_from(["test", "--help"]).unwrap_err();
+    assert!(!help.to_string().contains(FLAG));
+}
+#[test]
+fn managed_generation_requires_an_absolute_config_before_publication() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("unpublished-generation");
+    let config = directory.join("peer0.toml");
+    assert_eq!(managed_generation_dir(Some(&config)).unwrap(), directory);
+    assert!(managed_generation_dir(Some(Path::new("peer0.toml"))).is_err());
+    assert!(managed_generation_dir(None).is_err());
+}
+#[test]
+fn managed_generation_requires_exactly_one_marker_then_eof() {
+    wait_for_managed_generation(&[1][..]).unwrap();
+    for invalid in [&[][..], &[0], b"1", &[1, 1], b"\x01\n"] {
+        assert!(wait_for_managed_generation(invalid).is_err());
+    }
+    let mut extra = std::io::Cursor::new([1, 0, 1]);
+    assert!(wait_for_managed_generation(&mut extra).is_err());
+    assert_eq!(extra.position(), 2);
 }
 #[test]
 #[allow(clippy::bool_assert_comparison)] // for expressiveness

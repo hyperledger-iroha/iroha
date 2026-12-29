@@ -14,7 +14,7 @@ use iroha_test_samples::{ALICE_KEYPAIR, BOB_KEYPAIR};
 
 /// Register a one-of-two policy and return the block height all four validators applied.
 pub(super) fn exercise(network: &Network, client: &Client) -> Result<u64> {
-    // A private root with implicit receipt requires two distinct members, even at threshold one.
+    // Private roots with implicit receipt require two distinct members even at threshold one.
     let alice = MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1)?;
     let bob = MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1)?;
     let policy = MultisigPolicy::new(1, vec![alice, bob])?;

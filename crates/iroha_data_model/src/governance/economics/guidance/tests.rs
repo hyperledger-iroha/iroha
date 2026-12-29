@@ -1,0 +1,604 @@
+//! Numerical boundaries and failure controls beyond the shared examples.
+
+use super::super::{frame, read_frame};
+use super::*;
+
+fn roundtrip<T>(item: T)
+where
+    T: norito::NoritoSerialize + for<'a> norito::NoritoDeserialize<'a> + std::fmt::Debug + Eq,
+{
+    let bytes = frame(&item).unwrap();
+    assert_eq!(read_frame::<T>(&bytes), Ok(item));
+}
+
+fn policy() -> PathPolicyV1 {
+    PathPolicyV1 {
+        publisher: [1; 32],
+        units: [2; 32],
+        target: 1150,
+        coefficient_bp: 10_000,
+        floor_bp: 100,
+        cap_bp: 3000,
+        living_ceiling_bp: 400,
+        average_ceiling_bp: 200,
+        loss_ceiling_bp: 1000,
+        band_bp: 100,
+        cut_bp: 5000,
+        brake_start_bp: 200,
+        pause_bp: 1000,
+        coverage_target_bp: Some(10_000),
+        minimum_depth: 1,
+    }
+}
+
+fn report() -> ObservationV1 {
+    ObservationV1 {
+        publisher: [1; 32],
+        units: [2; 32],
+        evidence: [3; 32],
+        quarter: 4,
+        version: 1,
+        available_at: 20,
+        expires_at: 30,
+        disputed: false,
+        cash_basket: 100,
+        trailing: 1000,
+        living_bp: 400,
+        average_bp: 200,
+        loss_bp: 1000,
+        gap_bp: -200,
+        depth: 1,
+        realizable: 100,
+        required: 100,
+    }
+}
+
+const CLEAR: BrakeStateV1 = BrakeStateV1 {
+    inflation: false,
+    loss: false,
+};
+
+#[test]
+fn committed_guidance_roundtrips() {
+    roundtrip(policy());
+    roundtrip(PathPolicyV1 {
+        coverage_target_bp: None,
+        ..policy()
+    });
+    roundtrip(report());
+    roundtrip(CLEAR);
+    roundtrip(RegimeV1::Red);
+    roundtrip(RetirementV1::Full);
+    roundtrip(RetirementV1::Split {
+        reward_bp: 1500,
+        purchase_bp: 100,
+    });
+}
+
+#[test]
+fn checked_bounds_and_conservation() {
+    assert_eq!(mul_floor(u64::MAX, u64::MAX, u64::MAX), Ok(u64::MAX));
+    assert_eq!(mul_ceil(u64::MAX, u64::MAX, 1), Err(RefusalV1::Overflow));
+    assert_eq!(mul_floor(9, 2, 7), Ok(2));
+    assert_eq!(mul_ceil(9, 2, 7), Ok(3));
+    assert_eq!(mul_floor(1, 1, 0), Err(RefusalV1::InvalidTerms));
+    assert_eq!(mul_ceil(1, 1, 0), Err(RefusalV1::InvalidTerms));
+    assert_eq!(service(u64::MAX, 1, 0, 0), Err(RefusalV1::Overflow));
+    assert_eq!(wind_down(100, 50, 30, 20, 1), Err(RefusalV1::Limit));
+    assert_eq!(
+        performance_loss(10, 0, 10, 10_001),
+        Err(RefusalV1::InvalidTerms)
+    );
+    assert_eq!(
+        reserve_room(u64::MAX, u64::MAX, 0, 1),
+        Err(RefusalV1::Limit)
+    );
+    for cash in 0..120 {
+        let s = service(80, 20, 5, cash).unwrap();
+        assert_eq!(s.retired + s.junior_repaid + s.fee_paid + s.producer, cash);
+        assert_eq!(s.junior_loss + s.junior_repaid, 20);
+        assert_eq!(s.retired + s.unretired, 80);
+        if cash < 100 {
+            assert_eq!(s.fee_paid, 0);
+        }
+    }
+}
+
+#[test]
+fn i04_independent_foreign_trade() {
+    let junior = performance_loss(3_000_000, 2_000_000, 0, 0).unwrap();
+    assert_eq!((junior.installer, junior.lender), (2_000_000, 1_000_000));
+    for (burn, refusal) in [
+        (
+            BurnV1 {
+                spent: 0,
+                retired: 1,
+            },
+            RefusalV1::Evidence,
+        ),
+        (
+            BurnV1 {
+                spent: 101,
+                retired: 1,
+            },
+            RefusalV1::Limit,
+        ),
+        (
+            BurnV1 {
+                spent: 10,
+                retired: 101,
+            },
+            RefusalV1::Limit,
+        ),
+    ] {
+        assert_eq!(foreign_recovery(90, 100, 100, Some(burn)), Err(refusal));
+    }
+}
+
+#[test]
+fn i08_i11_held_quotes_and_existing_priority() {
+    let sale = SaleV1 {
+        existing: 2,
+        cap: 3,
+        minimum: 5,
+        match_required: 10,
+        matched: 10,
+    };
+    let first = BidV1 {
+        id: 1,
+        quantity: 3,
+        price: 200,
+        held: 6,
+        expires_at: 4,
+    };
+    let second = BidV1 {
+        id: 2,
+        quantity: 2,
+        price: 150,
+        held: 3,
+        expires_at: 4,
+    };
+    let cleared = sale.clear(3, &[second, first]).unwrap();
+    assert_eq!(cleared, sale.clear(3, &[first, second]).unwrap());
+    assert_eq!(
+        (
+            cleared.offered,
+            cleared.issued,
+            cleared.fills[&1].existing_paid
+        ),
+        (5, 3, 4)
+    );
+    let cancelled = SaleV1 { matched: 9, ..sale }
+        .clear(3, &[first, second])
+        .unwrap();
+    assert_eq!(
+        (
+            cancelled.issued,
+            cancelled.fills[&1].existing_paid,
+            cancelled.fills[&1].refund
+        ),
+        (0, 4, 2)
+    );
+    let expired = sale.clear(4, &[first, second]).unwrap();
+    assert_eq!(
+        (expired.issued, expired.offered, expired.fills[&1].refund),
+        (0, 0, 6)
+    );
+    assert_eq!(sale.clear(1, &[first, first]), Err(RefusalV1::Duplicate));
+    assert_eq!(
+        sale.clear(1, &[BidV1 { held: 5, ..first }]),
+        Err(RefusalV1::Evidence)
+    );
+}
+
+#[test]
+fn i14_residual_units_and_duplicate_keys() {
+    let a = RequestV1 {
+        id: 1,
+        priority: PriorityV1::Running,
+        amount: 5,
+    };
+    let b = RequestV1 { id: 2, ..a };
+    let c = RequestV1 {
+        id: 3,
+        amount: 9,
+        ..a
+    };
+    let allocation = |amount| {
+        allocate(amount, &[a, b, c])
+            .unwrap()
+            .into_values()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(allocation(0), [0, 0, 0]);
+    assert_eq!(allocation(1), [0, 0, 1]);
+    assert_eq!(allocation(2), [1, 0, 1]);
+    assert_eq!(allocate(2, &[a, b, c]), allocate(2, &[c, b, a]));
+    assert_eq!(allocate(2, &[a, a]), Err(RefusalV1::Duplicate));
+    assert_eq!(
+        allocate(2, &[RequestV1 { amount: 0, ..a }]),
+        Err(RefusalV1::InvalidTerms)
+    );
+    let large = RequestV1 {
+        amount: u64::MAX,
+        ..a
+    };
+    let grants = allocate(u64::MAX, &[large, RequestV1 { id: 2, ..large }]).unwrap();
+    assert_eq!(grants[&1], 1 << 63);
+    assert_eq!(grants[&1] + grants[&2], u64::MAX);
+}
+
+#[test]
+fn g01_no_future_or_stale_evidence() {
+    let x = report();
+    assert_eq!(policy().quota(5, 20, CLEAR, None), Err(RefusalV1::Evidence));
+    for (bad, refusal) in [
+        (
+            ObservationV1 {
+                publisher: [9; 32],
+                ..x
+            },
+            RefusalV1::Unauthorized,
+        ),
+        (
+            ObservationV1 {
+                units: [3; 32],
+                ..x
+            },
+            RefusalV1::Currency,
+        ),
+        (
+            ObservationV1 {
+                available_at: 21,
+                ..x
+            },
+            RefusalV1::Pending,
+        ),
+        (
+            ObservationV1 {
+                available_at: 10,
+                expires_at: 20,
+                ..x
+            },
+            RefusalV1::Expired,
+        ),
+        (ObservationV1 { version: 0, ..x }, RefusalV1::Evidence),
+        (
+            ObservationV1 {
+                disputed: true,
+                ..x
+            },
+            RefusalV1::Conflict,
+        ),
+        (ObservationV1 { quarter: 5, ..x }, RefusalV1::Stale),
+        (ObservationV1 { depth: 0, ..x }, RefusalV1::Capacity),
+    ] {
+        assert_eq!(policy().quota(5, 20, CLEAR, Some(&bad)), Err(refusal));
+    }
+    assert_eq!(trailing_output(100, 2, &[110, 120]), Ok(430));
+    assert_eq!(
+        trailing_output(100, 3, &[110, 120]),
+        Err(RefusalV1::Evidence)
+    );
+    assert_eq!(coverage_factor(0, 10, None), Ok(BASIS));
+    assert_eq!(coverage_factor(0, 10, Some(10_000)), Ok(0));
+    assert_eq!(
+        coverage_factor(100, 0, Some(0)),
+        Err(RefusalV1::InvalidTerms)
+    );
+}
+
+#[test]
+fn g01_brake_boundaries_and_final_rounding() {
+    for (gap, factor) in [
+        (-199, 10000),
+        (-200, 10000),
+        (-201, 9987),
+        (-999, 12),
+        (-1000, 0),
+        (-1001, 0),
+    ] {
+        assert_eq!(market_factor(gap, 200, 1000), Ok(factor));
+    }
+    assert!(!brake_active(false, 399, 400, 100));
+    assert!(!brake_active(false, 400, 400, 100));
+    assert!(brake_active(false, 401, 400, 100));
+    assert!(brake_active(true, 301, 400, 100));
+    assert!(!brake_active(true, 300, 400, 100));
+    assert!(!brake_active(true, 299, 400, 100));
+    let q = |p: PathPolicyV1, x| p.quota(5, 20, CLEAR, Some(&x)).unwrap();
+    let base = q(policy(), report());
+    assert_eq!((base.state, base.annual, base.budget), (CLEAR, 150, 37));
+    assert_eq!(
+        q(
+            policy(),
+            ObservationV1 {
+                trailing: 0,
+                ..report()
+            }
+        )
+        .annual,
+        0
+    );
+    let tripped = q(
+        policy(),
+        ObservationV1 {
+            average_bp: 201,
+            loss_bp: 1001,
+            gap_bp: -600,
+            realizable: 50,
+            ..report()
+        },
+    );
+    assert_eq!(tripped.budget, 2);
+    assert!(tripped.state.inflation && tripped.state.loss);
+    let special = PathPolicyV1 {
+        target: 1015,
+        coefficient_bp: 5000,
+        floor_bp: 0,
+        ..policy()
+    };
+    // 7.5 / 4 * 60% = 1.125, prematurely flooring 7.5 / 4 would give zero.
+    assert_eq!(
+        q(
+            special,
+            ObservationV1 {
+                realizable: 60,
+                ..report()
+            }
+        )
+        .budget,
+        1
+    );
+    let max = PathPolicyV1 {
+        floor_bp: 10_000,
+        cap_bp: 10_000,
+        ..policy()
+    };
+    assert_eq!(
+        q(
+            max,
+            ObservationV1 {
+                trailing: u64::MAX,
+                ..report()
+            }
+        )
+        .budget,
+        u64::MAX / 4
+    );
+}
+
+#[test]
+fn g02_future_schedules_never_assume_growth() {
+    let slot = DrawSlotV1 {
+        due: 50,
+        proposed: 30,
+        hard_cap: Some(80),
+    };
+    assert_eq!(project_schedule(0, 80, &[slot, slot]), Ok(60));
+    assert_eq!(project_schedule(1, 80, &[slot]), Err(RefusalV1::Limit));
+    assert_eq!(
+        project_schedule(
+            0,
+            80,
+            &[
+                slot,
+                DrawSlotV1 {
+                    hard_cap: Some(79),
+                    ..slot
+                }
+            ]
+        ),
+        Err(RefusalV1::Limit)
+    );
+    assert_eq!(project_schedule(0, 80, &[]), Err(RefusalV1::InvalidTerms));
+    assert_eq!(quarter_close(u64::MAX, 1, 0), Err(RefusalV1::Overflow));
+    assert_eq!(quarter_close(u64::MAX, 1, 1).unwrap().carry, u64::MAX);
+}
+
+#[test]
+fn g03_paid_costs_and_protection() {
+    let paid = PaidCostV1 {
+        paid: 125,
+        sponsored: 25,
+        own: 20,
+        funded: 0,
+        first_loss: 8,
+        purpose: CostPurposeV1::Production,
+    };
+    let cap = |cost: PaidCostV1| cost.capacity(2000, 1000, 8000);
+    assert_eq!(cap(paid), Ok(80));
+    assert_eq!(cap(PaidCostV1 { funded: 20, ..paid }), Ok(60));
+    assert_eq!(
+        cap(PaidCostV1 {
+            first_loss: 7,
+            ..paid
+        }),
+        Ok(70)
+    );
+    assert_eq!(cap(PaidCostV1 { own: 19, ..paid }), Ok(0));
+    assert_eq!(
+        cap(PaidCostV1 {
+            sponsored: 125,
+            own: 0,
+            ..paid
+        }),
+        Ok(0)
+    );
+    for purpose in [
+        CostPurposeV1::ExistingAsset,
+        CostPurposeV1::Consumption,
+        CostPurposeV1::Refinancing,
+    ] {
+        assert_eq!(cap(PaidCostV1 { purpose, ..paid }), Ok(0));
+    }
+}
+
+#[test]
+fn g05_full_and_separately_authorized_split() {
+    let split = RetirementV1::Split {
+        reward_bp: 1500,
+        purchase_bp: 100,
+    };
+    let purchase = Some(PhoenixFillV1 {
+        spent: 1,
+        retired: 3,
+    });
+    assert_eq!(
+        retire_principal(100, RetirementV1::Full, None)
+            .unwrap()
+            .retired,
+        100
+    );
+    assert_eq!(
+        retire_principal(100, RetirementV1::Full, purchase),
+        Err(RefusalV1::Unauthorized)
+    );
+    assert_eq!(
+        retire_principal(100, split, purchase),
+        Ok(RetirementReceiptV1 {
+            retired: 84,
+            reward: 15,
+            purchase
+        })
+    );
+    assert_eq!(retire_principal(100, split, None).unwrap().retired, 85);
+    assert_eq!(retire_principal(0, split, None).unwrap().reward, 0);
+    assert_eq!(retire_principal(99, split, purchase), Err(RefusalV1::Limit));
+}
+
+#[test]
+fn g06_operating_cash_only_after_four_clean_closes() {
+    let reserve = ImportReserveV1 {
+        operating: 30,
+        owner: 120,
+        ordinary: 100,
+        ceiling: 150,
+        outside: 1,
+        xor: 1,
+        expires_at: 8,
+    };
+    let mut closes: Vec<_> = (1..=5)
+        .map(|quarter| ImportCloseV1 {
+            quarter,
+            imports: 100,
+            outward: 100,
+            capacity: 140,
+            missed: 0,
+            diverted: false,
+            draw: 0,
+            owner_proceeds: 5,
+        })
+        .collect();
+    assert_eq!(reserve.release(3, &closes[..3]).unwrap().released, 0);
+    let release = reserve.release(4, &closes[..4]).unwrap();
+    assert_eq!((release.released, release.target), (30, 100));
+    closes[4].draw = 1;
+    let after = ImportReserveV1 {
+        operating: 0,
+        ..reserve
+    }
+    .release(5, &closes)
+    .unwrap();
+    assert_eq!(
+        after,
+        ImportReleaseV1 {
+            target: 150,
+            released: 0,
+            gap: 30
+        }
+    );
+    closes[4].draw = 0;
+    closes[4].capacity = 119;
+    assert_eq!(reserve.release(5, &closes).unwrap().released, 0);
+    assert_eq!(reserve.release(8, &closes), Err(RefusalV1::Expired));
+    assert_eq!(reserve.release(5, &closes[1..]), Err(RefusalV1::Stale));
+}
+
+#[test]
+fn g06_exit_age_cash_equity_and_hysteresis() {
+    let earlier = ExitV1 {
+        id: 2,
+        requested_at: 1,
+        amount: 50,
+        settled: 0,
+    };
+    let later = ExitV1 {
+        id: 1,
+        requested_at: 2,
+        ..earlier
+    };
+    let book = settle_exits(10, 60, &[later, earlier]).unwrap();
+    assert_eq!(
+        (book[0].settled, book[1].settled, book[1].requested_at),
+        (50, 10, 2)
+    );
+    assert_eq!(settle_exits(10, 0, &book).unwrap(), book);
+    assert_eq!(
+        settle_exits(10, 5, &[earlier, earlier]),
+        Err(RefusalV1::Duplicate)
+    );
+    let terms = ReserveTermsV1 {
+        junior_floor: 100,
+        junior_buffer: 10,
+        cash_floor: 30,
+        cash_buffer: 10,
+        protection_floor: 5,
+        recovery_closes: 2,
+        yellow_bp: 5000,
+    };
+    let pool = CapitalV1 {
+        cash: 300,
+        earmarks: 50,
+        marked: 50,
+        senior: 100,
+        arrears: 10,
+        coupon: 9,
+        queued: 40,
+        protection: 5,
+        surplus: 90,
+        import_gap: 0,
+        healthy: true,
+        resolution: false,
+    };
+    let assess = |x: CapitalV1| x.assess(terms, RegimeV1::Green, 0, &[0, 0, 4, 0]).unwrap();
+    let r = assess(pool);
+    assert_eq!((r.equity, r.liquid, r.projected_exits), (190, 191, 51));
+    assert_eq!((r.headroom, r.distributable), (30, 30));
+    assert_eq!(assess(CapitalV1 { marked: 35, ..pool }).headroom, 15);
+    assert_eq!(assess(CapitalV1 { marked: 20, ..pool }).headroom, 0);
+    assert_eq!(assess(CapitalV1 { surplus: 0, ..pool }).distributable, 0);
+    for blocked in [
+        CapitalV1 {
+            import_gap: 1,
+            ..pool
+        },
+        CapitalV1 {
+            protection: 4,
+            ..pool
+        },
+        CapitalV1 {
+            healthy: false,
+            ..pool
+        },
+        CapitalV1 {
+            senior: 500,
+            ..pool
+        },
+        CapitalV1 {
+            queued: 250,
+            ..pool
+        },
+    ] {
+        let r = assess(blocked);
+        assert_eq!((r.credit_bp, r.headroom, r.distributable), (0, 0, 0));
+    }
+    assert_eq!(
+        pool.assess(terms, RegimeV1::Red, 1, &[1]).unwrap().regime,
+        RegimeV1::Red
+    );
+    assert_eq!(
+        pool.assess(terms, RegimeV1::Red, 2, &[1]).unwrap().regime,
+        RegimeV1::Green
+    );
+}

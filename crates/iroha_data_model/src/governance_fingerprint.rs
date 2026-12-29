@@ -23,6 +23,8 @@ pub const CONTRACT_EMERGENCY_HOLD_V1: &[u8] =
 /// Exact-account global data-trigger permission proposal domain.
 pub const GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE_V1: &[u8] =
     b"iroha.governance.proposal.global_data_trigger_permission.v1";
+/// Economic power and facility governance proposal domain.
+pub const ECONOMIC_MANDATE_V1: &[u8] = b"iroha.governance.proposal.economic_mandate.v1";
 pub const GOVERNANCE_EFFECT_PREIMAGE_V1: &[u8] = b"iroha.governance.effect_preimage.v1";
 pub const GOVERNANCE_SUBJECT_ID_V1: &[u8] = b"iroha.governance.subject.id.v1";
 pub const GOVERNANCE_ATTEMPT_ID_V1: &[u8] = b"iroha.governance.attempt.id.v1";
@@ -221,6 +223,7 @@ mod tests {
             CONTRACT_LIFECYCLE_GOVERNANCE_V1,
             CONTRACT_EMERGENCY_HOLD_V1,
             GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE_V1,
+            ECONOMIC_MANDATE_V1,
             GOVERNANCE_EFFECT_PREIMAGE_V1,
             GOVERNANCE_SUBJECT_ID_V1,
             GOVERNANCE_ATTEMPT_ID_V1,
