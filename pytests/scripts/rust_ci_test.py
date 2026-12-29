@@ -1646,6 +1646,7 @@ def test_hosted_node_slices_preserve_cargo_features_and_each_test_once(monkeypat
     calls, selected = [], []
 
     def run(command, **kwargs):
+        assert kwargs.get("node_console", False) == ("--quiet" in command)
         if "--no-run" in command:
             assert command[:len(test)] == test
             assert command[-1] == "--message-format=json-render-diagnostics"
@@ -1684,6 +1685,31 @@ def test_hosted_node_slices_preserve_cargo_features_and_each_test_once(monkeypat
                              "--node-slice", row["node_slice"], "--deploy-slice", ""]) == 0
     assert sorted(selected) == sorted(set().union(*cases))
     assert calls == [*commands[:2], [*test, "--doc"], commands[3]]
+
+
+@pytest.mark.parametrize("exit_code", [0, 17])
+def test_node_console_bounds_large_log_isi_payloads_and_preserves_exit(exit_code, capfd) -> None:
+    """Exercise the same three-MiB Log payload as the canonical-history fixture."""
+    command = [sys.executable, "-c", (
+        "import sys\n"
+        "print('INFO log_isi: ' + 'x' * (3 << 20) + ' end of payload')\n"
+        "print('INFO log_isi: short')\n"
+        "print('diagnostic ' + 'y' * 18000)\n"
+        "print('cargo status', file=sys.stderr)\n"
+        f"sys.exit({exit_code})"
+    )]
+    if exit_code:
+        with pytest.raises(rust_ci.ClassificationError, match="command failed") as error:
+            rust_ci._run(command, capture_output=False, node_console=True)
+        assert error.value.__cause__.returncode == exit_code
+    else:
+        assert rust_ci._run(command, capture_output=False, node_console=True).returncode == 0
+    out, err = capfd.readouterr()
+    preview, short, other = out.splitlines()
+    assert preview.startswith("INFO log_isi: ") and preview.endswith(" end of payload")
+    assert "characters omitted" in preview and len(preview) < 16_384
+    assert short == "INFO log_isi: short" and other == "diagnostic " + "y" * 18000
+    assert err == "cargo status\n"
 
 
 def test_large_node_selection_batches_exact_names_without_truncating(monkeypatch) -> None:

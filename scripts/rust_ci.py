@@ -309,10 +309,26 @@ def _run(
     cwd: Path = ROOT,
     capture_output: bool = True,
     stream_stderr: bool = False,
+    node_console: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run one command and convert failures into concise classifier errors."""
 
     try:
+        if node_console:
+            # A Log instruction writes directly to stdout even under libtest
+            # --quiet. Keep multi-MiB payloads out of the hosted console while
+            # retaining Cargo's stderr, exit status and the complete listings.
+            with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE,
+                                  text=True, errors="replace") as child:
+                assert child.stdout is not None
+                for line in child.stdout:
+                    if len(line) > 16_384 and "log_isi" in line:
+                        omitted = len(line) - 8192
+                        line = f"{line[:4096]} ... [{omitted} characters omitted] ... {line[-4096:]}"
+                    print(line, end="", flush=True)
+                result = subprocess.CompletedProcess(command, child.wait())
+                result.check_returncode()
+                return result
         return subprocess.run(
             command,
             cwd=cwd,
@@ -1366,7 +1382,10 @@ def run_checks(
             print("+", _command_summary(step), flush=True)
             if not dry_run:
                 try:
-                    _run(step, cwd=root, capture_output=False)
+                    if node_slice and "--exact" in step:
+                        _run(step, cwd=root, capture_output=False, node_console=True)
+                    else:
+                        _run(step, cwd=root, capture_output=False)
                 except ClassificationError as error:
                     # Preserve --no-fail-fast across separate test and doctest commands.
                     failures.append(str(error))
