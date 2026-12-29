@@ -812,6 +812,8 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
             },
         );
     }
+    let (advertised_at_ms, heartbeat_expires_at_ms) =
+        live_inrou_advert_window(std::time::SystemTime::now());
     let alice_capability = iroha_data_model::soracloud::SoraInrouHostCapabilityRecordV1 {
         schema_version: iroha_data_model::soracloud::SORA_INROU_HOST_CAPABILITY_RECORD_VERSION_V1,
         validator_account_id: ALICE_ID.clone(),
@@ -830,8 +832,8 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
         max_cpu_millis: 2_000,
         max_memory_bytes: 2 * 1024 * 1024 * 1024,
         max_storage_bytes: 16 * 1024 * 1024 * 1024,
-        advertised_at_ms: live_inrou_advert_window().0,
-        heartbeat_expires_at_ms: live_inrou_advert_window().1,
+        advertised_at_ms,
+        heartbeat_expires_at_ms,
     };
     alice_capability
         .validate()
@@ -857,8 +859,8 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
         max_cpu_millis: 1_000,
         max_memory_bytes: 1024 * 1024 * 1024,
         max_storage_bytes: 8 * 1024 * 1024 * 1024,
-        advertised_at_ms: live_inrou_advert_window().0,
-        heartbeat_expires_at_ms: live_inrou_advert_window().1,
+        advertised_at_ms,
+        heartbeat_expires_at_ms,
     };
     validator_two_capability
         .validate()
