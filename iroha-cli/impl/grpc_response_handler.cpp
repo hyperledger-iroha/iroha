@@ -34,11 +34,16 @@ namespace iroha_cli {
   }
 
   void GrpcResponseHandler::handle(
-      CliClient::Response<CliClient::TxStatus> response) {
-    if (response.status.ok()) {
-      tx_handler_.handle(response.answer);
-    } else {
+      CliClient::SubmissionResult response) {
+    if (!response.status.ok()) {
       handleGrpcErrors(response.status.error_code());
+    } else if (response.last_status) {
+      tx_handler_.handle(*response.last_status);
+    } else {
+      log_->warn("Transaction status could not be determined - no verdict "
+                 "was received from the status endpoint. The transaction was "
+                 "submitted successfully; check its status later. tx_hash: {}",
+                 response.tx_hash);
     }
   }
 
@@ -56,7 +61,7 @@ namespace iroha_cli {
     if (it != handler_map_.end()) {
       log_->error(it->second);
     } else {
-      log_->error("Handler for grpc {} not implemented", code);
+      log_->error("Handler for grpc {} not implemented", static_cast<int>(code));
     }
   }
 

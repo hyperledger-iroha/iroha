@@ -5,11 +5,11 @@
 
 #include "ametsuchi/impl/rocksdb_indexer.hpp"
 
-#include <fmt/core.h>
 
 #include "ametsuchi/impl/rocksdb_common.hpp"
 #include "common/to_lower.hpp"
 #include "cryptography/hash.hpp"
+#include "common/std_format.hpp"
 
 using namespace iroha::ametsuchi;
 using namespace shared_model::interface::types;
@@ -20,20 +20,18 @@ RocksDBIndexer::RocksDBIndexer(std::shared_ptr<RocksDBContext> db_context)
 void RocksDBIndexer::txHashStatus(const TxPosition &position,
                                   TimestampType const ts,
                                   const HashType &tx_hash,
-                                  bool is_committed) {
+                                  std::optional<std::string_view> creator) {
   RocksDbCommon common(db_context_);
-  if (is_committed)
-    common.valueBuffer() = 'T';
-  common.valueBuffer() += '#';
-  common.valueBuffer() += std::to_string(position.height);
-  common.valueBuffer() += '#';
-  common.valueBuffer() += std::to_string(position.index);
-  common.valueBuffer() += '#';
-  common.valueBuffer() += std::to_string(ts);
+  common.valueBuffer() = std::format(
+      "{}#{}#{}#{}", creator ? "T" : "", position.height, position.index, ts);
+  if (creator) {
+    common.valueBuffer() += '#';
+    common.valueBuffer() += *creator;
+  }
 
   forTransactionStatus<kDbOperation::kPut>(common, tx_hash);
 
-  if (is_committed) {
+  if (creator) {
     uint64_t txs_count = 0ull;
     if (auto result =
             forTxsTotalCount<kDbOperation::kGet, kDbEntry::kCanExist>(common);
@@ -48,15 +46,16 @@ void RocksDBIndexer::txHashStatus(const TxPosition &position,
 void RocksDBIndexer::committedTxHash(
     const TxPosition &position,
     shared_model::interface::types::TimestampType const ts,
-    const HashType &committed_tx_hash) {
-  txHashStatus(position, ts, committed_tx_hash, true);
+    const HashType &committed_tx_hash,
+    const AccountIdType &creator) {
+  txHashStatus(position, ts, committed_tx_hash, creator);
 }
 
 void RocksDBIndexer::rejectedTxHash(
     const TxPosition &position,
     shared_model::interface::types::TimestampType const ts,
     const HashType &rejected_tx_hash) {
-  txHashStatus(position, ts, rejected_tx_hash, false);
+  txHashStatus(position, ts, rejected_tx_hash, std::nullopt);
 }
 
 void RocksDBIndexer::txPositions(
@@ -74,7 +73,7 @@ void RocksDBIndexer::txPositions(
     return;
 
   std::string h_hex;
-  common.valueBuffer().assign(fmt::format(
+  common.valueBuffer().assign(std::format(
       "{}%{}", asset_id ? *asset_id : "", toLowerAppend(hash.hex(), h_hex)));
 
   forTransactionByPosition<kDbOperation::kPut>(

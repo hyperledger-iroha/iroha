@@ -5,6 +5,9 @@
 
 #include "ametsuchi/impl/postgres_specific_query_executor.hpp"
 
+#include <soci/boost-optional.h>
+#include <soci/boost-tuple.h>
+
 #include <boost/algorithm/string/join.hpp>
 #include <boost/algorithm/string/split.hpp>
 #include <boost/range/adaptor/filtered.hpp>
@@ -15,7 +18,9 @@
 #include <unordered_map>
 
 #include "ametsuchi/block_storage.hpp"
+#include "ametsuchi/impl/account_detail_json.hpp"
 #include "ametsuchi/impl/executor_common.hpp"
+#include "ametsuchi/impl/postgres_block_storage.hpp"
 #include "ametsuchi/impl/soci_std_optional.hpp"
 #include "ametsuchi/impl/soci_utils.hpp"
 #include "backend/plain/account_detail_record_id.hpp"
@@ -24,6 +29,8 @@
 #include "common/bind.hpp"
 #include "common/byteutils.hpp"
 #include "common/range_tools.hpp"
+#include "common/std_format.hpp"
+#include "common/visitor.hpp"
 #include "cryptography/hash.hpp"
 #include "interfaces/common_objects/amount.hpp"
 #include "interfaces/iroha_internal/block.hpp"
@@ -62,7 +69,7 @@ namespace {
         shared_model::interface::RolePermissionSet({permission}).toBitstring();
     const auto bits = shared_model::interface::RolePermissionSet::size();
     // TODO 14.09.18 andrei: IR-1708 Load SQL from separate files
-    return fmt::format(R"(
+    return std::format(R"(
           SELECT
             (
               COALESCE(bit_or(rp.permission), '0'::bit({0}))
@@ -101,29 +108,26 @@ namespace {
         shared_model::interface::RolePermissionSet({domain_permission_id})
             .toBitstring();
 
-    const std::string creator_quoted{fmt::format("'{}'", creator)};
+    const std::string creator_quoted{std::format("'{}'", creator)};
 
-    return fmt::format(
+    return std::format(
         R"(
         target_domain AS (select split_part(target.t, '@', 2) as td from target),
         has_root_perm AS ({0}),
-        has_indiv_perm AS (
-          SELECT (COALESCE(bit_or(rp.permission), '0'::bit({1}))
-          & '{3}') = '{3}' FROM role_has_permissions AS rp
+        has_creator_perms AS (
+          SELECT COALESCE(bit_or(rp.permission), '0'::bit({1})) AS p
+          FROM role_has_permissions AS rp
               JOIN account_has_roles AS ar on ar.role_id = rp.role_id
               WHERE ar.account_id = '{2}'
+        ),
+        has_indiv_perm AS (
+          SELECT (p & '{3}'::bit({1})) = '{3}'::bit({1}) FROM has_creator_perms
         ),
         has_all_perm AS (
-          SELECT (COALESCE(bit_or(rp.permission), '0'::bit({1}))
-          & '{4}') = '{4}' FROM role_has_permissions AS rp
-              JOIN account_has_roles AS ar on ar.role_id = rp.role_id
-              WHERE ar.account_id = '{2}'
+          SELECT (p & '{4}'::bit({1})) = '{4}'::bit({1}) FROM has_creator_perms
         ),
         has_domain_perm AS (
-          SELECT (COALESCE(bit_or(rp.permission), '0'::bit({1}))
-          & '{5}') = '{5}' FROM role_has_permissions AS rp
-              JOIN account_has_roles AS ar on ar.role_id = rp.role_id
-              WHERE ar.account_id = '{2}'
+          SELECT (p & '{5}'::bit({1})) = '{5}'::bit({1}) FROM has_creator_perms
         ),
         has_perms as (
           SELECT (SELECT * from has_root_perm)
@@ -153,7 +157,7 @@ namespace {
       Role indiv_permission_id,
       Role all_permission_id,
       Role domain_permission_id) {
-    return fmt::format("target AS (select '{}'::text as t), {}",
+    return std::format("target AS (select '{}'::text as t), {}",
                        target_account,
                        hasQueryPermissionInternal(creator,
                                                   indiv_permission_id,
@@ -289,42 +293,81 @@ namespace iroha {
 
     QueryExecutorResult PostgresSpecificQueryExecutor::execute(
         const shared_model::interface::Query &qry) {
-      return boost::apply_visitor(
+      return iroha::visit(
           [this, &qry](const auto &query) {
             return (*this)(query, qry.creatorAccountId(), qry.hash());
           },
           qry.get());
     }
 
+    boost::optional<std::unique_ptr<shared_model::interface::Block>>
+    PostgresSpecificQueryExecutor::fetchQueryBlock(
+        const BlockStorage &store,
+        shared_model::interface::types::HeightType height) const {
+      return fetchBlockWithSession(store, sql_, height);
+    }
+
     template <typename RangeGen, typename Pred, typename OutputIterator>
     iroha::expected::Result<void, std::string>
-    PostgresSpecificQueryExecutor::getTransactionsFromBlock(
+    PostgresSpecificQueryExecutor::getTransactionsFromBlockObject(
+        const shared_model::interface::Block &block,
         uint64_t block_id,
         RangeGen &&range_gen,
         Pred &&pred,
         OutputIterator dest_it) {
-      auto opt_block = block_store_.fetch(block_id);
-      if (not opt_block) {
-        return iroha::expected::makeError(
-            fmt::format("Failed to retrieve block with id {}", block_id));
-      }
-      auto &block = opt_block.value();
-
-      const auto block_size = block->transactions().size();
+      const auto block_size = block.transactions().size();
       for (auto tx_id : range_gen(block_size)) {
         if (tx_id >= block_size) {
           return iroha::expected::makeError(
-              fmt::format("Failed to retrieve transaction with id {} "
+              std::format("Failed to retrieve transaction with id {} "
                           "from block height {}.",
                           tx_id,
                           block_id));
         }
-        auto &tx = block->transactions()[tx_id];
+        auto &tx = block.transactions()[tx_id];
         if (pred(tx)) {
           *dest_it++ = tx.moveTo();
         }
       }
 
+      return {};
+    }
+
+    /**
+     * Batch-fetch all blocks referenced by `index` (map of block height to
+     * per-block data) with a single storage call, then run `extract` for
+     * each entry. `extract` receives the fetched block and the map entry.
+     */
+    template <typename IndexMap, typename Extract>
+    iroha::expected::Result<void, std::string>
+    PostgresSpecificQueryExecutor::forEachFetchedBlock(
+        const IndexMap &index, Extract &&extract) {
+      // Chunk the fetch so a large history range does not retain every
+      // decoded block in memory at once; index order is preserved.
+      for (auto chunk_begin = index.begin(); chunk_begin != index.end();) {
+        std::vector<shared_model::interface::types::HeightType> heights;
+        std::vector<typename IndexMap::const_iterator> entries;
+        for (size_t i = 0; i < kBlockFetchBatchSize && chunk_begin != index.end();
+             ++i, ++chunk_begin) {
+          heights.push_back(chunk_begin->first);
+          entries.push_back(chunk_begin);
+        }
+        const auto pg =
+            dynamic_cast<const PostgresBlockStorage *>(&block_store_);
+        auto blocks = pg ? pg->fetchBlocks(sql_, heights)
+                         : block_store_.fetchBlocks(heights);
+        for (auto const &entry_it : entries) {
+          auto it = blocks.find(entry_it->first);
+          if (it == blocks.end()) {
+            return iroha::expected::makeError(std::format(
+                "Failed to retrieve block with id {}", entry_it->first));
+          }
+          if (auto e = iroha::expected::resultToOptionalError(
+                  extract(*it->second, *entry_it))) {
+            return iroha::expected::makeError(e.value());
+          }
+        }
+      }
       return {};
     }
 
@@ -378,7 +421,7 @@ namespace iroha {
       using T = boost::tuple<int>;
       try {
         soci::rowset<T> st =
-            (sql_.prepare << fmt::format(
+            (sql_.prepare << std::format(
                  R"({})", getAccountRolePermissionCheckSql(permission)),
              soci::use(account_id, "role_account_id"));
         return st.begin()->get<0>();
@@ -449,7 +492,7 @@ namespace iroha {
       char const *base = R"(WITH
                {0},
                my_txs AS (
-                 SELECT DISTINCT ROW_NUMBER() OVER({1}) AS row, hash, ts, height, index
+                 SELECT ROW_NUMBER() OVER({1}) AS row, hash, ts, height, index
                  FROM tx_positions
                  WHERE
                  {2} -- related_txs
@@ -475,19 +518,29 @@ namespace iroha {
                                                1,
                                                query_hash);
       }
-      auto query = fmt::format(
+      auto const perm_target =
+          hasQueryPermissionTarget(creator_id, q.accountId(), perms...);
+      auto const order_str = ordering_str_.empty()
+                                 ? std::string_view{}
+                                 : std::string_view{ordering_str_};
+      auto const base_row_cte =
+          first_hash
+              ? R"(, base_row AS(SELECT row FROM my_txs WHERE hash = lower(:hash) LIMIT 1))"
+              : "";
+      auto const join_base_row =
+          first_hash ? R"(JOIN base_row ON my_txs.row >= base_row.row)" : "";
+      auto query = std::vformat(
           base,
-          hasQueryPermissionTarget(creator_id, q.accountId(), perms...),
-          (ordering_str_.empty() ? "" : ordering_str_.c_str()),
-          related_txs,
-          (first_hash
-               ? R"(, base_row AS(SELECT row FROM my_txs WHERE hash = lower(:hash) LIMIT 1))"
-               : ""),
-          (first_hash ? R"(JOIN base_row ON my_txs.row >= base_row.row)" : ""),
-          "AND (:first_tx_time::text IS NULL OR :first_tx_time<=ts)",
-          "AND (:last_tx_time::text IS NULL OR :last_tx_time>=ts )",
-          "AND (:first_tx_height::text IS NULL OR :first_tx_height<=height)",
-          "AND (:last_tx_height::text IS NULL OR :last_tx_height>=height )");
+          std::make_format_args(
+              perm_target,
+              order_str,
+              related_txs,
+              base_row_cte,
+              join_base_row,
+              "AND (:first_tx_time::text IS NULL OR :first_tx_time<=ts)",
+              "AND (:last_tx_time::text IS NULL OR :last_tx_time>=ts )",
+              "AND (:first_tx_height::text IS NULL OR :first_tx_height<=height)",
+              "AND (:last_tx_height::text IS NULL OR :last_tx_height>=height )"));
 
       return executeQuery<QueryTuple, PermissionTuple>(
           applier(query),
@@ -510,17 +563,21 @@ namespace iroha {
 
             std::vector<std::unique_ptr<shared_model::interface::Transaction>>
                 response_txs;
-            // get transactions corresponding to indexes
-            for (auto &block : index) {
-              auto txs_result = this->getTransactionsFromBlock(
-                  block.first,
-                  [&block](auto) { return block.second; },
-                  [](auto &) { return true; },
-                  std::back_inserter(response_txs));
-              if (auto e = iroha::expected::resultToOptionalError(txs_result)) {
-                return this->logAndReturnErrorResponse(
-                    QueryErrorType::kStatefulFailed, e.value(), 1, query_hash);
-              }
+            // get transactions corresponding to indexes; fetch all needed
+            // blocks in a single storage call instead of one fetch per block
+            auto txs_result = this->forEachFetchedBlock(
+                index,
+                [this, &response_txs](auto &block, auto &entry) {
+                  return this->getTransactionsFromBlockObject(
+                      block,
+                      entry.first,
+                      [&entry](auto) { return entry.second; },
+                      [](auto &) { return true; },
+                      std::back_inserter(response_txs));
+                });
+            if (auto e = iroha::expected::resultToOptionalError(txs_result)) {
+              return this->logAndReturnErrorResponse(
+                  QueryErrorType::kStatefulFailed, e.value(), 1, query_hash);
             }
 
             if (response_txs.empty()) {
@@ -528,7 +585,7 @@ namespace iroha {
                 // if 0 transactions are returned, and there is a specified
                 // paging hash, we assume it's invalid, since query with valid
                 // hash is guaranteed to return at least one transaction
-                auto error = fmt::format("invalid pagination hash: {}",
+                auto error = std::format("invalid pagination hash: {}",
                                          first_hash->hex());
                 return this->logAndReturnErrorResponse(
                     QueryErrorType::kStatefulFailed, error, 4, query_hash);
@@ -577,7 +634,7 @@ namespace iroha {
       using PermissionTuple = boost::tuple<int>;
 
       auto cmd =
-          fmt::format(R"(WITH {},
+          std::format(R"(WITH {},
       t AS (
           SELECT a.account_id, a.domain_id, a.quorum, a.data, ARRAY_AGG(ar.role_id) AS roles
           FROM account AS a, account_has_roles AS ar
@@ -604,7 +661,12 @@ namespace iroha {
         boost::split(
             roles, roles_str_no_brackets, [](char c) { return c == ','; });
         return query_response_factory_->createAccountResponse(
-            account_id, domain_id, quorum, data, std::move(roles), query_hash);
+            account_id,
+            domain_id,
+            quorum,
+            publicPostgresDetails(std::move(data)),
+            std::move(roles),
+            query_hash);
       };
 
       return executeQuery<QueryTuple, PermissionTuple>(
@@ -659,7 +721,7 @@ namespace iroha {
         return "could not retrieve block with given height: "
             + std::to_string(height);
       };
-      auto block = block_store_.fetch(q.height());
+      auto block = fetchQueryBlock(block_store_, q.height());
       if (not block) {
         // for some reason, block with such height was not retrieved
         return logAndReturnErrorResponse(QueryErrorType::kStatefulFailed,
@@ -679,7 +741,7 @@ namespace iroha {
       using PermissionTuple = boost::tuple<int>;
 
       auto cmd =
-          fmt::format(R"(WITH {},
+          std::format(R"(WITH {},
       t AS (
           SELECT public_key FROM account_has_signatory
           WHERE account_id = :account_id
@@ -793,7 +855,7 @@ namespace iroha {
           QueryType<shared_model::interface::types::HeightType, std::string>;
       using PermissionTuple = boost::tuple<int, int>;
 
-      auto cmd = fmt::format(
+      auto cmd = std::format(
           R"(WITH has_my_perm AS ({}),
       has_all_perm AS ({}),
       t AS (
@@ -840,25 +902,29 @@ namespace iroha {
 
             std::vector<std::unique_ptr<shared_model::interface::Transaction>>
                 response_txs;
-            for (auto &blk : index) {
-              auto &block_idx = blk.first;
-              auto &txs_hashes = blk.second;
-              auto txs_result = this->getTransactionsFromBlock(
-                  block_idx,
-                  [](auto size) {
-                    return boost::irange(static_cast<decltype(size)>(0), size);
-                  },
-                  [&](auto &tx) {
-                    return txs_hashes.count(tx.hash().hex()) > 0
-                        and (all_perm
-                             or (my_perm
-                                 and tx.creatorAccountId() == creator_id));
-                  },
-                  std::back_inserter(response_txs));
-              if (auto e = iroha::expected::resultToOptionalError(txs_result)) {
-                return this->logAndReturnErrorResponse(
-                    QueryErrorType::kStatefulFailed, e.value(), 1, query_hash);
-              }
+            auto txs_result = this->forEachFetchedBlock(
+                index,
+                [this, &response_txs, &creator_id, all_perm, my_perm](
+                    auto &block, auto &blk) {
+                  auto &txs_hashes = blk.second;
+                  return this->getTransactionsFromBlockObject(
+                      block,
+                      blk.first,
+                      [](auto size) {
+                        return boost::irange(
+                            static_cast<decltype(size)>(0), size);
+                      },
+                      [&](auto &tx) {
+                        return txs_hashes.count(tx.hash().hex()) > 0
+                            and (all_perm
+                                 or (my_perm
+                                     and tx.creatorAccountId() == creator_id));
+                      },
+                      std::back_inserter(response_txs));
+                });
+            if (auto e = iroha::expected::resultToOptionalError(txs_result)) {
+              return this->logAndReturnErrorResponse(
+                  QueryErrorType::kStatefulFailed, e.value(), 1, query_hash);
             }
 
             return query_response_factory_->createTransactionsResponse(
@@ -949,7 +1015,7 @@ namespace iroha {
       using PermissionTuple = boost::tuple<int>;
 
       // get the assets
-      auto cmd = fmt::format(R"(
+      auto cmd = std::format(R"(
       with {},
       all_data as (
           select row_number() over () rn, *
@@ -1075,7 +1141,7 @@ namespace iroha {
       using PermissionTuple = boost::tuple<int>;
 
       auto cmd =
-          fmt::format(R"(
+          std::format(R"(
       with {},
       detail AS (
           with filtered_plain_data as (
@@ -1221,7 +1287,9 @@ namespace iroha {
                     }
                     std::optional<shared_model::plain::AccountDetailRecordId>
                         next_record_id{[this, &next_writer, &next_key]()
-                                           -> decltype(next_record_id) {
+                                           -> std::optional<
+                                               shared_model::plain::
+                                                   AccountDetailRecordId> {
                           if (next_key or next_writer) {
                             if (not next_writer) {
                               log_->error(
@@ -1241,7 +1309,7 @@ namespace iroha {
                           return std::nullopt;
                         }()};
                     return query_response_factory_->createAccountDetailResponse(
-                        json.value(),
+                        publicPostgresDetails(std::move(json.value())),
                         total_number.value_or(0),
                         next_record_id |
                             [](const auto &next_record_id) {
@@ -1281,7 +1349,7 @@ namespace iroha {
       using QueryTuple = QueryType<shared_model::interface::types::RoleIdType>;
       using PermissionTuple = boost::tuple<int>;
 
-      auto cmd = fmt::format(
+      auto cmd = std::format(
           R"(WITH has_perms AS ({})
       SELECT role_id, perm FROM role
       RIGHT OUTER JOIN has_perms ON TRUE
@@ -1316,7 +1384,7 @@ namespace iroha {
       using QueryTuple = QueryType<std::string>;
       using PermissionTuple = boost::tuple<int>;
 
-      auto cmd = fmt::format(
+      auto cmd = std::format(
           R"(WITH has_perms AS ({}),
       perms AS (SELECT permission FROM role_has_permissions
                 WHERE role_id = :role_name)
@@ -1361,7 +1429,7 @@ namespace iroha {
           QueryType<shared_model::interface::types::DomainIdType, uint32_t>;
       using PermissionTuple = boost::tuple<int>;
 
-      auto cmd = fmt::format(
+      auto cmd = std::format(
           R"(WITH has_perms AS ({}),
       perms AS (SELECT domain_id, precision FROM asset
                 WHERE asset_id = :asset_id)
@@ -1477,7 +1545,7 @@ namespace iroha {
                                    std::string>;
       using PermissionTuple = boost::tuple<int>;
 
-      auto cmd = fmt::format(
+      auto cmd = std::format(
           R"(WITH has_perms AS ({})
       SELECT public_key, address, tls_certificate, perm FROM peer
       RIGHT OUTER JOIN has_perms ON TRUE
@@ -1520,23 +1588,23 @@ namespace iroha {
         const shared_model::interface::GetEngineReceipts &q,
         const shared_model::interface::types::AccountIdType &creator_id,
         const shared_model::interface::types::HashType &query_hash) {
-      auto cmd = fmt::format(
+      auto cmd = std::format(
           R"(
             with
               target as (
-                select distinct creator_id as t
+                select distinct creator_id as t, height
                 from tx_positions
-                where hash=lower(:tx_hash)
+                where hash=lower(:tx_hash) and asset_id is null
               ),
               {}
             select
               engine_calls.cmd_index,
-              target.t caller,
+              target.height,
               engine_calls.callee,
               engine_calls.created_address,
               engine_calls.engine_response,
               burrow_tx_logs.log_idx,
-              burrow_tx_logs.address,
+              lower(burrow_tx_logs.address),
               burrow_tx_logs.data,
               burrow_tx_logs_topics.topic,
               has_perms.perm
@@ -1546,7 +1614,9 @@ namespace iroha {
               left join burrow_tx_logs on engine_calls.call_id = burrow_tx_logs.call_id
               left join burrow_tx_logs_topics on burrow_tx_logs.log_idx = burrow_tx_logs_topics.log_idx
               right outer join has_perms on true
-            order by engine_calls.cmd_index asc
+            order by engine_calls.cmd_index asc,
+                     burrow_tx_logs.log_idx asc,
+                     burrow_tx_logs_topics.topic_index asc
             )",
           hasQueryPermissionInternal(creator_id,
                                      Role::kGetMyEngineReceipts,
@@ -1555,7 +1625,7 @@ namespace iroha {
 
       using QueryTuple =
           QueryType<shared_model::interface::types::CommandIndexType,
-                    shared_model::interface::types::AccountIdType,
+                    shared_model::interface::types::HeightType,
                     shared_model::interface::types::EvmDataHexString,
                     shared_model::interface::types::EvmAddressHexString,
                     shared_model::interface::types::EvmDataHexString,
@@ -1582,6 +1652,7 @@ namespace iroha {
             RecordsCollection records;
             RecordPtr record;
             EngineLogPtr log;
+            std::unique_ptr<shared_model::interface::Transaction> tx;
             std::optional<uint32_t> prev_log_ix;
             std::optional<shared_model::interface::types::CommandIndexType>
                 prev_cmd_ix;
@@ -1602,14 +1673,17 @@ namespace iroha {
             for (const auto &row : range) {
               iroha::ametsuchi::apply(
                   row,
-                  [&store_record,
+                  [this,
+                   &q,
+                   &tx,
+                   &store_record,
                    &store_log,
                    &record,
                    &log,
                    &records,
                    &prev_log_ix,
                    &prev_cmd_ix](auto &cmd_index,
-                                 auto &caller,
+                                 auto &height,
                                  auto &payload_callee,
                                  auto &payload_cantract_address,
                                  auto &engine_response,
@@ -1617,7 +1691,7 @@ namespace iroha {
                                  auto &log_address,
                                  auto &log_data,
                                  auto &log_topic) {
-                    if (!cmd_index || !caller)
+                    if (!cmd_index || !height)
                       return;
 
                     using namespace shared_model::interface::types;
@@ -1644,11 +1718,16 @@ namespace iroha {
 
                     if (new_cmd) {
                       store_record(records, std::move(record));
-
+                      if (!tx)
+                        tx = receiptTransaction(
+                            block_store_,
+                            *height,
+                            shared_model::crypto::Hash::fromHexString(
+                                q.txHash()));
                       record =
                           std::make_unique<shared_model::plain::EngineReceipt>(
                               *cmd_index,
-                              *caller,
+                              receiptCaller(*tx, *cmd_index),
                               payload_callee,
                               payload_cantract_address,
                               engine_response);
@@ -1674,7 +1753,7 @@ namespace iroha {
         const std::string &key_name,
         const std::string &value_name,
         const std::string &value) const {
-      auto cmd = fmt::format(R"(SELECT {}
+      auto cmd = std::format(R"(SELECT {}
                                    FROM {}
                                    WHERE {} = '{}'
                                    LIMIT 1)",

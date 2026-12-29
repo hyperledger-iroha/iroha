@@ -248,6 +248,48 @@ TEST_F(YacGateTest, AgreementOnNone) {
 }
 
 /**
+ * @given yac gate before the first round switch (the internal server
+ * already accepts votes during startup)
+ * @when a commit agreeing on no block for the next height arrives
+ * @then it is classified as AgreementOnNone - not misrouted into the
+ * catch-up path by the uninitialized gate round
+ */
+TEST_F(YacGateTest, StartupWindowAgreementOnNone) {
+  // deliberately no processRoundSwitch/vote: current_hash_ is still
+  // default-initialized while ledger_state is already valid
+  const iroha::consensus::Round startup_round{round.block_round, 0};
+  VoteMessage startup_message;
+  startup_message.hash = YacHash{startup_round, "", ""};
+  startup_message.signature = message.signature;
+
+  auto outcome =
+      *gate->processOutcome(CommitMessage({std::move(startup_message)}));
+  auto concrete_outcome =
+      std::get<iroha::consensus::AgreementOnNone>(outcome);
+  ASSERT_EQ(startup_round, concrete_outcome.round);
+}
+
+/**
+ * @given yac gate before the first round switch
+ * @when a reject for the next height arrives
+ * @then it is classified as a regular reject - not as a Future event
+ * that would violate the synchronizer's strict height invariant
+ */
+TEST_F(YacGateTest, StartupWindowRejectAtNextHeight) {
+  const iroha::consensus::Round startup_round{round.block_round, 0};
+  VoteMessage startup_message;
+  startup_message.hash =
+      YacHash{startup_round, "actual_proposal", "actual_block"};
+  startup_message.signature = message.signature;
+
+  auto outcome =
+      *gate->processOutcome(RejectMessage({std::move(startup_message)}));
+  auto concrete_outcome =
+      std::get<iroha::consensus::BlockReject>(outcome);
+  ASSERT_EQ(startup_round, concrete_outcome.round);
+}
+
+/**
  * @given yac gate
  * @when voting for one block @and receiving another
  * @then yac gate will emit the data of block, for which consensus voted

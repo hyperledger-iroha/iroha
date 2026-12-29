@@ -27,6 +27,7 @@ namespace iroha {
          * @return deserialized query
          */
         optional_ptr<Query> deserialize(const std::string &query_json);
+        optional_ptr<Query> deserialize(const rapidjson::Document &document);
 
         /**
          * Convert model Query to json string
@@ -37,8 +38,6 @@ namespace iroha {
 
        private:
         Convert<std::shared_ptr<model::Query>> toQuery;
-
-        optional_ptr<Query> deserialize(const rapidjson::Document &document);
 
         using Deserializer =
             optional_ptr<Query> (JsonQueryFactory::*)(const rapidjson::Value &);

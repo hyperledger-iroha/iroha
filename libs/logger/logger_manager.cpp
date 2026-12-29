@@ -5,9 +5,6 @@
 
 #include "logger/logger_manager.hpp"
 
-#include <atomic>
-#include <ciso646>
-
 static const std::string kTagHierarchySeparator = "/";
 
 static inline std::string joinTags(const std::string &parent,
@@ -50,22 +47,10 @@ namespace logger {
   }
 
   LoggerPtr LoggerManagerTree::getLogger() {
-    LoggerPtr logger =
-        std::atomic_load_explicit(&logger_, std::memory_order_acquire);
-    if (not logger) {
-      LoggerPtr new_logger = std::make_shared<LoggerSpdlog>(full_tag_, config_);
-      while (not logger) {
-        if (std::atomic_compare_exchange_weak_explicit(
-                &logger_,
-                &logger,
-                new_logger,
-                std::memory_order_release,
-                std::memory_order_acquire)) {
-          return new_logger;
-        }
-      }
-    }
-    return logger;
+    std::call_once(init_logger_, [this] {
+      logger_ = std::make_shared<LoggerSpdlog>(full_tag_, config_);
+    });
+    return logger_;
   }
 
   LoggerManagerTreePtr LoggerManagerTree::getChild(const std::string &tag) {

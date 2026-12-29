@@ -13,5 +13,6 @@ add_library(shared_model_plain_backend
     )
 
 target_link_libraries(shared_model_plain_backend
+    shared_model_interfaces
     shared_model_cryptography
     )

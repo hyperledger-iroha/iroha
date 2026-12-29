@@ -1,12 +1,21 @@
-# Hyperledger Security Policy
+# Security policy
 
-## Reporting a Security Bug
+## Confidential reporting
 
-If you think you have discovered a security issue in any of the Hyperledger projects, we'd love to hear from you. We will take all security bugs seriously and if confirmed upon investigation we will patch it within a reasonable amount of time and release a public security bulletin discussing the impact and credit the discoverer.
+For suspected security issues affecting Hyperledger Iroha, write privately to
+[security@hyperledger.org](mailto:security@hyperledger.org). The upstream
+[Hyperledger security policy](https://github.com/hyperledger-iroha/iroha/blob/118fced3f3407e4a51444a4d11ec478d7a7ff5b8/SECURITY.md)
+also describes confidential reporting through the Hyperledger tracker using
+the **Security issue** security level. Do not put sensitive details in public
+issues, pull requests, or CI logs.
 
-There are two ways to report a security bug. The easiest is to email a description of the flaw and any related information (e.g. reproduction steps, version) to [security at hyperledger dot org](mailto:security@hyperledger.org).
+The community-maintained Iroha 1 fork offers no security response SLA,
+commercial support or production guarantees. Rebuilt packages alone do not
+establish that a particular network, backend or upgrade path is supported.
 
-The other way is to file a confidential security bug in our [JIRA bug tracking system](https://jira.hyperledger.org). Be sure to set the “Security Level” to “Security issue”.
+## CI trust boundary
 
-The process by which the Hyperledger Security Team handles security bugs is documented further in our [Defect Response page](https://wiki.hyperledger.org/display/HYP/Defect+Response) on our [wiki](https://wiki.hyperledger.org).
-
+Pull requests build on GitHub-hosted runners with a read-only token, without
+registry credentials or publication steps. The Debian package and local image
+can be tested without pushing them. Publishing runs separately on trusted
+pushes or maintainer dispatches; GitHub releases require a release tag.

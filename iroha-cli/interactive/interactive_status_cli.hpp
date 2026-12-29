@@ -2,15 +2,15 @@
  * Copyright Soramitsu Co., Ltd. All Rights Reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-
 #ifndef IROHA_INTERACTIVE_STATUS_CLI_HPP
 #define IROHA_INTERACTIVE_STATUS_CLI_HPP
 
 #include <endpoint.pb.h>
+#include <optional>
 #include <string>
 
+#include "grpc_client/GrpcClient.hpp"
 #include "interactive/interactive_common_cli.hpp"
-#include "logger/logger_fwd.hpp"
 
 namespace iroha_cli {
   namespace interactive {
@@ -21,9 +21,10 @@ namespace iroha_cli {
      */
     class InteractiveStatusCli {
      public:
-      InteractiveStatusCli(const std::string &default_peer_ip,
-                           int default_port,
-                           logger::LoggerPtr pb_qry_factory_log);
+      InteractiveStatusCli(
+          const std::string &default_peer_ip,
+          int default_port,
+          const std::optional<iroha_lib::TlsOptions> &tls = std::nullopt);
       void run();
 
      private:
@@ -48,6 +49,7 @@ namespace iroha_cli {
 
       std::string default_peer_ip_;
       int default_port_;
+      std::optional<iroha_lib::TlsOptions> tls_;
 
       std::unordered_map<ActionName, ResultHandler> resultHandlers_;
       ParamsMap resultParamsDescriptions_;
@@ -59,8 +61,6 @@ namespace iroha_cli {
 
       MenuContext currentContext_;
       std::string txHash_;
-
-      logger::LoggerPtr pb_qry_factory_log_;
     };
   }  // namespace interactive
 }  // namespace iroha_cli

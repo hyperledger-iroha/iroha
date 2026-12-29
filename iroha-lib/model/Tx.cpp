@@ -160,7 +160,7 @@ Tx& Tx::revokePermission(
         const std::string& account_id,
         const iroha::protocol::GrantablePermission permission)
 {
-    auto cmd = cmd_generator_.generateGrantPermission(
+    auto cmd = cmd_generator_.generateRevokePermission(
                 account_id,
                 permission);
     addCommand(*cmd);
@@ -234,6 +234,19 @@ Tx& Tx::compareAndSetAccountDetail(
                 value,
                 old_value,
                 check_empty);
+    addCommand(*cmd);
+    return *this;
+}
+
+Tx& Tx::callEngine(
+        const std::string& caller,
+        const std::optional<std::string>& callee,
+        const std::string& input)
+{
+    auto cmd = cmd_generator_.generateCallEngine(
+                caller,
+                callee,
+                input);
     addCommand(*cmd);
     return *this;
 }

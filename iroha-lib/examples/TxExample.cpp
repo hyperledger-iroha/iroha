@@ -1,91 +1,67 @@
+/// @file TxExample.cpp
+/// @brief The main transaction example: creates a domain and an asset,
+/// tops up the admin balance, registers an account, transfers coins and
+/// queries account/asset state back. Requires a running Iroha node.
+///
+/// Connection settings come from environment variables (see common.hpp):
+/// IROHA_HOST_ADDR, IROHA_PORT, ADMIN_ACCOUNT_ID, ADMIN_PRIVATE_KEY.
+
 #include <iostream>
 
-#include "model/Tx.hpp"
-#include "model/utils/Utils.h"
+#include "scenario.hpp"
 
 
-iroha::protocol::Transaction generateTransactionWhichCreatesDomainAndAsset(
-        const std::string& account_name,
-        const std::string& key_path,
-        const std::string& domain_id,
-        const std::string& user_default_role,
-        const std::string& asset_name)
+const std::string kDetailKey = "age";
+const std::string kDetailValue = "18";
+
+
+int main()
 {
-    auto log_manager = std::make_shared<logger::LoggerManagerTree>(
-                logger::LoggerConfig{logger::LogLevel::kInfo,
-                                     logger::getDefaultLogPatterns()})->getChild("CLI");
-    const auto keypair = generateKeypair(
-                account_name,
-                key_path,
-                log_manager);
+    try {
+        iroha_example::Scenario scenario;
+        scenario.init();
 
-    return iroha_lib::Tx(
-                account_name,
-                keypair)
-            .createDomain(
-                domain_id,
-                user_default_role)
-            .createAsset(
-                asset_name,
-                domain_id,
-                0)
-            .signAndAddSignature();
-}
+        const auto user_id = scenario.userAccountId();
+        const auto asset_id = scenario.assetId();
 
+        scenario.createDomainAndAsset(scenario.user_domain,
+                                      scenario.asset_short_id);
+        scenario.addCoinToAdmin(asset_id);
+        scenario.createAccount(scenario.user_account_name,
+                               scenario.user_domain);
+        scenario.transferCoin(scenario.config.admin_account_id,
+                              user_id, asset_id);
+        scenario.userGrantsToAdminSetAccountDetailPermission(user_id);
+        scenario.setAccountDetail(user_id, kDetailKey, kDetailValue);
 
-void sendSampleTransaction(
-        const std::string& account_name,
-        const std::string& key_path,
-        const std::string& peer_ip,
-        uint16_t torii_port,
-        const std::string& domain_id,
-        const std::string& user_default_role,
-        const std::string& asset_name)
-{
-    const auto tx_proto = generateTransactionWhichCreatesDomainAndAsset(
-                account_name,
-                key_path,
-                domain_id,
-                user_default_role,
-                asset_name);
+        const auto asset_info = scenario.getAssetInfo(asset_id);
+        iroha_example::printErrorIfAny(asset_info, "GetAssetInfo");
+        if (asset_info.has_asset_response()) {
+            const auto& data = asset_info.asset_response().asset();
+            std::cout << "Asset id = " << data.asset_id()
+                      << ", precision = " << data.precision() << std::endl;
+        }
 
-    iroha_lib::GrpcClient(
-                peer_ip,
-                torii_port)
-            .send(tx_proto);
+        const auto account_assets = scenario.getAccountAssets(user_id);
+        iroha_example::printErrorIfAny(account_assets, "GetAccountAssets");
+        if (account_assets.has_account_assets_response()) {
+            for (const auto& asset :
+                 account_assets.account_assets_response().account_assets()) {
+                std::cout << "Asset id = " << asset.asset_id()
+                          << ", balance = " << asset.balance() << std::endl;
+            }
+        }
 
-    const auto tx_hash = getTransactionHash(tx_proto);
-    printTransactionStatus(
-                peer_ip,
-                torii_port,
-                tx_hash);
-}
-
-
-void run(const std::string& key_path)
-{
-    auto account_name = "admin@test";
-    const auto peer_ip = "127.0.0.1";
-    uint16_t torii_port = 50051;
-    const auto user_default_role = "user";
-
-    sendSampleTransaction(
-                account_name,
-                key_path,
-                peer_ip,
-                torii_port,
-                "domainsamplev1",
-                user_default_role,
-                "assetnamesamplev1");
-}
-
-
-int main(int argc, char** argv)
-{
-    if (argc > 1 && argc < 3) {
-        run(argv[1]);
-    } else {
-        std::cout << "Usage: " << argv[0] << " key_path\n";
+        const auto account_detail = scenario.getAccountDetail(user_id);
+        iroha_example::printErrorIfAny(account_detail, "GetAccountDetail");
+        if (account_detail.has_account_detail_response()) {
+            std::cout << "Account id = " << user_id
+                      << ", details = "
+                      << account_detail.account_detail_response().detail()
+                      << std::endl;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "[E] " << e.what() << std::endl;
+        return 1;
     }
-    return 0;
 }

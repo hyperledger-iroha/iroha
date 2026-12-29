@@ -1,5 +1,4 @@
-#ifndef COMMAND_GENERATOR_HPP
-#define COMMAND_GENERATOR_HPP
+#pragma once
 
 #include "commands.pb.h"
 #include <optional>
@@ -82,8 +81,11 @@ public:
             const std::string& value,
             const std::optional<std::string>& old_value,
             bool check_empty);
+    std::shared_ptr<Command> generateCallEngine(
+            const std::string& caller,
+            const std::optional<std::string>& callee,
+            const std::string& input);
 };
 
 }
 
-#endif

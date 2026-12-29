@@ -1,5 +1,12 @@
-Javascript library
-------------------
+Javascript library (unmaintained)
+---------------------------------
+
+.. note::
+   This page describes the upstream ``iroha-helpers`` npm package, which
+   is **unmaintained since February 2024** (last commit on the
+   ``iroha1-main`` branch) — it still works with Iroha 1 nodes but
+   receives no updates. For new projects prefer the actively maintained
+   :doc:`cpp` or :doc:`python` libraries of this fork.
 
 .. image:: https://img.shields.io/npm/v/iroha-helpers.svg
 
@@ -19,6 +26,10 @@ Via yarn
 
     $ yarn add iroha-helpers
 
+The source lives in the `iroha-javascript repository
+<https://github.com/hyperledger-iroha/iroha-javascript/tree/iroha1-main>`__
+(Iroha 1 code on the ``iroha1-main`` branch; ``main`` is Iroha 2).
+
 Commands
 ^^^^^^^^
 For usage of any command you need to provide ``commandOptions`` as a first argument.
@@ -26,7 +37,7 @@ For usage of any command you need to provide ``commandOptions`` as a first argum
 .. code-block:: javascript
 
   const commandOptions = {
-    privateKeys: ['f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70'], // Array of private keys in hex format
+    privateKeys: ['b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e'], // Array of private keys in hex format
     creatorAccountId: '', // Account id, ex. admin@test
     quorum: 1,
     commandService: null
@@ -43,7 +54,7 @@ As second argument you need to provide object that contains properties for requi
     grpc.credentials.createInsecure()
   )
 
-  const adminPriv = 'f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70'
+  const adminPriv = 'b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e'
 
   commands.setAccountDetail({
     privateKeys: [adminPriv],
@@ -63,7 +74,7 @@ For usage of any query you need to provide ``queryOptions`` as a first argument.
 .. code-block:: javascript
 
   const queryOptions = {
-    privateKey: 'f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70', // Private key in hex format
+    privateKey: 'b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e', // Private key in hex format
     creatorAccountId: '', // Account id, ex. admin@test
     queryService: null
   }
@@ -79,7 +90,7 @@ As second argument you need to provide object that contains properties for requi
     grpc.credentials.createInsecure()
   )
 
-  const adminPriv = 'f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70'
+  const adminPriv = 'b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e'
 
   queries.getAccountDetail({
     privateKey: adminPriv,
@@ -103,7 +114,7 @@ Example code
 
   const IROHA_ADDRESS = 'localhost:50051'
   const adminPriv =
-    'f101537e319568c765b2cc89698325604991dca57b9716b58016b253506cab70'
+    'b9a3c2fc876a523854b6e2d810e95577ad6879daed7e13a9e77139bfb9ccad0e'
 
   const commandService = new CommandService_v1Client(
     IROHA_ADDRESS,

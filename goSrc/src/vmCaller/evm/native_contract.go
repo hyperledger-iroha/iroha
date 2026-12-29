@@ -307,6 +307,13 @@ var (
 			PermFlag: permission.Call,
 			F:       createRole,
 		},
+		native.Function{
+			Comment: `
+				* @notice Get Engine Receipts
+				* @param tx hash`,
+			PermFlag: permission.Call,
+			F:       getEngineReceipts,
+		},
 	)
 )
 
@@ -989,6 +996,36 @@ func getTransactions(ctx native.Context, args GetTransactionsArgs) (getTransacti
 	ctx.Logger.Trace.Log("function", "GetTransactions", "hashes", args.Hashes)
 	result, err := json.Marshal(transactions)
 	return getTransactionsRets{Result: string(result)}, nil
+}
+
+type GetEngineReceiptsArgs struct {
+	TxHash string
+}
+
+type getEngineReceiptsRets struct {
+	Result string
+}
+
+// getEngineReceipts exposes transaction engine receipts to contracts.
+//
+// Upgrade boundary: the receipt payload is produced by the ametsuchi
+// query executor of the node that executes the contract call. Before
+// the storage-independent definition (canonical command index, caller,
+// ordered logs and topics, uniform permission rules on RocksDB and
+// PostgreSQL), RocksDB nodes returned receipts with command index 0,
+// an empty caller and unordered logs/topics, so contract decisions
+// based on these fields could differ between backends. Contracts that
+// depend on receipt contents require every validating node to run a
+// version containing that definition; mixed-version clusters can
+// produce backend-dependent results until all nodes are upgraded.
+func getEngineReceipts(ctx native.Context, args GetEngineReceiptsArgs) (getEngineReceiptsRets, error) {
+	receipts, err := iroha.GetEngineReceipts(args.TxHash)
+	if err != nil {
+		return getEngineReceiptsRets{}, err
+	}
+	ctx.Logger.Trace.Log("function", "GetEngineReceipts", "tx_hash", args.TxHash)
+	result, err := json.Marshal(receipts)
+	return getEngineReceiptsRets{Result: string(result)}, nil
 }
 
 func MustCreateNatives() *native.Natives {

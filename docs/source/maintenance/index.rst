@@ -10,6 +10,8 @@ Hardware requirements, deployment process in details, aspects related to securit
 
     add_peer.rst
     restarting_node.rst
+    debian-rc2.rst
+    debian-variants.rst
     sec-install.rst
     shepherd.rst
     troubleshooting.rst

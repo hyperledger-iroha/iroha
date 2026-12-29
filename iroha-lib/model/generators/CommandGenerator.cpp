@@ -287,4 +287,22 @@ std::shared_ptr<Command> CommandGenerator::generateCompareAndSetAccountDetail(
     return generateCommand<Command>(cmd);
 }
 
+std::shared_ptr<Command> CommandGenerator::generateCallEngine(
+        const std::string& caller,
+        const std::optional<std::string>& callee,
+        const std::string& input)
+{
+    CallEngine callEngine;
+    callEngine.set_type(CallEngine::kSolidity);
+    callEngine.set_caller(caller);
+    if (callee.has_value()) {
+        callEngine.set_callee(*callee);
+    }
+    callEngine.set_input(input);
+
+    auto cmd = Command();
+    cmd.set_allocated_call_engine(new CallEngine(callEngine));
+    return generateCommand<Command>(cmd);
+}
+
 }

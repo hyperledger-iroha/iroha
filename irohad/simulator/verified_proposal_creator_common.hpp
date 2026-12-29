@@ -6,10 +6,16 @@
 #ifndef IROHA_VERIFIED_PROPOSAL_CREATOR_COMMON_HPP
 #define IROHA_VERIFIED_PROPOSAL_CREATOR_COMMON_HPP
 
+#include <memory>
+
 #include <boost/optional.hpp>
 #include "ametsuchi/ledger_state.hpp"
 #include "consensus/round.hpp"
 #include "validation/stateful_validator_common.hpp"
+
+namespace shared_model::interface {
+  class Block;
+}
 
 namespace iroha {
   namespace simulator {
@@ -23,6 +29,8 @@ namespace iroha {
           verified_proposal_result;
       consensus::Round round;
       std::shared_ptr<const LedgerState> ledger_state;
+      // Reuse the exact candidate whose tip and index were prepared.
+      std::shared_ptr<shared_model::interface::Block> block{};
     };
 
     std::shared_ptr<validation::VerifiedProposalAndErrors>

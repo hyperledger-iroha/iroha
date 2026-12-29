@@ -10,19 +10,13 @@
 
 #include "client.hpp"
 #include "common/byteutils.hpp"
-#include "crypto/keys_manager_impl.hpp"
-#include "cryptography/ed25519_sha3_impl/internal/ed25519_impl.hpp"
 #include "datetime/time.hpp"
 #include "grpc_response_handler.hpp"
 #include "interactive/interactive_query_cli.hpp"
+#include "interactive/proto_json_io.hpp"
 #include "logger/logger.hpp"
-#include "model/converters/json_query_factory.hpp"
-#include "model/converters/pb_query_factory.hpp"
-#include "model/model_crypto_provider.hpp"  // for ModelCryptoProvider
 #include "model/queries/get_asset_info.hpp"
 #include "model/queries/get_roles.hpp"
-
-using namespace iroha::model;
 
 namespace iroha_cli {
   namespace interactive {
@@ -94,17 +88,19 @@ namespace iroha_cli {
         const std::string &default_peer_ip,
         int default_port,
         uint64_t query_counter,
-        const std::shared_ptr<iroha::model::ModelCryptoProvider> &provider,
+        const iroha::keypair_t &keypair,
         logger::LoggerManagerTreePtr response_handler_log_manager,
         logger::LoggerPtr pb_qry_factory_log,
         logger::LoggerPtr json_qry_factory_log,
-        logger::LoggerPtr log)
+        logger::LoggerPtr log,
+        const std::optional<iroha_lib::TlsOptions> &tls)
         : current_context_(MAIN),
           creator_(account_name),
           default_peer_ip_(default_peer_ip),
           default_port_(default_port),
           counter_(query_counter),
-          provider_(provider),
+          keypair_(keypair),
+          tls_(tls),
           response_handler_log_manager_(
               std::move(response_handler_log_manager)),
           pb_qry_factory_log_(std::move(pb_qry_factory_log)),
@@ -116,6 +112,11 @@ namespace iroha_cli {
 
     static void printMenu(const MenuPoints &menu) {
       printMenu("Choose query: ", menu);
+    }
+
+    std::shared_ptr<iroha_lib::Query> InteractiveQueryCli::makeQuery() {
+      return std::make_shared<iroha_lib::Query>(
+          keypair_, counter_, creator_, local_time_);
     }
 
     void InteractiveQueryCli::run() {
@@ -153,9 +154,11 @@ namespace iroha_cli {
         return false;
       }
 
-      auto res = handleParse<std::shared_ptr<iroha::model::Query>>(
+      auto res = handleParse<std::shared_ptr<iroha_lib::Query>>(
           this, line, query_handlers_, query_params_map_);
-      if (not res) {
+      // Parsers signal failure with a null shared_ptr inside an engaged
+      // optional - reject it before assigning query_.
+      if (not res || not res.value()) {
         // Continue parsing
         return true;
       }
@@ -167,80 +170,86 @@ namespace iroha_cli {
       return true;
     }
 
-    std::shared_ptr<iroha::model::Query> InteractiveQueryCli::parseGetAccount(
+    std::shared_ptr<iroha_lib::Query> InteractiveQueryCli::parseGetAccount(
         QueryParams params) {
-      auto account_id = params[0];
-      return generator_.generateGetAccount(
-          local_time_, creator_, counter_, account_id);
+      auto query = makeQuery();
+      query->getAccount(params[0]);
+      return query;
     }
 
-    std::shared_ptr<iroha::model::Query>
+    std::shared_ptr<iroha_lib::Query>
     InteractiveQueryCli::parseGetAccountAssets(QueryParams params) {
-      auto account_id = params[0];
-      auto asset_id = params[1];
-      return generator_.generateGetAccountAssets(
-          local_time_, creator_, counter_, account_id, asset_id);
+      // NOTE: the second parameter (asset id) is kept for menu
+      // compatibility; GetAccountAssets query does not use it, same as
+      // the previous implementation.
+      auto query = makeQuery();
+      query->getAccountAssets(params[0]);
+      return query;
     }
 
-    std::shared_ptr<iroha::model::Query>
+    std::shared_ptr<iroha_lib::Query>
     InteractiveQueryCli::parseGetAccountAssetTransactions(QueryParams params) {
-      auto account_id = params[0];
-      auto asset_id = params[1];
-      return generator_.generateGetAccountAssetTransactions(
-          local_time_, creator_, counter_, account_id, asset_id);
+      auto query = makeQuery();
+      query->getAccountAssetTransactions(params[0], params[1]);
+      return query;
     }
 
-    std::shared_ptr<iroha::model::Query>
+    std::shared_ptr<iroha_lib::Query>
     InteractiveQueryCli::parseGetAccountTransactions(QueryParams params) {
-      auto account_id = params[0];
-      return generator_.generateGetAccountTransactions(
-          local_time_, creator_, counter_, account_id);
+      auto query = makeQuery();
+      query->getAccountTransactions(params[0]);
+      return query;
     }
 
-    std::shared_ptr<iroha::model::Query>
+    std::shared_ptr<iroha_lib::Query>
     InteractiveQueryCli::parseGetTransactions(QueryParams params) {
       // Parser definition: hash1 hash2 ...
-      GetTransactions::TxHashCollectionType tx_hashes;
-      std::for_each(
-          params.begin(), params.end(), [&tx_hashes](auto const &hex_hash) {
-            if (auto opt = iroha::hexstringToArray<
-                    GetTransactions::TxHashType::size()>(hex_hash)) {
-              tx_hashes.push_back(*opt);
-            }
-          });
-      return generator_.generateGetTransactions(
-          local_time_, creator_, counter_, tx_hashes);
+      // NOTE: lib QueryGenerator expects raw (non-hex) hash strings and
+      // hex-encodes them itself. A transaction hash is 32 bytes, so each
+      // argument must be exactly 64 hex characters - reject invalid input
+      // here instead of silently dropping it from the query.
+      std::vector<std::string> tx_hashes;
+      for (auto const &hex_hash : params) {
+        if (auto raw = iroha::hexstringToBytestring(hex_hash);
+            raw && raw->size() == 32) {
+          tx_hashes.push_back(*raw);
+        } else {
+          std::cout << "Invalid transaction hash '" << hex_hash
+                    << "' - expected 64 hexadecimal characters"
+                    << std::endl;
+          return nullptr;
+        }
+      }
+      auto query = makeQuery();
+      query->getTransactions(creator_, tx_hashes);
+      return query;
     }
 
-    std::shared_ptr<iroha::model::Query>
+    std::shared_ptr<iroha_lib::Query>
     InteractiveQueryCli::parseGetSignatories(QueryParams params) {
-      auto account_id = params[0];
-      return generator_.generateGetSignatories(
-          local_time_, creator_, counter_, account_id);
-    }
-
-    std::shared_ptr<iroha::model::Query> InteractiveQueryCli::parseGetAssetInfo(
-        QueryParams params) {
-      auto asset_id = params[0];
-      auto query = std::make_shared<GetAssetInfo>(asset_id);
-      // TODO 26/09/17 grimadas: remove duplicated code and move
-      // setQueryMetaData calls to private method IR-508 #goodfirstissue
-      generator_.setQueryMetaData(query, local_time_, creator_, counter_);
+      auto query = makeQuery();
+      query->getSignatories(params[0]);
       return query;
     }
 
-    std::shared_ptr<iroha::model::Query> InteractiveQueryCli::parseGetRoles(
+    std::shared_ptr<iroha_lib::Query> InteractiveQueryCli::parseGetAssetInfo(
         QueryParams params) {
-      auto query = std::make_shared<GetRoles>();
-      generator_.setQueryMetaData(query, local_time_, creator_, counter_);
+      auto query = makeQuery();
+      query->getAssetInfo(creator_, params[0]);
       return query;
     }
 
-    std::shared_ptr<iroha::model::Query>
+    std::shared_ptr<iroha_lib::Query> InteractiveQueryCli::parseGetRoles(
+        QueryParams params) {
+      auto query = makeQuery();
+      query->getRoles(creator_);
+      return query;
+    }
+
+    std::shared_ptr<iroha_lib::Query>
     InteractiveQueryCli::parseGetRolePermissions(QueryParams params) {
-      auto role_name = params[0];
-      auto query = std::make_shared<GetRolePermissions>(role_name);
-      generator_.setQueryMetaData(query, local_time_, creator_, counter_);
+      auto query = makeQuery();
+      query->getRolePermissions(creator_, params[0]);
       return query;
     }
 
@@ -254,8 +263,8 @@ namespace iroha_cli {
         return true;
       }
 
-      auto res =
-          handleParse<bool>(this, line, result_handlers_, result_params_map_);
+      auto res = handleParse<bool>(
+          this, line, result_handlers_, result_params_map_);
 
       return res.get_value_or(true);
     }
@@ -267,34 +276,42 @@ namespace iroha_cli {
         return true;
       }
 
-      provider_->sign(*query_);
+      const auto signed_query = query_->signAndAddSignature();
 
       CliClient client(
-          address.value().first, address.value().second, pb_qry_factory_log_);
-      auto query = shared_model::proto::Query(
-          *iroha::model::converters::PbQueryFactory(pb_qry_factory_log_)
-               .serialize(query_));
+          address.value().first, address.value().second, tls_);
       GrpcResponseHandler{response_handler_log_manager_}.handle(
-          client.sendQuery(query));
+          client.sendQuery(signed_query));
       printEnd();
       // Stop parsing
       return false;
     }
 
     bool InteractiveQueryCli::parseSaveFile(QueryParams params) {
-      provider_->sign(*query_);
+      const auto signed_query = query_->signAndAddSignature();
+
+      // Serialize the signed protobuf query directly to JSON BEFORE
+      // touching the destination file - opening the ofstream truncates
+      // an existing file, so a failed conversion must not reach that
+      // point. The proto JSON mapping preserves the exact signed
+      // payload (the legacy model converters can drop query pagination
+      // or reorder fields), and the round-trip check rejects any
+      // representation that would not verify the signature.
+      auto json_string = serializeSignedProtoToJson(signed_query);
+      if (iroha::expected::hasError(json_string)) {
+        std::cout << json_string.assumeError() << std::endl;
+        return true;
+      }
 
       auto path = params[0];
-      iroha::model::converters::JsonQueryFactory json_factory(
-          json_qry_factory_log_);
-      auto json_string = json_factory.serialize(query_);
       std::ofstream output_file(path);
       if (not output_file) {
         std::cout << "Cannot create file" << std::endl;
         // Continue parsing
         return true;
       }
-      output_file << json_string;
+
+      output_file << json_string.assumeValue();
       std::cout << "Successfully saved!" << std::endl;
       printEnd();
       // Stop parsing

@@ -63,6 +63,12 @@ namespace iroha::ametsuchi {
     if (rdb_command_executor == nullptr) {
       throw std::runtime_error("Bad CommandExecutor cast!");
     }
+    if (prepared_state_ != PreparedState::kNone) {
+      log()->error(
+          "Transaction unresolved. Recover the WSV before validating "
+          "proposals.");
+      return nullptr;
+    }
     // if we create temporary storage, then we intend to validate a new
     // proposal. this means that any state prepared before that moment is
     // not needed and must be removed to prevent locking
@@ -120,6 +126,9 @@ namespace iroha::ametsuchi {
   RocksDbStorageImpl::createMutableStorage(
       std::shared_ptr<CommandExecutor> command_executor,
       BlockStorageFactory &storage_factory) {
+    if (prepared_state_ != PreparedState::kNone) {
+      return "Transaction unresolved. Recover the WSV before replay.";
+    }
     // if we create mutable storage, then we intend to mutate wsv
     // this means that any state prepared before that moment is not needed
     // and must be removed to prevent locking
@@ -202,13 +211,9 @@ namespace iroha::ametsuchi {
       std::shared_ptr<const shared_model::interface::Block> block) {
     RocksDbTransaction tx_context(db_context_);
 
-    RocksDBWsvCommand wsv_command(db_context_);
     RocksDBWsvQuery wsv_query(
         db_context_, this->logManager()->getChild("WsvQuery")->getLogger());
-    auto indexer = std::make_unique<RocksDBIndexer>(db_context_);
-
-    return StorageBase::commitPreparedImpl(
-        block, tx_context, wsv_command, wsv_query, std::move(indexer));
+    return StorageBase::commitPreparedImpl(block, tx_context, wsv_query);
   }
 
   std::shared_ptr<WsvQuery> RocksDbStorageImpl::getWsvQuery() const {
@@ -232,9 +237,14 @@ namespace iroha::ametsuchi {
     return boost::make_optional(std::move(setting_query_ptr));
   }
 
-  void RocksDbStorageImpl::prepareBlock(std::unique_ptr<TemporaryWsv> wsv) {
-    RocksDbTransaction db_context(db_context_);
-    StorageBase::prepareBlockImpl(std::move(wsv), db_context);
+  void RocksDbStorageImpl::prepareBlock(
+      std::unique_ptr<TemporaryWsv> wsv,
+      const shared_model::interface::Block &block) {
+    RocksDBWsvCommand wsv_command(db_context_);
+    StorageBase::prepareBlockImpl(std::move(wsv),
+                                  block,
+                                  wsv_command,
+                                  std::make_unique<RocksDBIndexer>(db_context_));
   }
 
 }  // namespace iroha::ametsuchi

@@ -1,3 +1,65 @@
 # Tests
 
+## Linux release packages
+
+After the Release build and `cpack` have produced the three component `.deb`
+files, run the following in a **fresh disposable Ubuntu job container as root**:
+
+```sh
+test/packaging/make-upgrade-debs.sh build build/upgrade-test
+test/packaging/check-debs.sh build build/upgrade-test \
+    vcpkg-build/installed/x64-linux "${features:-normal}"
+```
+
+The first command reruns the real DEB generator outside the publishable
+`build/*.deb` set. Its legacy fixtures have the original `iroha-*` identities,
+no `Conflicts`/`Replaces`, and the actual daemon, shepherd and SDK file lists.
+They model the historical metadata; they are not historical release assets.
+The second checks each Release component's identity and alternatives, compiles
+and runs a signed-transfer consumer from the staged SDK `.deb`, and exercises
+APT: install the legacy set, replace it with the requested variant's RC, and
+upgrade all three components to final without a downgrade or removal. It
+checks the new owners of the installed binaries and SDK archive. The
+producer and consumer can run in separate containers: only the `.deb`
+files, matching third-party vcpkg prefix and `test/packaging` are needed
+on the consumer side. Test each variant in its own clean container.
+To exercise different RC and final binaries, pass a third argument to
+`make-upgrade-debs.sh`: a separate build directory containing the RC
+payload and the corrected Debian packaging rules.
+
+This qualifies **newly generated** `1.6.1~rc2` → `1.6.1` packages; it does
+not rewrite the historical release. The published `1.6.1.rc2` Debian
+version sorts *after* the published final `1.6.1`: APT treats that specific
+pair as a downgrade, not an upgrade.
+See the [one-time APT replacement procedure](../docs/source/maintenance/debian-rc2.rst)
+for installations of those historical packages.
+See also the [variant identity transition](../docs/source/maintenance/debian-variants.rst)
+before upgrading an existing Burrow or Ursa node.
+
+### AppImage packaging
+
+The [packager](../packaging/appimage/make-appimage.sh) pins two distinct
+inputs: `appimagetool` builds the image, while the x86-64 ELF from
+[type2-runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108)
+runs on the user's machine. When updating the runtime, select a dated release,
+verify the asset's SHA-256 against its release metadata, and update the
+version and digest together. Do not rely on the tool's `continuous` download.
+The `APPIMAGETOOL` override changes the builder only, not the runtime pin.
+
 <!-- TODO l4l 06/03/18: IR-1078 -->
+
+## Peak memory of committed block reads (Linux)
+
+With `TESTING=ON` and `BENCHMARKING=ON`, build `bm_committed_block_reads`
+and run each mode in a fresh process:
+
+```sh
+/usr/bin/time -v build/benchmark_bin/bm_committed_block_reads bounded
+/usr/bin/time -v build/benchmark_bin/bm_committed_block_reads single-batch
+```
+
+Both runs decode the same 4,999 historical Sxxanet blocks and check callback
+height order. On the local x86-64 qualification run both delivered 8,653,937
+protobuf bytes. Peak process RSS was 15,668 KiB with the production reader
+(100 blocks per fetch) versus 108,704 KiB when retaining one batch. This
+measures the block-read/notification path, not total daemon or database RSS.

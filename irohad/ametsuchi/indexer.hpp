@@ -33,8 +33,8 @@ namespace iroha {
       virtual void committedTxHash(
           const TxPosition &position,
           shared_model::interface::types::TimestampType const ts,
-          const shared_model::interface::types::HashType
-              &committed_tx_hash) = 0;
+          const shared_model::interface::types::HashType &committed_tx_hash,
+          const shared_model::interface::types::AccountIdType &creator) = 0;
 
       /// Store a rejected tx hash.
       virtual void rejectedTxHash(

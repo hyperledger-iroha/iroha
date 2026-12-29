@@ -37,7 +37,7 @@ namespace {
         transactions);
   }
 
-  void uploadBatches(
+  [[maybe_unused]] void uploadBatches(
       iroha::ordering::BatchesCache::BatchesSetType &batches,
       shared_model::interface::types::TransactionsCollectionType const &txs) {
     auto batch_txs = parseProposal(txs);
@@ -48,7 +48,7 @@ namespace {
     }
   }
 
-  void uploadBatchesWithFilter(
+  [[maybe_unused]] void uploadBatchesWithFilter(
       iroha::ordering::BloomFilter256 const &bf,
       iroha::ordering::BatchesCache::BatchesSetType &batches,
       shared_model::interface::types::TransactionsCollectionType const &txs) {
@@ -70,10 +70,13 @@ OnDemandOrderingServiceImpl::OnDemandOrderingServiceImpl(
         proposal_factory,
     std::shared_ptr<ametsuchi::TxPresenceCache> tx_cache,
     logger::LoggerPtr log,
-    size_t number_of_proposals)
+    size_t number_of_proposals,
+    std::chrono::minutes mst_expiration_time,
+    bool mst_enabled)
     : transaction_limit_(transaction_limit),
       number_of_proposals_(number_of_proposals),
       max_proposal_pack_(max_proposal_pack),
+      batches_cache_(mst_expiration_time, mst_enabled),
       proposal_factory_(std::move(proposal_factory)),
       tx_cache_(std::move(tx_cache)),
       log_(std::move(log)) {

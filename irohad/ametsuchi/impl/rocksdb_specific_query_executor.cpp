@@ -4,8 +4,8 @@
  */
 
 #include "ametsuchi/impl/rocksdb_specific_query_executor.hpp"
+#include "common/visitor.hpp"
 
-#include <fmt/core.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 #include <rocksdb/utilities/transaction.h>
@@ -38,6 +38,9 @@
 #include "interfaces/queries/tx_pagination_meta.hpp"
 #include "interfaces/transaction.hpp"
 #include "pending_txs_storage/pending_txs_storage.hpp"
+#include "common/std_format.hpp"
+
+#include <algorithm>
 
 using namespace iroha;
 using namespace iroha::ametsuchi;
@@ -83,7 +86,7 @@ std::shared_ptr<RocksDBContext> RocksDbSpecificQueryExecutor::getTxContext() {
 
 QueryExecutorResult RocksDbSpecificQueryExecutor::execute(
     const shared_model::interface::Query &qry) {
-  return boost::apply_visitor(
+  return iroha::visit(
       [this, &qry](const auto &query) {
         auto &query_hash = qry.hash();
         try {
@@ -97,7 +100,7 @@ QueryExecutorResult RocksDbSpecificQueryExecutor::execute(
               expected::hasError(perm_result))
             return query_response_factory_->createErrorQueryResponse(
                 ErrorQueryType::kStatefulFailed,
-                fmt::format("Query: {}, message: {}",
+                std::format("Query: {}, message: {}",
                             query.toString(),
                             perm_result.assumeError().description),
                 perm_result.assumeError().code,
@@ -110,7 +113,7 @@ QueryExecutorResult RocksDbSpecificQueryExecutor::execute(
                    expected::hasError(result))
             return query_response_factory_->createErrorQueryResponse(
                 ErrorQueryType::kStatefulFailed,
-                fmt::format("Query: {}, message: {}",
+                std::format("Query: {}, message: {}",
                             query.toString(),
                             result.assumeError().description),
                 result.assumeError().code,
@@ -120,7 +123,7 @@ QueryExecutorResult RocksDbSpecificQueryExecutor::execute(
         } catch (std::exception &e) {
           return query_response_factory_->createErrorQueryResponse(
               ErrorQueryType::kStatefulFailed,
-              fmt::format("Query: {}, message: {}", query.toString(), e.what()),
+              std::format("Query: {}, message: {}", query.toString(), e.what()),
               1001,
               query_hash);
         }
@@ -169,7 +172,7 @@ operator()(
       expected::hasError(result))
     return query_response_factory_->createErrorQueryResponse(
         ErrorQueryType::kNoAccount,
-        fmt::format("Query: {}, message: {}",
+        std::format("Query: {}, message: {}",
                     query.toString(),
                     result.assumeError().description),
         result.assumeError().code,
@@ -193,7 +196,7 @@ operator()(
                                domain_id,
                                account_name);
   RDB_ERROR_CHECK(canExist(status, [&]() {
-    return fmt::format("Enumerate roles for account {}", query.accountId());
+    return std::format("Enumerate roles for account {}", query.accountId());
   }));
 
   return query_response_factory_->createAccountResponse(
@@ -269,14 +272,14 @@ operator()(
                     domain_id,
                     account_name);
   RDB_ERROR_CHECK(canExist(status, [&]() {
-    return fmt::format("Enumerate signatories for account {}",
+    return std::format("Enumerate signatories for account {}",
                        query.accountId());
   }));
 
   if (signatories.empty())
     return query_response_factory_->createErrorQueryResponse(
         ErrorQueryType::kNoSignatories,
-        fmt::format("{}, status: not found", query.toString()),
+        std::format("{}, status: not found", query.toString()),
         0,
         query_hash);
 
@@ -308,7 +311,7 @@ RocksDbSpecificQueryExecutor::getTransactionsFromBlock(uint64_t block_id,
   auto opt_block = block_store_.fetch(block_id);
   if (not opt_block) {
     return iroha::expected::makeError(
-        fmt::format("Failed to retrieve block with id {}", block_id));
+        std::format("Failed to retrieve block with id {}", block_id));
   }
   auto &block = opt_block.value();
 
@@ -316,7 +319,7 @@ RocksDbSpecificQueryExecutor::getTransactionsFromBlock(uint64_t block_id,
   auto const tx_id = tx_index;
   if (tx_id >= block_size)
     return iroha::expected::makeError(
-        fmt::format("Failed to retrieve transaction with id {} "
+        std::format("Failed to retrieve transaction with id {} "
                     "from block height {}.",
                     tx_id,
                     block_id));
@@ -451,11 +454,11 @@ RocksDbSpecificQueryExecutor::readTxs(
                  == shared_model::interface::Ordering::Field::kPosition);
 
       auto const &[tx_status, tx_height, tx_index, tx_ts] =
-          staticSplitId<4ull>(*result.template assumeValue(), "#");
+          staticSplitId<4ull>(*result.assumeValue(), "#");
 
       if (ordering_ptr->field
           == shared_model::interface::Ordering::Field::kCreatedTime) {
-        auto it = common.template seek(RocksDBPort::ColumnFamilyType::kWsv,
+        auto it = common.seek(RocksDBPort::ColumnFamilyType::kWsv,
                                        fmtstrings::kTransactionByTs,
                                        query.accountId(),
                                        tx_ts,
@@ -467,7 +470,7 @@ RocksDbSpecificQueryExecutor::readTxs(
                                         fmtstrings::kPathTransactionByTs,
                                         query.accountId());
       } else {
-        auto it = common.template seek(RocksDBPort::ColumnFamilyType::kWsv,
+        auto it = common.seek(RocksDBPort::ColumnFamilyType::kWsv,
                                        fmtstrings::kTransactionByPosition,
                                        query.accountId(),
                                        tx_height,
@@ -483,7 +486,7 @@ RocksDbSpecificQueryExecutor::readTxs(
   } else {
     if (ordering_ptr->field
         == shared_model::interface::Ordering::Field::kCreatedTime) {
-      auto it = common.template seek(RocksDBPort::ColumnFamilyType::kWsv,
+      auto it = common.seek(RocksDBPort::ColumnFamilyType::kWsv,
                                      fmtstrings::kTransactionByTsLowerBound,
                                      query.accountId(),
                                      bounds.tsFrom);
@@ -493,7 +496,7 @@ RocksDbSpecificQueryExecutor::readTxs(
                                       fmtstrings::kPathTransactionByTs,
                                       query.accountId());
     } else {
-      auto it = common.template seek(RocksDBPort::ColumnFamilyType::kWsv,
+      auto it = common.seek(RocksDBPort::ColumnFamilyType::kWsv,
                                      fmtstrings::kTransactionByHeight,
                                      query.accountId(),
                                      bounds.heightFrom);
@@ -506,7 +509,7 @@ RocksDbSpecificQueryExecutor::readTxs(
   }
 
   RDB_ERROR_CHECK(canExist(status, [&]() {
-    return fmt::format("Enumerate transactions for account {}",
+    return std::format("Enumerate transactions for account {}",
                        query.accountId());
   }));
 
@@ -571,7 +574,7 @@ operator()(
         expected::hasError(r))
       return query_response_factory_->createErrorQueryResponse(
           ErrorQueryType::kStatefulFailed,
-          fmt::format("Query: {}, message: {}",
+          std::format("Query: {}, message: {}",
                       query.toString(),
                       r.assumeError().description),
           ErrorCodes::kNoTransaction,
@@ -708,7 +711,7 @@ operator()(
       domain_id,
       account_name);
   RDB_ERROR_CHECK(canExist(status, [&] {
-    return fmt::format("Account {} assets", query.accountId());
+    return std::format("Account {} assets", query.accountId());
   }));
 
   if (assets.empty() and req_first_asset_id)
@@ -736,7 +739,7 @@ operator()(
       expected::hasError(r))
     return query_response_factory_->createErrorQueryResponse(
         ErrorQueryType::kNoAccountDetail,
-        fmt::format("Query: {}, message: {}",
+        std::format("Query: {}, message: {}",
                     query.toString(),
                     r.assumeError().description),
         r.assumeError().code,
@@ -853,7 +856,7 @@ operator()(
       expected::hasError(result))
     return query_response_factory_->createErrorQueryResponse(
         ErrorQueryType::kNoAsset,
-        fmt::format("Query: {}, message: {}",
+        std::format("Query: {}, message: {}",
                     query.toString(),
                     result.assumeError().description),
         result.assumeError().code,
@@ -965,11 +968,11 @@ operator()(
 
   auto status = enum_peers(fmtstrings::kPathPeers, false);
   RDB_ERROR_CHECK(
-      canExist(status, [&]() { return fmt::format("Enumerate peers"); }));
+      canExist(status, [&]() { return std::format("Enumerate peers"); }));
 
   status = enum_peers(fmtstrings::kPathSPeers, true);
   RDB_ERROR_CHECK(
-      canExist(status, [&]() { return fmt::format("Enumerate peers"); }));
+      canExist(status, [&]() { return std::format("Enumerate peers"); }));
 
   for (auto &peer : peers) {
     RDB_TRY_GET_VALUE(opt_tls,
@@ -997,23 +1000,96 @@ operator()(
     shared_model::interface::RolePermissionSet const &creator_permissions) {
   auto const &[_, creator_domain_id] = staticSplitId<2ull>(creator_id);
 
-  RDB_ERROR_CHECK(checkPermissions(creator_domain_id,
-                                   creator_domain_id,
-                                   creator_id,
-                                   creator_id,
-                                   creator_permissions,
-                                   Role::kGetAllEngineReceipts,
-                                   Role::kGetDomainEngineReceipts,
-                                   Role::kGetMyEngineReceipts));
+  // Resolve the transaction creator. Engine receipts are visible to the
+  // transaction creator (kGetMyEngineReceipts), to accounts inside the
+  // creator's domain (kGetDomainEngineReceipts) and to everyone
+  // (kGetAllEngineReceipts or kRoot) - the same rule the PostgreSQL
+  // backend applies through its has_perms column.
+  std::optional<shared_model::interface::types::AccountIdType> tx_creator;
+  std::unique_ptr<shared_model::interface::Transaction> tx;
+  uint64_t tx_height = 0;
+  size_t tx_index = 0;
+  const auto tx_hash = shared_model::crypto::Hash::fromHexString(query.txHash());
+  if (auto result =
+          forTransactionStatus<kDbOperation::kGet, kDbEntry::kCanExist>(
+              common, tx_hash);
+      expected::hasError(result)) {
+    return makeError<QueryExecutorResult>(
+        ErrorCodes::kGetReceipts,
+        "GetEngineReceipts failed: {}",
+        result.assumeError().description);
+  } else if (result.assumeValue() && result.assumeValue()->starts_with("T#")) {
+    auto const &[tx_status, height, index, ts, creator] =
+        staticSplitId<5>(*result.assumeValue(), "#");
+    auto parse = [](std::string_view text, auto &n) {
+      if (text.empty())
+        return false;
+      const auto end = text.data() + text.size();
+      const auto [ptr, ec] = std::from_chars(text.data(), end, n);
+      return ec == std::errc{} && ptr == end;
+    };
+    if (!parse(height, tx_height) || !parse(index, tx_index))
+      return makeError<QueryExecutorResult>(
+          ErrorCodes::kGetReceipts,
+          "Invalid transaction position for {}",
+          query.txHash());
+    if (!creator.empty()) {
+      tx_creator = creator;
+    } else {
+      tx = receiptTransaction(block_store_, tx_height, tx_hash, tx_index);
+      tx_creator = tx->creatorAccountId();
+    }
+  }
+
+  std::string_view tx_creator_domain;
+  if (tx_creator.has_value()) {
+    auto const &[tx_account_name, tx_domain_id] =
+        staticSplitId<2ull>(*tx_creator);
+    tx_creator_domain = tx_domain_id;
+  }
+
+  const bool can_see_all = creator_permissions.isSet(Role::kRoot)
+                           || creator_permissions.isSet(
+                               Role::kGetAllEngineReceipts);
+  const bool can_see_own = tx_creator.has_value()
+                           && *tx_creator == creator_id
+                           && creator_permissions.isSet(
+                               Role::kGetMyEngineReceipts);
+  const bool can_see_domain =
+      tx_creator.has_value()
+      && tx_creator_domain == creator_domain_id
+      && creator_permissions.isSet(Role::kGetDomainEngineReceipts);
+
+  if (not(can_see_all || can_see_own || can_see_domain)) {
+    return makeError<QueryExecutorResult>(
+        DbErrorCode::kErrorNoPermissions, "No permissions.");
+  }
+
+  // A transaction unknown to the block store cannot have engine receipts
+  // (matching the PostgreSQL target CTE, which yields no rows).
+  if (not tx_creator.has_value()) {
+    return query_response_factory_->createEngineReceiptsResponse(
+        {}, query_hash);
+  }
 
   std::vector<std::unique_ptr<shared_model::interface::EngineReceipt>> records;
 
   std::optional<std::string> error;
   auto status = enumerateKeysAndValues(
       common,
-      [&](auto, auto cid) {
+      [&](auto cmd_index_key, auto cid) {
         uint64_t call_id;
-        std::from_chars(cid.data(), cid.data() + cid.size(), call_id);
+        shared_model::interface::types::CommandIndexType cmd_index;
+        const auto call_end = cid.data() + cid.size();
+        const auto cmd_end = cmd_index_key.data() + cmd_index_key.size();
+        const auto call = std::from_chars(cid.data(), call_end, call_id);
+        const auto cmd =
+            std::from_chars(cmd_index_key.data(), cmd_end, cmd_index);
+        if (call.ec != std::errc{} || call.ptr != call_end
+            || cmd.ec != std::errc{} || cmd.ptr != cmd_end) {
+          error = "Invalid CallEngine receipt index";
+          return false;
+        }
 
         std::optional<shared_model::interface::types::EvmDataHexString> callee;
         std::optional<shared_model::interface::types::EvmDataHexString>
@@ -1025,9 +1101,9 @@ operator()(
                 forCallEngineCallResponse<kDbOperation::kGet,
                                           kDbEntry::kCanExist>(common, call_id);
             expected::hasError(result)) {
-          error = fmt::format("CallEngineResponse code: {}, failed: {}",
-                              result.template assumeError().code,
-                              result.template assumeError().description);
+          error = std::format("CallEngineResponse code: {}, failed: {}",
+                              result.assumeError().code,
+                              result.assumeError().description);
           return false;
         } else if (result.assumeValue()) {
           auto const &[callee_, response_] =
@@ -1040,21 +1116,31 @@ operator()(
                 forCallEngineDeploy<kDbOperation::kGet, kDbEntry::kCanExist>(
                     common, call_id);
             expected::hasError(result)) {
-          error = fmt::format("CallEngineDeploy code: {}, failed: {}",
-                              result.template assumeError().code,
-                              result.template assumeError().description);
+          error = std::format("CallEngineDeploy code: {}, failed: {}",
+                              result.assumeError().code,
+                              result.assumeError().description);
           return false;
         } else if (result.assumeValue()) {
           cantract_address = *result.assumeValue();
         }
 
+        if (!tx)
+          tx = receiptTransaction(block_store_, tx_height, tx_hash, tx_index);
         auto record = std::make_unique<shared_model::plain::EngineReceipt>(
-            0ull,  //*cmd_index
-            "",    // caller
+            cmd_index,
+            receiptCaller(*tx, cmd_index),
             callee,
             cantract_address,
             engine_response);
 
+        // Collect logs with their sequence numbers first: the storage
+        // keys are not numerically ordered, while the receipt contract
+        // (same as PostgreSQL's log_idx ordering) requires ascending
+        // log and topic positions.
+        std::vector<
+            std::pair<uint64_t,
+                      std::unique_ptr<shared_model::plain::EngineLog>>>
+            ordered_logs;
         auto logs_status = enumerateKeysAndValues(
             common,
             [&](auto, auto l) {
@@ -1063,38 +1149,52 @@ operator()(
               uint64_t log_id = std::stoull(
                   std::string(log_ix_str.data(), log_ix_str.size()));
 
-              auto log = std::make_unique<shared_model::plain::EngineLog>(
-                  shared_model::interface::types::EvmAddressHexString(
-                      address.data(), address.size()),
-                  shared_model::interface::types::EvmDataHexString(
-                      data.data(), data.size()));
-
+              std::vector<std::pair<uint64_t, std::string>> ordered_topics;
               auto topics_status = enumerateKeysAndValues(
                   common,
-                  [&](auto, auto t) {
+                  [&](auto topic_ix_key, auto t) {
+                    uint64_t topic_ix = 0;
+                    std::from_chars(topic_ix_key.data(),
+                                    topic_ix_key.data() + topic_ix_key.size(),
+                                    topic_ix);
                     auto tstr = t.ToStringView();
-                    log->addTopic(
-                        shared_model::interface::types::EvmTopicsHexString(
-                            tstr.data(), tstr.size()));
+                    ordered_topics.emplace_back(
+                        topic_ix, std::string(tstr.data(), tstr.size()));
                     return true;
                   },
                   RocksDBPort::ColumnFamilyType::kWsv,
                   fmtstrings::kPathEngineTopics,
                   log_id);
               if (!topics_status.ok()) {
-                error = fmt::format("enumerate CallEngineTopics failed.");
+                error = std::format("enumerate CallEngineTopics failed.");
                 return false;
               }
+              std::sort(ordered_topics.begin(), ordered_topics.end());
 
-              record->getMutableLogs().emplace_back(std::move(log));
+              auto log = std::make_unique<shared_model::plain::EngineLog>(
+                  shared_model::interface::types::EvmAddressHexString(
+                      address.data(), address.size()),
+                  shared_model::interface::types::EvmDataHexString(
+                      data.data(), data.size()));
+              for (auto const &[topic_ix, topic] : ordered_topics) {
+                log->addTopic(
+                    shared_model::interface::types::EvmTopicsHexString(
+                        topic.data(), topic.size()));
+              }
+              ordered_logs.emplace_back(log_id, std::move(log));
               return true;
             },
             RocksDBPort::ColumnFamilyType::kWsv,
             fmtstrings::kPathEngineLogs,
             call_id);
         if (!logs_status.ok()) {
-          error = fmt::format("enumerate CallEngineLogs failed.");
+          error = std::format("enumerate CallEngineLogs failed.");
           return false;
+        }
+
+        std::sort(ordered_logs.begin(), ordered_logs.end());
+        for (auto &[log_id, log] : ordered_logs) {
+          record->getMutableLogs().emplace_back(std::move(log));
         }
 
         records.emplace_back(std::move(record));
@@ -1102,15 +1202,23 @@ operator()(
       },
       RocksDBPort::ColumnFamilyType::kWsv,
       fmtstrings::kPathEngineCallIds,
-      query.txHash());
+      tx_hash.hex());
   RDB_ERROR_CHECK(canExist(status, [&] {
-    return fmt::format("PathEngineCallsIds enumeration failed: {}",
+    return std::format("PathEngineCallsIds enumeration failed: {}",
                        query.txHash());
   }));
 
   if (error)
     return makeError<QueryExecutorResult>(
         ErrorCodes::kGetReceipts, "GetEngineReceipts failed: {}", *error);
+
+  // Storage enumeration is lexicographic; emit receipts ordered by
+  // command index like the PostgreSQL backend does.
+  std::sort(records.begin(),
+            records.end(),
+            [](auto const &lhs, auto const &rhs) {
+              return lhs->getCommandIndex() < rhs->getCommandIndex();
+            });
 
   return query_response_factory_->createEngineReceiptsResponse(records,
                                                                query_hash);

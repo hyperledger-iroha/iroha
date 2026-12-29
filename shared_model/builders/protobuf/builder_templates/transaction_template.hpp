@@ -10,6 +10,8 @@
 
 #include <boost/range/algorithm/for_each.hpp>
 
+#include <optional>
+
 #include "commands.pb.h"
 #include "primitive.pb.h"
 #include "transaction.pb.h"
@@ -304,6 +306,26 @@ namespace shared_model {
           command->set_account_id(account_id);
           command->set_key(key);
           command->set_value(value);
+        });
+      }
+
+      auto compareAndSetAccountDetail(
+          const interface::types::AccountIdType &account_id,
+          const interface::types::AccountDetailKeyType &key,
+          const interface::types::AccountDetailValueType &value,
+          const std::optional<interface::types::AccountDetailValueType>
+              &old_value,
+          bool check_empty) const {
+        return addCommand([&](auto proto_command) {
+          auto command =
+              proto_command->mutable_compare_and_set_account_detail();
+          command->set_account_id(account_id);
+          command->set_key(key);
+          command->set_value(value);
+          if (old_value.has_value()) {
+            command->set_old_value(*old_value);
+          }
+          command->set_check_empty(check_empty);
         });
       }
 

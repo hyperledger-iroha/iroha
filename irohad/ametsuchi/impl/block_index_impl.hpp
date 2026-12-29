@@ -32,7 +32,7 @@ namespace iroha {
       BlockIndexImpl(std::unique_ptr<Indexer> indexer, logger::LoggerPtr log);
 
       /// Index a block.
-      void index(const shared_model::interface::Block &block) override;
+      bool index(const shared_model::interface::Block &block) override;
 
      private:
       /// Index a transaction.

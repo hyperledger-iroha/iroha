@@ -29,9 +29,9 @@ func NewIrohaStorage(storage unsafe.Pointer) *IrohaStorage {
 func handleIrohaCallResult(result C.Iroha_Result) (*string, error) {
 	switch result.which {
 	case C.Iroha_Result_Type_Value:
-		return result.data.toStringAndRelease(), nil
+		return charBufferToStringAndRelease(&result.data), nil
 	case C.Iroha_Result_Type_Error:
-		err_str := result.data.toStringAndRelease()
+		err_str := charBufferToStringAndRelease(&result.data)
 		if err_str != nil {
 			return nil, errors.Errorf(errors.Codes.ExecutionReverted, *err_str)
 		}
@@ -41,7 +41,7 @@ func handleIrohaCallResult(result C.Iroha_Result) (*string, error) {
 
 func (st *IrohaStorage) GetAccount(address crypto.Address) (*acm.Account, error) {
 	cAddress := MakeIrohaCharBuffer(address.String())
-	defer cAddress.free()
+	defer charBufferFree(cAddress)
 	accountBytesHex, err := handleIrohaCallResult(C.Iroha_GetAccount(st.storage, *cAddress))
 
 	if err != nil {
@@ -85,9 +85,9 @@ func (st *IrohaStorage) UpdateAccount(account *acm.Account) error {
 	}
 
 	cAddress := MakeIrohaCharBuffer(account.GetAddress().String())
-	defer cAddress.free()
+	defer charBufferFree(cAddress)
 	cAccount := MakeIrohaCharBuffer(hex.EncodeToString(marshalledData))
-	defer cAccount.free()
+	defer charBufferFree(cAccount)
 	_, err = handleIrohaCallResult(C.Iroha_UpdateAccount(st.storage, *cAddress, *cAccount))
 
 	if err != nil {
@@ -99,7 +99,7 @@ func (st *IrohaStorage) UpdateAccount(account *acm.Account) error {
 
 func (st *IrohaStorage) RemoveAccount(address crypto.Address) error {
 	cAddress := MakeIrohaCharBuffer(address.String())
-	defer cAddress.free()
+	defer charBufferFree(cAddress)
 	_, err := handleIrohaCallResult(C.Iroha_RemoveAccount(st.storage, *cAddress))
 
 	if err != nil {
@@ -111,9 +111,9 @@ func (st *IrohaStorage) RemoveAccount(address crypto.Address) error {
 
 func (st *IrohaStorage) GetStorage(address crypto.Address, key binary.Word256) ([]byte, error) {
 	cAddress := MakeIrohaCharBuffer(address.String())
-	defer cAddress.free()
+	defer charBufferFree(cAddress)
 	cKey := MakeIrohaCharBuffer(hex.EncodeToString(key.Bytes()))
-	defer cKey.free()
+	defer charBufferFree(cKey)
 	valueHex, err := handleIrohaCallResult(C.Iroha_GetStorage(st.storage, *cAddress, *cKey))
 
 	if err != nil {
@@ -129,11 +129,11 @@ func (st *IrohaStorage) GetStorage(address crypto.Address, key binary.Word256) (
 
 func (st *IrohaStorage) SetStorage(address crypto.Address, key binary.Word256, value []byte) error {
 	cAddress := MakeIrohaCharBuffer(address.String())
-	defer cAddress.free()
+	defer charBufferFree(cAddress)
 	cKey := MakeIrohaCharBuffer(hex.EncodeToString(key.Bytes()))
-	defer cKey.free()
+	defer charBufferFree(cKey)
 	cValue := MakeIrohaCharBuffer(hex.EncodeToString(value))
-	defer cValue.free()
+	defer charBufferFree(cValue)
 	_, err := handleIrohaCallResult(C.Iroha_SetStorage(st.storage, *cAddress, *cKey, *cValue))
 
 	if err != nil {
@@ -145,9 +145,9 @@ func (st *IrohaStorage) SetStorage(address crypto.Address, key binary.Word256, v
 
 func (st *IrohaStorage) StoreTxReceipt(address crypto.Address, hex_data []byte, topics []binary.Word256) error {
 	cAddress := MakeIrohaCharBuffer(address.String())
-	defer cAddress.free()
+	defer charBufferFree(cAddress)
 	cData := MakeIrohaCharBuffer(hex.EncodeToString(hex_data))
-	defer cData.free()
+	defer charBufferFree(cData)
 	cTopics := MakeIrohaCharBufferArray(topics)
 	defer cTopics.free()
 	_, err := handleIrohaCallResult(C.Iroha_StoreLog(st.storage, *cAddress, *cData, *cTopics.cArray))

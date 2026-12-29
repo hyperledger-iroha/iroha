@@ -5,7 +5,6 @@
 
 #include "interactive/interactive_cli.hpp"
 
-#include <ciso646>
 #include <utility>
 
 #include "logger/logger_manager.hpp"
@@ -36,30 +35,31 @@ namespace iroha_cli {
         const std::string &default_peer_ip,
         int default_port,
         uint64_t qry_counter,
-        const std::shared_ptr<iroha::model::ModelCryptoProvider> &provider,
+        const iroha::keypair_t &keypair,
         logger::LoggerManagerTreePtr response_handler_log_manager,
         logger::LoggerPtr pb_qry_factory_log,
         logger::LoggerPtr json_qry_factory_log,
-        logger::LoggerManagerTreePtr log_manager)
+        logger::LoggerManagerTreePtr log_manager,
+        const std::optional<iroha_lib::TlsOptions> &tls)
         : creator_(account_name),
           tx_cli_(creator_,
                   default_peer_ip,
                   default_port,
-                  provider,
+                  keypair,
                   response_handler_log_manager,
-                  pb_qry_factory_log,
-                  log_manager->getChild("Transaction")->getLogger()),
+                  log_manager->getChild("Transaction")->getLogger(),
+                  tls),
           query_cli_(creator_,
                      default_peer_ip,
                      default_port,
                      qry_counter,
-                     provider,
+                     keypair,
                      std::move(response_handler_log_manager),
                      pb_qry_factory_log,
                      std::move(json_qry_factory_log),
-                     log_manager->getChild("Query")->getLogger()),
-          statusCli_(
-              default_peer_ip, default_port, std::move(pb_qry_factory_log)) {
+                     log_manager->getChild("Query")->getLogger(),
+                     tls),
+          statusCli_(default_peer_ip, default_port, tls) {
       assign_main_handlers();
     }
 

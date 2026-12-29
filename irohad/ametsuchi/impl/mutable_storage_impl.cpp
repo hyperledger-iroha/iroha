@@ -5,8 +5,7 @@
 
 #include "ametsuchi/impl/mutable_storage_impl.hpp"
 
-#include <fmt/core.h>
-#include <boost/variant/apply_visitor.hpp>
+#include <variant>
 #include <stdexcept>
 #include "ametsuchi/command_executor.hpp"
 #include "ametsuchi/impl/block_index_impl.hpp"
@@ -21,6 +20,7 @@
 #include "interfaces/iroha_internal/block.hpp"
 #include "logger/logger.hpp"
 #include "logger/logger_manager.hpp"
+#include "common/std_format.hpp"
 
 namespace iroha::ametsuchi {
 
@@ -33,16 +33,19 @@ namespace iroha::ametsuchi {
       std::unique_ptr<BlockStorage> block_storage,
       logger::LoggerManagerTreePtr log_manager)
       : ledger_state_(std::move(ledger_state)),
+        initial_height_(ledger_state_ ? (*ledger_state_)->top_block_info.height
+                                      : 0),
         db_tx_(command_executor->dbSession()),
         wsv_command_(std::move(wsv_command)),
         peer_query_(std::move(peer_query)),
         block_index_(std::move(block_index)),
         transaction_executor_(
-            std::make_unique<TransactionExecutor>(std::move(command_executor))),
+            std::make_unique<TransactionExecutor>(command_executor)),
         block_storage_(std::move(block_storage)),
         committed(false),
         log_(log_manager->getLogger()) {
     db_tx_.begin();
+    command_executor->setReceiptStaging(block_storage_);
   }
 
   bool MutableStorageImpl::applyBlockIf(
@@ -75,8 +78,9 @@ namespace iroha::ametsuchi {
         return false;
       }
 
-      block_storage_->insert(block);
-      block_index_->index(*block);
+      if (not block_index_->index(*block)) {
+        return false;
+      }
 
       boost::optional<
           std::vector<std::shared_ptr<shared_model::interface::Peer>>>
@@ -89,6 +93,11 @@ namespace iroha::ametsuchi {
           return false;
         }
 
+      // Failed indexing or peer reads must not leave a block staged for commit.
+      if (not block_storage_->insert(block)) {
+        log_->error("Failed to stage block {}", block->height());
+        return false;
+      }
       ledger_state_ = std::make_shared<const LedgerState>(
           std::move(*(opt_ledger_peers[0])),  // peers
           std::move(*(opt_ledger_peers[1])),  // syncing peers
@@ -136,32 +145,60 @@ namespace iroha::ametsuchi {
     return ledger_state_;
   }
 
-  expected::Result<MutableStorage::CommitResult, std::string>
+  std::optional<iroha::TopBlockInfo> MutableStorageImpl::getTopBlockInfo()
+      const {
+    if (not ledger_state_) {
+      return std::nullopt;
+    }
+    return (*ledger_state_)->top_block_info;
+  }
+
+  expected::Result<MutableStorage::CommitResult, MutableStorage::CommitError>
   MutableStorageImpl::commit(BlockStorage &block_storage) && {
     if (committed) {
       assert(not committed);
-      return "Tried to commit mutable storage twice.";
+      return CommitError{"Tried to commit mutable storage twice."};
     }
     if (not ledger_state_) {
-      return "Tried to commit mutable storage with no blocks applied.";
+      return CommitError{
+          "Tried to commit mutable storage with no blocks applied."};
     }
-    return block_storage_->forEach([&block_storage](auto const &block)
-                                       -> expected::Result<void, std::string> {
+    auto append =
+        [this, &block_storage](
+            auto const &block) -> expected::Result<void, std::string> {
       if (not block_storage.insert(block)) {
-        return fmt::format("Failed to insert block {}", *block);
+        // A previous attempt can persist the block and then fail its WSV
+        // commit. Only the exact ledger block makes this append idempotent.
+        if (block->height() <= initial_height_) {
+          return std::format("Block {} was already applied", block->height());
+        }
+        try {
+          auto stored = block_storage.fetch(block->height());
+          if (stored && *stored && (*stored)->height() == block->height()
+              && (*stored)->hash() == block->hash()) {
+            return {};
+          }
+        } catch (const std::exception &e) {
+          return std::format("Could not verify existing block {}: {}",
+                             block->height(),
+                             e.what());
+        }
+        return std::format("Failed to insert block {}", *block);
       }
       return {};
-    }) | [this]()
-               -> expected::Result<MutableStorage::CommitResult, std::string> {
-      try {
-        db_tx_.commit();
-        committed = true;
-      } catch (std::exception &e) {
-        return expected::makeError(e.what());
-      }
-      return MutableStorage::CommitResult{ledger_state_.value(),
-                                          std::move(block_storage_)};
     };
+    auto inserts = block_storage_->forEach(append);
+    if (expected::hasError(inserts)) {
+      return CommitError{std::move(inserts).assumeError()};
+    }
+    try {
+      db_tx_.commit();
+      committed = true;
+    } catch (const std::exception &e) {
+      // ROLLBACK on a reconnected session cannot undo a successful COMMIT.
+      return CommitError{e.what(), true};
+    }
+    return CommitResult{ledger_state_.value(), std::move(block_storage_)};
   }
 
   MutableStorageImpl::~MutableStorageImpl() {

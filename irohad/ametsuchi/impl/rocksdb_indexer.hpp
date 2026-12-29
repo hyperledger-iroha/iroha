@@ -6,10 +6,12 @@
 #ifndef AMETSUCHI_ROCKSDB_INDEXER_HPP
 #define AMETSUCHI_ROCKSDB_INDEXER_HPP
 
-#include "ametsuchi/indexer.hpp"
-
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#include "ametsuchi/indexer.hpp"
 
 namespace iroha::ametsuchi {
 
@@ -20,10 +22,11 @@ namespace iroha::ametsuchi {
    public:
     RocksDBIndexer(std::shared_ptr<RocksDBContext> db_context);
 
-    void committedTxHash(const TxPosition &position,
-                         shared_model::interface::types::TimestampType const ts,
-                         const shared_model::interface::types::HashType
-                             &committed_tx_hash) override;
+    void committedTxHash(
+        const TxPosition &position,
+        shared_model::interface::types::TimestampType const ts,
+        const shared_model::interface::types::HashType &committed_tx_hash,
+        const shared_model::interface::types::AccountIdType &creator) override;
 
     void rejectedTxHash(const TxPosition &position,
                         shared_model::interface::types::TimestampType const ts,
@@ -46,7 +49,7 @@ namespace iroha::ametsuchi {
     void txHashStatus(const TxPosition &position,
                       shared_model::interface::types::TimestampType const ts,
                       const shared_model::interface::types::HashType &tx_hash,
-                      bool is_committed);
+                      std::optional<std::string_view> creator);
   };
 
 }  // namespace iroha::ametsuchi

@@ -69,6 +69,8 @@ namespace iroha {
           bool do_validation) override;
 
       void skipChanges() override;
+      void setReceiptStaging(
+          std::weak_ptr<const BlockStorage> staging) override;
 
       DatabaseTransaction &dbSession() override;
 

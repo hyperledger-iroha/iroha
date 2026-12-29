@@ -6,6 +6,8 @@
 #ifndef IROHA_AMETSUCHI_COMMAND_EXECUTOR_HPP
 #define IROHA_AMETSUCHI_COMMAND_EXECUTOR_HPP
 
+#include <memory>
+
 #include "ametsuchi/impl/db_transaction.hpp"
 #include "common/result.hpp"
 #include "interfaces/common_objects/types.hpp"
@@ -18,6 +20,7 @@ namespace shared_model {
 
 namespace iroha {
   namespace ametsuchi {
+    class BlockStorage;
 
     /**
      * Error for command execution or validation
@@ -58,6 +61,8 @@ namespace iroha {
           bool do_validation) = 0;
 
       virtual void skipChanges() = 0;
+      virtual void setReceiptStaging(
+          std::weak_ptr<const BlockStorage> staging) = 0;
 
       virtual DatabaseTransaction &dbSession() = 0;
     };

@@ -29,6 +29,9 @@ namespace iroha::ametsuchi {
         const shared_model::crypto::Hash &hash) override;
 
    private:
+    boost::optional<std::unique_ptr<shared_model::interface::Block>> fetchBlock(
+        shared_model::interface::types::HeightType height) const override;
+
     std::unique_ptr<soci::session> psql_;
     soci::session &sql_;
   };

@@ -1,0 +1,6 @@
+**
+!vcpkg/
+!vcpkg/**
+!docker/
+!docker/develop/
+!docker/develop/requirements-hashes.txt

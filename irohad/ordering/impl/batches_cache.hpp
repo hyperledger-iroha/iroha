@@ -155,6 +155,7 @@ namespace iroha::ordering {
     BatchesContext batches_cache_, used_batches_cache_;
 
     std::shared_ptr<utils::ReadWriteObject<MSTState, std::mutex>> mst_state_;
+    bool const mst_enabled_;
 
     /**
      * MST functions
@@ -171,7 +172,8 @@ namespace iroha::ordering {
     BatchesCache(BatchesCache const &) = delete;
     BatchesCache &operator=(BatchesCache const &) = delete;
     BatchesCache(std::chrono::minutes const &expiration_range =
-                     std::chrono::minutes(24 * 60));
+                     std::chrono::minutes(24 * 60),
+                 bool mst_enabled = true);
 
     uint64_t insert(
         std::shared_ptr<shared_model::interface::TransactionBatch> const

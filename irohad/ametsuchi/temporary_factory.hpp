@@ -9,6 +9,10 @@
 #include <memory>
 #include "common/result.hpp"
 
+namespace shared_model::interface {
+  class Block;
+}
+
 namespace iroha {
   namespace ametsuchi {
 
@@ -22,18 +26,20 @@ namespace iroha {
        * Temporary state will be not committed and will be erased on destructor
        * call.
        * Temporary state might be used for transaction validation.
-       * @return Created temporary wsv.
+       * @return A temporary WSV, or nullptr if the current state is unresolved
+       * and cannot safely be used for validation.
        */
       virtual std::unique_ptr<TemporaryWsv> createTemporaryWsv(
           std::shared_ptr<CommandExecutor> command_executor) = 0;
 
       /**
        * Prepare state which was accumulated in temporary WSV.
-       * After preparation, this state is not visible until commited.
-       *
-       * @param wsv - state which will be prepared.
+       * Prepare the block index and tip in the same transaction as the
+       * executed commands. None of these changes are visible until commit.
        */
-      virtual void prepareBlock(std::unique_ptr<TemporaryWsv> wsv) = 0;
+      virtual void prepareBlock(
+          std::unique_ptr<TemporaryWsv> wsv,
+          const shared_model::interface::Block &block) = 0;
 
       virtual ~TemporaryFactory() = default;
     };

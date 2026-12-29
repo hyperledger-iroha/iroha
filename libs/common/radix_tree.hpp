@@ -6,6 +6,7 @@
 #ifndef IROHA_RADIX_TREE_HPP
 #define IROHA_RADIX_TREE_HPP
 
+#include <cstring>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -109,7 +110,7 @@ namespace iroha {
 
     template <typename... Args>
     Node *reinit(Node *const what, Args &&... args) const {
-      what->data.template emplace(std::forward<Args>(args)...);
+      what->data.emplace(std::forward<Args>(args)...);
       return what;
     }
 

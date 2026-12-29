@@ -27,6 +27,7 @@ namespace iroha::cache {
      * @param pointer to the data to be inserted
      */
     void insert(DataPointer data) {
+      std::lock_guard lock{mutex_};
       stored_data_ = std::move(data);
     }
 
@@ -35,6 +36,7 @@ namespace iroha::cache {
      * @return pointer to the stored data
      */
     DataPointer get() const {
+      std::lock_guard lock{mutex_};
       return stored_data_;
     }
 
@@ -42,10 +44,12 @@ namespace iroha::cache {
      * Delete data inside the cache
      */
     void release() {
+      std::lock_guard lock{mutex_};
       stored_data_.reset();
     }
 
    private:
+    mutable std::mutex mutex_;
     DataPointer stored_data_;
   };
 

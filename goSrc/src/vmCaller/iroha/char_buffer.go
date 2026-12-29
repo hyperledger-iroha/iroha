@@ -20,16 +20,16 @@ func MakeIrohaCharBuffer(data string) *C.Iroha_CharBuffer {
 	}
 }
 
-func (buf *C.Iroha_CharBuffer) free() {
+func charBufferFree(buf *C.Iroha_CharBuffer) {
 	C.free(unsafe.Pointer(buf.data))
 	buf.data = nil // not really needed but may save some hair on head
 }
 
-func (buf *C.Iroha_CharBuffer) toStringAndRelease() *string {
+func charBufferToStringAndRelease(buf *C.Iroha_CharBuffer) *string {
 	if buf.data == nil {
 		return nil
 	}
-	defer buf.free()
+	defer charBufferFree(buf)
 	result := C.GoStringN(buf.data, C.int(buf.size))
 	return &result
 }

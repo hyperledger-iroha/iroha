@@ -41,7 +41,7 @@ testing::Matcher<LogData const &> logIs(LogData const &log) {
   using namespace testing;
   return AllOf(Field(&LogData::address, log.address),
                Field(&LogData::data, log.data),
-               Field(&LogData::topics, UnorderedElementsAreArray(log.topics)));
+               Field(&LogData::topics, ElementsAreArray(log.topics)));
 }
 
 class PostgresBurrowStorageTest : public testing::Test {
@@ -66,7 +66,7 @@ class PostgresBurrowStorageTest : public testing::Test {
     std::string topic;
     soci::statement topic_stmt = (sql_->prepare << "select topic "
                                                    "from burrow_tx_logs_topics "
-                                                   "where log_idx = :log_idx",
+                                                   "where log_idx = :log_idx order by topic_index",
                                   soci::into(topic),
                                   soci::use(log_idx, "log_idx"));
     topic_stmt.execute();
@@ -120,7 +120,7 @@ class PostgresBurrowStorageTest : public testing::Test {
 
 TEST_F(PostgresBurrowStorageTest, Store2LogsWithNoTopics) {
   // given
-  const std::string addr{"mytischi"};
+  const std::string addr{"aBcD"};
   const std::string data1{"achtung"};
   const std::string data2{"semki"};
 
@@ -133,7 +133,7 @@ TEST_F(PostgresBurrowStorageTest, Store2LogsWithNoTopics) {
 
   // then
   checkEngineCalls();
-  checkLogs({log1, log2});
+  checkLogs({LogData{"abcd", data1, {}}, LogData{"abcd", data2, {}}});
 }
 
 TEST_F(PostgresBurrowStorageTest, StoreLogWith3Topics) {
@@ -144,7 +144,7 @@ TEST_F(PostgresBurrowStorageTest, StoreLogWith3Topics) {
   const std::string topic2{"stop"};
   const std::string topic3{"musorok"};
 
-  const LogData log1{addr, data, {topic1, topic2, topic3}};
+  const LogData log1{addr, data, {topic3, topic1, topic2, topic1}};
 
   // when
   IROHA_ASSERT_RESULT_VALUE(storeLog(log1));

@@ -15,6 +15,7 @@ while test $# -gt 0 ;do
         -pg_opt)           PG_OPT="$2";           shift ;;
         -bin_dir)          BIN_DIR="$2";          shift ;;
         -iroha_wsv_diff)      iroha_wsv_diff="$2";      shift ;;
+        -rocksdb_ldb)         rocksdb_ldb="$2";         shift ;;
         -irohad)           IROHAD="$2";           shift ;;
         -iroha_migrate)   iroha_migrate="$2";   shift ;;
         -filter)           FILTER="$2";           shift ;;
@@ -45,7 +46,7 @@ echo '----------------------------------------------------'
 
 psql_with_params(){
     # set -x
-    psql $(printf -- '--%s ' ${PG_OPT/password=*/})
+    psql -v ON_ERROR_STOP=1 $(printf -- '--%s ' ${PG_OPT/password=*/})
 }
 
 ######################################################
@@ -141,6 +142,58 @@ END
 ######################################################
 ## ToDo edit someting in rocksdb than check and see error
 ######################################################
+
+test_partial_engine_schema_DESCRIPTION="An unreadable receipt index must not be reported as an empty Burrow state."
+test_partial_engine_schema()(
+    set -euo pipefail
+    psql_with_params <<< 'ALTER TABLE engine_calls RENAME TO hidden_engine_calls'
+    trap 'psql_with_params <<< "ALTER TABLE hidden_engine_calls RENAME TO engine_calls"' EXIT
+    if "$iroha_wsv_diff" -pg_opt "$PG_OPT" -rocksdb_path "$ROCKSDB_PATH" >partial.log 2>&1; then
+        echo "Compared an incomplete engine schema" >&2
+        exit 1
+    fi
+    grep -F 'postgres WSV read incomplete' partial.log
+)
+
+test_legacy_topic_order_DESCRIPTION="Physical row order is not proof of topic order in an unmigrated WSV."
+test_legacy_topic_order()(
+    set -euo pipefail
+    psql_with_params <<'END'
+BEGIN;
+ALTER TABLE burrow_tx_logs_topics RENAME TO saved_positioned_topics;
+CREATE TABLE burrow_tx_logs_topics (log_idx integer, topic text);
+INSERT INTO burrow_tx_logs_topics VALUES (9, 'bb'), (9, 'aa');
+COMMIT;
+END
+    trap 'psql_with_params <<< "BEGIN; DROP TABLE burrow_tx_logs_topics; ALTER TABLE saved_positioned_topics RENAME TO burrow_tx_logs_topics; COMMIT;"' EXIT
+    if "$iroha_wsv_diff" -pg_opt "$PG_OPT" -rocksdb_path "$ROCKSDB_PATH" >legacy-order.log 2>&1; then
+        echo "Certified ambiguous legacy topics" >&2
+        exit 1
+    fi
+    grep -F 'Missing or ambiguous Burrow topic position' legacy-order.log
+)
+
+test_legacy_rocks_log_order_DESCRIPTION="Legacy timestamp keys must not determine RocksDB log emission order."
+test_legacy_rocks_log_order()(
+    set -euo pipefail
+    work=$(mktemp -d)
+    trap 'rm -r -- "$work"' EXIT
+    ldb=${rocksdb_ldb:-"$BIN_DIR/../test_bin/test_rocksdb_ldb"}
+    checker=$(realpath "$iroha_wsv_diff")
+    "$ldb" --db="$ROCKSDB_PATH" checkpoint --checkpoint_dir="$work/rocks"
+    hash=$(printf 'f%.0s' {1..64})
+    "$ldb" --db="$work/rocks" --column_family=wsv batchput \
+        "wEe/$hash//0/" 7777 'wEW/7777/' aabb \
+        'wEy/7777//10000/' '9#abcd#01' 'wEy/7777//9000/' '10#abcd#02'
+    cd "$work"
+    if "$checker" -pg_opt "$PG_OPT" -rocksdb_path "$work/rocks" >comparison.log 2>&1; then
+        echo "A RocksDB-only receipt was reported equal to PostgreSQL" >&2
+        exit 1
+    fi
+    grep -F '~~~ WSV-s DIFFER!!!' comparison.log
+    grep -Fx "  log|$hash|0|0|abcd|01" rockdb.wsv
+    grep -Fx "  log|$hash|0|1|abcd|02" rockdb.wsv
+)
 
 ## Run all tests, i.e. functions whose name begins with 'test', order of declaration is important
 ## Take all functions whose names begin with 'test' in order of declaration

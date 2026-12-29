@@ -6,6 +6,10 @@
 #ifndef IROHA_CLI_INTERACTIVE_CLI_HPP
 #define IROHA_CLI_INTERACTIVE_CLI_HPP
 
+#include <optional>
+
+#include "crypto/keypair.hpp"
+#include "grpc_client/GrpcClient.hpp"
 #include "interactive/interactive_query_cli.hpp"
 #include "interactive/interactive_status_cli.hpp"
 #include "interactive/interactive_transaction_cli.hpp"
@@ -22,22 +26,24 @@ namespace iroha_cli {
        * @param default_peer_ip default peer ip to send transactions/query
        * @param default_port default port of peer's Iroha Torii
        * @param qry_counter synchronized nonce for sending queries
-       * @param provider crypto provider to make signatures
+       * @param keypair keypair of the account used for signing
        * @param response_handler_log_manager for ResponseHandler messages
        * @param pb_qry_factory_log for PbQueryFactory mesages
        * @param json_qry_factory_log for JsonQueryFactory mesages
        * @param log_manager log manager for interactive CLIs
+       * @param tls optional TLS settings for the connection to the peer
        */
       InteractiveCli(
           const std::string &account_name,
           const std::string &default_peer_ip,
           int default_port,
           uint64_t qry_counter,
-          const std::shared_ptr<iroha::model::ModelCryptoProvider> &provider,
+          const iroha::keypair_t &keypair,
           logger::LoggerManagerTreePtr response_handler_log_manager,
           logger::LoggerPtr pb_qry_factory_log,
           logger::LoggerPtr json_qry_factory_log,
-          logger::LoggerManagerTreePtr log_manager);
+          logger::LoggerManagerTreePtr log_manager,
+          const std::optional<iroha_lib::TlsOptions> &tls = std::nullopt);
       /**
        * Run interactive cli. Print menu and parse commands
        */

@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include "framework/integration_framework/integration_test_framework.hpp"
 #include "integration/acceptance/acceptance_fixture.hpp"
+#include "integration/acceptance/torii_error_check.hpp"
 #include "instantiate_test_suite.hpp"
 
 using namespace integration_framework;
@@ -78,19 +79,10 @@ TEST_P(CreateDomain, NoPermissions) {
  */
 TEST_P(CreateDomain, NoRole) {
   const std::string nonexistent_role = "asdf";
-    IntegrationTestFramework(1, GetParam())
-        .setInitialState(kAdminKeypair)
-        .sendTx(makeUserWithPerms())
-        .skipProposal()
-        .skipVerifiedProposal()
-        .skipBlock()
-        .sendTx(complete(baseTx().createDomain(kNewDomain, nonexistent_role)))
-        .skipProposal()
-        .checkVerifiedProposal([](auto &proposal) {
-          ASSERT_EQ(proposal->transactions().size(), 0);
-        })
-        .checkBlock(
-            [](auto block) { ASSERT_EQ(block->transactions().size(), 0); });
+  IntegrationTestFramework itf(1, GetParam());
+  itf.setInitialState(kAdminKeypair).sendTxAwait(makeUserWithPerms(), CHECK_TXS_QUANTITY(1));
+  expectToriiCommandError(itf.toriiPort(), complete(baseTx().createDomain(kNewDomain, nonexistent_role)), "CreateDomain", 4);
+  itf.checkBlock(CHECK_TXS_QUANTITY(0));
 }
 
 /**
@@ -102,19 +94,10 @@ TEST_P(CreateDomain, NoRole) {
  * @then verified proposal is empty
  */
 TEST_P(CreateDomain, ExistingName) {
-    IntegrationTestFramework(1, GetParam())
-        .setInitialState(kAdminKeypair)
-        .sendTx(makeUserWithPerms())
-        .skipProposal()
-        .skipVerifiedProposal()
-        .skipBlock()
-        .sendTx(complete(baseTx().createDomain(kDomain, kRole)))
-        .skipProposal()
-        .checkVerifiedProposal([](auto &proposal) {
-          ASSERT_EQ(proposal->transactions().size(), 0);
-        })
-        .checkBlock(
-            [](auto block) { ASSERT_EQ(block->transactions().size(), 0); });
+  IntegrationTestFramework itf(1, GetParam());
+  itf.setInitialState(kAdminKeypair).sendTxAwait(makeUserWithPerms(), CHECK_TXS_QUANTITY(1));
+  expectToriiCommandError(itf.toriiPort(), complete(baseTx().createDomain(kDomain, kRole)), "CreateDomain", 3);
+  itf.checkBlock(CHECK_TXS_QUANTITY(0));
 }
 
 /**

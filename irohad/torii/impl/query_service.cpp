@@ -5,6 +5,8 @@
 
 #include "torii/query_service.hpp"
 
+#include <chrono>
+
 #include "backend/protobuf/block.hpp"
 #include "backend/protobuf/query_responses/proto_block_query_response.hpp"
 #include "backend/protobuf/query_responses/proto_query_response.hpp"
@@ -15,6 +17,7 @@
 #include "main/subscription.hpp"
 #include "subscription/scheduler_impl.hpp"
 #include "validators/default_validator.hpp"
+#include "common/std_format.hpp"
 
 using iroha::torii::QueryService;
 
@@ -40,6 +43,7 @@ void QueryService::Find(iroha::protocol::Query const &request,
 
   if (cache_.findItem(hash)) {
     // Query was already processed
+    response.set_query_hash(hash.hex());
     response.mutable_error_response()->set_reason(
         iroha::protocol::ErrorResponse::STATELESS_INVALID);
     return;
@@ -125,7 +129,7 @@ grpc::Status QueryService::FetchCommits(
     return grpc::Status::OK;
   }
 
-  std::string client_id = fmt::format("Peer: '{}'", context->peer());
+  std::string client_id = std::format("Peer: '{}'", context->peer());
 
   auto scheduler = std::make_shared<iroha::subscription::SchedulerBase>();
   auto tid = iroha::getSubscription()->dispatcher()->bind(scheduler);
@@ -161,6 +165,21 @@ grpc::Status QueryService::FetchCommits(
                   return;
                 }
               });
+
+  // The subscription callback above only runs when a new block arrives.
+  // Poll the RPC context as well, so that the handler terminates after
+  // the client disconnects even if no further blocks are produced.
+  // Otherwise scheduler->process() would block forever and prevent the
+  // node from shutting down cleanly.
+  scheduler->repeat(
+      std::chrono::milliseconds(100),
+      [&] {
+        if (context->IsCancelled()) {
+          log_->debug("client unsubscribed from block stream, {}", client_id);
+          scheduler->dispose();
+        }
+      },
+      [] { return true; });
 
   scheduler->process();
 

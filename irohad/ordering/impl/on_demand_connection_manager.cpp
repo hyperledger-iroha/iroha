@@ -5,6 +5,8 @@
 
 #include "ordering/impl/on_demand_connection_manager.hpp"
 
+#include <mutex>
+
 #include "common/result.hpp"
 #include "interfaces/common_objects/peer.hpp"
 #include "interfaces/iroha_internal/proposal.hpp"

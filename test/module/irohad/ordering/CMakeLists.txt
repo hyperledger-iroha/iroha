@@ -59,3 +59,18 @@ target_link_libraries(mst_notification_test
     shared_model_interfaces_factories
     sync_subscription
     )
+
+# NOTE: mst_expiration_test requires async_subscription because it relies on
+# dispatcher repeat tasks (BatchesCache expiration check runs every 10s),
+# which SyncDispatcher executes only once at registration time.
+addtest(mst_expiration_test mst_expiration_test.cpp)
+target_link_libraries(mst_expiration_test
+    batches_cache
+    on_demand_ordering_service
+    ametsuchi
+    test_logger
+    shared_model_default_builders
+    shared_model_stateless_validation
+    shared_model_interfaces_factories
+    async_subscription
+    )

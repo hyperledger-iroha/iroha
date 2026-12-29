@@ -8,6 +8,11 @@
 # default benchmark path is build/benchmark_bin
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/benchmark_bin)
 
+add_executable(bm_committed_block_reads bm_committed_block_reads.cpp)
+target_link_libraries(bm_committed_block_reads ametsuchi test_logger sync_subscription)
+target_compile_definitions(bm_committed_block_reads PRIVATE
+    BLOCK_CORPUS="${GENERATED_TEST_DATA_DIR}/block_store")
+
 
 add_executable(benchmark_example
     benchmark_example.cpp
