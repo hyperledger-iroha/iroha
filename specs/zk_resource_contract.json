@@ -35999,6 +35999,40 @@
           ]
         },
         {
+          "reason": "The QUIC stream identifier fits the protocol's 62-bit integer. This check validates a single route identity without allocating or iterating by stream number.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/soranet/kaigi_route.rs",
+              "sites": {
+                "id < (1 << 62)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Catalog construction uses serial identification for small batches and at most six local workers for larger batches. Both paths compute the same descriptor identities and report errors in input order.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+              "sites": {
+                "descriptors.len() < 8": 1,
+                "std::thread::available_parallelism().ok()?.get().min(6)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Each Merkle leaf needs 64 hexadecimal characters. This lower bound rejects a sidecar too short to describe the received snapshot before decoding. The payload-derived sidecar size limit still applies.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/snapshot/transfer/transport.rs",
+              "sites": {
+                "leaves > original.artifact.length / 64": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The Ironwood proposal must follow the signing-key activation at height 3720. This comparison enforces the order of governed selections and places no limit on work or payload size.",
           "files": [
             {

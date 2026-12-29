@@ -550,16 +550,17 @@ fn a_node_restored_from_a_snapshot_refuses_a_retained_original_alike() {
         let world = &mut component.world;
         crate::runtime::keyed_state::install_for_test(world);
         let address = &invocation.contract_address;
+        let carried = original.world.0;
         for id in [ALICE_ID.clone(), address.subject_id()] {
-            let account = original.world.accounts.view().get(&id).unwrap().clone();
+            let account = carried.accounts.view().get(&id).unwrap().clone();
             world.accounts.insert(id, account);
         }
-        world.contract_code = original.world.contract_code;
-        world.contract_manifests = original.world.contract_manifests;
-        world.contract_instances = original.world.contract_instances;
-        world.contract_subject_bindings = original.world.contract_subject_bindings;
-        world.contract_subject_addresses = original.world.contract_subject_addresses;
-        world.smart_contract_state = original.world.smart_contract_state;
+        world.contract_code = carried.contract_code;
+        world.contract_manifests = carried.contract_manifests;
+        world.contract_instances = carried.contract_instances;
+        world.contract_subject_bindings = carried.contract_subject_bindings;
+        world.contract_subject_addresses = carried.contract_subject_addresses;
+        world.smart_contract_state = carried.smart_contract_state;
         let policy = *world.parameters.view().get().pipeline_policy();
         let mut chain =
             CertifiedTestChain::start(output_fixture_config(component, policy)).unwrap();
