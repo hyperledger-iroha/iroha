@@ -543,7 +543,7 @@ fn a_node_restored_from_a_snapshot_refuses_a_retained_original_alike() {
     use crate::sumeragi::test_chain::CertifiedTestChain;
 
     for format in Format::ALL {
-        let (original, invocation, rows) = retained(format);
+        let (mut original, invocation, rows) = retained(format);
         // Seed the carried contract before genesis so the authenticated keyed history
         // includes its retired bytes, binding and the state of its earlier run.
         let mut component = state(65_536);
@@ -554,12 +554,14 @@ fn a_node_restored_from_a_snapshot_refuses_a_retained_original_alike() {
             let account = original.world.accounts.view().get(&id).unwrap().clone();
             world.accounts.insert(id, account);
         }
-        world.contract_code = original.world.contract_code;
-        world.contract_manifests = original.world.contract_manifests;
-        world.contract_instances = original.world.contract_instances;
-        world.contract_subject_bindings = original.world.contract_subject_bindings;
-        world.contract_subject_addresses = original.world.contract_subject_addresses;
-        world.smart_contract_state = original.world.smart_contract_state;
+        world.contract_code = std::mem::take(&mut original.world.contract_code);
+        world.contract_manifests = std::mem::take(&mut original.world.contract_manifests);
+        world.contract_instances = std::mem::take(&mut original.world.contract_instances);
+        world.contract_subject_bindings =
+            std::mem::take(&mut original.world.contract_subject_bindings);
+        world.contract_subject_addresses =
+            std::mem::take(&mut original.world.contract_subject_addresses);
+        world.smart_contract_state = std::mem::take(&mut original.world.smart_contract_state);
         let policy = *world.parameters.view().get().pipeline_policy();
         let mut chain =
             CertifiedTestChain::start(output_fixture_config(component, policy)).unwrap();
