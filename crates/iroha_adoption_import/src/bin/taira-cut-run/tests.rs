@@ -3097,6 +3097,12 @@ fn a_seat_file_that_names_other_records_meanwhile_is_refused() {
     began
         .require_same(&settings("./live", "other/../live"), &key)
         .unwrap();
+    // Even a matching committee key and live record do not make an observer a voter.
+    let mut observer = settings("live", "live");
+    observer.role = actual::NodeRole::Observer;
+    let reason = refusal(began.require_same(&observer, &key));
+    assert!(reason.contains("observer"), "{reason}");
+    assert!(reason.contains("Nothing was signed"), "{reason}");
     for (now, key, name) in [
         (settings("other", "live"), &key, "sumeragi.records_dir"),
         (settings("absent", "live"), &key, "sumeragi.records_dir"),

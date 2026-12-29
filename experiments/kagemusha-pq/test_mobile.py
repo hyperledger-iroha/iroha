@@ -226,11 +226,51 @@ class MobileTests(unittest.TestCase):
         self.assertFalse((ordinary.parent / mobile.PACKAGE / "src/plonk/tensor").exists())
         self.assertFalse((ordinary / "tests/tensor_dot.rs").exists())
 
+    def test_monetary_study_isolated_from_the_other_builds(self):
+        study = self.exp / "mobile/monetary"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.out, monetary_study=True, power_sizing=True)
+        with self.assertRaisesRegex(ValueError, "regular monetary"):
+            mobile.stage(self.out, monetary_study=True)
+        self.assertFalse(self.out.exists())
+        study.mkdir()
+        (study / "wallet.patch").write_text(
+            "--- /dev/null\n+++ b/src/route.rs\n@@ -0,0 +1 @@\n+// Route\n"
+        )
+        names = ("kernel.rs", "graph.rs", "reduce.rs", "direct_lattice.rs", "tests.rs")
+        for name in ("direct.rs", *names):
+            (study / name).write_text(f"// {name}\n")
+        (study / "whole.rs").symlink_to(study / "direct.rs")
+        with self.assertRaisesRegex(ValueError, "whole.rs"):
+            mobile.stage(self.out, monetary_study=True)
+        self.assertFalse(self.out.exists())
+        (study / "whole.rs").unlink()
+        (study / "whole.rs").write_text("// Whole\n")
+        src = mobile.stage(self.out, monetary_study=True) / "src"
+        self.assertEqual((src / "route.rs").read_text(), "// Route\n")
+        self.assertEqual((src / "recursive/whole.rs").read_text(), "// Whole\n")
+        self.assertEqual((src / "relation/direct.rs").read_text(), "// direct.rs\n")
+        for name in names:
+            self.assertEqual((src / "relation/direct" / name).read_text(), f"// {name}\n")
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.base / "meter", monetary_sizing=True, monetary_study=True)
+        (study / "sizing.patch").write_text(
+            "--- /dev/null\n+++ b/src/measured.rs\n@@ -0,0 +1 @@\n+// Meter\n"
+        )
+        (study / "measure.rs").write_text("// Pair\n")
+        measured = mobile.stage(self.base / "meter", monetary_sizing=True) / "src"
+        self.assertTrue((measured / "measured.rs").is_file())
+        self.assertEqual((measured / "recursive/whole/measure.rs").read_text(), "// Pair\n")
+        self.assertFalse((src / "recursive/whole/measure.rs").exists())
+        normal = mobile.stage(self.base / "default") / "src"
+        for name in ("route.rs", "relation/direct.rs", "recursive/whole.rs"):
+            self.assertFalse((normal / name).exists())
+
     def test_hiding_adds_only_verified_crate_to_an_isolated_tensor_stage(self):
         for option in ("opening_study", "path_study", "direct_study", "tensor_study",
                        "joint_study", "fold_study", "mask_study", "packed_study", "cycle_study",
                        "padded_study", "functional_study", "sealed_study", "affine_study", "setup_study",
-                       "rank_two_study", "line_study", "power_study", "power_sizing"):
+                       "rank_two_study", "line_study", "power_study", "power_sizing", "monetary_study", "monetary_sizing"):
             with self.assertRaisesRegex(ValueError, "only one"):
                 mobile.stage(self.out, hiding_study=True, **{option: True})
         tensor = self.exp / "mobile/tensor"

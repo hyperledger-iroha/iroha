@@ -24,7 +24,7 @@ use iroha_core::{
     state::State,
     sumeragi::{
         crypto::core_key,
-        driver::{DriverConfig, traits::Observer},
+        driver::DriverConfig,
         net::{P2pNet, spawn_ingress},
         node::{NodeConfig, RunningTairaCut, StartInputs},
     },
@@ -39,6 +39,7 @@ use std::{net::SocketAddr, sync::Arc, thread::JoinHandle};
 /// makes its folder.
 fn node_config(sumeragi: &Sumeragi) -> Result<NodeConfig> {
     Ok(NodeConfig {
+        role: sumeragi.role,
         records_dir: sumeragi.records_dir.clone(),
         installation_log: sumeragi.installation_log.clone(),
         bodies_dir: bodies(&sumeragi.records_dir)?,
@@ -120,7 +121,7 @@ impl Running {
                 key_pair: seat.config.common.key_pair.clone(),
                 beacon_signer: None,
                 config,
-                observer: Arc::clone(&watch) as Arc<dyn Observer>,
+                observer: watch.clone(),
                 driver: DriverConfig::default(),
             },
             // Any block that carries another transaction than these two is invalid for this seat. It
@@ -428,6 +429,7 @@ mod tests {
         assert!(node_config(&settings).is_err());
         std::fs::create_dir(&settings.records_dir).unwrap();
         let config = node_config(&settings).unwrap();
+        assert_eq!(config.role, settings.role);
         assert_eq!(config.bodies_dir, bodies(&settings.records_dir).unwrap());
         assert_eq!(config.bodies_dir, root.join("records.taira-cut-run.bodies"));
         assert_eq!(config.records_dir, settings.records_dir);

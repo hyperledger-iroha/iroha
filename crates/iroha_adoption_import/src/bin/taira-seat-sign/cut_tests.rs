@@ -8,13 +8,14 @@ use iroha_adoption_import::taira_cut::{
 };
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
-    ChainId, NetworkId,
+    NetworkId,
     runtime::{definition::SelectionId, lifecycle::ChangeSetId},
     sumeragi_finality::taira_history::{
         TairaEncodingBoundaryV1,
         migration::{FOUNDATION_BLOCK, FOUNDATION_HEIGHT, TairaMigrationEvidenceV1},
     },
 };
+use iroha_model_base::chain::ChainId;
 use norito::codec::Encode as _;
 
 use super::{

@@ -36,10 +36,11 @@ pub(super) fn refuse_old_archive(store: &Path, named: Option<&str>, advice: &str
                 Err(error) => {
                     return Err(holds(&format!("its `{part}` cannot be read: {error}")).into());
                 }
-                Ok(mut entries) if entries.next().is_some() => {
-                    return Err(holds(&format!("its `{part}` is not empty")).into());
+                Ok(mut entries) => {
+                    if entries.next().is_some() {
+                        return Err(holds(&format!("its `{part}` is not empty")).into());
+                    }
                 }
-                Ok(_) => {}
             }
         }
     }

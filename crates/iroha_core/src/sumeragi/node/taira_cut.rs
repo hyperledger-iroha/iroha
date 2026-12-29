@@ -255,7 +255,7 @@ pub fn prepare_at_taira_cut(inputs: TairaCutInputs) -> Result<PreparedTairaCut, 
         identity.root_scope,
         staging.clone(),
         budget.clone(),
-        Arc::clone(&availability) as Arc<dyn AvailabilitySchedule>,
+        availability.clone(),
     ));
     let contexts = Arc::new(
         NativeContextArchive::open(&kura, budget, kura.native_context_archive_max_bytes())
@@ -582,8 +582,8 @@ impl PreparedTairaCut {
     /// restarted seat can still serve that block to the others.
     ///
     /// # Errors
-    /// A fresh-key assertion, a key without a safety record of this instance, a State outside A
-    /// to A+2, and every refusal of the ordinary start.
+    /// An observer role, a fresh-key assertion, a key without a safety record of this instance,
+    /// a State outside A to A+2, and every refusal of the ordinary start.
     pub fn start<N: Net + 'static>(
         self,
         inputs: StartInputs<N>,
@@ -599,6 +599,11 @@ impl PreparedTairaCut {
             observer,
             driver,
         } = inputs;
+        // Every cut seat installs a live signing key. Refuse an observer before
+        // reserving the queue or touching the seat's records.
+        if config.role != NodeRole::Validator {
+            return Err(refused("an observer cannot sign for a Taira cut seat"));
+        }
         // This key signed for this chain before. Only its own records may restart it.
         if config.assert_fresh_key {
             return Err(refused(

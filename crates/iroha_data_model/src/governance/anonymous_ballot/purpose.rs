@@ -38,6 +38,18 @@ pub const TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1: [u8; 32] = [
     0x99, 0x69, 0xeb, 0xdf, 0xbe, 0x7b, 0xac, 0xda, 0xab, 0x61, 0x52, 0x8c, 0x10, 0x73, 0xaa, 0x36,
 ];
 
+/// The exact authorization and plan in block 2,282. They are inseparable.
+/// No replacement plan can use this historical authorization.
+pub(crate) const TAIRA_2536_COMMITTED_AUTHORIZATION: [u8; 32] = [
+    0x19, 0x05, 0x16, 0x8a, 0x84, 0x68, 0x8a, 0xab, 0x19, 0xaa, 0xbd, 0xc6, 0x4e, 0xdc, 0x9b, 0xb9,
+    0x65, 0x67, 0x4c, 0xfb, 0xf9, 0xe5, 0xc3, 0xe3, 0xce, 0xc2, 0x0e, 0x30, 0x63, 0x6b, 0x88, 0x40,
+];
+/// Domain-separated identity of the plan signed by all four seats.
+pub(crate) const TAIRA_2536_COMMITTED_PLAN: [u8; 32] = [
+    0x4b, 0x51, 0x7b, 0x5d, 0xa4, 0x5f, 0x21, 0x0c, 0xea, 0xef, 0x63, 0xcb, 0xa0, 0xb1, 0x6e, 0x0f,
+    0x97, 0xbd, 0xc9, 0x74, 0x09, 0x57, 0x71, 0x4b, 0xf6, 0x5c, 0x9f, 0x25, 0x33, 0x92, 0xd2, 0x5b,
+];
+
 /// Why a purpose is not one this release may record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ParliamentBallotPurposeErrorV1 {
@@ -111,13 +123,15 @@ impl ParliamentNetworkBootstrapV1 {
         }
     }
 
-    /// Whether this is an authority this release may record: the owner authorization it
-    /// names and a nonzero plan.
+    /// The current decisions require a nonzero plan. The decision already
+    /// executed at 2,282 identifies only the plan in that receipt.
     #[must_use]
     pub fn is_recognized(&self) -> bool {
-        (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+        ((self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
             || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1)
-            && self.plan != [0; 32]
+            && self.plan != [0; 32])
+            || (self.authorization_digest == TAIRA_2536_COMMITTED_AUTHORIZATION
+                && self.plan == TAIRA_2536_COMMITTED_PLAN)
     }
 }
 

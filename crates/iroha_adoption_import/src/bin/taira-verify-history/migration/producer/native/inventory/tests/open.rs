@@ -294,6 +294,18 @@ fn a_row_that_still_holds_something_may_not_be_missing() {
 }
 
 #[test]
+fn a_game_only_in_the_undo_rows_cannot_justify_a_returned_item() {
+    let mut pair = filled(true);
+    let games = table_of(&pair.source, "game_sessions");
+    let images = parts(&games).unwrap();
+    let undo = images["revert"].as_ref();
+    assert_ne!(undo, "{}");
+    let removed = object([("revert", undo), ("blocks", "{}")]);
+    pair.source = with(&pair.source, "game_sessions", Some(&removed));
+    assert_eq!(refused(&pair), Some((OPEN, "nft_custody_records")));
+}
+
+#[test]
 fn another_row_before_the_last_block_is_refused() {
     let pair = filled(true);
     for (table, from, to) in [

@@ -28,6 +28,8 @@ def original_g3():
     ("DEFERRED", "#[cold]\n    #[inline(never)]\n    #[expect(",
      "#[cfg(test)]\n    #[cold]\n    #[inline(never)]\n    #[expect(",
      "must be unconditional"),
+    ("PURPOSE", "0x19, 0x05, 0x16, 0x8a", "0x19, 0x05, 0x16, 0x8b", "expected one declaration"),
+    ("PURPOSE", "0x4b, 0x51, 0x7b, 0x5d", "0x4b, 0x51, 0x7b, 0x5e", "expected one declaration"),
 ])
 def test_g3_requires_the_original_deferred_storage_owner(monkeypatch, path, before, after, error):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
@@ -138,6 +140,8 @@ def test_prepared_requires_exact_block_counter_projection(original_g3, before, a
     ("recognized", "TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1",
      "TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1"),
     ("recognized", "self.plan != [0; 32]", "true"),
+    ("recognized", "self.authorization_digest == TAIRA_2536_COMMITTED_AUTHORIZATION", "true"),
+    ("recognized", "self.plan == TAIRA_2536_COMMITTED_PLAN", "self.plan != [0; 32]"),
     ("prepare", "!= Some(*bootstrap)", ".map(|b| b.plan) != Some(bootstrap.plan)"),
     ("prepare", "tx.network_id,", "other_network,"),
 ])

@@ -803,7 +803,7 @@ CORE_MUTATIONS = [
       ["state::threshold_key_lifecycle_certificate_tests::oversized_upgrade_requires_the_exact_frozen_session"],
       causes=(ExpectedFailure("a foreign beacon session must not inherit the upgrade allowance",
           "crates/iroha_core/src/state.rs"),)),
-    m("HC1045", "Admit any candidate key suite outside the committed list",
+    m("HC1110", "Admit any candidate key suite outside the committed list",
       ["smartcontracts::isi::staking::tests::a_key_outside_the_committed_list_follows_staking_admission"],
       causes=(ExpectedFailure("the key check must refuse what staking admission refuses",
           "crates/iroha_core/src/smartcontracts/isi/staking_admission_tests.rs"),)),
