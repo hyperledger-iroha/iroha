@@ -191,6 +191,8 @@ mod tests {
         let after = reported();
         assert_eq!(after.len(), 1);
         assert!(pins.is_news([8; 32], before[&[8; 32]]).unwrap());
+        // Release the fixture's native directory handles before removing or moving the entries.
+        drop(foreign);
         std::fs::remove_dir_all(path.join(hex::encode([8; 32]))).unwrap();
 
         // Two payloads fit, a third does not until one is withdrawn.
@@ -213,6 +215,7 @@ mod tests {
         assert!(served(second.id) && served(third.id));
 
         // An unreadable directory keeps the last verified set.
+        drop(directory);
         std::fs::rename(&path, path.with_extension("moved")).unwrap();
         assert!(pins.refresh().is_err());
         assert!(served(second.id));

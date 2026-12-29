@@ -156,6 +156,30 @@ def test_the_report_counts_theorems_and_groups_families():
     assert all(unit["kind"] == "Family" for unit in report["units"])
 
 
+def test_catalog_import_order_is_case_sensitive_by_component(tmp_path, monkeypatch):
+    monkeypatch.setattr(isi_catalog, "LEAN", tmp_path)
+    modules = tmp_path / "Iroha" / "Isi"
+    (modules / "AXT").mkdir(parents=True)
+    for name in ("Asset.lean", "AXT.lean", "AXT/Spend.lean"):
+        (modules / name).touch()
+    assert isi_catalog.root_module().splitlines() == [
+        "import Iroha.Core.Witness",
+        "import Iroha.Isi.AXT.Spend",
+        "import Iroha.Isi.AXT",
+        "import Iroha.Isi.Asset",
+    ]
+
+
+def test_ledger_write_sites_use_repository_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(isi_catalog, "ROOT", tmp_path)
+    source = tmp_path / "crates" / "iroha_core" / "src" / "ledger.rs"
+    source.parent.mkdir(parents=True)
+    source.write_text("fn apply() { state.assets.insert(id, amount); }", encoding="utf-8")
+    assert isi_catalog.write_sites() == [
+        {"file": "crates/iroha_core/src/ledger.rs", "kind": "balance", "count": 1}
+    ]
+
+
 def test_only_refresh_writes_the_root_module(tmp_path, monkeypatch, capsys):
     lean = tmp_path / "formal/lean"
     (lean / "Iroha/Isi/Family").mkdir(parents=True)

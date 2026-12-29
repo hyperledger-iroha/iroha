@@ -28,8 +28,12 @@ async fn mounted_da_ingest_auth_and_size_errors_are_private_and_negotiated() {
         },
     );
     let router = fixture.router.router();
-    let oversized = Bytes::from(vec![b' '; body_limit + 1]);
-    for path in ["/v1/da/ingest", "/v1/da/ingest/parts"] {
+    let part_limit = body_limit.min(iroha_torii_shared::da::upload::DA_UPLOAD_REQUEST_MAX_BYTES);
+    for (path, limit) in [
+        ("/v1/da/ingest", body_limit),
+        ("/v1/da/ingest/parts", part_limit),
+    ] {
+        let oversized = Bytes::from(vec![b' '; limit + 1]);
         // Missing credentials are rejected before reading even an oversized body.
         // A signed request must reach the bounded reader before payload decoding.
         for (body, signed, status, code) in [
@@ -46,7 +50,7 @@ async fn mounted_da_ingest_auth_and_size_errors_are_private_and_negotiated() {
                 "canonical_authentication_required",
             ),
             (
-                oversized.clone(),
+                oversized,
                 true,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request_payload_too_large",

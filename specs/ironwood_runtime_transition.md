@@ -205,9 +205,10 @@ with the single IVM ABI, the certified result's projected validator rosters
 and the `PqV1` beacon binding. The signed block covers the pre- and
 post-State roots in `AxtFinalizedSpendAnchorV1`. Both use `KeyedStateRoot`
 to retain all 256 bits. A decoder expecting a marked `Hash` can reject a
-valid 32-byte root with a clear marker bit. The schema also covers
-`AxtAnchoredSpendV1.source_evidence` as a byte vector. Redemption verifies
-the enclosed Norito `AxtSourceEvidenceV1` separately. Core's release,
+valid 32-byte root with a clear marker bit. The schema also covers the
+trailing `source_evidence: Vec<u8>` after the issuer authorization in
+`AxtAnchoredSpendV1`. Redemption separately verifies the enclosed
+canonical Norito `AxtSourceEvidenceV1`. Core's release,
 snapshot and trigger tests pin this compiled identity. The result peer
 projects as `PeerId` in the schema,
 so decoders must also verify the tagged ML-DSA representation against the

@@ -419,6 +419,32 @@ fn pending_idle_turn_parks_until_a_payment_guard_wakes_folding() {
 }
 
 #[test]
+fn a_pending_retry_and_last_payment_release_wake_one_parked_turn() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let (id, owner, _) = scripted(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        caught_up()
+    });
+    let parked = |state: &Control| state.backlog == Some(0) && !state.running && !state.wake;
+    activity(id, true, false).unwrap();
+    wait(&owner, parked);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for completed in 1..=128 {
+        let payment = owner
+            .background
+            .payment(&owner.scheduler, state::FoldCallClassV1::Payment);
+        owner.background.retry(&owner).unwrap();
+        assert!(owner.background.inner.lock().wake);
+        assert_eq!(calls.load(Ordering::SeqCst), completed);
+        drop(payment);
+        wait(&owner, parked);
+        assert_eq!(calls.load(Ordering::SeqCst), completed + 1);
+    }
+    close(id).unwrap();
+}
+
+#[test]
 fn actual_uncertain_fold_error_stays_latched_until_observed_and_woken() {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();

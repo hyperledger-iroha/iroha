@@ -337,6 +337,16 @@ pub(crate) mod tests {
 
     /// Write a settlement file as the relay does.
     fn write_private(path: &Path, bytes: &[u8]) {
+        #[cfg(windows)]
+        iroha_fs::PrivateDirectory::open(path.parent().expect("fixture parent"))
+            .expect("protected settlement directory")
+            .write_atomic(
+                path.file_name().expect("settlement file name"),
+                bytes,
+                iroha_fs::PublishMode::Replace,
+            )
+            .expect("publish private settlement file");
+        #[cfg(not(windows))]
         std::fs::write(path, bytes).expect("write settlement file");
         #[cfg(unix)]
         {
@@ -348,7 +358,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_settlement_file_becomes_the_instruction_of_its_lease() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = crate::tests::private_test_tempdir_in(std::env::temp_dir());
         let root = directory
             .path()
             .canonicalize()
@@ -374,7 +384,7 @@ pub(crate) mod tests {
 
     #[test]
     fn unsafe_or_altered_settlement_files_give_no_instruction() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = crate::tests::private_test_tempdir_in(std::env::temp_dir());
         let root = directory
             .path()
             .canonicalize()
@@ -382,6 +392,13 @@ pub(crate) mod tests {
         let path = root.join("settlement.json");
         let mut artifact = VpnSettlementArtifact::new(&evidence(), 4_000);
         write_private(&path, &artifact.to_json().expect("bounded artifact"));
+        #[cfg(windows)]
+        {
+            let inherited = root.join("inherited.json");
+            std::fs::write(&inherited, artifact.to_json().expect("bounded artifact"))
+                .expect("ordinary file with inherited access");
+            assert!(read_settlement_instruction(&inherited).is_err());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

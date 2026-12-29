@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn inputs_are_bounded_and_secrets_stay_out_of_errors() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::tests::private_test_tempdir_in(std::env::temp_dir());
         let root = tmp.path().canonicalize().unwrap();
         let path = root.join("input.json");
         std::fs::write(&path, br#"{"a":[1,2]}"#).unwrap();
@@ -129,15 +129,20 @@ mod tests {
         assert!(hex_array::<2>("0a", "x").is_err() && hex_array::<2>("0azz", "x").is_err());
 
         let secret = root.join("secret.hex");
-        std::fs::write(&secret, "0102zz\n").unwrap();
+        iroha_fs::PrivateDirectory::open(&root)
+            .unwrap()
+            .write_atomic("secret.hex", b"0102zz\n", iroha_fs::PublishMode::CreateNew)
+            .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(read_secret(&secret).is_err(), "readable by others");
             std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let error = read_secret(&secret).unwrap_err().to_string();
-        assert!(!error.contains("0102"));
+        let error = read_secret(&secret).unwrap_err();
+        assert!(matches!(&error, PublishError::Parse { .. }));
+        assert!(!error.to_string().contains("0102"));
         std::fs::write(&secret, "0102\n").unwrap();
         assert_eq!(read_secret(&secret).unwrap()[..], [1, 2]);
     }

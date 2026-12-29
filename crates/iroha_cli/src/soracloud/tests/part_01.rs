@@ -741,34 +741,68 @@ fn taira_inrou_canary_bundle_payload_rejects_byte_tampering() {
     let _error = validate_taira_inrou_canary_bundle_payload(&trailing)
         .expect_err("trailing archive bytes must fail");
 }
-fn taira_inrou_canary_python_command() -> Command {
-    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
-    command
-        .arg("-I")
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("src/soracloud/taira_inrou_canary_server_v1.py"),
-        )
-        .env_remove("PORT")
-        .env_remove("HTTP_SERVICE_NAME")
-        .env_remove("SORACLOUD_REPLICA_SLOT")
-        .env_remove("SORACLOUD_SERVICE_VERSION")
-        .env_remove("SORACLOUD_LEASE_VOLUME_APP_DATA_DIR")
-        .env_remove("SORACLOUD_LEASE_VOLUME_APP_DATA_MOUNT_PATH");
-    command
+fn run_taira_inrou_canary_python(
+    version: Option<&str>,
+    app_data: Option<&str>,
+) -> std::process::Output {
+    use std::{io::Write as _, process::Stdio};
+
+    let mut projection = vec![
+        ("PORT", "8787"),
+        ("HTTP_SERVICE_NAME", TAIRA_INROU_CANARY_SERVICE_NAME_V1),
+        ("SORACLOUD_REPLICA_SLOT", "1"),
+    ];
+    if let Some(version) = version {
+        projection.push(("SORACLOUD_SERVICE_VERSION", version));
+    }
+    if let Some(path) = app_data {
+        projection.push(("SORACLOUD_LEASE_VOLUME_APP_DATA_DIR", path));
+        projection.push(("SORACLOUD_LEASE_VOLUME_APP_DATA_MOUNT_PATH", path));
+    }
+
+    // The guest imports pwd and resource at startup. Feed the embedded bytes to
+    // Linux Python without translating guest paths or inheriting a projection.
+    #[cfg(windows)]
+    let mut command = {
+        let mut guest = Command::new("wsl.exe");
+        guest.args(["--exec", "env", "-i"]);
+        for (key, value) in projection {
+            guest.arg(format!("{key}={value}"));
+        }
+        guest.arg("python3");
+        guest
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut python = Command::new("python3");
+        python
+            .env_remove("SORACLOUD_SERVICE_VERSION")
+            .env_remove("SORACLOUD_LEASE_VOLUME_APP_DATA_DIR")
+            .env_remove("SORACLOUD_LEASE_VOLUME_APP_DATA_MOUNT_PATH")
+            .envs(projection);
+        python
+    };
+    let mut server = command
+        .args(["-I", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start guest Python 3 (on Windows, install Python 3 in WSL)");
+    server
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(TAIRA_INROU_CANARY_SERVER_SOURCE_V1)
+        .expect("send the canonical guest server");
+    server
+        .wait_with_output()
+        .expect("run canonical Python server")
 }
 #[test]
 fn taira_inrou_canary_python_server_rejects_missing_or_blank_version() {
     for blank_version in [false, true] {
-        let mut command = taira_inrou_canary_python_command();
-        command
-            .env("PORT", "8787")
-            .env("HTTP_SERVICE_NAME", TAIRA_INROU_CANARY_SERVICE_NAME_V1)
-            .env("SORACLOUD_REPLICA_SLOT", "1");
-        if blank_version {
-            command.env("SORACLOUD_SERVICE_VERSION", "");
-        }
-        let output = command.output().expect("run canonical Python server");
+        let output = run_taira_inrou_canary_python(blank_version.then_some(""), None);
         assert!(
             !output.status.success(),
             "missing or blank service version must fail startup"
@@ -782,20 +816,11 @@ fn taira_inrou_canary_python_server_rejects_missing_or_blank_version() {
 }
 #[test]
 fn taira_inrou_canary_python_server_requires_exact_app_data_projection() {
-    let mut command = taira_inrou_canary_python_command();
-    let output = command
-        .env("PORT", "8787")
-        .env("HTTP_SERVICE_NAME", TAIRA_INROU_CANARY_SERVICE_NAME_V1)
-        .env("SORACLOUD_REPLICA_SLOT", "1")
-        .env(
-            "SORACLOUD_SERVICE_VERSION",
-            format!(
-                "{TAIRA_INROU_CANARY_SERVICE_VERSION_PREFIX_V1}{}",
-                "ab".repeat(32)
-            ),
-        )
-        .output()
-        .expect("run canonical Python server");
+    let version = format!(
+        "{TAIRA_INROU_CANARY_SERVICE_VERSION_PREFIX_V1}{}",
+        "ab".repeat(32)
+    );
+    let output = run_taira_inrou_canary_python(Some(&version), None);
     assert!(
         !output.status.success(),
         "missing app-data projection must fail startup"
@@ -808,27 +833,11 @@ fn taira_inrou_canary_python_server_requires_exact_app_data_projection() {
 }
 #[test]
 fn taira_inrou_canary_python_server_rejects_noncanonical_app_data_path() {
-    let temp = taira_test_tempdir("taira-inrou-python-wrong-app-data-");
-    let noncanonical_path = temp.path().join("app-data");
-    let mut command = taira_inrou_canary_python_command();
-    let output = command
-        .env("PORT", "8787")
-        .env("HTTP_SERVICE_NAME", TAIRA_INROU_CANARY_SERVICE_NAME_V1)
-        .env("SORACLOUD_REPLICA_SLOT", "1")
-        .env(
-            "SORACLOUD_SERVICE_VERSION",
-            format!(
-                "{TAIRA_INROU_CANARY_SERVICE_VERSION_PREFIX_V1}{}",
-                "ab".repeat(32)
-            ),
-        )
-        .env("SORACLOUD_LEASE_VOLUME_APP_DATA_DIR", &noncanonical_path)
-        .env(
-            "SORACLOUD_LEASE_VOLUME_APP_DATA_MOUNT_PATH",
-            &noncanonical_path,
-        )
-        .output()
-        .expect("run canonical Python server");
+    let version = format!(
+        "{TAIRA_INROU_CANARY_SERVICE_VERSION_PREFIX_V1}{}",
+        "ab".repeat(32)
+    );
+    let output = run_taira_inrou_canary_python(Some(&version), Some("/tmp/wrong-app-data"));
     assert!(
         !output.status.success(),
         "a noncanonical app-data path must fail startup"
