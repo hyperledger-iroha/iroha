@@ -855,12 +855,13 @@ fn load_signed_genesis_and_run(runtime: Option<&PreparedRuntimeConfig>) -> Strin
             let (enter_data_dir, fresh_key) = runtime.data_dir.as_ref().map_or_else(
                 || (String::new(), ""),
                 |data_dir| {
-                    // Validated portable paths; Compose needs the shell's `$` doubled.
+                    // Compose consumes one layer of backslashes and interpolates dollars.
                     let decision = crate::first_boot::start_decision(
                         CONTAINER_STATE_DIR,
                         &data_dir.records_dir,
                         &data_dir.installation_log,
                     )
+                    .replace('\\', "\\\\")
                     .replace('$', "$$");
                     (
                         format!("umask 077 && cd {CONTAINER_DATA_DIR} && {decision}"),
@@ -879,11 +880,13 @@ fn load_signed_genesis_and_run(runtime: Option<&PreparedRuntimeConfig>) -> Strin
     // Local Compose file binds retain host ownership and mode. Require originals and private
     // projected TOML to be native owner-0600 files for the actual daemon UID; never pretend
     // Compose secret uid/mode fields perform a cross-UID custody transfer.
+    // Compose splits this string into argv before sh runs. Double each printf
+    // backslash here or the format becomes %sn and corrupts the input to grep.
     let custody_checks = r#"require_private_file() {
         test -f \"$$1\" && test ! -L \"$$1\" && test -r \"$$1\" && test -s \"$$1\" &&
         test \"$$(stat -c '%u:%a:%h' \"$$1\")\" = \"$$(id -u):600:1\" &&
         test \"$$(wc -c < \"$$1\")\" -le \"$$2\" || {
-            printf '%s\n' 'required configuration original is absent or lacks native owner-0600 single-link custody' >&2; exit 1;
+            printf '%s\\n' 'required configuration original is absent or lacks native owner-0600 single-link custody' >&2; exit 1;
         };
     } &&
     require_private_file /config/peer.toml 8388608 &&"#;
@@ -899,11 +902,11 @@ fn load_signed_genesis_and_run(runtime: Option<&PreparedRuntimeConfig>) -> Strin
     test -z \"$$(tail -c 1 < \"$$GENESIS_PUBLIC_KEY_FILE\")\" && \\
     IFS= read -r GENESIS_PUBLIC_KEY < \"$$GENESIS_PUBLIC_KEY_FILE\" && \\
     test -n \"$$GENESIS_PUBLIC_KEY\" && \\
-    printf '%s\n' \"$$GENESIS_PUBLIC_KEY\" | grep -Eq '^[^[:space:]]+$$' && \\
+    printf '%s\\n' \"$$GENESIS_PUBLIC_KEY\" | grep -Eq '^[^[:space:]]+$$' && \\
     test \"$$(wc -l < \"$$GENESIS_EXPECTED_HASH_FILE\")\" -eq 1 && \\
     test -z \"$$(tail -c 1 < \"$$GENESIS_EXPECTED_HASH_FILE\")\" && \\
     IFS= read -r GENESIS_NETWORK_ID < \"$$GENESIS_EXPECTED_HASH_FILE\" && \\
-    printf '%s\n' \"$$GENESIS_NETWORK_ID\" | grep -Eq '^hash:[0-9A-F]{{63}}[13579BDF]#[0-9A-F]{{4}}$$' && \\
+    printf '%s\\n' \"$$GENESIS_NETWORK_ID\" | grep -Eq '^hash:[0-9A-F]{{63}}[13579BDF]#[0-9A-F]{{4}}$$' && \\
     {custody_checks}
     {launch}
 ""#

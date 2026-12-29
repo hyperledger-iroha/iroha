@@ -1032,6 +1032,17 @@ mod tests {
         })
         .collect()
     }
+    fn assert_compose_record_formats(output: &str, peer_count: usize) {
+        for record in ["GENESIS_PUBLIC_KEY", "GENESIS_NETWORK_ID"] {
+            let pipeline = format!(r#"printf '%s\\n' \"$${record}\" | grep -Eq "#);
+            assert_eq!(
+                output.matches(&pipeline).count(),
+                peer_count,
+                "Compose must pass a newline escape to printf for {record}"
+            );
+        }
+        assert!(!output.contains(r"printf '%s\n'"));
+    }
     fn assert_runtime_genesis_artifact_contract(output: &str, peer_count: usize) {
         for required in [
             "IROHA_GENESIS_PUBLIC_KEY_FILE:?set",
@@ -1064,6 +1075,7 @@ mod tests {
             peer_count,
             "every validator must enforce canonical checked network-identity syntax"
         );
+        assert_compose_record_formats(output, peer_count);
         for secret in [
             "- iroha_genesis_public_key",
             "- iroha_genesis_expected_hash",
@@ -2226,10 +2238,12 @@ mod tests {
                 .count(),
             4
         );
+        assert_compose_record_formats(&output, 4);
         // The launcher mirrors the generated `start.sh`: only the consumed first-boot token
         // asserts key freshness, and missing history alone refuses.
         let decision =
             crate::first_boot::start_decision(CONTAINER_STATE_DIR, RECORDS_DIR, INSTALLATION_LOG)
+                .replace('\\', "\\\\")
                 .replace('$', "$$");
         assert_eq!(
             output

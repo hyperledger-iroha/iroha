@@ -1468,6 +1468,8 @@ fn run_expiry_producer(root: &Path) {
     .unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--test-threads=1"])
+        // Keep the child libtest summary visible outside the parent harness's stdout receipt.
+        .stdout(std::io::stderr())
         .current_dir(root)
         .env(EXPIRY_PRODUCER, root.file_name().unwrap())
         .spawn()
