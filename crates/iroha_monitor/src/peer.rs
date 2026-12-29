@@ -234,8 +234,7 @@ impl PeerSlot {
         let before = self.latest.as_ref().and_then(PeerSnapshot::primary_notice);
         let after = sample.primary_notice();
         if before != after {
-            // The headless frame shows the latest event. A routine capability
-            // announcement on the first good poll must not hide recovery.
+            // Keep routine capability announcements out of the recovery burst.
             if let Some(alert) =
                 after.filter(|notice| !recovering || notice.level != NoticeLevel::Info)
             {

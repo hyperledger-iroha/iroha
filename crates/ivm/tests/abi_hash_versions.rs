@@ -3,6 +3,22 @@ use ivm::syscalls::compute_abi_hash;
 
 use crate::abi_v1_fixture::{self, ABI_V1_HASH_GOLDEN};
 #[test]
+fn axt_pair_has_a_distinct_governed_abi() {
+    use ivm::{IvmProfileId, SyscallPolicy, syscalls};
+    let policy = SyscallPolicy::AbiV1AxtPair;
+    let hash = compute_abi_hash(policy);
+    assert_eq!(syscalls::policy_for_abi_hash(&hash), Some(policy));
+    assert_eq!(
+        IvmProfileId::of_abi_hash(&hash),
+        Some(IvmProfileId::C10_AXT_PAIR)
+    );
+    assert_eq!(
+        hex::encode(hash),
+        "b56d20345a4d84a7c61a383dd2f9bdf0844b764264a617a8bdbf5d211db239f1"
+    );
+}
+
+#[test]
 fn abi_hash_is_stable() {
     let h1 = compute_abi_hash(ivm::SyscallPolicy::AbiV1);
     let h2 = compute_abi_hash(ivm::SyscallPolicy::AbiV1);

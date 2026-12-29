@@ -1170,7 +1170,7 @@ pub enum KotoTestCheckErrorV1 {
     /// The module could not be read or is not a valid test module.
     Other(KotoTestCliError),
 }
-/// Type-check a standalone `koto_test` module in test mode against its declared target.
+/// Type-check a standalone `koto_test` module against its target's deployment profile.
 ///
 /// This is what `koto check` runs for a `*.test.ko` module: production checks reject test-only
 /// syntax by design, so test modules are checked the way `koto test` compiles them, without
@@ -1185,18 +1185,14 @@ pub fn check_test_module_v1(
     source_root: Option<&Path>,
     chain_discriminant: u16,
     zk_enabled: bool,
+    profile: ivm::IvmProfileId,
 ) -> Result<PathBuf, KotoTestCheckErrorV1> {
     let suite = discover_suite_with_root(path, source_root).map_err(|error| match error {
         SuiteError::Diagnostics(bundle) => KotoTestCheckErrorV1::Diagnostics(bundle),
         other => KotoTestCheckErrorV1::Other(other.into_cli()),
     })?;
-    match compile_suite_for_chain(
-        &suite,
-        zk_enabled,
-        chain_discriminant,
-        ivm::IvmProfileId::C10_ABI_V1,
-    )
-    .map_err(|error| localize_suite_diagnostics(&suite, error))
+    match compile_suite_for_chain(&suite, zk_enabled, chain_discriminant, profile)
+        .map_err(|error| localize_suite_diagnostics(&suite, error))
     {
         Ok(_) => Ok(suite.target_path),
         Err(SuiteError::Diagnostics(bundle)) => Err(KotoTestCheckErrorV1::Diagnostics(bundle)),

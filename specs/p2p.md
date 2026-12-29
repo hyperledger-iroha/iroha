@@ -105,6 +105,8 @@ acknowledges that post. An already queued successor in the same class with
 the same canonical length can then reuse the cleared allocation and writer
 charge. An isolated public gossip run of frames up to 16 KiB can also
 reuse one raw allocation while it holds an authenticated successor grant.
+For compressed public gossip of at least 64 KiB, the same grant can
+instead keep one cleared wire buffer with capacity at most 64 KiB.
 Each post gets its own header, nonce and tag. Otherwise the writer releases
 both storage and charge before another encoding.
 
@@ -189,8 +191,9 @@ allocation becomes the record for sealing. The writer keeps the cleared
 canonical buffer under the same charge when the next Low post has equal
 length. From 64 KiB it also keeps the buffer through this flush if the
 next post has yet to arrive. Only a successful flush with a matching
-successor transfers both allocations. With no successor the writer releases
-them at flush.
+successor transfers both allocations. With no queued successor the writer releases
+the canonical buffer at flush. A funded advance may retain the smaller
+wire buffer as described below.
 
 Each worker thread can reuse native workspace for one encoder of up to
 640 KiB and one decoder of up to 128 KiB. Each call runs synchronously and
@@ -251,9 +254,11 @@ next grant remains available. Only an exact public gossip successor can
 reuse it. A mismatched Low post releases the buffer and charge before
 preparing its record.
 Returning the advance, spending the last grant or closing the stream ends
-this reuse. An idle run retains no compressed allocation. Above 16 KiB
-the writer releases both allocations and its charge at an isolated flush,
-even if the receiver has reserved capacity for another record.
+this reuse. The same rules apply to a compressed record whose canonical
+length is at least 64 KiB and whose wire buffer capacity is at most 64 KiB.
+Only that cleared wire buffer remains under the writer charge. The writer
+releases all other storage and its charge at an isolated flush without
+an eligible buffer and a matching advance.
 
 ### Idle tail marker
 
@@ -284,10 +289,14 @@ The reader requests the four-byte prefix and fixed-width header together,
 checking the declared width as soon as the prefix is complete. It reserves
 space for the sealed body and its alignment padding only after matching the
 Data header to its grant. Reads resume at the last completed offset and stop
-at the current record boundary. A fully buffered record can take two reads
-in one scheduling turn. The reader consumes up to four ready body fragments
-per turn. Only when there is no scheduled writer can a Low Data record
-with a canonical length of at least 128 KiB use up to eight ready fragments.
+at the current record boundary. With no unspent grant, only a control
+record is valid. An ordinary read can then include the fixed nonce and tag
+in the header buffer, completing a buffered control in one read. A partial
+suffix counts as the first body fragment. A request-only probe or a read
+with an outstanding grant still stops at the header before reading the
+body. The reader consumes up to four ready body fragments per turn.
+Only when there is no scheduled writer can a Low Data record with a
+canonical length of at least 128 KiB use up to eight ready fragments.
 After the first fragment, a pending read immediately returns control to the
 scheduler. The parser retains at most 16 KiB of body storage between records.
 While a grant funds a larger body, the parser can set aside its cleared
@@ -368,7 +377,10 @@ source key for deliveries on the same connection. Each delivery still binds
 its semantic target, exact connection and unique ordinal independently.
 When the authenticated endpoint already has the origin's identity and
 current address, it remains the delivery peer and the reply route takes
-ownership of the decoded origin key. Receive grants share the authenticated
+ownership of the decoded origin key. The delivery binding checks direct
+targets against the immutable peer of the exact minting tenure. Only a
+distinct relay origin needs a separate key in the binding.
+Receive grants share the authenticated
 hop identity with the connection. Deliveries retain that identity even when
 the semantic origin differs or the connection has closed.
 Direct routes compute the delivery digest on first use from the immutable

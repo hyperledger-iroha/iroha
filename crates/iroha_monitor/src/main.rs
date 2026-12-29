@@ -376,7 +376,7 @@ async fn run_monitor_headless(
             }
             _ = ticker.tick() => {
                 app.advance_animation();
-                writeln!(io::stdout().lock(), "{}", format_headless_line(&app))?;
+                write_headless_frame(&mut app, io::stdout().lock())?;
                 if !consume_headless_frame(&mut max_frames) { break; }
             }
             _ = &mut shutdown => break,
@@ -384,6 +384,15 @@ async fn run_monitor_headless(
     }
     Ok(())
 }
+
+fn write_headless_frame(app: &mut AppState, mut output: impl Write) -> io::Result<()> {
+    writeln!(output, "{}", format_headless_line(app))?;
+    // Only the headless loop consumes the log. Keep all events pending until
+    // their frame has been written, including peers returning in the same tick.
+    app.events.clear();
+    Ok(())
+}
+
 fn consume_headless_frame(limit: &mut Option<usize>) -> bool {
     limit.as_mut().is_none_or(|remaining| {
         if *remaining == 0 {

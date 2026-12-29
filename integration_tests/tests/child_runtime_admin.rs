@@ -584,16 +584,20 @@ fn verify_history_with_tip(
     common.ok_or_else(|| eyre!("no child validators"))
 }
 
-/// An existing child adopts keyed State, then AXT receipts before native AMX.
+/// An existing child adopts keyed State, AXT receipts, native AMX and the paired host.
 /// Each step has its own administrator action and support votes.
 /// The final transfer tests source execution. Issuer authorization and remote
 /// spend admission are exercised separately by the source proof tests in Core.
 #[test]
 fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result<()> {
+    use iroha_core::runtime::AXT_PAIR_MODULE as PAIR;
     use iroha_data_model::{
         block::proofs::TrustedBlockProofAnchor,
         runtime::{
-            axt_source_receipts::MODULE as AXT, keyed_state::PROFILE_NAME as KEYED, native_amx,
+            axt_source_receipts::MODULE as AXT,
+            definition::{DefinitionDescriptorV1, HostProfileDescriptorV1},
+            keyed_state::PROFILE_NAME as KEYED,
+            native_amx,
         },
     };
     const AMX: &str = "iroha.runtime.native_amx_capture.v1";
@@ -614,10 +618,19 @@ fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result
     let start = applied_on_every_validator(&network, client.submit(prior, fee())?)?;
     ensure!(start > 1);
     let history = verify_history(&network, start)?;
+    let profile = ivm::IvmProfileId::C10_AXT_PAIR;
+    let pair_host = DefinitionDescriptorV1::HostProfile(HostProfileDescriptorV1 {
+        abi_version: 1,
+        abi_hash: profile.abi_hash(),
+        metering: ivm::gas::schedule_hash_for_policy(profile.policy())
+            .ok_or_else(|| eyre!("paired AXT schedule missing"))?
+            .into(),
+    });
+    let pair_id = pair_host.id()?;
 
     // A kernel change alone cannot issue receipts. Every draft reads the newly
     // committed predecessor after the previous activation, including the cutover.
-    for (nonce, module) in [KEYED, KEYED, AXT, AMX].into_iter().enumerate() {
+    for (nonce, module) in [KEYED, KEYED, AXT, AMX, PAIR].into_iter().enumerate() {
         let height = harness::tip(&client)? + 12;
         if module == KEYED {
             let refusal = harness::draft_refusal(&network.validators()[0], AXT, height)?;
@@ -628,6 +641,10 @@ fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result
         }
         let change = draft(&network, module, height, 0xA0 + u8::try_from(nonce)?)?;
         ensure!(change.predecessor == selected && change.successor != selected);
+        if module == PAIR {
+            ensure!(change.publish == std::slice::from_ref(&pair_host));
+            ensure!(change.transitions == [SelectionTransitionV1::Activate(pair_id)]);
+        }
         let id = change.id()?;
         let signed = certificate(
             &network,
@@ -661,9 +678,12 @@ fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result
                     root.services_profile,
                     native_amx::SERVICE,
                     Hash::new(native_amx::SERVICE_CLOSURE).into(),
-                )? == (module == AMX)
+                )? == matches!(module, AMX | PAIR)
             );
-            ensure!(catalog.axt_source_receipts_enabled(&root)? == matches!(module, AXT | AMX));
+            ensure!(
+                catalog.axt_source_receipts_enabled(&root)? == matches!(module, AXT | AMX | PAIR)
+            );
+            ensure!(root.active.binary_search(&pair_id).is_ok() == (module == PAIR));
         }
         eprintln!("child activation module={module} height={height} selection={selected}");
         approved.push(change);
@@ -726,7 +746,7 @@ fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result
     let layers: Vec<_> = network.config_layers_for_peer(restarted).collect();
     runtime
         .block_on(restarted.start_checked(layers.iter(), None))
-        .wrap_err("restart child after AXT receipt service activation")?;
+        .wrap_err("restart child after paired AXT host activation")?;
     harness::await_height_on_every_peer(&network, height)?;
     ensure!(network.network_id() == original && verify_history(&network, start)? == history);
     ensure!(verify_history_with_tip(&network, height, check_tip)? == certified);

@@ -250,16 +250,30 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn axt_governed_signed_pair_redeems_atomically_once_after_restart() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| certified_transfer(DataSpaceId::new(119), Scenario::SignedPair))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Scenario {
         Source,
         Overlay,
         InvalidCall,
         SignedCall,
+        SignedPair,
     }
 
     fn certified_transfer(home: DataSpaceId, scenario: Scenario) {
-        let signed_call = matches!(scenario, Scenario::InvalidCall | Scenario::SignedCall);
+        let combined = scenario == Scenario::SignedPair;
+        let signed_call =
+            combined || matches!(scenario, Scenario::InvalidCall | Scenario::SignedCall);
+        let two_legs = combined || !signed_call;
         let _epoch = crossbeam_epoch::pin();
         let child = home != DataSpaceId::UNIVERSAL;
         let alias = if child {
@@ -346,8 +360,11 @@ mod tests {
         if child {
             governed::activate(&mut chain);
         }
-        let deployed =
-            signed_call.then(|| contract::Deployment::install(&mut chain, &payer, home, alias));
+        if combined {
+            governed::activate_pair(&mut chain);
+        }
+        let deployed = signed_call
+            .then(|| contract::Deployment::install(&mut chain, &payer, home, alias, combined));
         let asset = AssetId::with_scope(definition.clone(), chain.genesis_account().clone(), scope);
         let issued = chain.committed(chain.height()).block_time_ms() + 1;
         // The paid child burns a fee even for a log. Its first input has
@@ -357,16 +374,16 @@ mod tests {
             [Log::new(iroha_data_model::Level::INFO, "before transfer".into()).into()],
             issued,
         );
-        // Prove the entire source transaction. The signed entrypoint takes one
-        // standalone spend. The overlay exercises two uses of the same proof.
+        // The same two-leg payment and complete proof exercise the transaction
+        // overlay and the governed paired entrypoint. Neither may split claims.
         let mut instructions = vec![
             Mint::asset_quantity(10_u32, asset.clone()).into(),
             Transfer::asset_quantity(asset.clone(), 2_u32, BOB_ID.clone()).into(),
         ];
-        if !signed_call {
+        if two_legs {
             instructions.push(Transfer::asset_quantity(asset, 2_u32, BOB_ID.clone()).into());
         }
-        let pair = usize::from(!signed_call);
+        let pair = usize::from(two_legs);
         let payment = chain.sign(&payer, instructions, issued);
         let payment_hash = Hash::from(payment.hash_as_entrypoint());
         let proposal = chain.proposal(None, vec![first, payment]);
@@ -444,6 +461,7 @@ mod tests {
         context.asset_definition_incarnation = leg.source.asset.incarnation;
         if let Some(contract) = &deployed {
             context.code_root = contract.code_hash().into();
+            context.abi_hash = contract.abi_hash();
         }
         let mut handle = draft.handle.draft();
         handle.target_lane = route.lane_id;
@@ -702,26 +720,51 @@ mod tests {
             use iroha_data_model::ValidationFail;
             if scenario == Scenario::InvalidCall {
                 assert_eq!(
-                    contract.submit(&mut chain, &payer, &spend).unwrap_err(),
+                    contract
+                        .submit(&mut chain, &payer, std::slice::from_ref(&spend))
+                        .unwrap_err(),
                     ValidationFail::NotPermitted(Error::SourceProof.to_string())
                 );
                 contract::check_journals(&chain, std::slice::from_ref(&spend), false);
                 return;
             }
             let spends = positive::prove_spends(&spend, issuer, transcripts, &opening, alias);
-            let [spend] = spends.as_slice() else {
-                panic!("expected one standalone spend");
-            };
-            contract.reject_malformed_inputs(&mut chain, &payer, spend);
+            if combined {
+                use iroha_data_model::nexus::AxtAnchoredSpendValidationErrorV1;
+                assert_eq!(spends.len(), 2);
+                contract.reject_noncanonical_pair(&mut chain, &payer, &spends);
+                // The envelope and joint proof remain valid. Only the second
+                // issuer signature is wrong. No pending use may be published.
+                let mut substituted = spends.clone();
+                substituted[1].authorization.issuer_signature =
+                    spends[0].authorization.issuer_signature.clone();
+                let error = AxtCurrentIssuerErrorV1::Authentication(
+                    AxtAnchoredSpendValidationErrorV1::SpendSignature,
+                );
+                assert_eq!(
+                    contract
+                        .submit(&mut chain, &payer, &substituted)
+                        .unwrap_err(),
+                    ValidationFail::NotPermitted(error.to_string())
+                );
+                contract::check_journals(&chain, &spends, false);
+            } else {
+                assert_eq!(spends.len(), 1);
+                contract.reject_malformed_inputs(&mut chain, &payer, &spends[0]);
+            }
             let mut altered = evidence;
             altered.receipt_siblings[0][0] ^= 1;
-            let corrupt = spend.clone().with_source_evidence(&altered).unwrap();
+            let corrupt: Vec<_> = spends
+                .iter()
+                .cloned()
+                .map(|s| s.with_source_evidence(&altered).unwrap())
+                .collect();
             assert_eq!(
                 contract.submit(&mut chain, &payer, &corrupt).unwrap_err(),
                 ValidationFail::NotPermitted(Error::SourceReceipt.to_string())
             );
             contract::check_journals(&chain, &spends, false);
-            contract.submit(&mut chain, &payer, spend).unwrap();
+            contract.submit(&mut chain, &payer, &spends).unwrap();
             contract::check_journals(&chain, &spends, true);
 
             // Re-execute the exact signed blocks under the original genesis.
@@ -734,7 +777,9 @@ mod tests {
             );
             contract::check_journals(&restarted, &spends, true);
             assert_eq!(
-                contract.submit(&mut restarted, &payer, spend).unwrap_err(),
+                contract
+                    .submit(&mut restarted, &payer, &spends)
+                    .unwrap_err(),
                 ValidationFail::NotPermitted(AxtCurrentIssuerErrorV1::HandleCounter.to_string())
             );
             contract::check_journals(&restarted, &spends, true);

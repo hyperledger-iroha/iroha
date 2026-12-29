@@ -214,6 +214,9 @@ A new global genesis can sign `runtime_axt_source_receipts_foundation_v1` to sel
 keyed State, native AMX and per-transaction AXT receipts. Existing keyed roots can
 [activate both services in either order](specs/live_runtime_upgrades.md#51-complete-state-selected-by-history)
 with separate approvals and unanimous validator support. Receipts begin at activation.
+Once receipts are active, a root can separately approve the
+[paired AXT contract host](specs/runtime/ivm_host_profiles.md) to submit two signed
+spends with one shared proof and receipt. Both spends retain their issuer and replay checks.
 A World-only audit refuses keyed State before reserving a cold
 image. The execution policy binds the chain ID, Parliament
 TLE lifecycle and public provider binding, and the exact ordered governance lists.

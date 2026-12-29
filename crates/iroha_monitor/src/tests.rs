@@ -808,6 +808,49 @@ fn replicated_observations_do_not_multiply_ledger_counters() {
 }
 
 #[test]
+fn simultaneous_restarts_emit_all_pending_events_once_after_a_successful_write() {
+    let mut app = live(4);
+    let start = app.started;
+    for index in 0..4 {
+        app.record(signed_sample(index, 7, 1), start);
+    }
+    write_headless_frame(&mut app, io::sink()).unwrap();
+    for index in 0..4 {
+        app.record(signed_outage(index), start + Duration::from_secs(1));
+    }
+    write_headless_frame(&mut app, io::sink()).unwrap();
+    let order = [2, 0, 3, 1];
+    for index in order {
+        app.record(
+            signed_sample(index, 7, 9000),
+            start + Duration::from_secs(9),
+        );
+    }
+    // Rendering the terminal or failing to write a complete frame must leave
+    // the four recovery notices available to the next successful write.
+    screen(&app, 126, 34);
+    assert!(write_headless_frame(&mut app, &mut [0_u8; 8][..]).is_err());
+    let mut output = Vec::new();
+    write_headless_frame(&mut app, &mut output).unwrap();
+    write_headless_frame(&mut app, &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let mut frames = text.lines();
+    let first = frames.next().unwrap();
+    let events: Vec<_> = first.split(" | ").skip(5).collect();
+    assert_eq!(events.len(), 4, "{text}");
+    for (event, index) in events.iter().zip(order) {
+        let peer = app.peers[index].display_name();
+        assert!(
+            event.ends_with(&format!("{peer}: telemetry restored after 8s")),
+            "{event}"
+        );
+    }
+    let quiet = frames.next().unwrap();
+    assert!(quiet.contains("Fresh 4/4") && !quiet.contains("telemetry restored"));
+    assert!(frames.next().is_none());
+}
+
+#[test]
 fn a_capability_notice_does_not_replace_headless_recovery() {
     let mut app = live(1);
     let start = app.started;
@@ -841,7 +884,14 @@ fn a_capability_notice_does_not_replace_headless_recovery() {
             },
             start + Duration::from_secs(seconds),
         );
-        assert!(format_headless_line(&app).contains("telemetry restored after 1s"));
+        let mut frame = Vec::new();
+        write_headless_frame(&mut app, &mut frame).unwrap();
+        let line = String::from_utf8(frame).unwrap();
+        assert_eq!(
+            line.contains("telemetry restored after 1s"),
+            seconds == 1,
+            "{line}"
+        );
     }
 }
 

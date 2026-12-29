@@ -837,6 +837,7 @@ const OPAQUE_ACCESS_HINT_CALLS: &[&str] = &[
     Builtin::AxtBegin.source_name(),
     Builtin::AxtTouch.source_name(),
     Builtin::StageAnchoredSpend.source_name(),
+    Builtin::StageAnchoredPair.source_name(),
     Builtin::VerifyDsProof.source_name(),
     Builtin::AxtCommit.source_name(),
 ];

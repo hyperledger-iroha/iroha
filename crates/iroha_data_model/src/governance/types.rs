@@ -641,6 +641,9 @@ pub enum ProposalKind {
     /// Grant or revoke one exact account's global data-trigger capability.
     #[codec(index = 9)]
     GlobalDataTriggerPermissionGovernance(GlobalDataTriggerPermissionGovernanceProposalV1),
+    /// Economic authority, only on a root selecting the separate producer finance addition.
+    #[codec(index = 10)]
+    EconomicMandate(Box<crate::governance::economics::authority::EconomicProposalV1>),
 }
 /// Proposal payload for deploying an IVM contract via governance.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
@@ -3734,7 +3737,8 @@ impl ProposalKind {
             | Self::MusubiRegistryGovernance(_)
             | Self::SorafsProviderGovernance(_)
             | Self::ContractEmergencyHold(_)
-            | Self::GlobalDataTriggerPermissionGovernance(_) => None,
+            | Self::GlobalDataTriggerPermissionGovernance(_)
+            | Self::EconomicMandate(_) => None,
         }
     }
 
@@ -3752,6 +3756,7 @@ impl ProposalKind {
             | Self::ValidationFeePayoutLifecycle(_)
             | Self::GlobalDataTriggerPermissionGovernance(_)
             | Self::SorafsProviderGovernance(_) => None,
+            Self::EconomicMandate(proposal) => proposal.invariant_error(),
             Self::ContractLifecycleGovernance(proposal) => (proposal.expected_revision > maximum)
                 .then_some(
                     "contract lifecycle expected revision exceeds the exact JSON integer maximum",
@@ -3831,6 +3836,7 @@ impl ProposalKind {
             Self::ContractEmergencyHold(_) => {
                 crate::governance_fingerprint::CONTRACT_EMERGENCY_HOLD_V1
             }
+            Self::EconomicMandate(_) => crate::governance_fingerprint::ECONOMIC_MANDATE_V1,
             Self::GlobalDataTriggerPermissionGovernance(_) => {
                 crate::governance_fingerprint::GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE_V1
             }
@@ -3931,6 +3937,10 @@ impl ProposalKind {
                     })?,
                 ),
             },
+            Self::EconomicMandate(proposal) => GovernanceSubjectPreimageV1::EconomicFacility((
+                proposal.motion.root,
+                proposal.motion.facility,
+            )),
             Self::GlobalDataTriggerPermissionGovernance(proposal) => {
                 GovernanceSubjectPreimageV1::GlobalDataTriggerPermission(proposal.authority.clone())
             }
@@ -3993,6 +4003,8 @@ enum GovernanceSubjectPreimageV1 {
     SorafsAdmissionCouncil,
     #[codec(index = 12)]
     SorafsProviderAdmission(crate::sorafs::capacity::ProviderId),
+    #[codec(index = 13)]
+    EconomicFacility(([u8; 32], [u8; 32])),
 }
 
 impl ProposalContentId {

@@ -16,7 +16,7 @@ use iroha_data_model::{
             CommitContractDeployment, RegisterSmartContractBytes, RegisterSmartContractCode,
         },
     },
-    nexus::{AxtAnchoredSpendV1, AxtSourceTransferReplayKeyV1},
+    nexus::{AxtAnchoredSpendPairV1, AxtAnchoredSpendV1, AxtSourceTransferReplayKeyV1},
     smart_contract::{ContractAddress, ContractAlias, ContractArtifactId},
     transaction::{
         Executable, FeePaymentIntent, TransactionBuilder,
@@ -47,29 +47,46 @@ impl Deployment {
         owner: &KeyPair,
         home: DataSpaceId,
         alias: &str,
+        combined: bool,
     ) -> Self {
         let descriptor = ivm_abi::axt::AxtDescriptor {
             dsids: vec![home],
             touches: Vec::new(),
         };
-        // The issuer signs the deployed code hash. Supply the fully signed
-        // spend as one typed TLV at invocation time.
+        // The issuer signs both the deployed code hash and the selected ABI.
+        let (host_policy, stage) = if combined {
+            (
+                ivm::SyscallPolicy::AbiV1AxtPair,
+                "axt::stage_anchored_pair(pair: raw);",
+            )
+        } else {
+            (
+                ivm::SyscallPolicy::AbiV1,
+                "axt::stage_anchored_spend(spend: AxtAnchoredSpendV1::parse(raw));",
+            )
+        };
         let source = format!(
             r#"seiyaku Redeem {{
                 permission redeem_spend;
                 kotoage fn redeem(bytes raw) authorize(redeem_spend) {{
                     let descriptor = AxtDescriptor::parse("0x{}");
                     axt::begin(descriptor: descriptor);
-                    axt::stage_anchored_spend(spend: AxtAnchoredSpendV1::parse(raw));
+                    {stage}
                     axt::commit();
                 }}
             }}"#,
             hex::encode(encode_canonical_norito(&descriptor).unwrap())
         );
-        let code = kotodama_lang::compiler::Compiler::new()
-            .compile_source(&source)
-            .unwrap();
+        let code = kotodama_lang::compiler::Compiler::new_with_options(
+            kotodama_lang::compiler::CompilerOptions {
+                host_policy,
+                ..Default::default()
+            },
+        )
+        .compile_source(&source)
+        .unwrap();
         let program = crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(code)).unwrap();
+        assert_eq!(program.syscall_policy(), host_policy);
         let key = ContractArtifactId::new(home, program.code_hash());
         let signing = ManifestSigningFixture::new();
         let mut manifest = program.manifest().clone();
@@ -122,6 +139,10 @@ impl Deployment {
         self.program.code_hash()
     }
 
+    pub(super) fn abi_hash(&self) -> [u8; 32] {
+        self.program.profile_id().abi_hash()
+    }
+
     fn spend_tlv(spend: &AxtAnchoredSpendV1) -> Vec<u8> {
         encode_tlv(
             PointerType::AxtAnchoredSpendV1,
@@ -130,7 +151,7 @@ impl Deployment {
         .unwrap()
     }
 
-    fn arguments(&self, tlv: &[u8]) -> ContractArgumentRecord {
+    fn arguments(&self, payload: &[u8]) -> ContractArgumentRecord {
         let schema = self
             .program
             .entrypoint_descriptor("redeem")
@@ -141,7 +162,7 @@ impl Deployment {
         // Sign the public binary record directly. Hex JSON doubles proof bytes
         // and has its own independent document ceiling.
         let atoms = vec![EntrypointValueAtomV1::Pointer(
-            encode_tlv(PointerType::Blob, tlv).unwrap(),
+            encode_tlv(PointerType::Blob, payload).unwrap(),
         )];
         assert!(schema.validate_atoms(&atoms));
         let record = EntrypointArgumentRecordV1 {
@@ -193,17 +214,53 @@ impl Deployment {
         }
     }
 
+    pub(super) fn reject_noncanonical_pair(
+        &self,
+        chain: &mut CertifiedTestChain,
+        owner: &KeyPair,
+        spends: &[AxtAnchoredSpendV1],
+    ) {
+        let pair = AxtAnchoredSpendPairV1::from_spends(spends.try_into().unwrap()).unwrap();
+        let mut trailing = encode_canonical_norito(&pair).unwrap();
+        trailing.push(0);
+        let error = self
+            .submit_record(chain, owner, self.arguments(&trailing))
+            .unwrap_err();
+        assert!(
+            matches!(error, ValidationFail::IvmFault(ref fault) if fault.kind == IvmFaultKindV1::NoritoInvalid),
+            "{error:?}"
+        );
+        check_journals(chain, spends, false);
+    }
+
     pub(super) fn submit(
         &self,
         chain: &mut CertifiedTestChain,
         owner: &KeyPair,
-        spend: &AxtAnchoredSpendV1,
+        spends: &[AxtAnchoredSpendV1],
     ) -> Result<(), ValidationFail> {
-        let arguments = self.arguments(&Self::spend_tlv(spend));
+        let arguments = match self.program.syscall_policy() {
+            ivm::SyscallPolicy::AbiV1AxtPair => {
+                let pair = AxtAnchoredSpendPairV1::from_spends(spends.try_into().unwrap()).unwrap();
+                let arguments = self.arguments(&encode_canonical_norito(&pair).unwrap());
+                // The two original complete TLVs alone exceed the public record cap.
+                let separate = spends
+                    .iter()
+                    .map(|spend| Self::spend_tlv(spend).len())
+                    .sum::<usize>();
+                assert!(separate > iroha_data_model::transaction::executable::MAX_CONTRACT_ARGUMENT_RECORD_BYTES);
+                arguments
+            }
+            ivm::SyscallPolicy::AbiV1 => {
+                assert_eq!(spends.len(), 1);
+                self.arguments(&Self::spend_tlv(&spends[0]))
+            }
+            other => panic!("unexpected host policy {other:?}"),
+        };
         self.submit_record(chain, owner, arguments)?;
         let tip = chain.committed(chain.height());
         let envelopes = tip.block().axt_envelopes().unwrap();
-        assert_eq!(envelopes[0].spends, std::slice::from_ref(spend));
+        assert_eq!(envelopes[0].spends, spends);
         Ok(())
     }
 
@@ -245,6 +302,10 @@ impl Deployment {
         let signed = builder
             .with_fee_payment_intent(quote.recommended_intent)
             .sign(owner.private_key());
+        if self.program.syscall_policy() == ivm::SyscallPolicy::AbiV1AxtPair {
+            let bytes = signed.encode_wire_v1().unwrap().len();
+            assert!(bytes <= 1024 * 1024, "signed pair uses {bytes} bytes");
+        }
         let result = chain.commit(vec![signed]);
         let tip = chain.committed(chain.height());
         let block = tip.block();

@@ -1673,9 +1673,12 @@ fn parse_program_sections(
             idx += 1;
         }
     }
-    // Runtime lifecycle calls require an admitted contract identity. No generic artifact
-    // or generic test harness claims this named profile through a header alone.
-    if syscall_policy == crate::SyscallPolicy::AbiV1RuntimeLifecycle && contract_interface.is_none()
+    // Lifecycle and paired spend calls require an admitted contract identity.
+    // A generic program or test harness cannot claim either profile through a header alone.
+    if matches!(
+        syscall_policy,
+        crate::SyscallPolicy::AbiV1RuntimeLifecycle | crate::SyscallPolicy::AbiV1AxtPair
+    ) && contract_interface.is_none()
     {
         return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
@@ -1850,8 +1853,11 @@ mod tests {
                 ProgramMetadata::parse_header_for_policy(&encoded, profile.policy()).unwrap();
             assert_eq!(by_policy.profile(), profile);
             let parsed = ProgramMetadata::parse_for_policy(&encoded, profile.policy());
-            if profile == crate::IvmProfileId::C10_RUNTIME_LIFECYCLE {
-                // A lifecycle artifact must also supply its contract identity in CNTR.
+            if matches!(
+                profile,
+                crate::IvmProfileId::C10_RUNTIME_LIFECYCLE | crate::IvmProfileId::C10_AXT_PAIR
+            ) {
+                // Contract-only profiles also require the identity in CNTR.
                 assert!(matches!(
                     parsed,
                     Err(VMError::Trap(VmTrap::InvalidMetadata))

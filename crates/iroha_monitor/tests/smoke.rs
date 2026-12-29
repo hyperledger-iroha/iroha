@@ -249,10 +249,10 @@ fn attach_mode_with_stubs_runs_cleanly() {
         8,
     );
     assert!(stdout.contains("[headless]"));
-    assert!(
-        stdout.contains("telemetry online"),
-        "expected telemetry in {stdout}"
-    );
+    for stub in [&stub1, &stub2] {
+        let online = format!("{}: telemetry online", stub.addr);
+        assert_eq!(stdout.matches(&online).count(), 1, "{stdout}");
+    }
 }
 fn spawn_status_metrics_stub(delay: Duration, commit_time_ms: u64) -> Option<StatusStub> {
     use axum::{Router, http::header::CONTENT_TYPE, routing::get};
@@ -260,16 +260,8 @@ fn spawn_status_metrics_stub(delay: Duration, commit_time_ms: u64) -> Option<Sta
     use norito::json;
 
     let mut payload: Status = json::from_json(support::status_body()).expect("Torii status");
-    // Keep this peer's first online event visible in the headless output. The
-    // complete, unmodified golden document is exercised in the polling tests.
+    // Retain the golden document's other notices in the same frame as startup.
     payload.commit_time_ms = commit_time_ms;
-    payload.crypto.sm_helpers_available = false;
-    payload.crypto.sm_openssl_preview_enabled = false;
-    if let Some(consensus) = &mut payload.sumeragi {
-        consensus.tx_queue_saturated = false;
-        consensus.lane_governance_sealed_total = 0;
-        consensus.lane_governance_sealed_aliases.clear();
-    }
     let body = json::to_json(&payload).expect("encode canonical status");
     let app = Router::new()
         .route(

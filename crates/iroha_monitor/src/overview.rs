@@ -229,7 +229,7 @@ pub(super) fn format_headless_line(app: &AppState) -> String {
             let _ = write!(output, " {}", peer.note());
         }
     }
-    if let Some(event) = app.events.back() {
+    for event in &app.events {
         let _ = write!(
             output,
             " | {} {} {}",

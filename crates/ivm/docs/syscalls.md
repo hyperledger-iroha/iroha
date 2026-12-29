@@ -3,7 +3,8 @@
 This document lists IVM syscall numbers and their ABI for `abi_version = 1`.
 The host and VM enforce the execution root's exact selected ABI V1 host profile.
 The ordinary and `iroha.ivm.runtime_lifecycle.v1` host profiles use
-the same syscall numbers and pointer type IDs. The [restricted generic carrier
+the same syscall numbers and pointer type IDs. Only `iroha.ivm.axt_pair.v1`
+adds `0xB6` to the ordinary profile. The [restricted generic carrier
 profile](#restricted-generic-carrier-profile-abi-v1) admits only five calls and
 `NoritoBytes` pointers. Unknown or disallowed syscall
 numbers are rejected with `E_SCALL_UNKNOWN` (mapped to `VmTrap::UnknownSyscall`).
@@ -27,9 +28,9 @@ ABI policy
   opcode, the 32-register file, the ZK privacy-tag join rule and the instruction fault mapping
   (`Numeric(DivisionByZero)`, `Numeric(RegisterIntegerOverflow)`, `CallDepthExceeded`,
   `ControlFlowViolation`).
-  `ivm::gas::schedule_hash()` commits to the canonical gas schedule and every staged-metering phase
-  name/tag independently.
-- Every allowed syscall must have exactly one explicit row in `spec/syscalls.toml`.
+  `ivm::gas::schedule_hash_for_policy(policy)` commits to the selected gas schedule
+  and every staged-metering phase name and tag independently.
+- Every ordinary syscall must have exactly one explicit row in `spec/syscalls.toml`.
   The `args` field describes caller registers. The hash uses `args` directly
   except for the [two name lookups](#reading-the-generated-abi-table) with
   frozen `descriptor_args`. Both spec parsers reject this field on other calls.
@@ -559,6 +560,12 @@ AXT host flow
 - 0xB2 AXT_COMMIT — Validates the declared data spaces, touches, proofs and signed spends. It retains the original invocation and ordered records for State admission. Gas is G_axt plus entries.
 - 0xB3 VERIFY_DS_PROOF — `r10=&DataSpaceId`, `r11=&ProofBlob` or zero. Zero clears the recorded proof and cache entry. A nonzero pointer must match a signed spend staged by this invocation. The host checks the source against pinned State before cache lookup. It does not add a duplicate proof fragment or consume a spend. Gas is G_verify plus bytes.
 - 0xB5 AXT_STAGE_ANCHORED_SPEND — `r10=&AxtAnchoredSpendV1`. CoreHost stages the exact canonical wire after checking its public fields and descriptor binding. Hosts without State cannot authorize the spend. Gas is G_axt plus bytes.
+- 0xB6 AXT_STAGE_ANCHORED_PAIR — `r10=&Blob` containing one canonical Norito
+  `AxtAnchoredSpendPairV1` frame. Only an authorized contract on the
+  [governed pair profile](../../../specs/runtime/ivm_host_profiles.md#paired-axt-spending)
+  can stage a pair. Core charges G_axt plus the compact payload length once,
+  reserves output for both full spend frames and stages both in order or neither.
+  The contract must still call `AXT_COMMIT`.
 
 The V1 remote-spend wire in `AxtEnvelopeRecord.spends` carries the signed
 draft, issuer authorization and canonical `AxtSourceEvidenceV1`. The evidence
@@ -792,7 +799,7 @@ Named-profile artifacts require deployable `CNTR` metadata. The header,
 `CNTR.abi_hash` and on-chain manifest must carry the same exact selected hash;
 generic programs and local test-harness artifacts cannot select this profile.
 The generated hash table in [`ivm_header.md`](../../../specs/ivm_header.md) lists
-the hashes for the ordinary, runtime lifecycle and restricted generic carrier profiles.
+the hashes for the named ABI V1 profiles.
 
 ## Restricted generic carrier profile (ABI v1)
 
@@ -863,6 +870,9 @@ exact host profile each contract requires.
   `scripts/check_first_release_history.py` fails until the golden, the carriers
   and the inventory agree. Publishing a distinct named profile keeps the ordinary
   hash and its artifacts intact; the root must explicitly select the new definition.
+- The [AXT pair descriptor](../../ivm_abi/src/syscalls/axt_pair.rs) binds
+  `0xB6` as a contract-only ledger write. The ordinary table below, existing
+  pointer IDs and earlier profiles' gas schedules stay unchanged.
 - Under the ordinary profile, syscall `0xA0` defines two typed operation tags,
   `1=SubmitBallot` and `2=SubmitPrivacyZkX509CertificateV1`; every other tag is
   rejected. The runtime lifecycle profile additionally admits exactly tags `3`

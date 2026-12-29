@@ -16,6 +16,10 @@ The default refresh is 800 ms. Set `--interval` in milliseconds, with a
 per frame. The first frame waits for initial polls within a bounded deadline.
 Headless output stops after 240 frames by default. Use `--headless-max-frames 1`
 for a single observation or `--headless-max-frames 0` for continuous output.
+After the peer summaries, each headless frame lists new incidents in observation
+order, including separate outage durations for peers that return together.
+The monitor retains up to 32 pending events and clears them after a successful
+frame write. The interactive dashboard keeps its own rolling incident history.
 For a single consensus instance, the headless summary compares signers at
 the highest fresh reported round and view. Each peer lists its own round,
 the Sumeragi lane count and the progress of each lane. A failed read shows

@@ -3456,7 +3456,7 @@
      },
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
-      "symbol": "( AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
+      "symbol": "( AbiV1 | AbiV1AxtPair | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
      }
     ]
    },
@@ -5192,7 +5192,7 @@
      },
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
-      "symbol": "( AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
+      "symbol": "( AbiV1 | AbiV1AxtPair | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
      }
     ]
    },
@@ -6221,6 +6221,8 @@
     "kind": "syscall",
     "evidence": [
      {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_AXT_STAGE_ANCHORED_SPEND: u32 = 0xB5;"},
+     {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_AXT_STAGE_ANCHORED_PAIR: u32 = 0xB6;"},
+     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": ".record_spend_pair(spends)?;"},
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
       "symbol": "fn handle_axt_stage_anchored_spend( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
@@ -6238,9 +6240,10 @@
    },
    "relation": "fastpq.axt",
    "kotodama": {
-    "builtins": ["StageAnchoredSpend"],
-    "syscall": "AXT_STAGE_ANCHORED_SPEND",
+    "builtins": ["StageAnchoredSpend", "StageAnchoredPair"],
+    "syscalls": ["AXT_STAGE_ANCHORED_SPEND", "AXT_STAGE_ANCHORED_PAIR"],
     "evidence": [
+     {"path": "crates/kotodama_surface/src/builtins.rs", "symbol": "Self::StageAnchoredPair => &[s::SYSCALL_AXT_STAGE_ANCHORED_PAIR],"},
      {"path": "crates/kotodama_surface/src/builtins.rs", "symbol": "Self::StageAnchoredSpend => &[s::SYSCALL_AXT_STAGE_ANCHORED_SPEND],"}
     ]
    },
@@ -6264,6 +6267,11 @@
     {
      "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary.rs",
      "test": "axt_certified_source_authorizes_standalone_remote_spends_once"
+    },
+    {
+     "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary.rs",
+     "test": "axt_governed_signed_pair_redeems_atomically_once_after_restart",
+     "covers": "Both signed spends redeem together after host activation. Invalid authorization consumes neither spend. A restart preserves replay protection."
     }
    ],
    "status": {
@@ -8438,6 +8446,20 @@
     "operation": "axt.anchored_spend"
    },
    {
+    "name": "AXT_STAGE_ANCHORED_PAIR",
+    "number": "0xB6",
+    "product": "axt",
+    "does": "The selected pair host expands one shared proof, receipt and evidence into two separately authorized spends. Both must pass the ordinary anchored spend checks.",
+    "kotodama_builtins": ["StageAnchoredPair"],
+    "host": {
+     "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
+     "symbol": "fn handle_axt_stage_anchored_pair( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
+    },
+    "coverage": {"inventory": "ivm_proof", "key": "syscalls/AXT_STAGE_ANCHORED_PAIR"},
+    "relation": "fastpq.axt",
+    "operation": "axt.anchored_spend"
+   },
+   {
     "name": "SMARTCONTRACT_EXECUTE_INSTRUCTION",
     "number": "0xA0",
     "product": "exact12_admission",
@@ -8490,7 +8512,7 @@
      "evidence": [
       {
        "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
-       "symbol": "( AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
+       "symbol": "( AbiV1 | AbiV1AxtPair | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
       }
      ]
     },
@@ -8502,7 +8524,7 @@
      "evidence": [
       {
        "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
-       "symbol": "( AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
+       "symbol": "( AbiV1 | AbiV1AxtPair | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
       }
      ]
     }

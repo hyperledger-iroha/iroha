@@ -97,6 +97,10 @@ pub const BUILTIN_DOCS: &[(&str, &str)] = &[
         "Commit the active atomic cross-dataspace transaction.",
     ),
     (
+        "axt::stage_anchored_pair",
+        "Stage two signed spends sharing one proof and receipt using canonical Norito AxtAnchoredSpendPairV1 bytes on the governed AXT pair host.",
+    ),
+    (
         "axt::stage_anchored_spend",
         "Stage a V1 anchored spend in an atomic cross-dataspace transaction.",
     ),

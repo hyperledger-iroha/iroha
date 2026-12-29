@@ -1,0 +1,403 @@
+//! The signed order protocol. Approval always covers the full order and the
+//! selected quote. Claim proofs and releases are distinct operations.
+use super::*;
+
+/// A single independently dischargeable milestone in the common unit.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::ClaimV1")]
+pub struct ClaimV1 {
+    /// Authoritative identity of this partial entitlement.
+    pub id: Id,
+    /// Agreed performance condition. A report may be due even after a negative test.
+    pub condition: Id,
+    /// Exact payable amount.
+    pub amount: u64,
+    /// First possible release height.
+    pub earliest: u64,
+    /// Last possible release height.
+    pub deadline: u64,
+}
+
+/// An application open to competing providers. Personal records remain in the originating data space.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::CommitmentV1")]
+pub struct CommitmentV1 {
+    /// Immutable version governing this order.
+    pub mandate: Id,
+    /// Persistent business identity.
+    pub order: Id,
+    /// Authoritative title identity across facilities.
+    pub title: Id,
+    /// Borrower's disclosed control cluster.
+    pub cluster: Id,
+    /// Producer responsible for repayment.
+    pub producer: AccountId,
+    /// Customer liable on the confirmed order.
+    pub buyer: AccountId,
+    /// Recipient of verified direct input payments.
+    pub supplier: AccountId,
+    /// Independent inspection authority.
+    pub inspector: AccountId,
+    /// Independently reviewed control groups of producer, buyer, supplier and inspector in order.
+    pub groups: [Id; 4],
+    /// Unit of order, both quotes and all claims.
+    pub currency: CurrencyV1,
+    /// Confirmed business use.
+    pub purpose: PurposeV1,
+    /// Terms covering acceptance, recourse, inspection and dispute forum.
+    pub terms: Id,
+    /// Assignment and rights schedule. No transfer is implicit in a payment.
+    pub rights: Id,
+    /// Frozen comparison procedure, alternatives, return rules and publication consent.
+    pub comparison: Id,
+    /// Height at which the book closes, inclusive.
+    pub quote_until: u64,
+    /// Last height of the title confirmation.
+    pub title_until: u64,
+    /// Credit term measured by the agreed calendar.
+    pub days: u32,
+    /// Last height for repayment.
+    pub due: u64,
+    /// Producer's required existing contribution before any releases.
+    pub own: u64,
+    /// Required customer deposits.
+    pub deposits: u64,
+    /// Required firm dealer commitment, if any.
+    pub dealer: u64,
+    /// Verified order principal.
+    pub principal: u64,
+    /// Financially independent providers, in canonical account order.
+    pub providers: Vec<AccountId>,
+    /// Provider using the proposed settlement service.
+    pub service_provider: AccountId,
+    /// Milestones in agreed priority order.
+    pub schedule: Vec<ClaimV1>,
+}
+
+impl CommitmentV1 {
+    /// Validate amounts, evidence, independent institutions, calendar and partial identities.
+    ///
+    /// # Errors
+    /// Refuses unreviewable orders. Signing and finality checks belong to execution.
+    pub fn validate(&self, m: &MandateV1) -> Result<(), RefusalV1> {
+        if m.id()? != self.mandate {
+            return Err(RefusalV1::Stale);
+        }
+        if self.currency != m.currency {
+            return Err(RefusalV1::Currency);
+        }
+        if self.purpose != m.purpose
+            || self.days == 0
+            || self.days > m.limits.term_days
+            || self.due <= self.quote_until
+            || self.quote_until < m.starts
+            || self.title_until < self.quote_until
+            || self.principal == 0
+            || !(1..=16).contains(&self.schedule.len())
+            || !(2..=8).contains(&self.providers.len())
+            || !self.providers.contains(&self.service_provider)
+            || self.providers.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(RefusalV1::InvalidTerms);
+        }
+        if [
+            self.order,
+            self.title,
+            self.cluster,
+            self.terms,
+            self.rights,
+            self.comparison,
+        ]
+        .contains(&[0; 32])
+            || self.groups.contains(&[0; 32])
+            || self.cluster != self.groups[0]
+        {
+            return Err(RefusalV1::Evidence);
+        }
+        let roles = [&self.producer, &self.buyer, &self.supplier, &self.inspector];
+        for (i, a) in roles.iter().copied().chain(&self.providers).enumerate() {
+            if roles[..i.min(roles.len())].contains(&a)
+                || m.roles().contains(&a)
+                || a.class() == crate::account::AccountClass::Protocol
+                || (i < 4 && self.groups[..i].contains(&self.groups[i]))
+            {
+                return Err(RefusalV1::Conflict);
+            }
+        }
+        let mut sum = 0u64;
+        for (i, c) in self.schedule.iter().enumerate() {
+            if c.id == [0; 32]
+                || c.condition == [0; 32]
+                || c.amount == 0
+                || c.earliest <= self.quote_until
+                || c.earliest > c.deadline
+                || c.deadline > m.expires
+                || c.deadline > self.title_until
+                || c.deadline > self.due
+                || (c.earliest - m.starts) / m.limits.period
+                    != (c.deadline - m.starts) / m.limits.period
+                || (i > 0 && c.earliest < self.schedule[i - 1].earliest)
+            {
+                return Err(RefusalV1::InvalidTerms);
+            }
+            if self.schedule[..i].iter().any(|p| p.id == c.id) {
+                return Err(RefusalV1::Duplicate);
+            }
+            sum = sum.checked_add(c.amount).ok_or(RefusalV1::Overflow)?;
+        }
+        if sum != self.principal {
+            return Err(RefusalV1::InvalidTerms);
+        }
+        sum.checked_add(self.own)
+            .and_then(|v| v.checked_add(self.deposits))
+            .ok_or(RefusalV1::Overflow)?;
+        frame(self).map(|_| ())
+    }
+}
+
+/// An invited provider's signed terms. No rights outside the application are conferred.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::QuoteV1")]
+pub struct QuoteV1 {
+    /// Full commitment digest.
+    pub application: Id,
+    /// Provider's independently reviewed control cluster.
+    pub group: Id,
+    /// Confirmed dealer amount.
+    pub dealer: u64,
+    /// Amount of existing, separately locked protection.
+    pub protection: u64,
+    /// Fee on full performance only.
+    pub fee: u64,
+    /// Last acceptance height.
+    pub valid_until: u64,
+    /// Quoted rights must match the application.
+    pub rights: Id,
+    /// Firm quote bundle including expenses, subsidies, inspection and late payment terms.
+    pub evidence: Id,
+    /// Executable FX quote only, absent where a comparison cannot be made.
+    pub fx: Option<Id>,
+}
+
+/// An inspector's proof for one entitled release.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::ReleaseV1")]
+pub struct ReleaseV1 {
+    /// Partial claim identity.
+    pub claim: Id,
+    /// Frozen performance condition.
+    pub condition: Id,
+    /// Published independent inspection result.
+    pub inspection: Id,
+    /// Verified satisfaction of the condition, independent of the test's commercial result.
+    pub accepted: bool,
+}
+
+/// Pending, confirmed and compensated external settlements never imply local funds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::FinalityV1")]
+pub enum FinalityV1 {
+    /// Submitted for reconciliation.
+    Pending,
+    /// Certified final funds or a funded and enforceable guarantee.
+    Covered,
+    /// Finality was not obtained before the deadline.
+    Expired,
+    /// An independent resolver recorded compensation.
+    Compensated,
+}
+
+/// Authoritative valuation after collection. No correction of an earlier receipt is implicit.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::RecoveryV1")]
+pub struct RecoveryV1 {
+    /// Independently valued recovery evidence.
+    pub valuation: Id,
+    /// Expected principal immediately before realizing the loss.
+    pub outstanding: u64,
+    /// Funded protection to consume.
+    pub protected: u64,
+}
+
+/// Closed set of order actions. Governance authorization cannot be submitted through this ISI.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::ActionV1")]
+pub enum ActionV1 {
+    /// Propose a governed change to the facility. The ordinary ballot gate still applies.
+    CreateEconomicAttempt {
+        /// Canonical EconomicProposalV1.
+        proposal: Vec<u8>,
+        /// Requested attempt number.
+        attempt_sequence: u32,
+    },
+    /// Prefund the complete administration budget.
+    FundAdministration,
+    /// Open an application and invite the named providers.
+    Apply(CommitmentV1),
+    /// Submit a comparable firm quote.
+    Quote(QuoteV1),
+    /// Record an explicit refusal from one provider.
+    Refuse(Id),
+    /// Select one provider on the application terms.
+    Choose(AccountId),
+    /// Reject every offer without obligation.
+    Decline,
+    /// Attest to the selected terms, with evidence from the relevant institution.
+    Approve {
+        /// Digest of the application, selected provider and offer.
+        selection: Id,
+        /// Control review, customer security, title or other independent finding.
+        evidence: Id,
+    },
+    /// Lock the exact subscription or first-loss stake.
+    Subscribe,
+    /// Reserve all authority and encumber the title.
+    Reserve,
+    /// Fund the producer or customer contribution.
+    Deposit,
+    /// Pay the contributions directly to the supplier.
+    Start,
+    /// Record independently inspected performance.
+    Inspect(ReleaseV1),
+    /// Challenge a single entitlement.
+    Dispute {
+        /// Milestone under review.
+        claim: Id,
+        /// Published objection.
+        objection: Id,
+    },
+    /// Independent resolution, preserving the original ceiling.
+    Resolve(ReleaseV1),
+    /// Reconcile the custodian's external finality evidence.
+    Reconcile {
+        /// Partial claim.
+        claim: Id,
+        /// Current settlement state.
+        status: FinalityV1,
+        /// Signed reference to the custodian's bundle.
+        evidence: Id,
+    },
+    /// Release exactly one confirmed milestone.
+    Release(Id),
+    /// Refund unused funds after expiry or revocation.
+    Expire,
+    /// Repay this much principal from the signer.
+    Repay(u64),
+    /// Pay earned fees after full repayment.
+    PayFee,
+    /// Start an arrears workout after maturity.
+    Workout(Id),
+    /// Apply the approved waterfall and realize a loss.
+    WriteOff(RecoveryV1),
+    /// Cash recovery linked to the loss record.
+    Recover {
+        /// Original loss operation.
+        loss: Id,
+        /// Amount actually received.
+        amount: u64,
+    },
+    /// Publish a prior-close observation for subsequent decisions.
+    Observe(guidance::ObservationV1),
+    /// Bounded, canonical civic action.
+    Civic(Vec<u8>),
+}
+
+/// One signed operation. A retry uses the same operation identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::OperationV1")]
+pub struct OperationV1 {
+    /// Persistent facility.
+    pub facility: Id,
+    /// Immutable mandate id.
+    pub mandate: Id,
+    /// Order or, for facility-wide operations, facility id.
+    pub business: Id,
+    /// Unique operation id.
+    pub operation: Id,
+    /// Last accepted revision of the business record.
+    pub prior: u64,
+    /// Financial or civic action.
+    pub action: ActionV1,
+}
+
+/// Observable stages. Expired authority never cancels a settled payment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::StageV1")]
+pub enum StageV1 {
+    /// No application attached.
+    Facility,
+    /// Comparing offers.
+    Quoting,
+    /// Selected, awaiting independent approvals.
+    Selected,
+    /// Encumbered before work.
+    Reserved,
+    /// At least the private contribution was paid.
+    Working,
+    /// No remaining scheduled draws.
+    Current,
+    /// Under independent recovery review.
+    Workout,
+    /// Written off, later recoveries remain linked.
+    Impaired,
+    /// Principal and contractual fees discharged or application declined.
+    Closed,
+}
+
+/// Amounts after an operation. No aggregate crosses an asset or facility boundary.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::TotalsV1")]
+pub struct TotalsV1 {
+    /// Historical issue.
+    pub issued: u64,
+    /// Actual retired supply.
+    pub retired: u64,
+    /// Unissued authority locked to claims.
+    pub reserved_issue: u64,
+    /// All outstanding loans.
+    pub outstanding: u64,
+    /// Approved but undrawn principal.
+    pub undrawn: u64,
+    /// Historical releases.
+    pub released: u64,
+    /// Worst-case uncovered loss on live commitments.
+    pub at_risk: u64,
+    /// Cumulative charge against loss authority.
+    pub realized: u64,
+    /// Recoveries after write-off. These do not replenish loss authority.
+    pub recovered: u64,
+    /// Returned existing pool capital.
+    pub returned: u64,
+    /// Earned compensation.
+    pub fees: u64,
+    /// Unspent segregated custody including protection.
+    pub custody: u64,
+    /// Earmarked administrative funds within custody.
+    pub administration: u64,
+}
+
+/// Auditable outcome, independent of personal evidence and ballots.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::FacilityReceiptV1")]
+pub struct FacilityReceiptV1 {
+    /// Full request including its immutable parent.
+    pub request: Id,
+    /// Persistent facility.
+    pub facility: Id,
+    /// Current order's governing mandate.
+    pub mandate: Id,
+    /// Business order or facility.
+    pub business: Id,
+    /// One replay identity.
+    pub operation: Id,
+    /// Height of the receipt.
+    pub height: u64,
+    /// Post-operation revision.
+    pub revision: u64,
+    /// Resulting order state.
+    pub stage: StageV1,
+    /// Public balances after the operation.
+    pub totals: TotalsV1,
+    /// Nested canonical civic receipt, if applicable.
+    pub civic: Option<Vec<u8>>,
+}

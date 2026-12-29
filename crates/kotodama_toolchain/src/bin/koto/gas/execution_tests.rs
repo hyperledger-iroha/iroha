@@ -34,7 +34,7 @@ impl IVMHost for PreparedHost {
 
 fn run(source: &str, arguments: Option<Json>) -> (IVM, u64) {
     let image = Compiler::new().compile_source(source).unwrap();
-    let entries = bounds(&image, Scope::Execution).unwrap();
+    let entries = bounds(&image, Scope::Execution).unwrap().entries;
     let entry = entries.iter().find(|e| e.name == "run").unwrap();
     let preparation = entry.argument_record_upper_bound;
     assert_eq!(preparation > 0, arguments.is_some());
@@ -85,6 +85,7 @@ fn run(source: &str, arguments: Option<Json>) -> (IVM, u64) {
     // charge can have a tighter bound than the all-outcomes execution charge.
     let returned = bounds(&image, Scope::Returned)
         .unwrap()
+        .entries
         .into_iter()
         .find(|candidate| candidate.name == entry.name)
         .expect("missing normal-return bound for the selected entry");
@@ -400,9 +401,10 @@ fn returned_gas_requires_refunds_and_covers_state_replay_and_err() {
         vm.call_result_word_count().unwrap();
         let spent = before - vm.remaining_gas();
         let bound = report
-            .entries
+            .bounds
             .as_ref()
             .unwrap()
+            .entries
             .iter()
             .find(|e| e.name == entry)
             .unwrap()
@@ -473,9 +475,10 @@ fn bounded_pages_and_variable_sysvars_require_the_right_refund_scope() {
         let report = GasReport::check_returned(Some(&image), u64::MAX);
         assert!(report.passed(), "{report}");
         let maximum = report
-            .entries
+            .bounds
             .as_ref()
             .unwrap()
+            .entries
             .iter()
             .map(|e| e.bound.unwrap())
             .max()
@@ -506,7 +509,9 @@ fn every_emission_uses_the_largest_authenticated_declaration() {
             }}"
         );
         let image = Compiler::new().compile_source(&source).unwrap();
-        bounds(&image, Scope::Returned).unwrap()[0].bound.unwrap()
+        bounds(&image, Scope::Returned).unwrap().entries[0]
+            .bound
+            .unwrap()
     };
     let mixed = bound(&format!("{small} {large}"));
     assert_eq!(bound(&format!("{large} {small}")), mixed);
@@ -851,7 +856,7 @@ fn counted_loop_in_a_private_call_prices_both_join_paths() {
         assert_eq!(value.into_quantity().to_string(), expected);
         let image = Compiler::new().compile_source(source).unwrap();
         for scope in [Scope::Execution, Scope::Returned] {
-            let bound = bounds(&image, scope).unwrap()[0].bound.unwrap();
+            let bound = bounds(&image, scope).unwrap().entries[0].bound.unwrap();
             assert!(bound <= limit && bound > 0);
             assert!(GasReport::for_scope(Some(&image), bound, scope).passed());
             assert!(!GasReport::for_scope(Some(&image), bound - 1, scope).passed());
@@ -904,7 +909,7 @@ fn returned_map_sum_accounts_for_every_successful_integer_publication() {
     }"#;
     let image = Compiler::new().compile_source(contract).unwrap();
     assert!(!GasReport::check(Some(&image), u64::MAX).passed());
-    let entries = bounds(&image, Scope::Returned).unwrap();
+    let entries = bounds(&image, Scope::Returned).unwrap().entries;
     let limit = entries[0].bound.unwrap();
     assert!(limit > 0);
     assert!(GasReport::check_returned(Some(&image), limit).passed());
@@ -924,7 +929,7 @@ fn counted_transfers_include_publication_and_the_native_charge_every_time() {
     }"#;
     let price = |source: &str| {
         let image = Compiler::new().compile_source(source).unwrap();
-        let entries = bounds(&image, Scope::Execution).unwrap();
+        let entries = bounds(&image, Scope::Execution).unwrap().entries;
         let cap = entries[0].bound.unwrap();
         assert!(GasReport::check(Some(&image), cap).passed());
         assert!(!GasReport::check(Some(&image), cap - 1).passed());
@@ -952,7 +957,7 @@ fn subscription_documents_and_optional_effects_are_bounded_only_on_return() {
         // Both samples pay a frame of 20 and 21 for the instructions.
         // Reserving the remaining gas still precludes a peak bound.
         assert!(!GasReport::check(Some(&image), u64::MAX).passed());
-        let result = bounds(&image, Scope::Returned).unwrap();
+        let result = bounds(&image, Scope::Returned).unwrap().entries;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "run");
         assert_eq!(result[0].bound, Ok(limit), "{sample}");
@@ -1001,7 +1006,9 @@ fn fixed_context_replies_bound_the_preflight_and_the_return() {
     let source =
         "seiyaku Caller { view fn who() authorize(anyone) -> AccountId { context::authority() } }";
     let image = Compiler::new().compile_source(source).unwrap();
-    let limit = bounds(&image, Scope::Execution).unwrap()[0].bound.unwrap();
+    let limit = bounds(&image, Scope::Execution).unwrap().entries[0]
+        .bound
+        .unwrap();
     assert!(GasReport::check(Some(&image), limit).passed());
     assert!(!GasReport::check(Some(&image), limit - 1).passed());
     assert!(GasReport::check_returned(Some(&image), limit).passed());
