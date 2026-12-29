@@ -6,6 +6,8 @@ on:
     paths:
       - defaults/**
       - Dockerfile
+      - rust-toolchain.toml
+      - ci/provision_hosted_build_swap.py
       - .dockerignore
       - scripts/docker_entrypoint.sh
       - scripts/tests/docker_entrypoint_test.py
@@ -20,21 +22,27 @@ on:
       - crates/iroha_deploy/src/localnet.rs
       - crates/iroha_deploy/src/localnet/**
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Public test images are independent of the publishing workflow's release inputs.
 env:
-  IROHA_RUST_BUILDER_IMAGE: ${{ vars.IROHA_RUST_BUILDER_IMAGE }}
-  IROHA_RUNTIME_IMAGE: ${{ vars.IROHA_RUNTIME_IMAGE }}
+  IROHA_RUST_BUILDER_IMAGE: docker.io/library/rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
+  IROHA_RUNTIME_IMAGE: docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 jobs:
   test:
-    runs-on: [self-hosted, Linux, iroha2]
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Test image entrypoints and Compose commands offline
         run: |
           python3 -B -m unittest discover -s scripts/tests -p docker_entrypoint_test.py
@@ -44,6 +52,15 @@ jobs:
           python3 scripts/validate_release_image_bases.py \
             --builder "$IROHA_RUST_BUILDER_IMAGE" \
             --runtime "$IROHA_RUNTIME_IMAGE"
+      - name: Reserve disk and swap for the daemon build
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          python3 -I -S ci/provision_hosted_build_swap.py
       - name: Set up Docker buildx
         id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
@@ -56,6 +73,7 @@ jobs:
           load: true
           tags: iroha-compose-candidate:${{ github.run_id }}-${{ github.run_attempt }}
           build-args: |
+            "CARGO_BUILD_JOBS=2"
             "IROHA_GIT_COMMIT_HASH=${{ github.sha }}"
             "VERGEN_GIT_SHA=${{ github.sha }}"
             "IROHA_RUST_BUILDER_IMAGE=${{ env.IROHA_RUST_BUILDER_IMAGE }}"

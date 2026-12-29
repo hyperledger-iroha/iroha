@@ -15,7 +15,7 @@ IMAGE = "image: ${{ needs.ci_image.outputs.image }}"
 COUNTS = {
     "nightly_sumeragi.yml": 12,
     "nightly_sumeragi_soak.yml": 2,
-    "openapi.yml": 1,
+    "openapi.yml": 2,
     "pr.yml": 13,
     "pr_python_static.yml": 1,
     "publish.yml": 1,
@@ -60,6 +60,49 @@ def test_all_ci_consumers_are_gated(name: str, count: int) -> None:
         if IMAGE in block:
             changed = re.sub(r"^    needs: .+\n", "", block, flags=re.M)
             assert f"{job} is not gated by preflight" in violations(source.replace(block, changed))
+
+
+@pytest.mark.parametrize("status", [0, 37])
+def test_hosted_openapi_replays_prime_locked_cargo_before_offline_builds(
+    tmp_path: Path, status: int,
+) -> None:
+    """A fresh hosted runner must stop before replay if dependency provisioning fails."""
+    blocks = jobs((WORKFLOWS / "openapi.yml").read_text())
+    canonical = blocks["canonical-spec"]
+    android = blocks["android-codegen"]
+    for body in (canonical, android):
+        assert "runs-on: ubuntu-24.04" in body
+        assert IMAGE in body
+    assert "needs: [canonical-spec, ci_image]" in android
+    assert "persist-credentials: false" in canonical
+    for body, anchor in ((canonical, "&"), (android, "*")):
+        order = [body.index(anchor + step) for step in (
+            "replay_mounts", "replay_checkout", "replay_node", "replay_lock",
+            "replay_dependencies", "replay_clean",
+        )]
+        assert order == sorted(order)
+    block = canonical.split("      - &replay_dependencies\n", 1)[1].split("\n      - ", 1)[0]
+    command = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+    channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    cargo = tmp_path / "pinned cargo"
+    for tool, script in (
+        (tmp_path / "rustup", f'test "$*" = "which --toolchain {channel} cargo"\necho "$PINNED"'),
+        (cargo, 'test "$*" = "fetch --locked"\nexit "$STATUS"'),
+    ):
+        tool.write_text(f"#!/bin/sh\nset -eu\n{script}\n")
+        tool.chmod(0o700)
+    output = tmp_path / "github-env"
+    result = subprocess.run(
+        ["bash", "-c", command], cwd=ROOT,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "PINNED": str(cargo),
+             "STATUS": str(status), "GITHUB_ENV": str(output)},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == status, result.stderr
+    if status:
+        assert not output.exists()
+    else:
+        assert output.read_text() == f"IROHA_RELEASE_CARGO_BIN={cargo.resolve()}\n"
 
 
 def test_no_workflow_starts_from_an_unchecked_ci_variable_or_old_tag() -> None:

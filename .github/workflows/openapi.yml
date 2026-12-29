@@ -186,37 +186,89 @@ jobs:
   canonical-spec:
     name: Canonical Torii static-authority parity
     needs: [metadata, ci_image]
-    runs-on: [self-hosted, Linux, iroha2]
+    runs-on: ubuntu-24.04
     container:
       image: ${{ needs.ci_image.outputs.image }}
-    env:
+    env: &replay_environment
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_AUTO_INSTALL: "0"
       CARGO_TERM_COLOR: always
       NORITO_SKIP_BINDINGS_SYNC: "1"
       OPENAPI_REQUIRE_SIGNED: "0"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &replay_mounts
+        name: Check the non-root CI image can write the runner mounts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -gt 0
+          for mount in "$GITHUB_WORKSPACE" "$HOME" "$RUNNER_TEMP" "$GITHUB_ENV"; do
+            if [[ ! -w "$mount" ]]; then
+              echo "::error::CI image user cannot write $mount"
+              exit 1
+            fi
+          done
+      - &replay_checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+          persist-credentials: false
+      - &replay_node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: tools/openapi/package-lock.json
-      - name: Validate the pre-existing pinned OpenAPI Cargo lock
+      - &replay_lock
+        name: Validate the pre-existing pinned OpenAPI Cargo lock
         run: |
           repo_root="$(pwd -P)"
           node tools/openapi/scripts/provision-openapi-cargo-lock.mjs pin \
             --source="${repo_root}/Cargo.lock" \
             --check="${repo_root}/release/openapi-cargo-lock-v1.txt"
-      - name: Verify Cargo lock validation keeps the checkout clean
+      - &replay_dependencies
+        name: Prepare the pinned toolchain for offline replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_path="$(rustup which --toolchain 1.99.1 cargo)"
+          cargo_bin="$(realpath -- "$cargo_path")"
+          "$cargo_bin" fetch --locked
+          printf 'IROHA_RELEASE_CARGO_BIN=%s\n' "$cargo_bin" >> "$GITHUB_ENV"
+      - &replay_clean
+        name: Verify Cargo lock validation keeps the checkout clean
         run: test -z "$(git status --porcelain=v1 --untracked-files=all)"
       - name: Install the deterministic OpenAPI dependency graph
         working-directory: tools/openapi
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Stage an owner-only copy of the selected Node executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          runtime="$(mktemp -d "${RUNNER_TEMP:?}/openapi-node.XXXXXXXX")"
+          install -m 700 "$(command -v node)" "$runtime/node"
+          printf 'OPENAPI_NODE_BIN=%s\n' "$runtime/node" >> "$GITHUB_ENV"
       - *prepare_openapi_signers
       - name: Replay and verify canonical OpenAPI authorities
         env: *openapi_signers_file
         run: bash ci/check_openapi_spec.sh
       - *remove_openapi_signers
+
+  # Each gate retains two independent source trees and two cold Cargo targets.
+  # Keep the Android mirrors off the machine holding the OpenAPI evidence.
+  android-codegen:
+    name: Reproduce Android bindings
+    needs: [canonical-spec, ci_image]
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    env: *replay_environment
+    steps:
+      - *replay_mounts
+      - *replay_checkout
+      - *replay_node
+      - *replay_lock
+      - *replay_dependencies
+      - *replay_clean
       - name: Regenerate Android bindings twice from the pinned commit
         run: bash ci/check_android_codegen.sh

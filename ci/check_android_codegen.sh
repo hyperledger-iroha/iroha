@@ -31,7 +31,7 @@ Usage: ci/check_android_codegen.sh
 
 Regenerate Android Norito documentation in two hard-link-free, sealed mirrors
 of the exact clean HEAD commit. Each replay receives its own fresh
-/private/tmp Cargo target and output stage. Checked-in docs and parity summary
+private Cargo target and output stage. Checked-in docs and parity summary
 must match both byte-for-byte. Evidence remains outside the repository.
 EOF
 }
@@ -58,7 +58,12 @@ for tool in cargo git node python3 tee; do
   fi
 done
 
-RUN_ROOT="$(mktemp -d /private/tmp/iroha-android-codegen.XXXXXX)"
+# Use the release policy's root-sticky Linux base in the non-root CI image.
+if [[ "$OSTYPE" == linux* && ! -e /private/tmp && ! -L /private/tmp ]]; then
+  RUN_ROOT="$(mktemp -d /tmp/iroha-android-codegen.XXXXXX)"
+else
+  RUN_ROOT="$(mktemp -d /private/tmp/iroha-android-codegen.XXXXXX)"
+fi
 chmod 700 "${RUN_ROOT}"
 FIRST_TARGET="${RUN_ROOT}/target-first"
 SECOND_TARGET="${RUN_ROOT}/target-second"

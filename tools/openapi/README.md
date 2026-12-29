@@ -24,6 +24,15 @@ these Node tools reject legacy manifests, unknown fields, unsafe paths, and
 digest or signature mismatches. `allowed_signers.json` is deliberately empty;
 production operators must supply a separately governed Ed25519 allowlist.
 
+## Hosted replay
+
+The OpenAPI workflow verifies the lock pin and fetches locked dependencies on
+two separate Ubuntu runners using the qualified CI image. The Android job starts
+after OpenAPI passes. Each job retains both isolated mirrors and Cargo targets
+for the life of its runner. The non-root Linux container uses the release
+policy’s authenticated `/tmp` when `/private/tmp` is absent. Both gates build
+offline with Rust 1.99.1.
+
 ## Cargo.lock pin owner
 
 `release/openapi-cargo-lock-v1.txt` is generated metadata, not a second lock
