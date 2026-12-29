@@ -1011,9 +1011,9 @@ impl RunFacts {
     ///
     /// # Errors
     /// Refuses facts that [`Self::check`] refuses.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, CutError> {
+    pub fn to_bytes(self) -> Result<Vec<u8>, CutError> {
         self.check()?;
-        encode(self)
+        encode(&self)
     }
 }
 

@@ -4783,6 +4783,9 @@
         "trigger_decl_supports_structured_data_filters_for_core_families",
         "trigger_decl_supports_pipeline_filter",
         "trigger_decl_supports_pipeline_transaction_approved_filter",
+        "trigger_data_filters_report_the_first_invalid_part",
+        "trigger_transfer_matchers_distinguish_account_roles",
+        "trigger_any_event_preserves_the_selected_family",
         "trigger_decl_rejects_invalid_data_matcher_literal",
         "trigger_decl_rejects_duplicate_data_matchers",
         "trigger_decl_rejects_invalid_authority",
@@ -4824,7 +4827,7 @@
         "user_lowering_names_do_not_bypass_effect_analysis",
         "lazy_error_helpers_do_not_definitely_initialize_state"
       ],
-      "test_names_sha256": "f77ebff45b52609569abc7501c065d035496201cea97e91030f5f6e46bfc3aa9"
+      "test_names_sha256": "38036a566fd0a6559dbbdaafb80620b0a6f96549276325730a631e8509b1b85e"
     },
     {
       "external_fixtures": [],
@@ -4958,5 +4961,5 @@
       "test_names_sha256": "53270037aeb44e81f29042a18ef4504277e474a93a89b2bd4d07f31a067d6cc0"
     }
   ],
-  "test_inventory_sha256": "479ccd0de0a3cc23205d2618d5ed3c84488440464e4319fb7677165d7e681705"
+  "test_inventory_sha256": "c49aa3e3cc4b55018f079b79529c0a303556dc6d3f78fc504a57eb1674ea6523"
 }

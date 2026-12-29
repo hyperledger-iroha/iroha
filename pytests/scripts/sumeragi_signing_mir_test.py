@@ -68,6 +68,8 @@ def test_check_rejects_mir_change(signing_mir, monkeypatch, method, old, new):
 
 # Exact reviewed direct sites, including closure bodies, derived codec/copy
 # functions and the generic action/wire constructors. A new writer must be reviewed.
+# The offline predecessor decoder constructs a local record. take_over updates that
+# record before encoding it for restore and has no reference to a running Core.
 EXPECTED_WRITERS = """\
 WireMessage::Timeout | construct WireMessage::Timeout
 WireMessage::Vote | construct WireMessage::Vote
@@ -82,6 +84,7 @@ message::Vote::clone | construct Vote
 message::Vote::try_deserialize | construct Vote
 message::WireMessage::clone | construct WireMessage::Timeout, construct WireMessage::Vote
 message::WireMessage::try_deserialize | construct WireMessage::Timeout, construct WireMessage::Vote
+predecessor::SafetyRecord::from | construct SafetyRecord
 prepare_replay::Core::replay_prepare | construct WireMessage::Vote
 prepare_replay::Core::retain_first_prepare | write SafetyRecord.first_prepare
 prepare_replay::Core::stored_prepare | construct Vote
@@ -99,6 +102,7 @@ round::Core::take_restore | loan LocalKey.restore, write LocalKey.restore
 safety::SafetyRecord::clone | construct SafetyRecord
 safety::SafetyRecord::fresh | construct SafetyRecord
 safety::SafetyRecord::try_deserialize | construct SafetyRecord
+take_over | loan SafetyRecord.timeout, write SafetyRecord.high_tc, write SafetyRecord.proposal_signature
 timeout::Core::build_timeout | construct TimeoutVote
 timeout::Core::sign_timeout | call build_timeout, construct WireMessage::Timeout, loan Core.safety, write Core.timeout_view, write SafetyRecord.timeout
 timers::Core::rebroadcast | construct WireMessage::Timeout
