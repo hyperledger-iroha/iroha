@@ -44,10 +44,11 @@ fn private_profile_fee_policy_is_signed_and_absent_from_node_config() {
         assert_eq!(fees.fee_sink_account_id, generated_custody);
         assert_eq!(fees.sponsor_vault_custody_account_id, generated_custody);
         assert!(fees.successful_claim_fee_exempt_authorities.is_empty());
-        assert_eq!(fees.base_fee, Quantity::zero());
-        assert_eq!(fees.per_byte_fee, Quantity::zero());
-        assert_eq!(fees.per_instruction_fee, "0.001".parse().unwrap());
-        assert_eq!(fees.per_gas_unit_fee, "0.00005".parse().unwrap());
+        let rates = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+        assert_eq!(fees.base_fee, rates.base_fee);
+        assert_eq!(fees.per_byte_fee, rates.per_byte_fee);
+        assert_eq!(fees.per_instruction_fee, rates.per_instruction_fee);
+        assert_eq!(fees.per_gas_unit_fee, rates.per_gas_unit_fee);
         for peer in 0..4 {
             let peer_cfg: toml::Value = toml::from_str(
                 &fs::read_to_string(out_dir.join(format!("peer{peer}.toml")))
