@@ -211,12 +211,15 @@ async fn the_instruction_for_account_metadata_accepts_every_depth_of_the_json_ty
     }
 }
 
-/// A contract hands its value to the node in a frame of its own, so no level of a transaction or
-/// of a block is counted above it.
+/// The contract argument has its own Norito frame. Its root field consumes one
+/// level before the JSON children, with no enclosing transaction or block.
 #[test]
-fn a_contract_argument_admits_every_depth_of_the_json_type() {
+fn a_contract_argument_charges_the_framed_json_depth() {
     let limit = iroha_primitives::json::MAX_JSON_NESTING_DEPTH;
-    for levels in [27, limit] {
+    let framed_limit = norito::core::MAX_VALUE_NESTING_DEPTH;
+    assert_eq!(limit, framed_limit + 1);
+    let mut vm = ivm::IVM::new(1_000_000);
+    for levels in 1..=limit {
         let value = Json::from_raw_json(snapshot_nested_value(levels, true)).unwrap();
         let payload = norito::to_bytes(&value).unwrap();
         let mut argument = (ivm::PointerType::Json as u16).to_be_bytes().to_vec();
@@ -224,11 +227,21 @@ fn a_contract_argument_admits_every_depth_of_the_json_type() {
         argument.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
         argument.extend_from_slice(&payload);
         argument.extend_from_slice(Hash::new(&payload).as_ref());
-        let mut vm = ivm::IVM::new(1_000_000);
         let pointer = vm.alloc_input_tlv(&argument).unwrap();
-        let decoded =
-            crate::smartcontracts::ivm::host::CoreHost::decode_tlv_json(&vm, pointer).unwrap();
-        assert_eq!(decoded, value, "{levels} levels");
+        let decoded = crate::smartcontracts::ivm::host::CoreHost::decode_tlv_json(&vm, pointer);
+        if levels <= framed_limit {
+            assert_eq!(decoded.unwrap(), value, "{levels} levels");
+        } else {
+            assert!(matches!(
+                norito::decode_canonical::<Json>(&payload),
+                Err(norito::Error::NestingDepthExceeded { depth, limit, .. })
+                    if depth == levels && limit == framed_limit
+            ));
+            assert!(matches!(
+                decoded,
+                Err(ivm::VMError::Trap(ivm::error::VmTrap::DecodeError))
+            ));
+        }
     }
 }
 

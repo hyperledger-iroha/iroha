@@ -1,10 +1,59 @@
 # Six-axis routing with two sequential batches
 
 Run `./replay.sh` with Lean 4.30.0 on PATH. It reads `Gap.lean`,
-`Roots.lean` and `Weights.lean` from [the gap model](../../gap/formal).
+`Roots.lean`, `Weights.lean` and `Cubic.lean` from [the gap model](../../gap/formal).
 For staging, pass an explicit path to that directory. The script builds
 with warnings as errors, runs `leanchecker` on every module and reports
 the axioms of the main results.
+
+## Private product and source wrapper
+
+[Direct](Direct.lean) proves the coefficient identity for the product
+T X G, the honest split, the degree bound 2n and the equivalence of the
+two forms of the test. For an incorrect y the residual at coefficient n
+equals the multilinear evaluation minus y. This holds for arbitrary
+cubics L and R and arbitrary U, V of degree below n. With the vectors
+fixed, at most 2n(2n−1) distinct ordered pairs can satisfy both tests.
+
+[PairCount](PairCount.lean) checks the integer comparison for n = 2²⁰
+and Goldilocks order p. Each factor of G is nonzero as a polynomial.
+At most n−1 points are roots. Excluding the base field leaves at least
+m = p² − p − (n−1) candidates. For the second draw at least m−2
+remain after excluding the first point and its conjugate. The resulting
+fraction is below 2⁻²¹⁴ for independent uniform draws subject to those
+restrictions. This concerns one fixed residual in an interactive
+experiment. It assigns no security level to the hash transcript or the
+recursive system.
+
+[DirectMask](DirectMask.lean) gives two separate conclusions at a fixed
+admissible pair. For fixed unmasked values, the map from the eight
+independent uniform base words to the four masked U and V evaluations
+is bijective. For fixed y and fixed R, every adjusted target pair has
+exactly one preimage L. Thus there are p⁴ preimages per adjusted pair
+when both pads vary. These are marginal statements. Simultaneous
+disclosure, conditioning on the seals and sampling points as functions
+of those seals all fall outside these conclusions.
+
+The [staged sampler](../sizing.patch) uses five calls for 346 round and
+wire words, 92 encoding words, eight cubic words and two eight-word
+routing salts. Each call requests 12 extra 64-bit words. It takes the
+first requested number below p and fails on exhaustion.
+[Sampling](Sampling.lean) proves that every canonical output vector
+has the same positive number of input tapes. The bijection preserves
+the entire acceptance pattern. Uniformity conditional on success requires
+equiprobable tapes. Independence across calls requires independent tapes. With ideal
+uniform source bytes, failure of any call requires 13 rejected positions
+among at most 358. PairCount checks the union bound
+5 · 358¹³ · ((2⁶⁴−p)/2⁶⁴)¹³ < 2⁻³⁰⁰.
+The actual randomness source remains an implementation assumption.
+
+[Source](Source.lean) checks canonical splitting, local Boolean and
+carry identities, the complement update and compression counts. It
+does not formalize the full Rust SHA implementation. The inner X input
+needs 65,537 SHA-384 blocks and the late input needs 262,145. With
+3,160 custom gates per block, directly repeating both hashes for two
+parents would add 2,070,950,240 such gates before input packing.
+This count rules out that specific replay in 32,768 rows.
 
 ## Claim and one round
 
@@ -178,7 +227,7 @@ retained transcript there are p¹⁶ choices of the omitted words and
 p¹⁴ inner mask assignments per choice. Thus p³⁰ of the p⁴³⁸ draws
 give that transcript. Rejected transcripts have count zero.
 
-[Boundary](Boundary.lean) also treats the possible disclosure of
+For the earlier gap construction, [Boundary](Boundary.lean) treats disclosure of
 F and A at two admissible points. Each point must be nonbase, they
 must lie in distinct conjugacy classes and the weight polynomial must
 be nonzero at both. The data, weights and points may depend on the

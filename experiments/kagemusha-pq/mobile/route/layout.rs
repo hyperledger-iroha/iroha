@@ -4,6 +4,37 @@
 use super::*;
 use plonky2::iop::target::BoolTarget;
 
+// Both transmitted draws and inherited draws respect the sampler domain.
+fn distinct(b: &mut B, left: &[X], right: &[X], active: BoolTarget) {
+    let mut same = active;
+    for (x, y) in left.iter().zip(right) {
+        for (&a, &z) in x.0.iter().zip(&y.0) {
+            let equal = b.is_equal(a, z);
+            same = b.and(same, equal);
+        }
+    }
+    b.assert_zero(same.target);
+}
+
+fn route_domain(b: &mut B, rows: &[[X; 7]; 2], active: BoolTarget) {
+    let one = b.one_extension();
+    let mut guard = one;
+    for r in rows {
+        for &x in &r[..6] {
+            let delta = b.sub_extension(x, one);
+            let term = b.mul_extension(delta, x);
+            guard = b.mul_extension(guard, term);
+        }
+    }
+    let off = b.not(active);
+    let off = b.convert_to_ext(off.target);
+    let denom = b.add_extension(off, guard);
+    let inv = b.inverse_extension(denom);
+    let check = b.mul_extension(inv, denom);
+    b.connect_extension(check, one);
+    distinct(b, &rows[0][..6], &rows[1][..6], active);
+}
+
 struct Slot {
     active: BoolTarget,
     vars: Input,
@@ -15,6 +46,7 @@ struct Slot {
     gamma: [X; W],
     point: [X; 20],
     value: X,
+    source: source::Source,
     boundary: Vec<Target>,
 }
 impl Slot {
@@ -50,8 +82,19 @@ impl Slot {
         for (x, w) in projections.into_iter().zip(vars.weights) {
             b.connect_extension(x, w);
         }
-        let boundary =
-            gap::boundary::Boundary::layout(b, &vars.public, &vars.digest, &point, value);
+        let mut public = vars.public.to_vec();
+        public.extend(incoming.into_iter().flatten().flat_map(|x| x.0));
+        let source = source::Source::build(b, active, vars.digest);
+        let boundary = gap::narrow::layout(
+            b,
+            &public,
+            &vars.digest,
+            &point,
+            value,
+            &source.pads,
+            active,
+        );
+        route_domain(b, &incoming, active);
         // Unused ports contain the neutral assignment. There is no
         // inactive inherited opening, even on the first Boot.
         let inactive = b.not(active);
@@ -87,6 +130,7 @@ impl Slot {
             gamma,
             point,
             value,
+            source,
             boundary,
         }
     }
@@ -106,7 +150,9 @@ impl Slot {
         }
         fs.observe_extension_elements(&self.vars.wires);
         fs.observe_extension_elements(&self.vars.messages);
-        fs.observe_elements(&self.boundary[..8]);
+        // Match the native zero transcript on inactive slots. Absorb all
+        // powers, stream scales, pad weights and the adjusted targets.
+        fs.observe_elements(&self.boundary);
         fs.observe_extension_elements(&self.vars.weights);
         fs.observe_extension_elements(&self.roots);
         fs.observe_extension_elements(&self.fixed);
@@ -128,9 +174,11 @@ impl Slot {
     fn assign(&self, pw: &mut PartialWitness<F>, s: &Read<'_>) -> Result<()> {
         pw.set_bool_target(self.active, s.capture.is_some())?;
         if let Some(c) = s.capture {
+            self.source.assign(pw, &c.gap.inner, &c.gap.pads)?;
             self.vars.assign(pw, c, &s.point)?;
-            pw.set_target_arr(&self.boundary[..8], &c.gap.boundary.registers()[..8])?;
+            pw.set_target_arr(&self.boundary[..8], &c.gap.registers()[..8])?;
         } else {
+            self.source.assign(pw, &[F::ZERO; 8], &[F::ZERO; 8])?;
             pw.set_target_arr(&self.vars.public, &s.prefix)?;
             pw.set_target_arr(&self.vars.digest, &[F::ZERO; 8])?;
             pw.set_target_arr(&self.boundary[..8], &[F::ZERO; 8])?;
@@ -173,8 +221,8 @@ impl Slot {
             {
                 ensure!(w.get_extension_target(t) == x, "parent projection mismatch");
             }
-            let values = c.gap.boundary.registers();
-            ensure!(self.boundary.len() == 104 && values.len() == 104);
+            let values = c.gap.registers();
+            ensure!(self.boundary.len() == 136 && values.len() == 136);
             for (&t, x) in self.boundary.iter().zip(values) {
                 ensure!(
                     w.try_get_target(t) == Some(x),
@@ -229,6 +277,7 @@ impl Shape {
         let after = b.num_gates();
         let salt = from_fn(|_| b.add_virtual_target_arr());
         let mut outputs = [b.zero_extension(); 2];
+        let mut draws = [[b.zero_extension(); 6]; 2];
         let mut all_messages = Vec::with_capacity(2 * MSG);
         for index in 0..2 {
             let batch_start = b.num_gates();
@@ -275,6 +324,7 @@ impl Shape {
                 messages.extend(msg);
                 x
             });
+            draws[index] = t;
             let finish = b.num_gates();
             let mut a = b.zero_extension();
             for (s, m) in slots.iter().zip(&mix) {
@@ -312,6 +362,8 @@ impl Shape {
                 b.num_gates()
             );
         }
+        let yes = b.constant_bool(true);
+        distinct(&mut b, &draws[0], &draws[1], yes);
         let messages = all_messages;
         let output = outputs;
         Ok(Self {
@@ -438,9 +490,9 @@ impl Circuit {
     pub(super) fn run(
         &self,
         child: &[F],
-        parents: [Option<&Capture>; 2],
+        parents: [Option<&Routed>; 2],
         assign: impl Fn(&Inputs, &mut PartialWitness<F>, &[F], &[F]) -> Result<()>,
-    ) -> Result<Capture> {
+    ) -> Result<Routed> {
         let clock = Instant::now();
         ensure!(child.len() == P && (parents[1].is_none() || parents[0].is_some()));
         let [left, right] = parents;
@@ -483,7 +535,7 @@ impl Circuit {
             }
             batches.push(batch);
         }
-        ensure!(batches[0].carry != batches[1].carry);
+        ensure!(batches[0].carry[..6] != batches[1].carry[..6]);
         self.finish(
             child,
             &slots,
@@ -502,7 +554,7 @@ impl Circuit {
         assign: impl Fn(&Inputs, &mut PartialWitness<F>, &[F], &[F]) -> Result<()>,
         clock: Instant,
         elapsed: u128,
-    ) -> Result<Capture> {
+    ) -> Result<Routed> {
         let mut pw = PartialWitness::new();
         assign(
             &self.inputs,
@@ -551,8 +603,8 @@ impl Circuit {
         let q = self.plan.query(&p, &tape)?;
         q.check_private(&tape, &secret)?;
         let (messages, claim) = point::audit(child, &tape, &q, &secret)?;
-        let gap = gap::audit(child, &tape, &secret, &claim)?;
-        gap::public_reader::replay_route(&self.plan, &p, &tape, &messages, &gap.boundary, |x| {
+        let gap = gap::narrow::Private::audit(&p, &tape, &secret, &claim)?;
+        gap::public_reader::replay_route(&self.plan, &p, &tape, &messages, &gap.query, |x| {
             self.table.read(x)
         })?;
         drop(secret);
@@ -566,6 +618,13 @@ impl Circuit {
             clock.elapsed().as_millis(),
             2 * active
         );
-        Capture::new(&p, &tape, q.target, &messages, gap)
+        Routed::new(&p, &tape, q.target, &messages, gap)
     }
+}
+
+#[test]
+fn complete_shape_fits_domain() -> Result<()> {
+    let c = Circuit::build()?;
+    ensure!(c.data.common.degree() == N);
+    Ok(())
 }

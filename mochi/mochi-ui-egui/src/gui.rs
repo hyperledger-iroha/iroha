@@ -573,6 +573,8 @@ struct Desktop {
     busy: bool,
     /// Presentation only: the pending task was started by the developer, not by polling.
     foreground: bool,
+    /// A retained Start is pending. The last observed status remains authoritative.
+    starting_selected: bool,
     /// Presentation only: when the pending task started, for its elapsed-time label.
     busy_since: Instant,
     workspace_path: WorkspacePath,
@@ -706,6 +708,7 @@ impl Desktop {
             epoch: 0,
             busy: false,
             foreground: false,
+            starting_selected: false,
             busy_since: Instant::now(),
             workspace_path: WorkspacePath::new(path),
             localnet_startup_timeout: DEFAULT_LOCALNET_STARTUP_TIMEOUT,
@@ -793,6 +796,7 @@ impl Desktop {
         self.cancel_observation();
         self.busy = true;
         self.foreground = false;
+        self.starting_selected = false;
         self.busy_since = Instant::now();
         self.sender.spawn(self.epoch, work);
     }
@@ -951,6 +955,15 @@ impl Desktop {
         });
     }
 
+    /// Show progress on a retained restart without changing the observed selection.
+    fn display_phase(&self, selected: &Selection) -> ManagedPhase {
+        if self.starting_selected {
+            ManagedPhase::Starting
+        } else {
+            selected.phase
+        }
+    }
+
     fn lifecycle(&mut self, start: bool) {
         let Some(workspace) = self.workspace.clone() else {
             return;
@@ -994,6 +1007,7 @@ impl Desktop {
                 )
             }
         });
+        self.starting_selected = start && self.selected.is_some();
     }
 
     fn start_localnet(&mut self, name: String) {
@@ -1227,6 +1241,7 @@ impl Desktop {
                 _ => {
                     self.busy = false;
                     self.foreground = false;
+                    self.starting_selected = false;
                 }
             }
             match message {

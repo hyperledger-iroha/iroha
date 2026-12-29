@@ -8,16 +8,16 @@ const MAX: usize = SIZE + 80;
 const _: () = assert!(SIZE == 4792 && TRANSCRIPT + 64 == 3552);
 
 #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
-#[norito_schema(name = "iroha::kagemusha_pq::RoutedQueryV1")]
+#[norito_schema(name = "iroha::kagemusha_pq::MaskedRoutedQueryV1")]
 struct Request {
     version: u8,
     body: Vec<u8>,
 }
 
-fn encode_query(p: &[F], t: &Tape, m: &point::Messages, b: &boundary::Boundary) -> Result<Vec<u8>> {
+fn encode_query(p: &[F], t: &Tape, m: &point::Messages, b: &narrow::Query) -> Result<Vec<u8>> {
     ensure!(p.len() == P + 28);
     let _guard = WireLayoutGuard::enter(WireLayout::Compact);
-    let v = request(&p[..P], t, m, b)?;
+    let v = encode(&p[..P], t, m, &b.seal)?;
     let PublicRequest { mut body, version } = norito::decode_canonical_with_limits(
         &v,
         DecodeLimits::new(BODY, MAX_BYTES, MAX_BYTES, 4 * MAX_BYTES, 8),
@@ -56,7 +56,8 @@ fn decode(bytes: &[u8]) -> Result<(Parsed, [[E; 6]; 2])> {
     for v in x.iter_mut().flatten() {
         *v = read_ext(&mut s)?;
     }
-    ensure!(s.is_empty());
+    ensure!(s.is_empty() && x[0] != x[1]);
+    ensure!(x.iter().flatten().all(|&t| t != E::ZERO && t != E::ONE));
     let common = to_bytes_bounded(
         &PublicRequest {
             version: 1,
@@ -72,7 +73,7 @@ fn derive_query(
     child: &[F],
     bytes: &[u8],
     read: impl Fn([E; 6]) -> E,
-) -> Result<(Vec<F>, boundary::Boundary)> {
+) -> Result<(Vec<F>, narrow::Query)> {
     let (
         Parsed {
             public,
@@ -96,7 +97,8 @@ fn derive_query(
         point: v.point,
         y: v.value,
     };
-    Ok((p, boundary::Boundary::from_context(&s, &split)?))
+    let query = narrow::Query::derive(&p, &s, split)?;
+    Ok((p, query))
 }
 
 pub(in crate::recursive::whole) fn replay_route(
@@ -104,7 +106,7 @@ pub(in crate::recursive::whole) fn replay_route(
     p: &[F],
     t: &Tape,
     m: &point::Messages,
-    b: &boundary::Boundary,
+    b: &narrow::Query,
     read: impl Fn([E; 6]) -> E,
 ) -> Result<()> {
     let bytes = encode_query(p, t, m, b)?;
@@ -119,6 +121,20 @@ pub(in crate::recursive::whole) fn replay_route(
         &bytes,
         DecodeLimits::new(SIZE, MAX, MAX, 4 * MAX, 8),
     )?;
+    let good = malformed.body.clone();
+    for j in 0..12 {
+        for x in [0u8, 1] {
+            malformed.body.copy_from_slice(&good);
+            let i = TIGHT + 16 * j;
+            malformed.body[i..i + 16].fill(0);
+            malformed.body[i] = x;
+            ensure!(decode(&to_bytes_bounded(&malformed, MAX)?).is_err());
+        }
+    }
+    malformed.body.copy_from_slice(&good);
+    malformed.body.copy_within(TIGHT..TIGHT + 96, TIGHT + 96);
+    ensure!(decode(&to_bytes_bounded(&malformed, MAX)?).is_err());
+    malformed.body.copy_from_slice(&good);
     malformed.body[TIGHT..TIGHT + 8].fill(255);
     ensure!(decode(&to_bytes_bounded(&malformed, MAX)?).is_err());
     eprintln!(

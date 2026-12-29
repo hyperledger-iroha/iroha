@@ -12,6 +12,9 @@ use rayon::prelude::*;
 
 use super::*;
 
+/// Bound transient projections and amortize pool wakeups across several profiles.
+pub(super) const PROJECTION_BATCH: usize = 2048;
+
 /// Identity lists and identities of the descriptors published so far in one build.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BuildMemo {
@@ -32,11 +35,11 @@ fn allocation(ids: &DefinitionIds) -> usize {
     std::ptr::from_ref(&**ids).addr()
 }
 
-/// One service adds the same storage to every owner's access lists. Compute
-/// that union once per shared input and retain the interned result, even
-/// when several different predecessors widen to the same list.
+/// One service addition or table replacement transforms many owners' access
+/// lists in the same way. Compute the result once per shared input.
 pub(super) struct AccessProjection {
     storage: Vec<DefinitionId>,
+    remove: Option<DefinitionId>,
     widened: BTreeMap<usize, (DefinitionIds, DefinitionIds)>,
 }
 
@@ -44,6 +47,16 @@ impl AccessProjection {
     pub(super) fn new(storage: impl Iterator<Item = DefinitionId>) -> Self {
         Self {
             storage: storage.collect(),
+            remove: None,
+            widened: BTreeMap::new(),
+        }
+    }
+
+    /// The caller selects the lists that accessed the original table.
+    pub(super) fn replacing(source: DefinitionId, target: DefinitionId) -> Self {
+        Self {
+            storage: vec![target],
+            remove: Some(source),
             widened: BTreeMap::new(),
         }
     }
@@ -55,6 +68,12 @@ impl AccessProjection {
     ) -> DefinitionIds {
         let (_, result) = self.widened.entry(allocation(source)).or_insert_with(|| {
             let mut result = source.clone();
+            if let Some(old) = self.remove
+                && let Ok(index) = result.binary_search(&old)
+            {
+                // Every predecessor was already validated as sorted and unique.
+                result.remove(index);
+            }
             declare(&mut result, self.storage.iter().copied());
             if let Some(memo) = memo {
                 memo.share(&mut result);
@@ -420,7 +439,7 @@ mod tests {
             }
         }
         assert!(
-            count > service_addition::PROJECTION_BATCH,
+            count > PROJECTION_BATCH,
             "exercise more than one publication batch"
         );
     }

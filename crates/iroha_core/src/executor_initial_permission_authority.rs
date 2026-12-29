@@ -2059,6 +2059,8 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
     if is_any!(
         iroha_data_model::isi::governance::RegisterCitizen,
         iroha_data_model::isi::governance::UnregisterCitizen,
+        // Every economic action checks its exact committed role and prior revision in Core.
+        iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1,
         // Creating a referendum takes a citizenship record at the configured bond.
         iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1,
     ) {

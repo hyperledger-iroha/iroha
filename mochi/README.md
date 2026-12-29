@@ -257,7 +257,11 @@ Fresh Quickstart stages genesis, runs a daemon configuration check, then starts
 four validators in parallel. Each of those six processes constructs the release
 catalog once. Unoptimized builds and concurrent compiler jobs can dominate this
 work. A stopped network already has its signed genesis, so restarting it measures
-a different path.
+a different path. After a timeout, open the retained environment and choose
+**Start** if it is listed. During that retry, **Starting** and **Checking…**
+indicate pending work. The desktop waits for a fresh Ready observation before
+enabling writes. If preparation ended before the first environment was retained,
+retry **Quickstart**.
 
 ```sh
 cargo build --locked --release -p mochi-ui --features mochi-ui/gui --bin mochi \

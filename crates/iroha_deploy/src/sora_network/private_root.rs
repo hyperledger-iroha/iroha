@@ -462,6 +462,15 @@ fn verify_private_credentials(prepared: &PreparedLocalnet) -> crate::managed::Re
     Ok(())
 }
 
+/// Exact signing history selected by the private root's explicit state paths.
+pub(crate) fn managed_record_paths(root: &Path, index: usize) -> (PathBuf, PathBuf) {
+    let state = LocalnetPeerStoragePaths::new(root, index).state;
+    (
+        state.join(LOCALNET_SUMERAGI_RECORDS_DIR),
+        state.join(LOCALNET_SUMERAGI_INSTALLATION_LOG),
+    )
+}
+
 fn prepare_fresh(
     name: &str,
     directory: &Path,
@@ -612,6 +621,7 @@ fn prepare_fresh(
         &signed_path,
         expected,
     )?;
+    let mut configs = Vec::with_capacity(peers.len());
     for index in 0..4 {
         let paths = LocalnetPeerStoragePaths::new(&root, index);
         for path in [
@@ -629,12 +639,16 @@ fn prepare_fresh(
             parsed.genesis.expected_hash == expected,
             "private-root genesis binding changed"
         );
+        crate::first_boot::arm(&paths.state)?;
+        configs.push(parsed);
         let rendered = match publication_root {
             Some(root) => render(root, index, LocalnetGenesisIdentitySource::PublishedFile)?,
             None => rendered,
         };
         custody::write(&path, rendered.as_bytes())?;
     }
+    crate::first_boot::install_managed(&root, &configs, managed_record_paths)?;
+    drop(configs);
     write_client_config(
         &root,
         ports.base_api,

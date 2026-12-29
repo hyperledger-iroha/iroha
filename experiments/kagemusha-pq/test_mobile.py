@@ -457,10 +457,20 @@ class MobileTests(unittest.TestCase):
             mobile.stage(routed, route_study=True)
         (routing / "routing_wire.rs").unlink()
         (routing / "routing_wire.rs").write_text("// routed request\n")
+        for name in ("narrow", "rails", "sha_gates", "source"):
+            entry = routing / f"{name}.rs"
+            entry.symlink_to(reader)
+            with self.assertRaisesRegex(ValueError, name):
+                mobile.stage(routed, route_study=True)
+            entry.unlink()
+            entry.write_text(f"// {name}\n")
         actual = mobile.stage(routed, route_study=True) / "src/recursive/whole"
         self.assertEqual((actual / "known.rs").read_text(), "// Routing\n")
         self.assertEqual((actual / "gap/routing_wire.rs").read_text(), "// routed request\n")
         self.assertEqual((actual / "layout.rs").read_text(), "// layout\n")
+        for name in ("gap/narrow", "gap/rails", "sha_gates", "source"):
+            self.assertEqual((actual / f"{name}.rs").read_text(), f"// {Path(name).name}\n")
+            self.assertFalse((deeper / f"{name}.rs").exists())
         self.assertFalse((deeper / "layout.rs").exists())
         self.assertFalse((joint / "process.rs").exists())
         self.assertFalse((sized / "scalar.rs").exists())

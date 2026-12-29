@@ -45,6 +45,12 @@ The default localnet has four validators and a funded deployment-capable account
 It uses the existing `Standard` profile and completes the normal signed readiness
 check on all four validators. Storage-service provisioning is not part of ordinary startup.
 Fresh networks use OS-assigned loopback ports; retained networks keep their endpoints.
+Before publishing a new managed global or private generation, the generator
+authenticates the signed committee and consumes each validator's one-shot token
+to install its initial Sumeragi safety record and installation log (§7.4).
+An interrupted first launch can therefore reopen all four original stores.
+Managed launches never assert key freshness. Missing stores or a leftover token
+require operator investigation. Launch markers track process dispatch only.
 The frontend keeps all eight sockets bound until its worker adopts them; the worker
 retains them through validator startup and internal restarts. Starting a stopped
 generation must reacquire its exact endpoints and fails if another process owns them.
@@ -174,9 +180,10 @@ peer connectivity. Only a fresh authenticated Ready response establishes success
 Launcher and daemon content checks overlap within each process. Both complete
 before admission, with independent native custody and launcher-first error reporting.
 The genesis generator, daemon preflight and each validator still build and check
-their own release catalog. Service and Stock projections reuse equal lists within
-one build. A private pool of at most six workers validates and hashes independent
-descriptors. Publication and error selection follow the original owner order,
+their own release catalog. Service and Stock projections share access lists within
+one build. Each table replacement detaches only the lists that reference the old
+table. A private pool of at most eight workers validates and hashes independent
+descriptors in bounded batches. Publication and error selection follow the original owner order,
 including when workers are unavailable and the same checks run serially.
 
 Foreground status and attachment control exchanges share their original caller deadline,
@@ -476,7 +483,9 @@ old UTC and monotonic bounds still hold. When publication succeeds before a late
 the next turn can recover that provider’s signed, acknowledged and currently serving descendant
 from its original catalog chain. For a shared renderer, the three status GETs join between fresh
 original child, renderer, plan and private-catalog checks. Each gateway independently verifies its
-original chain, acknowledgement, endpoint, status and exclusive validity. The subsequent native
+original chain, acknowledgement, endpoint, status and exclusive validity. At each of the four
+catalog checks the three independent plan comparisons join in provider order before the final
+child checks. The subsequent native
 read selects each provider's enrolled custody from the same authenticated original revision.
 Owned profiles and active decoder limits keep the independent per-provider reads. The selected writer keeps its previous
 anchor throughout the turn and checks any new promotion receipt against the independently
@@ -504,9 +513,13 @@ defines the archive's zero-gap startup check.
 
 Active decode owners and independently owned profiles keep standalone capture. Ordinary refresh
 also keeps its standalone capture after releasing its gateway owner.
-Each runtime selection owns one bounded checkpoint-import scope across its three temporary custody
-readers. It shares pure epoch validation, preserves each fresh source and wallet check, and closes
-before the original-profile exit on success or error. No import scope survives in the selection.
+Each runtime selection uses a bounded checkpoint-import scope across its three temporary custody
+readers. An owned peer start or one bounded refresh of the same renderer can lend its scope to
+successive launch checks. Only pure epoch validation and exact imports keyed by network, chain
+and complete checkpoint bytes can be shared. Each check reads the source and wallet again,
+reopens native locks and checks the live revision and original intervals. The selected writer
+and native discovery remain independent. The refresh releases its scope before final provider
+selection, and no attempt, retry or returned observation inherits it.
 Checkpoint export and canonical encoding bounds checks each share exact immutable epoch work
 within that one producer call. Export still verifies the fresh witness, certificate and retained
 decisions; encoding still checks every bound. The workspace ends before return or serialization,

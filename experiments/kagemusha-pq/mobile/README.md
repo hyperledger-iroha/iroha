@@ -38,9 +38,11 @@ Receive transition. Authenticating the table reads remains open. Only
 the original FRI proofs authorize payments.
 
 The [routing study](route/README.md) applies the same two conditional
-parent reductions across monetary steps. The four public coordinates
-address fixed wiring. Both private tensor reads still need authentication.
-Only the pinned FRI proof authorizes the wallet.
+parent reductions across monetary steps. Two sets of six public
+coordinates address fixed wiring. Each active slot checks the SHA-384
+wrapper of the source digest and eight pads. It derives two linear
+queries on three equal-length vectors. Both reads still need a hiding
+opening. Only the pinned FRI proof authorizes the wallet.
 
 The [two-point study](twin/README.md) derives both queries in a
 separate process from the approved setup and bounded transcript. Its

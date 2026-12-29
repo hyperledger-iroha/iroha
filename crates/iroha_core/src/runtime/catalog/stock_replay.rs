@@ -16,35 +16,6 @@ fn fail(reason: &str) -> CatalogError {
     }
 }
 
-// One cutover fixes both table IDs. Native services share access lists across
-// profiles and often across reads, writes and scans. Sort each distinct input
-// once during compilation, before publication validates the descriptor.
-fn stock_access_projection(
-    source: DefinitionId,
-    target: DefinitionId,
-) -> impl FnMut(&DefinitionIds, Option<&mut build_memo::BuildMemo>) -> DefinitionIds {
-    let mut projected = BTreeMap::<DefinitionIds, DefinitionIds>::new();
-    move |ids: &DefinitionIds, memo: Option<&mut build_memo::BuildMemo>| {
-        projected
-            .entry(ids.clone())
-            .or_insert_with_key(|original| {
-                let mut next = sorted(
-                    original
-                        .iter()
-                        .copied()
-                        .filter(|id| *id != source)
-                        .chain([target])
-                        .collect(),
-                );
-                if let Some(memo) = memo {
-                    memo.share(&mut next);
-                }
-                next
-            })
-            .clone()
-    }
-}
-
 impl ReleaseCatalog {
     /// Compile after the other families. Their original closures and IDs stay fixed.
     pub(super) fn compile_stock_replay(&mut self) -> Result<(), CatalogError> {
@@ -87,9 +58,9 @@ impl ReleaseCatalog {
                 .then_some(*id)
             })
             .collect();
-        let mut project = stock_access_projection(source, target);
+        let mut access = build_memo::AccessProjection::replacing(source, target);
         // Bound transient descriptors while retaining one frozen inventory of owners.
-        for owners in candidates.chunks(256) {
+        for owners in candidates.chunks(build_memo::PROJECTION_BATCH) {
             let mut projections = Vec::with_capacity(owners.len());
             for id in owners {
                 let DefinitionDescriptorV1::Implementation(mut implementation) =
@@ -104,7 +75,7 @@ impl ReleaseCatalog {
                 ] {
                     // A replacement preserves lists that did not access the old table.
                     if ids.binary_search(&source).is_ok() {
-                        *ids = project(ids, self.memo.as_mut());
+                        *ids = access.project(ids, &mut self.memo);
                     }
                 }
                 projections.push(DefinitionDescriptorV1::Implementation(implementation));
@@ -155,7 +126,7 @@ impl ReleaseCatalog {
             ] {
                 // The new replay owner always needs the target, even when it
                 // inherits a list without the source table.
-                *ids = project(inherited, self.memo.as_mut());
+                *ids = access.project(inherited, &mut self.memo);
             }
             implementation.permissions.clone_from(&family.permissions);
             implementation.parameters.clone_from(&family.parameters);
@@ -295,11 +266,12 @@ mod tests {
     #[test]
     fn stock_access_projection_shares_only_equal_lists_within_one_cutover() {
         let id = |tag| DefinitionId([tag; 32]);
-        let mut project = stock_access_projection(id(2), id(4));
+        let mut access = build_memo::AccessProjection::replacing(id(2), id(4));
         let mut memo = build_memo::BuildMemo::default();
         let mut expected: DefinitionIds = vec![id(1), id(3), id(4)].into();
         memo.share(&mut expected);
-        let mut project = |ids: &DefinitionIds| project(ids, Some(&mut memo));
+        let mut memo = Some(memo);
+        let mut project = |ids: &DefinitionIds| access.project(ids, &mut memo);
         let original: DefinitionIds = vec![id(1), id(2), id(3)].into();
         let first = project(&original);
         assert_eq!(first, vec![id(1), id(3), id(4)]);
@@ -309,8 +281,20 @@ mod tests {
         assert_eq!(project(&vec![id(2), id(4)].into()), vec![id(4)]);
         assert_eq!(project(&DefinitionIds::default()), vec![id(4)]);
         assert_eq!(project(&vec![id(5)].into()), vec![id(4), id(5)]);
-        let mut other = stock_access_projection(id(2), id(0));
-        assert_eq!(other(&original, None), vec![id(0), id(1), id(3)]);
+        let mut other = build_memo::AccessProjection::replacing(id(2), id(0));
+        let mut changed = original.clone();
+        assert_eq!(
+            other.project(&original, &mut None),
+            vec![id(0), id(1), id(3)]
+        );
+        let projected = other.project(&changed, &mut None);
+        assert!(projected.shares_storage_with(&other.project(&original, &mut None)));
+        changed.push(id(5));
+        assert_eq!(
+            other.project(&changed, &mut None),
+            vec![id(0), id(1), id(3), id(5)]
+        );
+        assert_eq!(projected, vec![id(0), id(1), id(3)]);
     }
 
     #[test]
