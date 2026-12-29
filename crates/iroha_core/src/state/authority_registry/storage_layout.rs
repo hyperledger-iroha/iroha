@@ -100,10 +100,10 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         >,
     },
     ChangedSincePin {
-        // Parliament proposals can carry an economic mandate.
-        name: "iroha_data_model::parliament_types::ProposalKind",
+        // Parliament proposal values can carry an economic mandate at index 10.
+        name: "iroha_data_model::governance::types::ProposalKind",
         reached_by: iroha_schema::MetaMap::contains_key::<
-            iroha_data_model::parliament_types::ProposalKind,
+            iroha_data_model::governance::types::ProposalKind,
         >,
     },
     ChangedSincePin {
@@ -473,7 +473,7 @@ fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin()
             "only fee sponsor revision values store sponsor rule selectors"
         );
         assert_eq!(
-            structure.contains_key::<iroha_data_model::parliament_types::ProposalKind>(),
+            structure.contains_key::<iroha_data_model::governance::types::ProposalKind>(),
             (namespace, position) == ("world.governance_proposals", "value"),
             "only governance proposal values store the proposal kind"
         );

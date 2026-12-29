@@ -1,7 +1,17 @@
 //! Article 18 candidate transitions. All balances start in minor units.
 //! These tests cannot supply a binding Parliament certificate.
 use super::*;
+use crate::{
+    kura::Kura,
+    query::store::LiveQueryStore,
+    runtime::activate_additions_for_testing,
+    state::{State, World},
+};
 use iroha_crypto::{Algorithm, KeyPair};
+use iroha_data_model::{
+    block::{BlockHeader, consensus::SumeragiRootScope},
+    governance::economics::guidance::ObservationV1,
+};
 
 fn actor(i: u8) -> AccountId {
     AccountId::new(
@@ -55,6 +65,249 @@ fn order(m: &MandateV1) -> CommitmentV1 {
                 deadline: 80,
             },
         ],
+    }
+}
+
+fn authorization(mandate: &MandateV1, action: EconomicActionV1) -> AuthorizationV1 {
+    AuthorizationV1 {
+        root: mandate.root,
+        facility: mandate.facility,
+        sequence: mandate.sequence,
+        mandate: mandate.id().unwrap(),
+        predecessor: mandate.predecessor,
+        action,
+        certificate: [13; 32],
+        activated_at: 21,
+    }
+}
+
+fn records(tx: &StateTransaction<'_, '_>) -> BTreeMap<String, Vec<u8>> {
+    tx.world
+        .economic_records
+        .iter()
+        .map(|(key, bytes)| (key.clone(), bytes.clone()))
+        .collect()
+}
+
+#[test]
+fn recording_a_grant_requires_selection_and_refusals_leave_no_writes() {
+    let mandate = sample_mandate();
+    let grant = authorization(&mandate, EconomicActionV1::Grant);
+    let fund = ExecuteEconomicOperationV1::new(&OperationV1 {
+        facility: mandate.facility,
+        mandate: grant.mandate,
+        business: mandate.facility,
+        operation: [15; 32],
+        prior: 1,
+        action: ActionV1::FundAdministration,
+    })
+    .unwrap();
+    for selected in [false, true] {
+        let world = World::new();
+        if selected {
+            activate_additions_for_testing(&world, PARLIAMENT_ECONOMICS.module).unwrap();
+        }
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(
+            iroha_primitives::nonzero!(21_u64),
+            None,
+            None,
+            1000,
+            0,
+        ));
+        let mut tx = block.transaction();
+        assert_eq!(installed(tx.world.runtime_selection()), selected);
+        if !selected {
+            assert_eq!(
+                record_mandate(&mut tx.world, &grant, &mandate),
+                Err(R::Closed)
+            );
+            assert!(fund.clone().execute(&mandate.manager, &mut tx).is_err());
+            assert!(records(&tx).is_empty());
+            continue;
+        }
+        let malformed = AuthorizationV1 {
+            certificate: [0; 32],
+            ..grant
+        };
+        assert_eq!(
+            record_mandate(&mut tx.world, &malformed, &mandate),
+            Err(R::Unauthorized)
+        );
+        assert_eq!(head(&*tx.world, mandate.facility), Ok(None));
+        assert!(records(&tx).is_empty());
+
+        record_mandate(&mut tx.world, &grant, &mandate).unwrap();
+        let current = Some((mandate.sequence, grant.mandate));
+        assert_eq!(head(&*tx.world, mandate.facility), Ok(current));
+        let committed = records(&tx);
+        assert_eq!(committed.len(), 3);
+        assert_eq!(
+            load_book(&*tx.world, mandate.facility)
+                .unwrap()
+                .unwrap()
+                .revision,
+            1
+        );
+        let id = hex::encode(grant.mandate);
+        assert_eq!(
+            committed[&format!("mandate/{id}")],
+            frame(&mandate).unwrap()
+        );
+        assert_eq!(
+            committed[&format!("authorization/{id}")],
+            frame(&grant).unwrap()
+        );
+        assert_eq!(
+            record_mandate(&mut tx.world, &grant, &mandate),
+            Err(R::Stale)
+        );
+        assert_eq!(records(&tx), committed);
+
+        let mut stale = mandate.clone();
+        stale.sequence += 1;
+        stale.predecessor = Some([99; 32]);
+        let mut amendment = authorization(&stale, EconomicActionV1::Amend);
+        amendment.certificate = [14; 32];
+        assert_eq!(
+            record_mandate(&mut tx.world, &amendment, &stale),
+            Err(R::Stale)
+        );
+        assert_eq!(records(&tx), committed);
+
+        let proposal = crate::governance::economic_authority::tests::example();
+        let mismatch = OperationV1 {
+            facility: mandate.facility,
+            mandate: [42; 32],
+            business: mandate.facility,
+            operation: [16; 32],
+            prior: 1,
+            action: ActionV1::CreateEconomicAttempt {
+                proposal: frame(&proposal).unwrap(),
+                attempt_sequence: 0,
+            },
+        };
+        assert_eq!(
+            super::super::parliament_anonymous::create_economic_attempt(
+                &mismatch,
+                &mandate.manager,
+                &mut tx,
+            ),
+            Err(Error::InvariantViolation(
+                "economic proposal does not match the signed operation".into()
+            ))
+        );
+        assert!(tx.world.parliament_anonymous_attempts.is_empty());
+        assert_eq!(records(&tx), committed);
+
+        let mut invalid = fund.clone();
+        invalid.payload.push(0);
+        assert_eq!(invalid.operation(), Err(R::InvalidTerms));
+        for instruction in [invalid, fund.clone()] {
+            assert!(instruction.execute(&mandate.manager, &mut tx).is_err());
+            assert!(!tx.is_execution_deferred());
+            assert_eq!(head(&*tx.world, mandate.facility), Ok(current));
+            assert_eq!(records(&tx), committed);
+            assert!(tx.world.assets.is_empty());
+        }
+        // Keep the active binding but remove its backing storage from the selection.
+        tx.world.runtime_selection.get_mut().installed_storage =
+            crate::runtime::founded_selection()
+                .unwrap()
+                .installed_storage;
+        assert!(!installed(tx.world.runtime_selection()));
+        assert!(fund.clone().execute(&mandate.manager, &mut tx).is_err());
+        assert_eq!(records(&tx), committed);
+    }
+}
+
+#[test]
+fn subscribed_funding_refuses_issuance_guidance() {
+    let mandate = sample_mandate();
+    let mut book = Book::new(&mandate).unwrap();
+    let before = book.clone();
+    let report = ObservationV1 {
+        publisher: digest(&mandate.publisher).unwrap(),
+        units: [2; 32],
+        evidence: [3; 32],
+        quarter: 1,
+        version: 1,
+        available_at: 110,
+        expires_at: 120,
+        disputed: false,
+        cash_basket: 100,
+        trailing: 1000,
+        living_bp: 400,
+        average_bp: 200,
+        loss_bp: 1000,
+        gap_bp: -200,
+        depth: 1,
+        realizable: 100,
+        required: 100,
+    };
+    assert_eq!(book.observe(report, 110), Err(R::Unauthorized));
+    assert_eq!(book, before);
+}
+
+#[test]
+fn facility_and_order_frames_are_distinct() {
+    let mandate = sample_mandate();
+    let book = Book::new(&mandate).unwrap();
+    let loan = Loan::open(order(&mandate), &mandate, &actor(6), 10).unwrap();
+    let book_bytes = frame(&book).unwrap();
+    let loan_bytes = frame(&loan).unwrap();
+    assert_eq!(read_frame::<Book>(&book_bytes).unwrap(), book);
+    assert_eq!(read_frame::<Loan>(&loan_bytes).unwrap(), loan);
+    assert!(read_frame::<Book>(&loan_bytes).is_err());
+    assert!(read_frame::<Loan>(&book_bytes).is_err());
+}
+
+#[test]
+fn suspension_preserves_reserved_exposure() {
+    let mut mandate = sample_mandate();
+    let mut book = Book::new(&mandate).unwrap();
+    book.reserve(&mandate, &order(&mandate), 200, 20).unwrap();
+    let totals = book.totals;
+    mandate.predecessor = Some(mandate.id().unwrap());
+    mandate.sequence += 1;
+    let auth = authorization(&mandate, EconomicActionV1::Suspend);
+    auth.validate(&mandate).unwrap();
+    book.successor(&auth, &mandate).unwrap();
+    assert_eq!(book.terms, mandate);
+    assert_eq!(book.totals, totals);
+    assert!(!book.admits(21));
+}
+
+#[test]
+fn missing_schedule_refuses_funding_before_moving_cash() {
+    let mandate = sample_mandate();
+    let mut book = Book::new(&mandate).unwrap();
+    let producer = actor(6);
+    let mut loan = Loan::open(order(&mandate), &mandate, &producer, 10).unwrap();
+    loan.stage = StageV1::Reserved;
+    loan.c.schedule.clear();
+    let mut cash = Vec::new();
+    for (signer, action) in [
+        (&producer, ActionV1::Deposit),
+        (&mandate.manager, ActionV1::Start),
+    ] {
+        let op = OperationV1 {
+            facility: mandate.facility,
+            mandate: loan.c.mandate,
+            business: loan.c.order,
+            operation: [12; 32],
+            prior: loan.revision,
+            action,
+        };
+        assert_eq!(
+            loan.step(&mut book, &mandate, signer, &op, 20, &mut cash),
+            Err(R::Evidence)
+        );
+        assert!(cash.is_empty());
     }
 }
 
@@ -244,24 +497,17 @@ fn projection_binds_the_facility_and_checks_the_signer_before_publication() {
 
 #[test]
 fn installing_the_table_alone_grants_no_economic_authority() {
-    use crate::{
-        kura::Kura,
-        query::store::LiveQueryStore,
-        state::{State, World},
-    };
-    use iroha_data_model::block::{BlockHeader, consensus::SumeragiRootScope};
-
     let world = World::default();
     assert!(!installed(world.view().runtime_selection()));
-    runtime::activate_additions_for_testing(&world, PARLIAMENT_ECONOMICS.module).unwrap();
+    activate_additions_for_testing(&world, PARLIAMENT_ECONOMICS.module).unwrap();
     assert!(installed(world.view().runtime_selection()));
-    runtime::activate_additions_for_testing(
+    activate_additions_for_testing(
         &world,
         runtime::catalog::additions::PARLIAMENT_ANONYMOUS.module,
     )
     .unwrap();
     assert!(installed(world.view().runtime_selection()));
-    runtime::activate_additions_for_testing(&world, PARLIAMENT_ECONOMICS.module).unwrap();
+    activate_additions_for_testing(&world, PARLIAMENT_ECONOMICS.module).unwrap();
     let mut incomplete = world.view().runtime_selection().clone();
     incomplete.installed_storage.clear();
     assert!(!installed(&incomplete));
@@ -287,14 +533,8 @@ fn installing_the_table_alone_grants_no_economic_authority() {
     let mut tx = block.transaction();
     let m = sample_mandate();
     let auth = AuthorizationV1 {
-        root: m.root,
-        facility: m.facility,
-        sequence: m.sequence,
-        mandate: m.id().unwrap(),
-        action: EconomicActionV1::Grant,
-        predecessor: None,
         activated_at: 1,
-        certificate: [7; 32],
+        ..authorization(&m, EconomicActionV1::Grant)
     };
     assert_eq!(auth.validate(&m), Ok(()));
     assert_eq!(enact(&mut tx.world, &auth, &m), Err(R::Unauthorized));
@@ -324,31 +564,13 @@ fn installing_the_table_alone_grants_no_economic_authority() {
             Err(refused(R::Unauthorized))
         );
     }
-    let mismatched = OperationV1 {
-        mandate: [99; 32],
-        action: ActionV1::CreateEconomicAttempt {
-            proposal: frame(&crate::governance::economic_authority::tests::example()).unwrap(),
-            attempt_sequence: 1,
-        },
-        ..op
-    };
-    assert_eq!(
-        super::super::parliament_anonymous::create_economic_attempt(
-            &mismatched,
-            &m.manager,
-            &mut tx
-        ),
-        Err(Error::InvariantViolation(
-            "economic proposal does not match the signed operation".into()
-        ))
-    );
     assert!(tx.world.economic_records.is_empty());
     assert!(tx.world.parliament_anonymous_attempts.is_empty());
     assert_eq!(head(&*tx.world, m.facility), Ok(None));
 
     let mut book = Book::new(&m).unwrap();
     book.revision = 9;
-    let key = hex::encode(m.facility);
+    let key = book_key(m.facility);
     tx.world
         .economic_records
         .insert(key.clone(), frame(&book).unwrap());

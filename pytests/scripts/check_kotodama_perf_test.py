@@ -1549,7 +1549,13 @@ class KotodamaPerfGateTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/kotodama_perf.yml").read_text()
         producer = "scripts/regenerate_current_rust_contract_artifact.py"
         paths, jobs = workflow.split("\njobs:\n", 1)
-        for source in (producer, "crates/kotodama_verify/**", "crates/iroha_data_model_derive/**"):
+        for source in (
+            producer,
+            "crates/kotodama_verify/**",
+            "crates/iroha_data_model_derive/**",
+            "fixtures/oracle/*.json",
+            "scripts/tests/regenerate_current_rust_contract_artifact_test.py",
+        ):
             self.assertIn(f'      - "{source}"', paths)
         job = jobs.split("  representative-regression:\n", 1)[1]
         steps = job.split("      - name: ")

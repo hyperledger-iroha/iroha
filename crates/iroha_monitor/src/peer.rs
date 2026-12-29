@@ -382,38 +382,36 @@ impl PeerSlot {
     }
 
     pub fn note(&self) -> String {
-        match self.health {
-            PeerHealth::Pending => return "Waiting for first poll".into(),
-            PeerHealth::Stale => {
-                return "Observation stopped updating · check status source".into();
-            }
+        let mut note = match self.health {
+            PeerHealth::Pending => "Waiting for first poll".into(),
+            PeerHealth::Stale => "Observation stopped updating · check status source".into(),
             PeerHealth::Behind => {
                 let lag = self.assessment.lag.unwrap_or_default();
                 let unit = if lag == 1 { "block" } else { "blocks" };
-                return format!("{lag} {unit} behind observed tip · check sync");
+                format!("{lag} {unit} behind observed tip · check sync")
             }
             PeerHealth::Stalled => {
-                return "Queued work without progress for 15s · inspect consensus".into();
+                "Queued work without progress for 15s · inspect consensus".into()
             }
             PeerHealth::Halted => {
-                return format!(
+                format!(
                     "Consensus halted · {}",
                     self.round()
                         .and_then(|r| r.halted.as_deref())
                         .unwrap_or("check node logs")
-                );
+                )
             }
             PeerHealth::Degraded if self.assessment.saturated => {
-                return "Queue saturated · inspect pipeline".into();
+                "Queue saturated · inspect pipeline".into()
             }
             PeerHealth::Degraded if self.assessment.sealed_lanes > 0 => {
-                return "Sealed lanes · check governance manifests".into();
+                "Sealed lanes · check governance manifests".into()
             }
             PeerHealth::Degraded
                 if let Some((lane, issue)) =
                     self.latest.as_ref().and_then(|s| s.details.lane_issue()) =>
             {
-                return format!("Lane {} {issue} · inspect Data spaces", lane.lane);
+                format!("Lane {} {issue} · inspect Data spaces", lane.lane)
             }
             PeerHealth::Degraded
                 if self
@@ -421,16 +419,29 @@ impl PeerSlot {
                     .as_ref()
                     .is_some_and(|s| s.details.signed_read_failed()) =>
             {
-                return "Signed read failed · check Consensus and Data spaces".into();
+                "Signed read failed · check Consensus and Data spaces".into()
             }
-            PeerHealth::Degraded => return "Check configuration and anchor in Consensus".into(),
-            _ => {}
-        }
-        if let Some(notice) = self.latest.as_ref().and_then(PeerSnapshot::primary_notice) {
-            if notice.level != NoticeLevel::Info || notice.kind == NoticeKind::MetricsUnavailable {
-                return notice.message.replace(&self.endpoint, "");
+            PeerHealth::Degraded => "Check configuration and anchor in Consensus".into(),
+            _ => {
+                let Some(notice) = self
+                    .latest
+                    .as_ref()
+                    .and_then(PeerSnapshot::primary_notice)
+                    .filter(|n| {
+                        n.level != NoticeLevel::Info || n.kind == NoticeKind::MetricsUnavailable
+                    })
+                else {
+                    return self.assessment.progress.label().to_owned();
+                };
+                notice.message.replace(&self.endpoint, "")
             }
+        };
+        // The returning peer may be behind the fleet and still have locally
+        // applied frames beyond its own merge frontier. Surface both facts.
+        if self.assessment.progress == Progress::Unmerged {
+            note.push_str(" · ");
+            note.push_str(self.assessment.progress.label());
         }
-        self.assessment.progress.label().to_owned()
+        note
     }
 }

@@ -425,7 +425,7 @@ impl Case {
             }
             _ => {}
         }
-        self.status.record = digest(&(self.status.record, signer.clone(), item.clone()))?;
+        self.status.record = digest(&(self.status.record, signer.clone(), item))?;
         self.docket.push((signer.clone(), item));
         self.available = false;
         Ok(())
@@ -461,7 +461,7 @@ impl Case {
         replay.status.unanswered = 0;
         replay.docket.clear();
         for (author, item) in &self.docket {
-            replay.publish(author, item.clone())?;
+            replay.publish(author, *item)?;
         }
         if replay.status.record != s.record || replay.status.unanswered != s.unanswered {
             return Err(Error::Evidence);

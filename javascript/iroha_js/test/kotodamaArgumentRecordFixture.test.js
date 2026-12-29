@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { contractPayloadDigestHex } from "../src/contractPayload.js";
 import { NetworkId } from "../src/networkId.js";
@@ -12,6 +14,33 @@ const fixture = JSON.parse(
     "utf8",
   ),
 );
+
+test("Kotodama request auth distinguishes missing native admission from invalid input", () => {
+  const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import assert from "node:assert/strict";
+    const id = ${JSON.stringify(fixture.torii_boundary.authority)};
+    for (const root of ["src", "dist"]) {
+      const { requireCanonicalAuthAccount } = await import("./" + root + "/canonicalAccount.js");
+      const { ToriiClient } = await import("./" + root + "/toriiClient.js");
+      const missing = { code: "ERR_IROHA_NATIVE_BINDING", nativeStatus: "missing_file" };
+      assert.throws(() => requireCanonicalAuthAccount(id, "accountId"), missing);
+      assert.throws(() => requireCanonicalAuthAccount(" " + id, "accountId"), TypeError);
+      function client(accountId) {
+        return new ToriiClient("https://fixture.invalid", {
+          fetchImpl: () => assert.fail("no request may be sent"),
+          canonicalRequestAuth: { accountId, privateKey: Buffer.alloc(32, 0x5a) },
+        });
+      }
+      assert.throws(() => client(id), missing);
+      assert.throws(() => client(" " + id), { code: "ERR_INVALID_OBJECT" });
+    }
+  `], {
+    cwd: new URL("..", import.meta.url),
+    env: { ...process.env, IROHA_JS_NATIVE_DIR: fileURLToPath(new URL("./missing-request-native", import.meta.url)) },
+    encoding: "utf8",
+  });
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+});
 
 test("contract call preserves the shared Rust argument-record fixture at the Torii boundary", async () => {
   assert.equal(fixture.codec, "EntrypointArgumentRecordV1");

@@ -747,6 +747,54 @@ def test_source_closure_reauthentication_detects_absence_materialization(
         MODULE._source_closure(object(), {})
 
 
+def test_source_closure_binds_oracle_kits_compiled_outside_the_crate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Rust consumes these files through include_str! even in non-test builds.
+    oracle = MODULE.REPOSITORY_ROOT / "crates/iroha_data_model/src/oracle/mod.rs"
+    kits = oracle.read_text(encoding="utf-8").split("pub mod kits {", 1)[1]
+    production = kits.split("#[cfg(test)]", 1)[0]
+    paths = {
+        (oracle.parent / name).resolve().relative_to(MODULE.REPOSITORY_ROOT)
+        for name in re.findall(r'include_str!\(\s*"([^"]+)"', production)
+    }
+    assert len(paths) == 10
+    repo = tmp_path.resolve()
+    entries = {}
+    for path in sorted(set(MODULE.ROOT_INPUTS) | paths):
+        source = repo / path
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"initial")
+        entries[path] = MODULE.GitIndexEntry(path, "100644", "a" * 40)
+    monkeypatch.setattr(MODULE, "REPOSITORY_ROOT", repo)
+    monkeypatch.setattr(
+        MODULE, "_package_source_closure", lambda _available, *_args: ({}, set())
+    )
+    monkeypatch.setattr(
+        MODULE, "_index_entries", lambda *_args: (_raw_index(entries), "binding")
+    )
+    monkeypatch.setattr(
+        MODULE, "_untracked_paths", lambda *_args: (frozenset(), "binding")
+    )
+
+    original = MODULE._source_closure(object(), {})
+    assert paths <= original.required_present_paths
+    assert paths <= original.files.keys()
+    for path in sorted(paths):
+        source = repo / path
+        source.write_bytes(b"changed")
+        changed = MODULE._source_closure(object(), {})
+        assert changed.closure_sha256 != original.closure_sha256
+        with pytest.raises(MODULE.FixtureError):
+            MODULE._authenticate_source_closure(original, object(), {})
+        source.unlink()
+        with pytest.raises(MODULE.FixtureError, match="required source closure input is absent"):
+            MODULE._source_closure(object(), {})
+        source.write_bytes(b"initial")
+        original = MODULE._source_closure(object(), {})
+
+
 def test_required_source_input_cannot_be_an_absent_index_entry(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -253,12 +253,15 @@ ci/check_mochi.sh
 ### Measuring Quickstart
 
 Use matching optimized binaries for the desktop, supervisor and validators.
-On a fresh global Quickstart, the daemon builds its release catalog while Kagami
-prepares genesis. The daemon waits for Kagami to publish and validate the
+On a fresh global Quickstart, the launcher and daemon build their release
+catalogs while the launcher prepares node keys and files. The daemon waits
+for the launcher to publish and validate the
 generation before reading its configuration. The check must report Ready before
 the four validators start in parallel. Each of these six processes constructs
 its own catalog. They reuse compiled IDs only for identical native descriptors,
-including on a first launch with an empty workspace. A stopped network already
+including on a first launch with an empty workspace. Fresh managed localnets
+divide scheduler, Rayon and pipeline capacity across the four validators,
+with one to eight workers per pool per validator. A stopped network already
 has its signed genesis, so restarting it measures a different path.
 
 ```sh
@@ -289,8 +292,9 @@ python3.12 scripts/mochi_quickstart.py --test "$MOCHI_TEST_BINARY" \
 ```
 
 Each sample gets a new process, private project, genesis and four validators.
-The collector uses the default deadline, records failures without retries and
-requires every click-to-Ready time to be strictly below 30 seconds. The CSV
+The collector keeps the default 30-second deadline, records failures without
+retries and requires every click-to-Ready time to be strictly below 10 seconds.
+A late Ready fails the campaign even if the desktop succeeds. The CSV
 must be a new file. This headless test excludes window rendering and leaves
 OS file caches intact. It is independent of the
 [installed bundle latency campaign](../specs/mochi_bundle.md#diagnostic-latency-samples).

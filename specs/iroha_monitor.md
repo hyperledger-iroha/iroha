@@ -69,7 +69,8 @@ shows its health. Large overview screens add an animated scene, and
   blocks included by the global chain. **Last merge at global** identifies
   the global block that advanced that frontier. It stays blank (—) until the
   first merge. **Rescued** counts transactions the global chain executed
-  directly for that lane since the last advance. A catalog entry alone
+  directly for that lane since the last advance, including rescues in
+  the block that advanced the frontier. A catalog entry alone
   establishes neither an independent data space root nor local participation.
 
 **Running** describes a local lane driver. **Below threshold** means the
@@ -110,10 +111,22 @@ and three refresh periods. Failed polls and counter resets break rate
 windows. When the queue is empty and height is unchanged, progress shows
 `unmerged` if a fresh lane read reports a local applied height above that
 lane's merged height. This can happen after a restart because stored lane
-frames survive the loss of the in-memory queue. A stall requires 15 seconds
+frames survive the loss of the in-memory queue. Overview and headless
+output keep `unmerged` visible alongside lag and metrics diagnostics.
+The gap is local to that peer. Other peers may already have applied the
+global block that closes it. A stall requires 15 seconds
 of observed queued or in-flight work without a height advance or queue
-reduction. To verify a transaction recovered, check its original hash and
-execution result in the global chain. An empty queue alone cannot show this.
+reduction.
+
+Lane transactions can remain in **Queued** until global execution, even
+after lane certification. A queue receipt alone provides no durability
+guarantee. During recovery a local transaction lookup can return no match
+while a stored lane frame still awaits a global merge. Before retrying,
+wait for quorum and check progress on the affected lane. To verify
+recovery, look up the original transaction hash and check its execution
+result in the reported global block. A direct rescue can execute the
+transaction before **Last merge at global** advances and resets the
+rescue counter. See [queue retirement](sumeragi_lanes.md#53-retirement-from-the-queue).
 
 `INVALID` identifies malformed or oversized status data. `NO DATA` indicates
 a reachable service without usable status. Receiving HTTP headers establishes

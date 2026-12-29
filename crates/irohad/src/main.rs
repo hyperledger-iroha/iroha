@@ -8995,6 +8995,10 @@ fn run_main_with_config_guard(
                 || {
                     let _ =
                         iroha_core_privacy::privacy_profiles::compiled_privacy_profile_catalog_v1();
+                    let _ = iroha_core::release_identity::wire_schema_hash();
+                    if config.torii.mcp.enabled {
+                        iroha_torii::openapi::warm_compiled_spec();
+                    }
                 },
                 || validate_available_genesis_inputs(&config, local_genesis),
             )?;
@@ -9332,7 +9336,7 @@ fn resolve_node_secrets_runtime_deps(
 ) -> ReportResult<IrohaRuntimeDeps, MainError> {
     Err(Report::new(MainError::Config).attach("data_dir node secrets require the daemon feature"))
 }
-/// Overlap the fixed privacy catalog with managed validators' signed-input checks.
+/// Overlap the fixed privacy catalog and Torii metadata with signed-input checks.
 /// The scope joins the helper even on refusal. If it cannot start, preparation
 /// computes the catalog as usual and always owns validation and its diagnostics.
 fn admit_with_managed_privacy_warmup<T>(
@@ -9345,7 +9349,7 @@ fn admit_with_managed_privacy_warmup<T>(
     }
     std::thread::scope(|scope| {
         let _warmup = std::thread::Builder::new()
-            .name("privacy-catalog".into())
+            .name("managed-catalogs".into())
             .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
             .spawn_scoped(scope, warm);
         admit()

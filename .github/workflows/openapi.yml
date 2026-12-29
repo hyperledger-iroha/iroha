@@ -192,6 +192,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       NORITO_SKIP_BINDINGS_SYNC: "1"
+      RUSTUP_AUTO_INSTALL: "0"
+      IROHA_RELEASE_TEMP_BASE: /tmp
       OPENAPI_REQUIRE_SIGNED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -210,6 +212,27 @@ jobs:
             --check="${repo_root}/release/openapi-cargo-lock-v1.txt"
       - name: Verify Cargo lock validation keeps the checkout clean
         run: test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - name: Prepare the pinned offline replay tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(python3 -I -S -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          cargo_bin="$(rustup which --toolchain "$channel" cargo)"
+          rustc_bin="$(rustup which --toolchain "$channel" rustc)"
+          rustdoc_bin="$(rustup which --toolchain "$channel" rustdoc)"
+          for tool in "$cargo_bin" "$rustc_bin" "$rustdoc_bin"; do
+            test "$tool" = "$(realpath "$tool")"
+            test -x "$tool"
+            "$tool" -Vv | grep -Fx "release: $channel"
+          done
+          # Resolve only the locked dependencies before entering the offline gates.
+          "$cargo_bin" fetch --locked
+          {
+            echo "RUSTUP_TOOLCHAIN=$channel"
+            echo "IROHA_RELEASE_CARGO_BIN=$cargo_bin"
+            echo "RUSTC=$rustc_bin"
+            echo "RUSTDOC=$rustdoc_bin"
+          } >> "$GITHUB_ENV"
       - name: Install the deterministic OpenAPI dependency graph
         working-directory: tools/openapi
         run: npm ci --ignore-scripts --no-audit --no-fund

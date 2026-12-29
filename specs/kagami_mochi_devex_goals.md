@@ -180,9 +180,20 @@ private pipe before opening the published configuration. The launcher releases
 the check only for the validated generation's exact path, with the original
 deadline. An abandoned preparation closes the pipe and reaps the child. The
 ordinary successful JSON Ready check still precedes validator launch.
-The genesis generator, daemon preflight and each validator build and check
-their own release catalog. Service and Stock projections reuse immutable access
-lists within one build. The compiled native ID dictionary seeds the memo only.
+The genesis generator starts its own release catalog during node input preparation.
+Each managed validator can prepare its privacy catalog, wire schema and, when
+MCP is enabled, the shared OpenAPI document during signed-input validation.
+The original validation and readiness checks still own admission. A route's
+MCP decision tests its unique method and path against the same projection
+predicate used to enumerate the complete catalog.
+Fresh managed localnets size the scheduler, Rayon and pipeline pools once per
+generation using the host CPU count divided by four, clamped to one through
+eight workers per validator. Retained networks keep their published settings.
+
+The generator, daemon preflight and each validator build and check their own
+release catalog. Repeated native projections reuse exact interface families
+and immutable access lists within one build. The native ID dictionary indexes
+validated descriptor shapes by services profile, sharing lists and templates.
 Each hit requires equality of the entire reconstructed, validated descriptor.
 The compiler still chooses every definition and its publication order. New or
 changed descriptors take the ordinary canonical path, and unused rows publish

@@ -78,6 +78,47 @@ theorem lifecycle_hash_requires_exact_metering :
       {codeWorld with fam := named n}
     accepts 5 = true ∧ accepts 6 = false := by decide +kernel
 
+/-- The fixture satisfies the premise of the admission theorems. -/
+theorem hosts_distinct : codeRuntime.DistinctHosts := by
+  unfold Runtime.DistinctHosts
+  decide +kernel
+
+/-- A root that activates the paired host. Its header advertises that host's ABI hash. -/
+def pairedState (active : List Nat) (commitment metering : Nat) (services : List (String × Nat)) :
+    Iroha.Isi.Account.Code.State :=
+  {codeState with
+    verify := {codeVerify with advertisedHash := fun _ => some 5},
+    runtime := {codeRuntime with
+      selection := {codeRuntime.selection with active, commitment}
+      hosts := fun _ => some ⟨1, 5, metering⟩
+      published := [(1, .services services)]}}
+
+/-- The paired host admits a contract with its own definition, its own schedule and active source
+receipts. A missing service, an unknown closure or a commitment that is not keyed refuses it. -/
+theorem paired_host_requires_active_receipts :
+    let service := "iroha.runtime.axt.source_receipts.v1"
+    let accepts := fun s => (RegisterBytes.exec alice art codeBytes).succeeds
+      {codeWorld with fam := s}
+    let ready := pairedState [8] 0 6 [(service, 9)]
+    profile ready codeBytes = .axtPair ∧ accepts ready = true ∧
+      accepts (pairedState [8] 20 6 [(service, 9)]) = true ∧
+      accepts (pairedState [8] 0 6 []) = false ∧
+      accepts (pairedState [8] 0 6 [(service, 10)]) = false ∧
+      accepts (pairedState [8] 30 6 [(service, 9)]) = false ∧
+      accepts (pairedState [8] 0 5 [(service, 9)]) = false ∧
+      accepts (pairedState [] 0 6 [(service, 9)]) = false := by decide +kernel
+
+/-- An active carrier definition with a matching header still admits no contract. -/
+theorem active_carrier_admits_no_contract :
+    let s := {codeState with
+      verify := {codeVerify with advertisedHash := fun _ => some 3},
+      runtime := {codeRuntime with
+        selection := {codeRuntime.selection with active := [6]}
+        hosts := fun _ => some ⟨1, 3, 5⟩}}
+    s.runtime.activates .genericCarrier 6 = true ∧ profile s codeBytes = .abiV1 ∧
+      (RegisterBytes.exec alice art codeBytes).succeeds {codeWorld with fam := s} = false := by
+  decide +kernel
+
 /-- The ZK bound must be positive and may reach the exact registration ceiling. -/
 theorem trace_bound_matches_header_mode :
     let accepts := fun (zk : Bool) (cycles : Nat) =>

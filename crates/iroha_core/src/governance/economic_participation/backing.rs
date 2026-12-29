@@ -18,14 +18,10 @@ pub(super) struct Backing {
 }
 
 impl CivicStateV1 {
-    /// Refresh the campaign draw and withdrawal holds from the containing transaction
-    /// before calling [`Self::apply`]. Only the scheduled, verified Parliament pulse
-    /// can trigger a draw. A policy without a campaign needs no refresh.
-    ///
-    /// # Errors
-    /// Refuses a slot inconsistent with the committed cadence, invalid pulse
-    /// evidence, or a draw that cannot be computed.
-    pub fn sync_pulse(&mut self, state: &StateTransaction<'_, '_>) -> Result<()> {
+    /// Refresh from the same verified pulse history used by anonymous
+    /// Parliament. No transaction supplies a pulse, chooses a slot, or
+    /// bypasses a still-live Parliament reference on withdrawal.
+    pub(super) fn sync_pulse(&mut self, state: &StateTransaction<'_, '_>) -> Result<()> {
         let Some(terms) = self.policy.experiment else {
             return Ok(());
         };
@@ -75,17 +71,31 @@ impl CivicStateV1 {
             }
         }
         if now >= terms.maturity {
-            self.backing.held=self.backing.selected.iter().filter(|member|{
-                state.world.parliament_member_reference_counts.get(*member)
-                    .copied().is_some_and(crate::state::ParliamentMemberReferenceCountsV1::retains_citizenship_bond)
-                    || crate::state::parliament_anonymous_tables::retains_citizenship_bond(&state.world,member)
-            }).cloned().collect();
+            use crate::state::{ParliamentMemberReferenceCountsV1, parliament_anonymous_tables};
+            self.backing.held = self
+                .backing
+                .selected
+                .iter()
+                .filter(|member| {
+                    state
+                        .world
+                        .parliament_member_reference_counts
+                        .get(*member)
+                        .copied()
+                        .is_some_and(ParliamentMemberReferenceCountsV1::retains_citizenship_bond)
+                        || parliament_anonymous_tables::retains_citizenship_bond(
+                            &state.world,
+                            member,
+                        )
+                })
+                .cloned()
+                .collect();
             self.backing.checked_at = Some(now);
         }
         Ok(())
     }
 
-    pub(super) fn draw(&mut self, network: &NetworkId, slot: u64, output: Id) -> Result<()> {
+    fn draw(&mut self, network: &NetworkId, slot: u64, output: Id) -> Result<()> {
         let terms = self.policy.experiment.as_ref().ok_or(Error::Closed)?;
         if self.backing.draw.is_some() {
             return Err(Error::Duplicate);

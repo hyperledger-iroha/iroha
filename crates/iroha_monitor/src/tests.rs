@@ -468,7 +468,7 @@ fn restored_lane_work_stays_visible_with_an_empty_transaction_queue() {
     let mut app = live(4);
     let start = app.started;
     for index in 0..4 {
-        let mut update = signed_sample(index, 9, 1);
+        let mut update = signed_sample(index, 7, 1);
         let status = update.snapshot.status.as_mut().unwrap();
         status.queue_size = 3;
         status.queue_queued = 2;
@@ -493,10 +493,14 @@ fn restored_lane_work_stays_visible_with_an_empty_transaction_queue() {
 
     // The lane store recovered a frame that the global ledger has yet to merge.
     for index in 0..4 {
-        let mut update = signed_sample(index, 9, 9000);
-        let lane = &mut update.snapshot.details.lanes.as_mut().unwrap()[0];
-        lane.merged = 3;
-        lane.merged_at = 7;
+        let mut update = signed_sample(index, 7, 9000);
+        let round = update.snapshot.details.lanes.as_mut().unwrap()[0]
+            .instance
+            .as_mut()
+            .unwrap();
+        round.committed_height = 4;
+        round.applied_height = 4;
+        round.height = 5;
         app.record(update, start + Duration::from_secs(9));
         let peer = &app.peers[index];
         assert_eq!(peer.health, PeerHealth::Healthy);
@@ -510,18 +514,74 @@ fn restored_lane_work_stays_visible_with_an_empty_transaction_queue() {
     assert_eq!(restored.matches("applied 4 merged 3").count(), 4);
     assert_eq!(restored.matches("unmerged").count(), 4);
 
+    app.now = start + Duration::from_secs(14);
+    app.refresh_health();
+    assert!(!format_headless_line(&app).contains("unmerged"));
     for index in 0..4 {
         app.record(
-            signed_sample(index, 10, 10000),
-            start + Duration::from_secs(10),
+            signed_sample(index, 8, 15000),
+            start + Duration::from_secs(15),
         );
         assert_eq!(app.peers[index].note(), "advancing");
+    }
+    for index in 0..4 {
         app.record(
-            signed_sample(index, 10, 11000),
-            start + Duration::from_secs(11),
+            signed_sample(index, 8, 16000),
+            start + Duration::from_secs(16),
         );
         assert_eq!(app.peers[index].note(), "idle");
     }
+}
+
+#[test]
+fn returning_peer_keeps_unmerged_work_visible_alongside_diagnostics() {
+    let mut app = live(4);
+    app.focus = Some(3);
+    let now = app.started;
+    for index in 0..3 {
+        app.record(signed_sample(index, 8, 1), now);
+    }
+    app.record(signed_outage(3), now);
+    let mut returning = signed_sample(3, 7, 2);
+    let lane = &mut returning.snapshot.details.lanes.as_mut().unwrap()[0];
+    let round = lane.instance.as_mut().unwrap();
+    round.applied_height = 4;
+    round.committed_height = 4;
+    round.height = 5;
+    app.record(returning, now + Duration::from_secs(1));
+    assert_eq!(app.peers[3].health, PeerHealth::Behind);
+    let line = format_headless_line(&app);
+    let peer = line.split(" | ").nth(4).unwrap();
+    assert!(
+        peer.contains("1 block behind") && peer.contains("unmerged"),
+        "{peer}"
+    );
+    let display = screen(&app, 126, 34).0;
+    assert!(display.contains("unmerged"), "{display}");
+
+    app.record(signed_sample(3, 8, 3), now + Duration::from_secs(2));
+    assert_eq!(app.peers[3].health, PeerHealth::Healthy);
+    assert!(!app.peers[3].note().contains("unmerged"));
+
+    let mut limited = signed_sample(3, 8, 4);
+    let lane = &mut limited.snapshot.details.lanes.as_mut().unwrap()[0];
+    let round = lane.instance.as_mut().unwrap();
+    round.applied_height = 5;
+    round.committed_height = 5;
+    round.height = 6;
+    limited.snapshot.notices.push(PeerNotice {
+        kind: NoticeKind::MetricsUnavailable,
+        level: NoticeLevel::Info,
+        message: "metrics disabled".into(),
+    });
+    app.record(limited, now + Duration::from_secs(3));
+    let note = app.peers[3].note();
+    assert!(
+        note.contains("metrics disabled") && note.contains("unmerged"),
+        "{note}"
+    );
+    app.record(signed_outage(3), now + Duration::from_secs(4));
+    assert!(!app.peers[3].note().contains("unmerged"));
 }
 
 #[test]

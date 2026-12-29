@@ -14,7 +14,7 @@ use iroha_data_model::{
     },
     runtime::definition::{DefinitionDescriptorV1, EntrypointV1, RootSelectionV1},
 };
-use mv::storage::StorageReadOnly as _;
+use mv::storage::StorageReadOnly;
 use norito::codec::{Decode, Encode};
 
 use crate::{
@@ -94,9 +94,12 @@ pub(crate) fn installed(selection: &RootSelectionV1) -> bool {
         && selection.active.binary_search(id).is_ok()
 }
 
+fn book_key(facility: Id) -> String {
+    format!("facility/{}", hex::encode(facility))
+}
+
 fn load_book(world: &impl WorldReadOnly, facility: Id) -> Result<Option<Book>> {
-    let key = hex::encode(facility);
-    let Some(bytes) = world.economic_records().get(&key) else {
+    let Some(bytes) = world.economic_records().get(&book_key(facility)) else {
         return Ok(None);
     };
     let book: Book = read_frame(bytes)?;
@@ -120,28 +123,47 @@ pub(crate) fn enact(
     authorization: &AuthorizationV1,
     mandate: &MandateV1,
 ) -> Result<()> {
-    if !installed(world.runtime_selection()) || qualification::qualified_record().is_none() {
+    if qualification::qualified_record().is_none() {
         return Err(R::Unauthorized);
     }
-    authorization.validate(mandate)?;
-    let book = match load_book(world, mandate.facility)? {
+    record_mandate(world, authorization, mandate)
+}
+
+/// Publish the facility revision, immutable terms and authorization atomically.
+fn record_mandate(
+    world: &mut WorldTransaction<'_, '_>,
+    auth: &AuthorizationV1,
+    mandate: &MandateV1,
+) -> Result<()> {
+    if !installed(world.runtime_selection()) {
+        return Err(R::Closed);
+    }
+    auth.validate(mandate)?;
+    let mut book = match load_book(world, mandate.facility)? {
+        None if auth.action == EconomicActionV1::Grant => Book::new(mandate)?,
+        None => return Err(R::Stale),
         Some(mut book) => {
-            book.successor(authorization, mandate)?;
+            book.successor(auth, mandate)?;
             book
         }
-        None if authorization.action == EconomicActionV1::Grant => Book::new(mandate)?,
-        None => return Err(R::Stale),
     };
-    let history = format!("mandate/{}", hex::encode(authorization.mandate));
-    if world.economic_records.get(&history).is_some() {
+    book.revision = add(book.revision, 1)?;
+    let id = hex::encode(auth.mandate);
+    let terms = format!("mandate/{id}");
+    let receipt = format!("authorization/{id}");
+    if world.economic_records.get(&terms).is_some()
+        || world.economic_records.get(&receipt).is_some()
+    {
         return Err(R::Duplicate);
     }
-    let receipt = frame(&(*authorization, mandate.clone()))?;
-    let current = frame(&book)?;
-    world.economic_records.insert(history, receipt);
-    world
-        .economic_records
-        .insert(hex::encode(mandate.facility), current);
+    let records = [
+        (terms, frame(mandate)?),
+        (receipt, frame(auth)?),
+        (book_key(mandate.facility), frame(&book)?),
+    ];
+    for (key, bytes) in records {
+        world.economic_records.insert(key, bytes);
+    }
     Ok(())
 }
 

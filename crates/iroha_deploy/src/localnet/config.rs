@@ -110,12 +110,12 @@ pub(super) struct Layout<'a> {
     pub(super) genesis_public_key: &'a PublicKey,
     pub(super) operator_public_key: &'a PublicKey,
     pub(super) authorities: Option<&'a service_authorities::GeneratedAuthorities>,
-    pub(super) storage_workers: Option<i64>,
+    pub(super) managed_workers: Option<i64>,
 }
 
-/// Each storage validator runs on the same host. Snapshot its share once per generation
+/// Each managed validator runs on the same host. Snapshot its share once per generation
 /// so the bootstrap and published configurations describe the same worker pools.
-pub(super) fn storage_workers_per_peer(host_cpus: usize) -> i64 {
+pub(super) fn managed_workers_per_peer(host_cpus: usize) -> i64 {
     // Match the pipeline's automatic eight-worker ceiling on larger hosts.
     let share = host_cpus / usize::from(MANAGED_PEERS);
     i64::try_from(share.clamp(1, 8)).expect("the worker count is between one and eight")
@@ -357,7 +357,7 @@ impl Layout<'_> {
             );
         }
         config.insert("queue".into(), Value::Table(queue));
-        if let Some(workers) = self.storage_workers {
+        if let Some(workers) = self.managed_workers {
             config.insert(
                 "concurrency".into(),
                 Value::Table(Table::from_iter([

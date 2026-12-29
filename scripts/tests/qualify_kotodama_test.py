@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -217,6 +218,30 @@ def transcript():
 
 
 class Qualification(unittest.TestCase):
+    def test_external_inputs_and_repository_artifacts_are_release_inputs(self):
+        from scripts import check_release_feature_graph as release
+
+        # Compare the two real inventories. Inputs may be files or directories,
+        # including Rust modules outside the Cargo workspace's crate sources.
+        listed = subprocess.check_output(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",
+             *gate.EXTERNAL_SOURCE_INPUTS],
+            cwd=gate.ROOT,
+        )
+        required = {Path(os.fsdecode(name)) for name in listed.split(b"\0") if name}
+        for name in gate.EXTERNAL_SOURCE_INPUTS:
+            self.assertTrue(any(path.is_relative_to(name) for path in required), name)
+
+        inventory = gate.ROOT / "scripts/ivm_artifacts.tsv"
+        for row in inventory.read_text(encoding="utf-8").splitlines():
+            if not row or row.startswith("#"):
+                continue
+            owner, source, artifact = row.split("\t")
+            required.add(Path(artifact))
+            if owner.startswith("kotodama-"):
+                required.add(Path(source))
+        self.assertFalse(required - set(release.trusted_release_surface_paths(gate.ROOT)))
+
     def test_sources_bind_external_build_and_fixture_inputs(self):
         # Exercise Git's path selection, including new files. No Cargo invocation.
         with TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=False):
@@ -240,6 +265,24 @@ class Qualification(unittest.TestCase):
                 "fixtures/oracle/report_social_follow.json",
                 "fixtures/oracle/observation_twitter_follow.json",
                 "fixtures/kotodama/entrypoint_argument_record_v1.json", "examples/hello/hello.ko",
+                "configs/soranexus/nexus/genesis.template.json",
+                "configs/soranexus/taira/nevo_genesis_overlay.template.json",
+                "fixtures/kotodama/private_single_use/cases.rs",
+                "fixtures/kotodama/private_single_use/native_v1.tsv",
+                "fixtures/kotodama/compact_emission/wide_arguments.ko",
+                "fixtures/iso20022/pacs002_fixture.xml",
+                "fixtures/poseidon/reader.rs",
+                "fixtures/core/frame_identity_observations.v1.json",
+                "fixtures/sumeragi/taira-adoption/1.norito",
+                "demo/prediction_market.ko",
+                "mochi/fixtures/proofs/auction.ko",
+                "javascript/iroha_js/test/fixtures/current_rust_contract_artifact.json",
+                "python/iroha_python/iroha_python_rs/src/scheduled_lifecycle_supported_pairs.rs",
+                "scripts/ivm_artifacts.tsv",
+                "specs/runtime_baseline_catalog.json",
+                "specs/kotodama_grammar.md",
+                "tools/kotodama_linguist/grammar-repo/syntaxes/kotodama.tmLanguage.json",
+                "formal/lean/tools/KotodamaNativeQueue.lean",
                 "experiments/kagemusha-spartan/Cargo.toml",
                 "experiments/kagemusha-spartan/src/lib.rs",
                 "experiments/kagemusha-spartan/src/nested/target.rs",
@@ -418,12 +461,19 @@ class Qualification(unittest.TestCase):
         self.assertIn("fixed_context_preflight_matches_canonical_publication",
                       gate.SCENARIOS["iroha_core"])
 
+    def test_oracle_gas_inventory_covers_the_core_module(self):
+        source = gate.ROOT / "crates/iroha_core/src/smartcontracts/ivm/host/oracle_gas_tests.rs"
+        cases = re.findall(r"^#\[test\]\s+fn (\w+)\(", source.read_text(encoding="utf-8"), re.M)
+        module = "smartcontracts::ivm::host::tests::oracle_gas_tests::"
+        self.assertEqual(gate.ORACLE_GAS_TESTS, {module + case for case in cases})
+
     def test_oracle_gas_requires_each_exact_core_case(self):
         module = "smartcontracts::ivm::host::tests::oracle_gas_tests::"
         required = {module + case for case in (
             "oracle_batch_preflights_the_aggregate_price_before_queueing",
             "oracle_bounded_quotes_match_core_preparation",
             "oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv",
+            "oracle_mixed_queue_matches_lean_at_both_funding_boundaries",
             "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
             "oracle_ordered_queue_matches_the_lean_threshold_and_net_charge",
             "oracle_reserve_minimum_agrees_with_production_preparation",
@@ -624,9 +674,27 @@ class Qualification(unittest.TestCase):
                 gate.suite(suite, Path("binary"), {}, Path(temp))
             runner.assert_not_called()
 
+    def test_individual_filters_always_have_an_exact_required_test(self):
+        # Only module and prefix filters intentionally select an open set.
+        for target, selectors in gate.SCENARIOS.items():
+            for selector in selectors:
+                if selector.endswith(("::", "_")):
+                    continue
+                with self.subTest(target=target, selector=selector):
+                    self.assertTrue(any(
+                        name == selector or name.endswith("::" + selector)
+                        for name in gate.REQUIRED_TESTS[target]
+                    ), selector)
+
     def test_qualification_requires_named_cases_before_execution(self):
         for name, case in (
             *((target, name) for target, names in gate.HOST_BEHAVIOR_TESTS.items() for name in names),
+            ("ivm", "host::tests::oracle_schedule_abort_quote_enforces_the_prepared_descriptor_cap"),
+            ("ivm", "host::tests::execution_summary_and_merkle_quotes_match_actual_costs"),
+            ("ivm", "value_record::materialize_tests::funded_arguments_install_once_without_public_input_transport_or_record_decode"),
+            ("ivm", "value_record::materialize_tests::funded_return_transfer_uses_explicit_escrow_and_preserves_call_descriptors"),
+            ("ivm", "value_record::materialize_tests::empty_captured_root_is_metered_and_selection_invalidates_preparation"),
+            ("ivm", "value_record::materialize_tests::funded_return_copy_retries_original_record_after_pool_shrink_and_guest_capacity_failure"),
             ("ivm", "gas::tests::oracle_schedule_binds_all_native_rates_and_quote_fields"),
             ("ivm", "gas::tests::schedule_hash_binds_domain_version_opcode_order_and_costs"),
             ("ivm", "gas::tests::schedule_hash_binds_every_named_host_formula_parameter_and_order"),
@@ -655,6 +723,17 @@ class Qualification(unittest.TestCase):
             ("ivm_group_03", "host_syscall_coverage::state_get_metering_reserves_available_gas_and_retains_its_exact_formula"),
             ("ivm_group_06", "numeric_syscalls::every_shipping_numeric_syscall_executes_with_a_semantic_assertion"),
             ("iroha_core", "smartcontracts::ivm::host::pointer_abi_tests::authorized_view_binding_rejects_effect_syscalls_before_input_decode"),
+            ("iroha_core", "smartcontracts::ivm::host::pointer_abi_tests::axt_stage_anchored_spend_preserves_exact_signed_wire_in_call_order"),
+            ("iroha_core", "smartcontracts::ivm::host::pointer_abi_tests::axt_touch_rejects_manifest_prefix_violation_with_context"),
+            ("iroha_core", "smartcontracts::ivm::host::setup_snapshot_tests::create_nfts_recipient_prefix_reproduces_the_complete_account_snapshot"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::from_state_hydrates_zk_snapshots"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::local_refusal_subscription_metadata_readings_defer"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::local_refusal_subscription_usage_arguments_defer"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::nested_call_funding_refuses_without_effects_then_retries"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::nested_view_rollback_preserves_reads_but_discards_writes"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::subscription_json_distinguishes_document_limit_from_local_refusal"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::subscription_json_failure_discards_only_the_staged_queue"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::subscription_plan_metadata_rejects_negative_usage_unit_price"),
             ("iroha_core", "smartcontracts::ivm::host::tests::fixed_context_preflight_matches_canonical_publication"),
             ("iroha_core", "smartcontracts::ivm::host::tests::native_event_preparation_does_not_traverse_guest_values_before_gas_reservation"),
             ("iroha_core", "smartcontracts::ivm::host::tests::oracle_balance_query_matches_the_measured_budget_and_refund"),

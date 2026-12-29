@@ -36,6 +36,14 @@ pub(super) fn pool_with_sources(count: usize, maximum: usize, sources: usize) ->
 pub(super) fn used(budget: &SharedByteBudget) -> usize {
     budget.state.lock().unwrap().retained.total
 }
+fn low_charges(pool: &Pool) -> [usize; 4] {
+    [
+        pool.class_bytes[Class::Low.index()].retained_total(),
+        used(&pool.frames.low),
+        used(&pool.frames.low_decode_scratch),
+        used(&pool.dispatch.low),
+    ]
+}
 pub(super) fn crypto() -> cryptographer::Cryptographer<Cipher> {
     cryptographer::Cryptographer::new_with_raw_key_bytes(&[19; 32]).unwrap()
 }
@@ -53,7 +61,7 @@ fn credit_geometry_preserves_all_count_and_byte_ceilings() {
     assert!(
         p.class_bytes[..Class::HIGH.len()]
             .iter()
-            .map(|b| b.max_bytes)
+            .map(|b| b.limit)
             .sum::<usize>()
             <= p.frames.high.max_bytes
     );
@@ -162,7 +170,7 @@ fn issued_grant_already_owns_scratch_dispatch_and_exact_count() {
     assert_eq!(used(&p.frames.high_decode_scratch), charge);
     assert_eq!(used(&p.dispatch.high), charge);
     assert_eq!(
-        used(&ledger.source.partition.counts[Class::Payload.index()]),
+        ledger.source.partition.counts[Class::Payload.index()].retained_total(),
         1
     );
     assert!(ledger.next_grant().unwrap().is_none());
@@ -206,7 +214,10 @@ fn window_grants_a_contiguous_prefix_and_spends_only_the_exact_head() {
     );
     assert!(ledger.consume(&req(1)).is_err(), "wrong record kind");
     assert_eq!(ledger.next[i], 1);
-    assert_eq!(used(&ledger.source.partition.counts[i]), CREDIT_WINDOW);
+    assert_eq!(
+        ledger.source.partition.counts[i].retained_total(),
+        CREDIT_WINDOW
+    );
     let charge = (200 + ENVELOPE_BYTES) * CREDIT_WINDOW;
     assert_eq!(used(&p.frames.high), charge);
     assert_eq!(used(&p.frames.high_decode_scratch), charge);
@@ -228,7 +239,7 @@ fn window_grants_a_contiguous_prefix_and_spends_only_the_exact_head() {
         drop(ledger.consume(&data(seq)).unwrap());
     }
     assert_eq!(ledger.next[i], tail + 1);
-    assert_eq!(used(&ledger.source.partition.counts[i]), 0);
+    assert_eq!(ledger.source.partition.counts[i].retained_total(), 0);
     assert_eq!(used(&p.frames.high), 0);
     assert_eq!(used(&p.frames.high_decode_scratch), 0);
     assert_eq!(used(&p.dispatch.high), 0);
@@ -262,13 +273,8 @@ fn low_lookahead_reserves_every_byte_and_never_spends_another_sources_share() {
         assert!(!ledger.has_grant_candidate());
         assert!(ledger.next_grant().unwrap().is_none());
     }
-    let budgets = [
-        &p.class_bytes[i],
-        &p.frames.low,
-        &p.frames.low_decode_scratch,
-        &p.dispatch.low,
-    ];
-    assert!(budgets.iter().all(|budget| used(budget) == 2 * share));
+
+    assert_eq!(low_charges(&p), [2 * share; 4]);
     // Consuming the header opens the byte window. No physical capacity is
     // returned until delivery and the final consumer releases its guard.
     let held = ledgers[0]
@@ -285,7 +291,7 @@ fn low_lookahead_reserves_every_byte_and_never_spends_another_sources_share() {
         Some(request(3, maximum).with_kind(Kind::Grant))
     );
     drop(ledgers);
-    assert!(budgets.iter().all(|budget| used(budget) == 0));
+    assert_eq!(low_charges(&p), [0; 4]);
 }
 
 #[test]
@@ -305,7 +311,10 @@ fn blocked_request_keeps_smaller_successor_behind_it_and_other_classes_live() {
         .unwrap();
     assert!(ledger.next_grant().unwrap().is_none());
     assert!(ledger.has_grant_candidate());
-    assert_eq!(used(&ledger.source.partition.counts[Class::Low.index()]), 0);
+    assert_eq!(
+        ledger.source.partition.counts[Class::Low.index()].retained_total(),
+        0
+    );
     let safety = request([8; 32], Class::Safety, 1);
     ledger.request(safety).unwrap();
     assert_eq!(
@@ -351,7 +360,7 @@ fn credit_sequences_exhaust_without_wrapping_or_reserving_the_sentinel() {
     assert!(ledger.request(req(1)).is_err());
     assert!(ledger.request(req(u64::MAX)).is_err());
     assert!(!ledger.has_grant_candidate());
-    assert_eq!(used(&ledger.source.partition.counts[i]), 0);
+    assert_eq!(ledger.source.partition.counts[i].retained_total(), 0);
 }
 
 #[test]
@@ -434,8 +443,11 @@ fn failed_multiresource_reservation_releases_every_partial_owner() {
         .unwrap();
     assert!(source.reserve(Class::Payload, 200).is_none());
     assert_eq!(used(&p.frames.high), 0);
-    assert_eq!(used(&source.partition.counts[Class::Payload.index()]), 0);
-    assert_eq!(used(&p.class_bytes[Class::Payload.index()]), 0);
+    assert_eq!(
+        source.partition.counts[Class::Payload.index()].retained_total(),
+        0
+    );
+    assert_eq!(p.class_bytes[Class::Payload.index()].retained_total(), 0);
     drop((scratch, private));
     assert!(source.reserve(Class::Payload, 200).is_some());
 }
@@ -1178,15 +1190,10 @@ fn paired_grant_funds_both_records_before_either_header_and_spends_in_order() {
     assert!(ledger.request(req).is_err());
     assert!(ledger.consume(&data(2)).is_err());
     let charge = 4096 + ENVELOPE_BYTES;
-    let budgets = [
-        &p.class_bytes[i],
-        &p.frames.low,
-        &p.frames.low_decode_scratch,
-        &p.dispatch.low,
-    ];
+
     assert_eq!(ledger.unspent_bytes[i], 2 * charge);
-    assert_eq!(used(&ledger.source.partition.counts[i]), 2);
-    assert!(budgets.iter().all(|budget| used(budget) == 2 * charge));
+    assert_eq!(ledger.source.partition.counts[i].retained_total(), 2);
+    assert_eq!(low_charges(&p), [2 * charge; 4]);
 
     let first = ledger.consume(&data(1)).unwrap();
     assert_eq!(ledger.unspent_bytes[i], charge);
@@ -1206,10 +1213,10 @@ fn paired_grant_funds_both_records_before_either_header_and_spends_in_order() {
             .return_advance(data(2).with_kind(Kind::Return))
             .is_err()
     );
-    assert!(budgets.iter().all(|budget| used(budget) == 2 * charge));
+    assert_eq!(low_charges(&p), [2 * charge; 4]);
     drop((first, second));
-    assert_eq!(used(&ledger.source.partition.counts[i]), 0);
-    assert!(budgets.iter().all(|budget| used(budget) == 0));
+    assert_eq!(ledger.source.partition.counts[i].retained_total(), 0);
+    assert_eq!(low_charges(&p), [0; 4]);
 }
 
 #[test]
@@ -1236,9 +1243,9 @@ fn closing_a_pair_releases_only_the_unspent_grant_across_reconnect() {
     assert_eq!(used(&p.dispatch.low), charge);
     assert_eq!(used(&p.frames.low_decode_scratch), 0);
     let counts = &replacement.partition.counts[Class::Low.index()];
-    assert_eq!(used(counts), 1);
+    assert_eq!(counts.retained_total(), 1);
     drop(delivery);
-    assert_eq!(used(counts), 0);
+    assert_eq!(counts.retained_total(), 0);
     assert_eq!(used(&p.frames.low), 0);
     assert_eq!(used(&p.dispatch.low), 0);
 }
@@ -1347,7 +1354,7 @@ fn advance_headroom_preserves_one_maximum_low_frame_across_all_sources() {
     let maximum = 32 * 1024 - ENVELOPE_BYTES;
     let p = pool_with_sources(16, maximum, 4);
     let i = Class::Low.index();
-    let cap = p.class_bytes[i].max_bytes;
+    let cap = p.class_bytes[i].limit;
     let share = (cap - maximum - ENVELOPE_BYTES) / 4;
     let length = share - ENVELOPE_BYTES;
     let mut ledgers = [1, 2, 3, 4].map(|n| Ledger::new(p.bind(peer(n).id()).unwrap()));
@@ -1368,13 +1375,13 @@ fn advance_headroom_preserves_one_maximum_low_frame_across_all_sources() {
         );
         drop(ledger.consume(&next.with_kind(Kind::Data)).unwrap());
     }
-    assert_eq!(used(&p.class_bytes[i]), share * 4);
+    assert_eq!(p.class_bytes[i].retained_total(), share * 4);
     let held = ledgers[0].source.reserve(Class::Low, maximum).unwrap();
-    assert_eq!(used(&p.class_bytes[i]), cap);
+    assert_eq!(p.class_bytes[i].retained_total(), cap);
     drop(ledgers);
-    assert_eq!(used(&p.class_bytes[i]), maximum + ENVELOPE_BYTES);
+    assert_eq!(p.class_bytes[i].retained_total(), maximum + ENVELOPE_BYTES);
     drop(held);
-    assert_eq!(used(&p.class_bytes[i]), 0);
+    assert_eq!(p.class_bytes[i].retained_total(), 0);
 }
 
 #[test]
@@ -1398,7 +1405,7 @@ fn unavailable_advance_count_or_dispatch_downgrades_without_reserving_a_successo
             Some(first.with_kind(Kind::Grant))
         );
         drop(blocked);
-        assert_eq!(used(&ledger.source.partition.counts[i]), 1);
+        assert_eq!(ledger.source.partition.counts[i].retained_total(), 1);
         assert_eq!(used(&p.frames.low), charge);
         assert_eq!(used(&p.frames.low_decode_scratch), charge);
         assert_eq!(used(&p.dispatch.low), charge);
@@ -1476,14 +1483,9 @@ fn a_run_returns_only_an_exact_suffix_and_cannot_retract_committed_data() {
             ledger.next_grant().unwrap(),
             Some(req.with_kind(Kind::GrantRun))
         );
-        let budgets = [
-            &p.class_bytes[i],
-            &p.frames.low,
-            &p.frames.low_decode_scratch,
-            &p.dispatch.low,
-        ];
-        assert_eq!(used(&ledger.source.partition.counts[i]), 4);
-        assert!(budgets.iter().all(|b| used(b) == 4 * charge));
+
+        assert_eq!(ledger.source.partition.counts[i].retained_total(), 4);
+        assert_eq!(low_charges(&p), [4 * charge; 4]);
         assert!(ledger.return_advance(req.with_kind(Kind::Return)).is_err());
         assert!(
             ledger
@@ -1506,8 +1508,8 @@ fn a_run_returns_only_an_exact_suffix_and_cannot_retract_committed_data() {
         let kept = boundary as usize - 1;
         assert_eq!(ledger.granted[i], kept);
         assert_eq!(ledger.unspent_bytes[i], kept * charge);
-        assert_eq!(used(&ledger.source.partition.counts[i]), kept);
-        assert!(budgets.iter().all(|b| used(b) == kept * charge));
+        assert_eq!(ledger.source.partition.counts[i].retained_total(), kept);
+        assert_eq!(low_charges(&p), [kept * charge; 4]);
         for seq in 1..boundary {
             let owner = ledger
                 .consume(&low_request(seq, 4096).with_kind(Kind::Data))
@@ -1515,7 +1517,7 @@ fn a_run_returns_only_an_exact_suffix_and_cannot_retract_committed_data() {
             assert_eq!(owner.scope, GrantScope::Run);
         }
         assert!(ledger.consume(&handback.with_kind(Kind::Data)).is_err());
-        assert!(budgets.iter().all(|b| used(b) == 0));
+        assert_eq!(low_charges(&p), [0; 4]);
         assert_eq!(ledger.next[i], boundary);
     }
 }
@@ -1549,15 +1551,8 @@ fn grouped_successors_release_each_permit_and_charge_independently() {
     let size = 4096;
     let charge = size + ENVELOPE_BYTES;
     let check = |n| {
-        assert_eq!(used(&source.partition.counts[i]), n);
-        for budget in [
-            &p.class_bytes[i],
-            &p.frames.low,
-            &p.frames.low_decode_scratch,
-            &p.dispatch.low,
-        ] {
-            assert_eq!(used(budget), n * charge);
-        }
+        assert_eq!(source.partition.counts[i].retained_total(), n);
+        assert_eq!(low_charges(&p), [n * charge; 4]);
     };
     assert!(source.run_successors(0).is_none());
     assert!(source.run_successors(p.max_plaintext[i] + 1).is_none());
@@ -1599,15 +1594,8 @@ fn incomplete_second_pair_rolls_back_every_lease() {
     drop(held);
     assert_eq!(ledger.granted[i], 2);
     assert_eq!(ledger.unspent_bytes[i], 2 * charge);
-    assert_eq!(used(&ledger.source.partition.counts[i]), 2);
-    for budget in [
-        &p.class_bytes[i],
-        &p.dispatch.low,
-        &p.frames.low,
-        &p.frames.low_decode_scratch,
-    ] {
-        assert_eq!(used(budget), 2 * charge);
-    }
+    assert_eq!(ledger.source.partition.counts[i].retained_total(), 2);
+    assert_eq!(low_charges(&p), [2 * charge; 4]);
 }
 
 #[test]

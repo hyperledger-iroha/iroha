@@ -68,6 +68,43 @@ MUTATIONS = (
         "DirectBudget.rejected rate (limit - v + 280 + paid.sum) recordGas tail",
         "DirectBudget.rejected rate (limit - v + 280 + paid.sum + n) recordGas tail",
     ),
+    (
+        "LoseMintRefund",
+        "mixed_boundaries",
+        ".fixed c => 5 + (prices c).sum",
+        ".fixed c => 5 + quote c",
+    ),
+    (
+        "IgnoreMixedQuote",
+        "mixed_boundaries",
+        ".fixed c => 5 + quote c",
+        ".fixed c => 5 + (prices c).sum",
+    ),
+    (
+        "FreeDynamicCall",
+        "mixed_boundaries",
+        ".dynamic c => 5 + measured c",
+        ".dynamic c => measured c",
+    ),
+    (
+        "FreeInterleave",
+        "mixed_boundaries",
+        "a :: as => max (demand a) (charge a + peak as)",
+        "a :: as => max (demand a) (0 + peak as)",
+    ),
+    ("FundEmptyBatch", "mixed_boundaries", ".dynamic c => !emptyBatch c", ".dynamic _ => true"),
+    (
+        "KeepFailedReserve",
+        "mixed_boundaries",
+        "minimum (dynamicFloor c) then v - 5 else 0",
+        "minimum (dynamicFloor c) then v - 5 else v - 5",
+    ),
+    (
+        "ChargeMixedSuffix",
+        "rejection",
+        "limit - unspent (limit - debit before) a",
+        "limit - unspent (limit - debit before) a + later.length",
+    ),
 )
 
 

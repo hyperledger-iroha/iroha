@@ -88,7 +88,7 @@ impl Book {
             return Err(R::Conflict);
         }
         self.action = auth.action;
-        self.terms = m.clone();
+        self.terms.clone_from(m);
         self.validate()
     }
 
@@ -180,12 +180,8 @@ impl Book {
     fn schedule(&mut self, c: &CommitmentV1, height: u64) -> Result<()> {
         let p = self.period(height)?;
         let policy = self.terms.path.ok_or(R::Unauthorized)?;
-        let guidance::QuotaV1 {
-            budget,
-            state: brakes,
-            ..
-        } = policy.quota(p, height, self.prior_brakes, self.vintage.as_ref())?;
-        if budget != self.budget || brakes != self.brakes {
+        let q = policy.quota(p, height, self.prior_brakes, self.vintage.as_ref())?;
+        if (q.budget, q.state) != (self.budget, self.brakes) {
             return Err(R::Stale);
         }
         let mut slots = Vec::new();
@@ -206,7 +202,7 @@ impl Book {
             let slot = &mut slots[index as usize];
             slot.proposed = add(slot.proposed, claim.amount)?;
         }
-        let total = project_schedule(self.carry, budget, &slots)?;
+        let total = project_schedule(self.carry, q.budget, &slots)?;
         if total != c.principal {
             return Err(R::InvalidTerms);
         }
