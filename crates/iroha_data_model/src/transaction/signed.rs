@@ -1671,13 +1671,13 @@ impl TransactionPayload {
 }
 /// Memoized canonical identity of one signed payload.
 ///
-/// The identity is a pure function of the payload, so a transaction computes
-/// it at most once however many pipeline stages ask for it. The memo carries no
-/// information of its own: it is excluded from the codec, JSON and schema, it
-/// compares equal to every other memo, a clone keeps the computed value (the
-/// payload is cloned too), and every method that replaces payload content
-/// resets it. Code in this module that writes `payload` fields directly must
-/// reset it as well (tests go through `payload_mut`).
+/// Concurrent callers may compute the same identity before one publishes it.
+/// Later lookups reuse the published value. A failed computation publishes
+/// nothing. The codec, JSON and schema omit the memo, and all memos compare
+/// equal. A clone retains the computed identity along with its payload.
+/// Every method that replaces payload content resets the memo. Code in this
+/// module that writes `payload` fields directly must reset it as well (tests
+/// go through `payload_mut`).
 #[derive(Default)]
 struct EntrypointHashMemo(std::sync::OnceLock<HashOf<TransactionEntrypoint>>);
 impl EntrypointHashMemo {

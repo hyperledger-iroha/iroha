@@ -8,8 +8,9 @@ provides diagnostic evidence only.
 | [Baseline lifecycle](#state-and-authority-assertions) | Baseline record, from genesis | Production authorization and usage circuits, both room policies, concurrent joins, eviction, expiry, signed relay leases, two cold restarts |
 | [Typed calls](#typed-calls-after-parliaments-vote) | [Typed calls](kaigi_sessions.md) | Activation by Parliament, certified membership, encrypted media, payment, cold restarts, strict replay |
 
-The typed campaign runs two exit relay processes and a separate `kaigi-hub` for each call.
-The baseline campaign does not send media. The
+The baseline campaign checks ledger behavior and sends no media. The typed campaign sends
+encrypted media through two exit relay processes and a separate `kaigi-hub` for each call,
+and tests relay failover and a hub restart. The
 [component suite](soranet/kaigi_over_soranet.md#tests) runs the relay and hub in one process.
 
 `iroha_core::privacy_release_evidence::kaigi` builds the fixtures of both tests.
@@ -145,7 +146,7 @@ again on the live channels. A rejected media frame always fails the test.
 | Incomplete, reordered, hidden and changed rows, an earlier block, an earlier schema | Each fails verification of a batch that verified before. The reader takes no earlier block. |
 | An auditor's grants | The header alone is not enough. Header and page give a view without a seat. After a revocation Torii answers 403 and the reader has no view. A restored grant works again. |
 | Eviction while the guest's validator is down | The guest's route reports revocation and its request for another ticket fails. The other two get new keys and go on. The guest, with its old view and all payloads, opens nothing. After the restart its validator refuses the roster. It needs a new invitation and returns with a fresh media identity. |
-| Relay interruption and hub restart | The two affected members reconnect through the surviving exit. A new hub process reopens the same private state. All three members get new session labels and exchange media after each interruption. |
+| Relay interruption and hub restart | Both relays carry sessions first. The two affected members reconnect through the surviving exit. A new hub process reopens the same private state. All three members get new session labels and exchange media after each interruption. |
 | Cold restart of all four validators | The same roster is proven everywhere, and media goes on with a room that existed before. |
 | Payment | A host's usage report and an idle session move no money. The claim of a third account pays the host the price of the acknowledged time once. A forged voucher and an early refund get the exact native refusal. |
 | End and refund in one transaction | Payer and host together hold what the payer had at first. The ledger refuses early pruning. All three readers prove the end before the host revokes every route. |
@@ -204,13 +205,15 @@ export TEST_NETWORK_BIN_KAIGI_HUB="$bin/kaigi-hub"
 export TEST_NETWORK_BIN_SORANET_RELAY="$bin/soranet-relay-loopback"
 ```
 
-First run `parliament::kaigi::media::encrypted_process_control` and
-`parliament::kaigi::media::strict_encrypted_process_control` from the captured
+Before opening the voting window, run `parliament::kaigi::media::encrypted_process_control`
+and `parliament::kaigi::media::strict_encrypted_process_control` from the captured
 campaign harness with the network flags below. Both exercise the same relays, hub,
 SDK channels, revocation, recovery and transport disclosure checks with fixture
 finality. The second requires constant-rate circuits at both the clients and the two
 loopback relay workers. The four-validator campaign uses the ordinary stream profile.
 Only the full campaign proves the integration with the four validators.
+The hub and the relay worker announce their loopback listeners on stdout. The shipping
+relay has no such readiness record.
 
 For a separate target directory or retained binaries, use absolute executable
 paths. Keep `examples/parliament_credential_draft` and `examples/parliament_ballot_wallet`
@@ -240,7 +243,8 @@ bundle consumed by `iroha_test_network`'s release runner.
 Retain the source seal, exact Cargo artifact/features, raw test log, four process logs,
 signed genesis, effective configuration, Kura/state stores, restart observations and
 pre/post binary hashes. Keep raw disposable signing configuration private. Retain the
-`KAIGI_PROCESS`, `KAIGI_MEDIA` and `KAIGI_DISCLOSURE` observations from the harness.
-The temporary relay and hub identities, tickets and captured messages stay private
-and are discarded with the test directory. Public transport qualification,
-independent audits and release hardware remain separate gates.
+`KAIGI_PROCESS`, `KAIGI_MEDIA` and `KAIGI_DISCLOSURE` observations from the harness with
+the validator logs. The temporary relay and hub identities, tickets and captured messages
+stay private and are discarded with the test directory. Successful execution covers these
+lifecycles and the loopback transport path. Public transport qualification, independent
+audits, release hardware and complete product qualification remain separate gates.

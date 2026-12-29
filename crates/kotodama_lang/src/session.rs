@@ -510,6 +510,7 @@ impl CompilerSession {
         match self.options.host_policy {
             crate::SyscallPolicy::AbiV1 => default_policy,
             crate::SyscallPolicy::AbiV1RuntimeLifecycle
+            | crate::SyscallPolicy::AbiV1AxtPair
             | crate::SyscallPolicy::AbiV1Oracle
             | crate::SyscallPolicy::AbiV1GenericCarrier => iroha_crypto::Hash::new_from_chunks(&[
                 b"kotodama-compiler-named-host-policy-v1\0",
@@ -700,6 +701,21 @@ impl CompilerSession {
                 )
             })?;
         enforce_call_table_bounds(&typed, resolved.program.get())?;
+        if self.options.host_policy != crate::SyscallPolicy::AbiV1AxtPair
+            && let Some(call) = resolved.program.get().calls().find(|call| {
+                call.target
+                    == crate::resolved::ResolvedCallTarget::Builtin(
+                        kotodama_surface::builtins::Builtin::StageAnchoredPair,
+                    )
+            })
+        {
+            return Err(DiagnosticBundle::single(Diagnostic::error(
+                "K4001",
+                DiagnosticPhase::Artifact,
+                "axt::stage_anchored_pair requires the governed AXT pair host profile",
+                resolved.program.get().source_span(call.name_source),
+            )));
+        }
         Ok(typed)
     }
     /// Report resolution failures together with type errors from functions
@@ -1113,11 +1129,14 @@ impl CompilerSession {
         program: TypedProgram,
         source_name: &str,
     ) -> Result<CompileOutput, DiagnosticBundle> {
-        if self.options.target_profile() == crate::IvmProfileId::C10_RUNTIME_LIFECYCLE {
+        if matches!(
+            self.options.target_profile(),
+            crate::IvmProfileId::C10_RUNTIME_LIFECYCLE | crate::IvmProfileId::C10_AXT_PAIR
+        ) {
             let mut options = self.options.clone();
             options.host_policy = crate::SyscallPolicy::AbiV1;
             return Compiler::new_with_options(options)
-                .compile_lifecycle_test_harness(program, source_name);
+                .compile_named_contract_test_harness(program, source_name);
         }
         self.build_typed_program(program, Some(source_name))
     }

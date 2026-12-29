@@ -2038,7 +2038,9 @@ impl ReliableReplyRouteTenure {
 struct ReliableReplyDeliveryBinding {
     owner: Arc<()>,
     minting_tenure: Weak<ReliableReplyRouteTenure>,
-    semantic_target: PeerId,
+    /// A direct target is the immutable delivery peer of the minting tenure.
+    /// Only a distinct relay origin needs another independently owned key.
+    relayed_target: Option<PeerId>,
     delivery_ordinal: u128,
 }
 /// Opaque return route attached to an authenticated inbound P2P message.
@@ -2382,12 +2384,17 @@ impl NetworkReplyRoute {
         tenure: Arc<ReliableReplyRouteTenure>,
         delivery_ordinal: u128,
     ) -> Self {
-        let (process_local_identity, source_key) =
-            Self::capture_process_local_identities(&semantic_target, &tenure, delivery_ordinal);
+        let relayed_target =
+            (semantic_target != tenure.delivery_peer).then(|| semantic_target.clone());
+        let (process_local_identity, source_key) = Self::capture_process_local_identities(
+            relayed_target.as_ref(),
+            &tenure,
+            delivery_ordinal,
+        );
         let delivery_binding = Arc::new(ReliableReplyDeliveryBinding {
             owner: Arc::clone(&tenure.owner),
             minting_tenure: Arc::downgrade(&tenure),
-            semantic_target: semantic_target.clone(),
+            relayed_target,
             delivery_ordinal,
         });
         Self {
@@ -2400,14 +2407,17 @@ impl NetworkReplyRoute {
         }
     }
     fn validate_delivery_binding(&self) -> Result<(), NetworkReplyRouteError> {
-        let valid = Arc::ptr_eq(&self.delivery_binding.owner, &self.tenure.owner)
-            && self.delivery_binding.delivery_ordinal == self.delivery_ordinal
-            && self.delivery_binding.semantic_target == self.semantic_target
-            && self
-                .delivery_binding
-                .minting_tenure
-                .upgrade()
-                .is_some_and(|minting_tenure| Arc::ptr_eq(&minting_tenure, &self.tenure));
+        let binding = &self.delivery_binding;
+        let valid = Arc::ptr_eq(&binding.owner, &self.tenure.owner)
+            && binding.delivery_ordinal == self.delivery_ordinal
+            && binding.minting_tenure.upgrade().is_some_and(|minting| {
+                Arc::ptr_eq(&minting, &self.tenure)
+                    && binding
+                        .relayed_target
+                        .as_ref()
+                        .unwrap_or(&minting.delivery_peer)
+                        == &self.semantic_target
+            });
         valid
             .then_some(())
             .ok_or(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
@@ -2632,7 +2642,7 @@ impl NetworkReplyRoute {
     }
     /// Capture every encoding while the actor owns the delivery.
     fn capture_process_local_identities(
-        semantic_target: &PeerId,
+        relayed_target: Option<&PeerId>,
         tenure: &Arc<ReliableReplyRouteTenure>,
         delivery_ordinal: u128,
     ) -> (std::sync::OnceLock<Hash>, NetworkReplySourceKey) {
@@ -2649,15 +2659,15 @@ impl NetworkReplyRoute {
             };
             (bytes, key)
         });
-        let route = if semantic_target == &tenure.delivery_peer {
-            std::sync::OnceLock::new()
-        } else {
+        let route = if let Some(target) = relayed_target {
             std::sync::OnceLock::from(Self::delivery_hash(
                 tenure,
                 delivery_ordinal,
                 source,
-                &semantic_target.encode(),
+                &target.encode(),
             ))
+        } else {
+            std::sync::OnceLock::new()
         };
         (route, source_key.clone())
     }

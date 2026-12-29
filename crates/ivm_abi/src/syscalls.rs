@@ -411,11 +411,15 @@ pub const SYSCALL_VERIFY_DS_PROOF: u32 = 0xB3;
 // AxtEnvelopeRecord, not by a reusable-handle VM syscall.
 /// Stage one canonical issuer-signed anchored spend inside the active AXT envelope.
 pub const SYSCALL_AXT_STAGE_ANCHORED_SPEND: u32 = 0xB5;
+/// Stage two ordered, issuer-signed spends sharing one proof and evidence buffer.
+/// Requires the selected AXT pair host profile and a contract invocation.
+pub const SYSCALL_AXT_STAGE_ANCHORED_PAIR: u32 = 0xB6;
+/// Immutable named contract host for paired anchored spends.
+pub const AXT_PAIR_HOST_PROFILE: &str = "iroha.ivm.axt_pair.v1";
 /// Return whether `number` is one of the state-backed AXT envelope syscalls.
 ///
-/// AXT remains available to both contract and generic ABI V1 programs when execution is bound to a
-/// live world-state snapshot. State-free tools use this predicate to reject the whole envelope
-/// surface before execution instead of running against an implicit allow-all policy.
+/// Ordinary AXT calls require a live world-state snapshot. Paired staging additionally requires
+/// the named contract profile. State-free tools use this predicate to reject the whole envelope.
 #[must_use]
 pub const fn is_axt_syscall(number: u32) -> bool {
     matches!(
@@ -425,6 +429,7 @@ pub const fn is_axt_syscall(number: u32) -> bool {
             | SYSCALL_AXT_COMMIT
             | SYSCALL_VERIFY_DS_PROOF
             | SYSCALL_AXT_STAGE_ANCHORED_SPEND
+            | SYSCALL_AXT_STAGE_ANCHORED_PAIR
     )
 }
 /// Open and fund a native asset escrow.
@@ -880,7 +885,11 @@ pub fn is_generic_program_syscall_allowed(policy: crate::SyscallPolicy, number: 
     is_syscall_allowed(policy, number)
         && match policy {
             crate::SyscallPolicy::AbiV1GenericCarrier => true,
-            crate::SyscallPolicy::AbiV1
+            crate::SyscallPolicy::AbiV1AxtPair if number == SYSCALL_AXT_STAGE_ANCHORED_PAIR => {
+                false
+            }
+            crate::SyscallPolicy::AbiV1AxtPair
+            | crate::SyscallPolicy::AbiV1
             | crate::SyscallPolicy::AbiV1RuntimeLifecycle
             | crate::SyscallPolicy::AbiV1Oracle => GENERIC_PROGRAM_DENIED_SYSCALLS_V1
                 .binary_search(&number)
@@ -1017,6 +1026,7 @@ pub const fn registered_syscall_access(number: u32) -> Option<SyscallAccess> {
             | SYSCALL_AXT_COMMIT
             | SYSCALL_VERIFY_DS_PROOF
             | SYSCALL_AXT_STAGE_ANCHORED_SPEND
+            | SYSCALL_AXT_STAGE_ANCHORED_PAIR
             | SYSCALL_ESCROW_OPEN_OFFER
             | SYSCALL_ESCROW_ACCEPT
             | SYSCALL_ESCROW_MARK_PAYMENT_SENT
@@ -1504,11 +1514,15 @@ pub fn syscalls_for_policy(policy: crate::SyscallPolicy) -> &'static [u32] {
         }
         crate::SyscallPolicy::AbiV1GenericCarrier => generic_carrier::SYSCALLS,
         crate::SyscallPolicy::AbiV1Oracle => oracle_reading::syscalls(),
+        crate::SyscallPolicy::AbiV1AxtPair => axt_pair::syscalls(),
     }
 }
 /// Return a symbolic name for a syscall number, when known.
 /// This is used for documentation/tests; hosts should match on numbers directly.
 pub fn syscall_name(number: u32) -> Option<&'static str> {
+    if number == SYSCALL_AXT_STAGE_ANCHORED_PAIR {
+        return Some("AXT_STAGE_ANCHORED_PAIR");
+    }
     let mut left = 0;
     let mut right = ABI_V1_SYSCALL_METADATA.len();
     while left < right {
@@ -1623,6 +1637,7 @@ pub fn render_abi_hashes_markdown_table() -> String {
             GENERIC_CARRIER_HOST_PROFILE,
             crate::SyscallPolicy::AbiV1GenericCarrier,
         ),
+        (AXT_PAIR_HOST_PROFILE, crate::SyscallPolicy::AbiV1AxtPair),
     ];
     let mut out = String::new();
     out.push_str("| Policy | abi_hash (hex) |\n");
@@ -3250,6 +3265,7 @@ fn collect_abi_surface(policy: crate::SyscallPolicy) -> Result<AbiSurface, AbiSu
         durable_state,
     })
 }
+mod axt_pair;
 mod generic_carrier;
 mod oracle_reading;
 mod runtime_lifecycle;
@@ -3266,6 +3282,7 @@ fn build_abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<Vec<u8>,
         crate::SyscallPolicy::AbiV1RuntimeLifecycle => runtime_lifecycle::descriptor(),
         crate::SyscallPolicy::AbiV1GenericCarrier => generic_carrier::descriptor(),
         crate::SyscallPolicy::AbiV1Oracle => oracle_reading::descriptor(),
+        crate::SyscallPolicy::AbiV1AxtPair => axt_pair::descriptor(),
     }
 }
 fn abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<&'static [u8], AbiSurfaceError> {
@@ -3273,12 +3290,14 @@ fn abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<&'static [u8],
     static ABI_V1: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
     static RUNTIME_LIFECYCLE: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
     static GENERIC_CARRIER: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
+    static AXT_PAIR: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
     static ORACLE: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
     let cached = match policy {
         crate::SyscallPolicy::AbiV1 => &ABI_V1,
         crate::SyscallPolicy::AbiV1RuntimeLifecycle => &RUNTIME_LIFECYCLE,
         crate::SyscallPolicy::AbiV1GenericCarrier => &GENERIC_CARRIER,
         crate::SyscallPolicy::AbiV1Oracle => &ORACLE,
+        crate::SyscallPolicy::AbiV1AxtPair => &AXT_PAIR,
     };
     match cached.get_or_init(|| build_abi_surface_descriptor(policy)) {
         Ok(descriptor) => Ok(descriptor.as_slice()),

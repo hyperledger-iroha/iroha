@@ -263,7 +263,7 @@ impl Ledger {
 struct Reading {
     payload_align: usize,
     layout: ncore::FixedFrameLayout<Header>,
-    /// The four-byte advertised length and exactly one canonical header.
+    /// The length and header. Spare space may receive this control's nonce and tag.
     prefixed_header: [u8; 4 + record::HEADER_CAP],
     header_read: usize,
     parsed: Option<Header>,
@@ -326,17 +326,27 @@ impl Reading {
         binding: &Binding,
         writer_pending: bool,
     ) -> Result<bool, Error> {
+        let mut body_reads = 0;
         if self.parsed.is_none() {
-            // Every valid header has the same width. Read the prefix and
-            // header together without taking any bytes from the sealed body.
             let end = 4 + self.layout.frame_len();
             let start = self.header_read;
+            let mut received = start;
             if start < end {
-                let n = read.read(&mut self.prefixed_header[start..end]).await?;
+                // With no unspent grant, only a control can be legal. Offer
+                // room for its fixed nonce and tag in the same read. Never
+                // wait for the extra bytes before validating the header.
+                // A request probe must leave any other body untouched.
+                let limit = if !REQUEST_ONLY && ledger.granted == [0; CLASS_COUNT] {
+                    (end + record::encrypted_len::<E>(0)?).min(self.prefixed_header.len())
+                } else {
+                    end
+                };
+                let n = read.read(&mut self.prefixed_header[start..limit]).await?;
                 if n == 0 {
                     return Err(Error::ConnectionResetByPeer);
                 }
-                self.header_read += n;
+                received += n;
+                self.header_read = received.min(end);
             }
             if start < 4 && self.header_read >= 4 {
                 let prefix = self.prefixed_header[..4]
@@ -415,6 +425,13 @@ impl Reading {
                 aligned_body_start(&self.body, core::mem::size_of::<aead::Nonce<E>>(), align);
             self.body.resize(self.body_start, 0);
             self.body_end = self.body_start + encrypted;
+            if received > end {
+                // Keep even a partial control suffix through cancellation.
+                // This already counts as the first body fragment this turn.
+                self.body
+                    .extend_from_slice(&self.prefixed_header[end..received]);
+                body_reads = 1;
+            }
             self.parsed = Some(header);
         }
         let budget = if !REQUEST_ONLY
@@ -428,7 +445,7 @@ impl Reading {
         } else {
             BODY_READ_BUDGET
         };
-        for attempt in 0..budget {
+        for attempt in body_reads..budget {
             let remaining = self.body_end - self.body.len();
             if remaining == 0 {
                 break;
@@ -510,7 +527,7 @@ pub(in crate::peer) struct CreditStream<E: Enc, T: Pload + ClassifyTopic> {
     isolated_requests: u8,
     /// Next exact successor and number of remaining consecutive grants.
     advance: Option<(Header, usize)>,
-    /// One small cleared raw record under the Low writer charge, only while an
+    /// One cleared record buffer under the Low writer charge, only while an
     /// authenticated successor is outstanding and the Low writer is idle.
     advance_storage: Option<FlushedData>,
     /// At most one timer on an otherwise idle delayed stream. No per-step allocation.
@@ -1260,14 +1277,21 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                     self.queued[class.index()][0].body = prepared;
                 } else if class == Class::Low
                     && let Some((next, _)) = self.advance
-                    && next.plaintext <= u64::from(record::SMALL_GOSSIP_MAX)
-                    && storage.record.len() as u64 > next.plaintext
                 {
-                    // Only a raw record exceeds the canonical length.
-                    // Never park a large or second allocation for an idle stream.
-                    storage.record.clear();
-                    storage.spare_raw = Vec::new();
-                    self.advance_storage = Some(storage);
+                    // Raw records include the envelope. For medium compressed
+                    // records cap the idle allocation itself, even if only a
+                    // small fraction held the encoded message.
+                    let keep = if next.plaintext <= u64::from(record::SMALL_GOSSIP_MAX) {
+                        storage.record.len() as u64 > next.plaintext
+                    } else {
+                        next.plaintext >= MEDIUM_LOW_MIN as u64
+                            && storage.record.capacity() <= MEDIUM_LOW_MIN
+                    };
+                    if keep {
+                        storage.record.clear();
+                        storage.spare_raw = Vec::new();
+                        self.advance_storage = Some(storage);
+                    }
                 }
                 Ok(None)
             }

@@ -569,6 +569,8 @@ pub enum Builtin {
     AxtTouch => "axt_touch",
     /// Stage a V1 anchored spend in an atomic cross-dataspace transaction.
     StageAnchoredSpend => "axt_stage_anchored_spend",
+    /// Stage two issuer-signed spends sharing one proof and source evidence.
+    StageAnchoredPair => "axt_stage_anchored_pair",
     /// Internal verification of a dataspace proof.
     VerifyDsProof => "verify_ds_proof",
     /// Commit the active atomic cross-dataspace transaction.
@@ -1059,6 +1061,7 @@ impl Builtin {
             Self::AxtBegin => "axt::begin",
             Self::AxtTouch => "axt::touch",
             Self::StageAnchoredSpend => "axt::stage_anchored_spend",
+            Self::StageAnchoredPair => "axt::stage_anchored_pair",
             Self::VerifyDsProof => "axt::verify_proof",
             Self::AxtCommit => "axt::commit",
             Self::DeactivateContractInstance => "seiyaku::deactivate_instance",
@@ -1276,6 +1279,7 @@ impl Builtin {
             | Self::AxtBegin
             | Self::AxtTouch
             | Self::StageAnchoredSpend
+            | Self::StageAnchoredPair
             | Self::AxtCommit
             | Self::DeactivateContractInstance
             | Self::RemoveSmartContractBytes
@@ -1671,6 +1675,7 @@ impl Builtin {
             Self::AxtBegin => &[s::SYSCALL_AXT_BEGIN],
             Self::AxtTouch => &[s::SYSCALL_AXT_TOUCH],
             Self::StageAnchoredSpend => &[s::SYSCALL_AXT_STAGE_ANCHORED_SPEND],
+            Self::StageAnchoredPair => &[s::SYSCALL_AXT_STAGE_ANCHORED_PAIR],
             Self::VerifyDsProof => &[s::SYSCALL_VERIFY_DS_PROOF],
             Self::AxtCommit => &[s::SYSCALL_AXT_COMMIT],
             Self::DeactivateContractInstance => &[s::SYSCALL_DEACTIVATE_CONTRACT_INSTANCE],
@@ -2111,6 +2116,7 @@ impl Builtin {
             Self::AxtBegin => S::new(&["AxtDescriptor"], "()"),
             Self::AxtTouch => S::new(&["DataSpaceId", "bytes"], "()"),
             Self::StageAnchoredSpend => S::new(&["AxtAnchoredSpendV1"], "()"),
+            Self::StageAnchoredPair => S::new(&["bytes"], "()"),
             Self::VerifyDsProof => S::new(&["DataSpaceId", "ProofBlob"], "bool"),
             Self::Sm2Verify => S::new(&["bytes", "bytes", "bytes", "bytes?"], "bool"),
             Self::VerifySignature => {
@@ -2412,6 +2418,7 @@ impl Builtin {
             Self::AxtBegin => signature.with_names(&["descriptor"]),
             Self::AxtTouch => signature.with_names(&["dataspace", "manifest"]),
             Self::StageAnchoredSpend => signature.with_names(&["spend"]),
+            Self::StageAnchoredPair => signature.with_names(&["pair"]),
             Self::VerifyDsProof => signature.with_names(&["dataspace", "proof"]),
             Self::VrfEpochSeed => signature.with_names(&["epoch"]),
             Self::VrfVerify
@@ -2708,13 +2715,13 @@ mod tests {
     #[test]
     fn builtin_iteration_keeps_payload_placeholder_and_native_iterator_contract() {
         let mut variants = Builtin::iter();
-        assert_eq!(variants.len(), 251);
+        assert_eq!(variants.len(), 252);
         assert_eq!(
             variants.next(),
             Some(Builtin::PointerConstructor(PointerConstructor::default()))
         );
         assert_eq!(variants.next_back(), Some(Builtin::SignatureSchemeMlDsa));
-        assert_eq!(variants.len(), 249);
+        assert_eq!(variants.len(), 250);
         assert_eq!(variants.next(), Some(Builtin::Contains));
         assert_eq!(variants.next(), Some(Builtin::GetOrInsert));
         assert_eq!(variants.clone().count(), variants.len());
@@ -2731,7 +2738,8 @@ mod tests {
             .map(Builtin::PointerConstructor)
             .collect();
         let expanded: Vec<_> = Builtin::all().collect();
-        assert_eq!(expanded.len(), 266);
+        assert_eq!(expanded.len(), 267);
+        assert!(expanded.contains(&Builtin::StageAnchoredPair));
         assert_eq!(&expanded[..pointers.len()], pointers);
         assert_eq!(
             &expanded[pointers.len()..],
@@ -2768,6 +2776,7 @@ mod tests {
             "axt_begin",
             "axt_touch",
             "axt_stage_anchored_spend",
+            "axt_stage_anchored_pair",
             "axt_commit",
         ] {
             let builtin = Builtin::from_name(name).expect("registered builtin");

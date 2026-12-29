@@ -20,21 +20,24 @@ def test_census_and_cli(sites, tmp_path):
     rows = sites.expected()
     windows = [row for row in rows if row.startswith("window ")]
     calls = [row for row in rows if row.startswith("call ")]
-    assert len(windows) == 85 and sum(len(row.split()) - 3 for row in windows) == 1069
-    assert len(calls) == 69 and len({tuple(row.split()[1:3]) for row in calls}) == 69
+    assert len(windows) == 98 and sum(len(row.split()) - 3 for row in windows) == 1265
+    assert len(calls) == 83 and len({tuple(row.split()[1:3]) for row in calls}) == 83
     assert sum(" memcpy " in row for row in calls) == 20
+    assert sorted(row.split()[1:3] for row in calls if " memcmp " in row) == [
+        ["callBytes", "16"], ["entryBytes", "16"], ["txBytes", "16"],
+    ]
     unwind = {"catchUnwind", "rustTry", "doCall", "doCatch", "shim"}
     prior = [row for row in windows if row.split()[1] not in unwind]
     original = [row for row in calls if row.split()[1] not in unwind]
-    assert len(prior) == 80 and sum(len(row.split()) - 3 for row in prior) == 914
-    assert len(original) == 53 and sum(" memcpy " in row for row in original) == 9
+    assert len(prior) == 93 and sum(len(row.split()) - 3 for row in prior) == 1110
+    assert len(original) == 67 and sum(" memcpy " in row for row in original) == 9
     assert not any(row.startswith("call rustTry ") for row in calls)  # both are indirect BLR
     path = tmp_path / "dispatch-sites.txt"
     path.write_text("\n".join(reversed(rows)) + "\n", encoding="utf-8")
     out = subprocess.run([sys.executable, "-B", sites.__file__, "--lean", path],
                          text=True, capture_output=True, check=True)
-    assert "85 windows, 1069 arm64 words" in out.stdout
-    assert "all 69 owner-relative BL sites, including 20 memcpy calls" in out.stdout
+    assert "98 windows, 1265 arm64 words" in out.stdout
+    assert "all 83 owner-relative BL sites, including 20 memcpy and 3 memcmp calls" in out.stdout
 
 
 @pytest.mark.parametrize(("old", "bad"), [
@@ -88,6 +91,21 @@ def test_census_and_cli(sites, tmp_path):
     ("call instructions 8 payloadBody", "call instructions 8 entryHash"),
     ("call ptrSome 48 ptrEq", "call ptrSome 52 ptrEq"),
     ("call sliceGet 36 sliceIndex", "call sliceGet 36 constDeref"),
+    ("call origin 440 entryNe", "call origin 440 entryEq"),
+    ("call origin 496 fromEntry", "call origin 44 fromEntry"),
+    ("call origin 536 callNe", "call origin 536 txNe"),
+    ("call origin 572 txHash", "call origin 572 entryHash"),
+    ("call origin 612 txNe", "call origin 612 callNe"),
+    ("call entryNe 8 entryEq", "call entryNe 8 callEq"),
+    ("call callNe 8 callEq", "call callNe 8 txEq"),
+    ("call txNe 8 txEq", "call txNe 8 entryEq"),
+    ("call entryEq 108 entryBytes", "call entryEq 104 entryBytes"),
+    ("call callEq 108 callBytes", "call callEq 108 entryBytes"),
+    ("call txEq 108 txBytes", "call txEq 108 callBytes"),
+    ("call entryBytes 16 memcmp", "call entryBytes 16 memcpy"),
+    ("call callBytes 16 memcmp", "call callBytes 12 memcmp"),
+    ("call txBytes 16 memcmp", "call entryBytes 16 memcmp"),
+    ("window fromEntry ", "window entryBytes "),
 ])
 def test_changed_record_fails(sites, old, bad):
     text = "\n".join(sites.expected())
@@ -127,4 +145,38 @@ def test_guard_provider_coverage(sites, monkeypatch):
         sites.expected()
     monkeypatch.delitem(rows, "sliceIndex")
     with pytest.raises(ValueError, match="wrong guard provider set"):
+        sites.expected()
+
+
+@pytest.mark.parametrize("symbol", ["origin", "entryHash"])
+def test_digest_setup_shares_caller_symbol(sites, monkeypatch, symbol):
+    symbols = sites.digest.SYMBOLS
+    pc, size, _ = symbols[symbol]
+    monkeypatch.setitem(symbols, symbol, (pc, size, symbols["txHash"][2]))
+    with pytest.raises(ValueError, match=f"wrong digest selector symbol {symbol}"):
+        sites.expected()
+
+
+@pytest.mark.parametrize("key", ["entryPrep", "callPrep", "txPrep"])
+def test_digest_setup_abuts_selector_branches(sites, monkeypatch, key):
+    rows = sites.digest.RETAINED
+    monkeypatch.setitem(rows, key, replace(rows[key], pc=rows[key].pc + 4))
+    with pytest.raises(ValueError, match="misplaced digest setup"):
+        sites.expected()
+
+
+def test_digest_helper_coverage(sites, monkeypatch):
+    rows = sites.digest.RETAINED
+    item = rows["callBytes"]
+    monkeypatch.setitem(rows, "callBytes", replace(item, words=item.words[:-1]))
+    with pytest.raises(ValueError, match="incomplete digest helper callBytes"):
+        sites.expected()
+    monkeypatch.delitem(rows, "callBytes")
+    with pytest.raises(ValueError, match="wrong digest window set"):
+        sites.expected()
+
+
+def test_digest_import_is_memcmp(sites, monkeypatch):
+    monkeypatch.setitem(sites.digest.EXTERNAL, "memcmp", "_memcpy")
+    with pytest.raises(ValueError, match="wrong digest comparison import"):
         sites.expected()

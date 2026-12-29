@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import os
 import re
+import shutil
 import subprocess
 
 import pytest
@@ -360,3 +361,18 @@ def test_android_parity_summary_is_tracked_and_matches_the_release_tree(
     assert not accepted(tree)
     summary.unlink()
     assert not accepted(tree)
+
+
+def test_android_checked_in_hash_tree_matches_generated_docs(tmp_path: Path) -> None:
+    """Repeat the gate's hash projection over the tracked files without invoking Cargo."""
+    docs = REPO_ROOT / "specs/sdk/android/generated"
+    stage = tmp_path / "generated"
+    shutil.copytree(docs, stage, symlinks=True)
+    output = stage / "codegen_hash_tree.json"
+    output.unlink()
+    gate = read("ci/check_android_codegen.sh")
+    start = gate.index("write_hash_tree() {")
+    end = gate.index("run_replay() {", start)
+    command = gate[start:end] + '\nwrite_hash_tree "$1" "$2"'
+    subprocess.run(["bash", "-eu", "-c", command, "hash-tree", stage, output], check=True)
+    assert output.read_bytes() == (docs / output.name).read_bytes()

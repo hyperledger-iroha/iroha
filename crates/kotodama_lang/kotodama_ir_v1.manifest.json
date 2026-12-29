@@ -237,6 +237,7 @@
     "AxtBegin",
     "AxtTouch",
     "StageAnchoredSpend",
+    "StageAnchoredPair",
     "VerifyDsProof",
     "AxtCommit",
     "SoracloudHostCall"
@@ -1974,7 +1975,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 451330,
-    "sha256": "1a643490474b9152e8bb74f24aea2edacf28c76c3f9603a1793d1473858d6fa3"
+    "bytes": 451665,
+    "sha256": "90eac8b0ce732513abf72970c8e49f6ff5a8227c135c0b4426cefb126988aa2c"
   }
 }

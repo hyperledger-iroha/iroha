@@ -415,7 +415,7 @@ fn sample_asset_handle_draft() -> AssetHandleDraft {
         max_clock_skew_ms: Some(25),
     }
 }
-fn sample_asset_handle() -> AssetHandle {
+pub(super) fn sample_asset_handle() -> AssetHandle {
     let issuer = KeyPair::from_seed(vec![0x33; 32], Algorithm::Ed25519);
     sample_asset_handle_draft()
         .sign_by_issuer_v1(
@@ -424,7 +424,7 @@ fn sample_asset_handle() -> AssetHandle {
         )
         .expect("sign sample handle")
 }
-fn sample_finalized_spend_anchor(
+pub(super) fn sample_finalized_spend_anchor(
     network_id: NetworkId,
     dataspace_id: DataSpaceId,
     lane_id: LaneId,
@@ -447,7 +447,7 @@ fn sample_finalized_spend_anchor(
         da_manifest_digest: Hash::new(b"axt-finalized-anchor-da-manifest"),
     }
 }
-fn sample_anchored_spend_draft(
+pub(super) fn sample_anchored_spend_draft(
     handle: AssetHandle,
     anchor: &AxtFinalizedSpendAnchorV1,
 ) -> AxtAnchoredSpendDraftV1 {

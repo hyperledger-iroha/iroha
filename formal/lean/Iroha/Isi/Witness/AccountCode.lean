@@ -78,6 +78,29 @@ theorem lifecycle_hash_requires_exact_metering :
       {codeWorld with fam := named n}
     accepts 5 = true ∧ accepts 6 = false := by decide +kernel
 
+/-- Selecting the paired host alone cannot admit a joint spend. Check the receipt
+owner on the same root, the published profile and the paired metering schedule. -/
+theorem paired_host_requires_receipts_and_exact_metering :
+    let service := fun (hash : Nat) => [("iroha.runtime.axt.source_receipts.v1", hash)]
+    let accepts := fun (active : List Nat) (commitment : Nat)
+        (entries : List (String × Nat)) (meter : Nat) =>
+      let runtime := {codeRuntime with
+        selection := {codeRuntime.selection with active, commitment}
+        hosts := fun id => if id = 7 then some ⟨1, 3, meter⟩ else none
+        published := [(1, .services entries)]}
+      let verify := {codeVerify with advertisedHash := fun _ => some 3}
+      (RegisterBytes.exec alice art codeBytes).succeeds
+        {codeWorld with fam := {codeState with runtime, verify}}
+    accepts [7] 9 (service 8) 6 = true ∧ accepts [7] 14 (service 8) 6 = true ∧
+      accepts [] 9 (service 8) 6 = false ∧ accepts [7] 9 [] 6 = false ∧
+      accepts [7] 9 (service 10) 6 = false ∧ accepts [7] 10 (service 8) 6 = false ∧
+      accepts [7] 9 (service 8) 5 = false := by decide +kernel
+
+/-- A zero id never selects a host, even if supplied by the abstract catalog. -/
+theorem zero_host_id_is_refused :
+    let r := {codeRuntime with hostId := fun _ => 0, hosts := fun _ => some ⟨1, 2, 5⟩}
+    r.activates .lifecycle 0 = false := by decide +kernel
+
 /-- The ZK bound must be positive and may reach the exact registration ceiling. -/
 theorem trace_bound_matches_header_mode :
     let accepts := fun (zk : Bool) (cycles : Nat) =>

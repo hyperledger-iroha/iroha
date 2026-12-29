@@ -18,7 +18,7 @@ use super::{
     components_for_opcode, components_for_trap, opcode_coverage, summary, trap_coverage,
     trap_kind_name,
 };
-use crate::{SyscallPolicy, host::host_syscall_metering_spec, syscalls};
+use crate::{host::host_syscall_metering_spec, syscalls};
 
 /// Command that regenerates the tracked artifact.
 const REGENERATE: &str =
@@ -245,16 +245,21 @@ fn syscall_rows() -> Vec<Value> {
         .map(|entry| {
             let access = syscalls::registered_syscall_access(entry.number)
                 .map_or(Value::Null, |access| Value::from(format!("{access:?}")));
-            let spec = host_syscall_metering_spec(SyscallPolicy::AbiV1, entry.number);
+            // Tests require identical metering in every admitting profile.
+            let spec = entry
+                .admitting_policies()
+                .find_map(|policy| host_syscall_metering_spec(policy, entry.number));
             let metering = spec.map_or(Value::Null, |spec| {
                 Value::from(format!("{:?}", spec.metering))
             });
             let formula = spec.map_or(Value::Null, |spec| {
                 Value::from(format!("{:?}", spec.formula))
             });
-            let contract_bound = syscalls::GENERIC_PROGRAM_DENIED_SYSCALLS_V1
-                .binary_search(&entry.number)
-                .is_ok();
+            // A contract binding is a proof obligation if any admitting
+            // profile requires it, including a named-profile-only operation.
+            let contract_bound = entry
+                .admitting_policies()
+                .any(|policy| !syscalls::is_generic_program_syscall_allowed(policy, entry.number));
             object([
                 ("access", access),
                 ("contract_bound", Value::from(contract_bound)),

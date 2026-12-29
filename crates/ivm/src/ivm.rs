@@ -103,6 +103,7 @@ fn resolve_syscall_metering(
         || crate::syscalls::is_syscall_allowed(policy, number)
         || crate::syscalls::is_syscall_allowed(SyscallPolicy::AbiV1, number)
         || number == crate::syscalls::SYSCALL_ORACLE_LATEST_READING
+        || number == crate::syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR
     {
         return require_registered_syscall_metering(number, registered);
     }
@@ -131,17 +132,21 @@ include!(concat!(env!("OUT_DIR"), "/syscall_signatures.rs"));
 // The generated ABI V1 register table stays byte-identical. Named-only calls
 // must declare both input and output windows before privacy checks run.
 fn public_inputs(number: u32) -> &'static [usize] {
-    if number == crate::syscalls::SYSCALL_ORACLE_LATEST_READING {
+    if matches!(
+        number,
+        crate::syscalls::SYSCALL_ORACLE_LATEST_READING
+            | crate::syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR
+    ) {
         SYSCALL_ARGS_1
     } else {
         syscall_public_input_registers(number)
     }
 }
 fn public_outputs(number: u32) -> &'static [usize] {
-    if number == crate::syscalls::SYSCALL_ORACLE_LATEST_READING {
-        SYSCALL_ARGS_1
-    } else {
-        syscall_public_output_registers(number)
+    match number {
+        crate::syscalls::SYSCALL_ORACLE_LATEST_READING => SYSCALL_ARGS_1,
+        crate::syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR => SYSCALL_ARGS_0,
+        _ => syscall_public_output_registers(number),
     }
 }
 fn isqrt_u64(mut n: u64) -> u64 {
@@ -5390,6 +5395,22 @@ mod tests {
         );
         assert_eq!(vm.private_memory_bytes, before);
         assert_eq!(vm.memory.load_u8(start).unwrap(), 0xA5);
+    }
+    #[test]
+    fn axt_pair_has_one_public_input_and_no_private_host_fallback() {
+        let number = crate::syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR;
+        assert_eq!(super::public_inputs(number), &[10]);
+        assert!(super::public_outputs(number).is_empty());
+        for id in crate::IvmProfileId::IMPLEMENTED {
+            let metering = super::resolve_syscall_metering(id.policy(), number);
+            if id == crate::IvmProfileId::C10_AXT_PAIR {
+                assert!(matches!(metering, Ok(super::SyscallMetering::Reserved)));
+            } else {
+                assert!(
+                    matches!(metering, Err(VMError::Trap(VmTrap::UnknownSyscall(n))) if n == number)
+                );
+            }
+        }
     }
     #[test]
     fn missing_allowed_syscall_metering_entry_fails_closed() {

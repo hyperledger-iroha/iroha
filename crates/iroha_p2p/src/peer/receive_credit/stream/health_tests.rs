@@ -1306,7 +1306,7 @@ async fn grouped_controls_resume_across_partial_writes_and_authenticate_separate
 }
 
 #[tokio::test(start_paused = true)]
-async fn large_isolated_runs_spend_only_funded_grants_without_parking_buffers_or_tails() {
+async fn large_isolated_runs_bound_idle_storage_by_allocation_and_never_send_tails() {
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
     let low = Class::Low.index();
@@ -1314,6 +1314,9 @@ async fn large_isolated_runs_spend_only_funded_grants_without_parking_buffers_or
     // requests can still be downgraded by the available per-source window.
     for (kib, count, kind) in [
         (64, 4, Kind::RequestRun),
+        // A 96 KiB repeated body compresses to very few bytes but the
+        // reserved output capacity still exceeds the idle parking bound.
+        (96, 4, Kind::RequestRun),
         (256, 2, Kind::RequestRun),
         (384, 1, Kind::RequestRun),
         (512, 1, Kind::Request),
@@ -1348,14 +1351,86 @@ async fn large_isolated_runs_spend_only_funded_grants_without_parking_buffers_or
                 ledger.unspent_bytes[low],
                 remaining * (length + ENVELOPE_BYTES)
             );
-            assert_eq!(used(&link.sender.send_bytes[low]), 0);
-            assert!(link.sender.advance_storage.is_none());
+            if kib == 64 && n != 0 && remaining != 0 {
+                let storage = link.sender.advance_storage.as_ref().unwrap();
+                assert!(storage.record.is_empty());
+                assert!((1..=MEDIUM_LOW_MIN).contains(&storage.record.capacity()));
+                assert_eq!(storage.spare_raw.capacity(), 0);
+                assert_eq!(
+                    used(&link.sender.send_bytes[low]),
+                    2 * length + ENVELOPE_BYTES
+                );
+            } else {
+                assert_eq!(used(&link.sender.send_bytes[low]), 0);
+                assert!(link.sender.advance_storage.is_none());
+            }
             assert!(link.sender.pending_tail.is_none());
             assert!(link.receiver.expected_tail.is_none());
         }
         assert!(link.sender.advance.is_none());
         link.assert_quiet().await;
     }
+}
+
+async fn compressed_advance() -> (GossipLink<LargeGossip>, LargeGossip, usize) {
+    let value = LargeGossip(vec![1; MEDIUM_LOW_MIN]);
+    let length = norito::encode_canonical(&value).unwrap().len();
+    let mut link = GossipLink::with_bulk_limit(length);
+    for _ in 0..2 {
+        let ack = link.request(value.clone(), Kind::Request).await;
+        link.grant(1).await;
+        link.data(value.clone(), ack).await;
+        assert!(link.sender.advance_storage.is_none());
+    }
+    let ack = link.request(value.clone(), Kind::RequestRun).await;
+    link.grant(4).await;
+    link.data(value.clone(), ack).await;
+    (link, value, length)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_funded_advance_reuses_only_the_bounded_compressed_wire_buffer() {
+    let low = Class::Low.index();
+    let (mut link, mut value, length) = compressed_advance().await;
+    let ptr = link
+        .sender
+        .advance_storage
+        .as_ref()
+        .unwrap()
+        .record
+        .as_ptr();
+    for n in 2..=4 {
+        value.0.fill(n);
+        let ack = link.enqueue(value.clone());
+        assert!(link.sender.advance_storage.is_none());
+        let Body::Prepared(record, lease) = &link.sender.queued[low][0].body else {
+            panic!("a funded successor should be prepared");
+        };
+        assert_eq!(record.bytes().as_ptr(), ptr);
+        assert_eq!(lease.bytes, 2 * length + ENVELOPE_BYTES);
+        link.data(value.clone(), ack).await;
+    }
+    assert!(link.sender.advance_storage.is_none());
+    assert_eq!(used(&link.sender.send_bytes[low]), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mismatched_post_releases_the_compressed_advance_charge() {
+    let low = Class::Low.index();
+    let (mut link, mut value, _) = compressed_advance().await;
+    assert!(link.sender.advance_storage.is_some());
+
+    value.0.truncate(MEDIUM_LOW_MIN / 2);
+    let shorter = norito::encode_canonical(&value).unwrap().len();
+    let ack = link.request(value.clone(), Kind::Request).await;
+    assert!(link.sender.advance_storage.is_none());
+    assert_eq!(
+        used(&link.sender.send_bytes[low]),
+        2 * shorter + ENVELOPE_BYTES
+    );
+    link.grant(1).await;
+    link.data(value, ack).await;
+    assert_eq!(used(&link.sender.send_bytes[low]), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1864,6 +1939,100 @@ async fn low_grant_group_stops_at_capacity_small_successor_or_competing_work() {
             assert_eq!(step(stream).await, None);
             assert_eq!(stream.ledger.granted[low], 3);
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_controls_take_one_read_without_crossing_a_record_or_granted_body() {
+    struct Reads<'a> {
+        bytes: &'a [u8],
+        calls: usize,
+    }
+    impl tokio::io::AsyncRead for Reads<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.calls += 1;
+            std::pin::Pin::new(&mut self.bytes).poll_read(cx, buf)
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    let s = &mut fixture.stream;
+    let request = |n| Header::request(s.binding.incoming, Class::Low, n, 256).unwrap();
+    let mut wire = record::seal_record(&s.crypto, &request(1), &[]).unwrap();
+    let width = wire.len();
+    wire.extend(record::seal_record(&s.crypto, &request(2), &[]).unwrap());
+    let mut reads = Reads {
+        bytes: &wire,
+        calls: 0,
+    };
+    for expected in [1, 2] {
+        reads.calls = 0;
+        assert!(
+            s.reading
+                .advance::<ChaCha20Poly1305>(&mut reads, &mut s.ledger, &s.binding, false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(reads.calls, expected);
+        assert_eq!(reads.bytes.len(), (2 - expected) * width);
+        assert!(s.receive().unwrap().is_none());
+        if expected == 1 {
+            s.ledger.next_grant().unwrap().unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_control_retains_partial_tag_across_cancelled_reads() {
+    use futures::FutureExt as _;
+    let end = 4 + Header::layout().unwrap().frame_len();
+    for split in [end, end + 1, end + 17] {
+        let mut fixture = Fixture::new();
+        let s = &mut fixture.stream;
+        let request = Header::request(s.binding.incoming, Class::Low, 1, 256)
+            .unwrap()
+            .with_kind(Kind::RequestRun);
+        let wire = record::seal_record(&s.crypto, &request, &[]).unwrap();
+        fixture.remote.write_all(&wire[..split]).await.unwrap();
+        // Header alone waits on the first body fragment. With part of the
+        // tag in hand the reader must yield immediately to the writer.
+        if split > end {
+            assert!(s.step().now_or_never().unwrap().unwrap().is_none());
+        }
+        assert!(s.step().now_or_never().is_none());
+        assert_eq!(s.reading.body, wire[end..split]);
+        assert_eq!(s.authenticated_records(), 0);
+        fixture.remote.write_all(&wire[split..]).await.unwrap();
+        assert!(s.step().await.unwrap().is_none());
+        assert_eq!(s.authenticated_records(), 1);
+        assert_eq!(s.ledger.requests[Class::Low.index()][0].header, request);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_read_rejects_invalid_prefix_and_ungranted_data_before_waiting_for_a_tag() {
+    use futures::FutureExt as _;
+    for invalid_prefix in [true, false] {
+        let mut fixture = Fixture::new();
+        let s = &mut fixture.stream;
+        let data = Header::request(s.binding.incoming, Class::Low, 1, 256)
+            .unwrap()
+            .with_kind(Kind::Data);
+        let wire = record::seal_record(&s.crypto, &data, &[7; 256]).unwrap();
+        let end = 4 + s.reading.layout.frame_len();
+        let malformed = if invalid_prefix {
+            &[0; 4][..]
+        } else {
+            &wire[..end]
+        };
+        fixture.remote.write_all(malformed).await.unwrap();
+        assert!(matches!(s.step().now_or_never(), Some(Err(Error::Format))));
+        assert!(s.failed && s.reading.body.is_empty());
+        assert_eq!(s.authenticated_records(), 0);
     }
 }
 
