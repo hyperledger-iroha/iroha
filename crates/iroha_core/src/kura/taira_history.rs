@@ -481,8 +481,8 @@ mod tests {
     }
 
     fn stage_archive(staged: &PrivateDirectory) -> Fixture {
-        let first = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito");
-        let second = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/2.norito");
+        let first = crate::archive_fixture::proof(1);
+        let second = crate::archive_fixture::proof(2);
         staged
             .write_atomic("1.norito", first, PublishMode::CreateNew)
             .unwrap();
@@ -497,7 +497,7 @@ mod tests {
             height: 2,
             block_hash: second.block_header.hash(),
         };
-        let third = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/3.norito");
+        let third = crate::archive_fixture::proof(3);
         staged
             .write_atomic("3.norito", third, PublishMode::CreateNew)
             .unwrap();
@@ -524,6 +524,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn staged_slot_defer_survives_strict_kura_and_retries_the_same_proof() {
         let home = tempfile::tempdir().unwrap();
         let root = OwnerDirectory::open(home.path()).unwrap();
@@ -570,6 +571,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn archived_parent_requires_the_pinned_decision_and_installed_foundation() {
         let home = tempfile::tempdir().unwrap();
         let root = OwnerDirectory::open(home.path()).unwrap();
@@ -654,6 +656,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn authority_and_archive_must_match_the_original_testnet_slots() {
         let home = tempfile::tempdir().unwrap();
         let root = OwnerDirectory::open(home.path()).unwrap();

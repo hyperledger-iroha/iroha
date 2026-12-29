@@ -4,7 +4,7 @@
 use super::{ChainDiscriminantGuard, Checked, TAIRA_DISCRIMINANT};
 use crate::migration::producer::hash;
 use iroha_adoption_import::{PredecessorDerivation, retired_literal};
-use iroha_crypto::Hash;
+use iroha_crypto::{Hash, PublicKey};
 use iroha_data_model::{
     account::{AccountId, protocol_domains::LOCALNET_GAS_CUSTODY},
     block::consensus::PublicLaneStakingPolicy,
@@ -14,18 +14,14 @@ use iroha_data_model::{
         tag::{self, pre_policy as old},
     },
     sccp::escrow::sccp_taira_xor_asset_definition_id,
-    sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
+    sumeragi_finality::taira_history::TairaOriginV1,
 };
 use iroha_fs::PrivateDirectory;
 use norito::codec::{Decode, decode_adaptive, verify_exact_payload};
 use std::collections::BTreeMap;
 
-const GENESIS: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/sumeragi/taira-adoption/1.norito"
-));
-// This one historical input belongs to the operator's private archive. It is
-// never part of the source tree, a generated record set or a release package.
+// Both the genesis proof and its preimage belong to the operator's private
+// archive. Neither is a source fixture or a release package input.
 const CONTEXT_FILE: &str = "source-nexus-amx-context.bin";
 const CONTEXT_BYTES: usize = 11_617;
 const CONTEXT_SHA256: &str = "920ae00e40c01d264ab299b39afcb3838dbac1d6ba8caeaaaf777544013b2e7a";
@@ -73,26 +69,10 @@ impl<'a> Terms<'a> {
     }
 }
 
-fn genesis() -> Checked<(TairaOriginV1, [u8; 32])> {
-    let proof: SumeragiFinalityProof = norito::decode_canonical_with_limits(
-        GENESIS,
-        norito::canonical_decode_limits(GENESIS.len()),
-    )
-    .map_err(|_| 1313u32)?;
-    let origin = TairaOriginV1::authenticate(&proof).map_err(|_| 1313u32)?;
-    let context = origin
-        .handshake()
-        .map_err(|_| 1313u32)?
-        .sumeragi_context
-        .nexus_amx_context_hash;
-    Ok((origin, context))
-}
-
-fn authenticated(raw: &[u8]) -> Checked<Original> {
+fn authenticated(raw: &[u8], authority: &PublicKey, context: [u8; 32]) -> Checked<Original> {
     if raw.len() != CONTEXT_BYTES || hex::encode(hash(raw)) != CONTEXT_SHA256 {
         return Err(1314);
     }
-    let (origin, context) = genesis()?;
     // The signed context authenticates the complete input, including opaque
     // fields. Only after both independent checks may we interpret any terms.
     if Hash::new(raw).as_ref() != &context
@@ -103,10 +83,10 @@ fn authenticated(raw: &[u8]) -> Checked<Original> {
     {
         return Err(1314);
     }
-    decode_terms(&origin, context, raw)
+    decode_terms(authority, context, raw)
 }
 
-fn decode_terms(origin: &TairaOriginV1, context: [u8; 32], raw: &[u8]) -> Checked<Original> {
+fn decode_terms(authority: &PublicKey, context: [u8; 32], raw: &[u8]) -> Checked<Original> {
     let mut terms = Terms::read(raw)?;
     // Validator modes and committee size stay with their original owners.
     if terms.decode::<u8>(tag::STAKING_PUBLIC_VALIDATOR_MODE)? != 0
@@ -115,7 +95,7 @@ fn decode_terms(origin: &TairaOriginV1, context: [u8; 32], raw: &[u8]) -> Checke
     {
         return Err(1315);
     }
-    let seed = origin.authority().to_string().into_bytes();
+    let seed = authority.to_string().into_bytes();
     let custody = AccountId::protocol(LOCALNET_GAS_CUSTODY, &[&seed]);
     let retired = PredecessorDerivation::NonSigningKey(vec![seed]).retired_id(LOCALNET_GAS_CUSTODY);
     let owner = retired_literal(&retired, TAIRA_DISCRIMINANT).map_err(|_| 1316u32)?;
@@ -148,24 +128,45 @@ fn decode_terms(origin: &TairaOriginV1, context: [u8; 32], raw: &[u8]) -> Checke
     Ok(Original { context, policy })
 }
 
-pub(in super::super) fn recover(inputs: &PrivateDirectory) -> Checked<Original> {
+pub(in super::super) fn recover(
+    inputs: &PrivateDirectory,
+    origin: &TairaOriginV1,
+) -> Checked<Original> {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let context = origin
+        .handshake()
+        .map_err(|_| 1313u32)?
+        .sumeragi_context
+        .nexus_amx_context_hash;
+    read_context(inputs, origin.authority(), context)
+}
+
+fn read_context(
+    inputs: &PrivateDirectory,
+    authority: &PublicKey,
+    context: [u8; 32],
+) -> Checked<Original> {
     let bytes = inputs
         .read(CONTEXT_FILE, CONTEXT_BYTES)
         .map_err(|_| 1314u32)?;
-    authenticated(&bytes)
+    authenticated(&bytes, authority, context)
 }
 
 #[cfg(test)]
 pub(super) fn synthetic() -> Original {
-    let (origin, context) = genesis().unwrap();
-    let raw = tests::staking_fields(&origin);
-    assert!(matches!(authenticated(&raw), Err(1314)));
-    decode_terms(&origin, context, &raw).unwrap()
+    let authority = super::super::synthetic_authority();
+    let raw = tests::staking_fields(&authority);
+    let context = [0x83; 32];
+    assert!(matches!(
+        authenticated(&raw, &authority, context),
+        Err(1314)
+    ));
+    decode_terms(&authority, context, &raw).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::{authenticated_origin, synthetic_authority};
     use super::*;
     use iroha_data_model::nexus::{
         LaneVisibility, NexusAmxContextError, NexusAmxContextWriterV1, decode_nexus_amx_context_v1,
@@ -176,8 +177,8 @@ mod tests {
     use std::num::NonZeroU32;
 
     // Exercise the exact monetary grammar without any unrelated archive fields.
-    pub(super) fn staking_fields(origin: &TairaOriginV1) -> Vec<u8> {
-        let seed = origin.authority().to_string().into_bytes();
+    pub(super) fn staking_fields(authority: &PublicKey) -> Vec<u8> {
+        let seed = authority.to_string().into_bytes();
         let retired =
             PredecessorDerivation::NonSigningKey(vec![seed]).retired_id(LOCALNET_GAS_CUSTODY);
         let owner = retired_literal(&retired, TAIRA_DISCRIMINANT).unwrap();
@@ -207,27 +208,40 @@ mod tests {
 
     #[test]
     fn recovery_requires_the_exact_private_archive_file() {
+        let authority = synthetic_authority();
         let temp = tempfile::tempdir().unwrap();
         let inputs = OwnerDirectory::open(temp.path())
             .unwrap()
             .create_private_child("inputs")
             .unwrap();
-        assert!(matches!(recover(&inputs), Err(1314)));
+        assert!(matches!(
+            read_context(&inputs, &authority, [0x83; 32]),
+            Err(1314)
+        ));
         inputs
             .write_atomic("other.bin", &[0; CONTEXT_BYTES], PublishMode::CreateNew)
             .unwrap();
-        assert!(matches!(recover(&inputs), Err(1314)));
+        assert!(matches!(
+            read_context(&inputs, &authority, [0x83; 32]),
+            Err(1314)
+        ));
         for size in [0, CONTEXT_BYTES - 1, CONTEXT_BYTES, CONTEXT_BYTES + 1] {
             inputs
                 .write_atomic(CONTEXT_FILE, &vec![0; size], PublishMode::Replace)
                 .unwrap();
-            assert!(matches!(recover(&inputs), Err(1314)));
+            assert!(matches!(
+                read_context(&inputs, &authority, [0x83; 32]),
+                Err(1314)
+            ));
         }
         #[cfg(unix)]
         {
             std::fs::remove_file(inputs.path().join(CONTEXT_FILE)).unwrap();
             std::os::unix::fs::symlink("other.bin", inputs.path().join(CONTEXT_FILE)).unwrap();
-            assert!(matches!(recover(&inputs), Err(1314)));
+            assert!(matches!(
+                read_context(&inputs, &authority, [0x83; 32]),
+                Err(1314)
+            ));
         }
     }
 
@@ -241,8 +255,7 @@ mod tests {
 
     #[test]
     fn original_terms_refuse_missing_duplicate_truncated_or_trailing_bytes() {
-        let (origin, _) = genesis().unwrap();
-        let mut raw = staking_fields(&origin);
+        let mut raw = staking_fields(&synthetic_authority());
         for n in [
             0,
             NEXUS_AMX_CONTEXT_DOMAIN_V1.len(),
@@ -257,12 +270,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the original preimage in the private TAIRA_MIGRATION_INPUT_DIR"]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn original_context_binds_the_complete_tail_and_only_the_original_staking_profile() {
+        let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
         let directory =
             std::env::var_os("TAIRA_MIGRATION_INPUT_DIR").expect("private archive directory");
         let inputs = PrivateDirectory::open(directory).unwrap();
-        let actual = recover(&inputs).unwrap();
+        let origin = authenticated_origin(&inputs).unwrap();
+        let actual = recover(&inputs, &origin).unwrap();
         let archive = inputs.read(CONTEXT_FILE, CONTEXT_BYTES).unwrap();
         assert_eq!(archive.len(), CONTEXT_BYTES);
         assert_eq!(hex::encode(hash(&archive)), CONTEXT_SHA256);
@@ -300,12 +315,28 @@ mod tests {
         assert_eq!(actual.policy.max_pending_unbonds_per_share.get(), 8);
         assert_eq!(actual.policy.max_slash_bps, 10_000);
         assert_eq!(actual.policy.unbonding_delay_ms, 1_814_400_000);
+        let mut wrong_context = actual.context;
+        wrong_context[0] ^= 1;
+        assert!(matches!(
+            authenticated(&archive, origin.authority(), wrong_context),
+            Err(1314)
+        ));
+        assert!(matches!(
+            authenticated(&archive, &synthetic_authority(), actual.context),
+            Err(1316)
+        ));
         for index in [0, 4815, 5033, 5208, 5346, archive.len() - 1] {
             let mut bad = archive.to_vec();
             bad[index] ^= 1;
-            assert!(matches!(authenticated(&bad), Err(1314)));
+            assert!(matches!(
+                authenticated(&bad, origin.authority(), actual.context),
+                Err(1314)
+            ));
         }
-        assert!(matches!(authenticated(&archive[1..]), Err(1314)));
+        assert!(matches!(
+            authenticated(&archive[1..], origin.authority(), actual.context),
+            Err(1314)
+        ));
         for n in [0, 30, 4717, 5436, archive.len() - 1] {
             assert!(Terms::read(&archive[..n]).is_err());
         }

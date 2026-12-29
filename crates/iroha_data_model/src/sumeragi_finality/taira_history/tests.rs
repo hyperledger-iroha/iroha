@@ -3,17 +3,12 @@ use super::*;
 use crate::sumeragi_finality::pq::{SumeragiPqVerifierV1, TAIRA_CHAIN_ID_V1};
 
 pub(super) fn proof(height: u64) -> SumeragiFinalityProof {
-    let bytes: &[u8] = match height {
-        1 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-        2 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-        3 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/3.norito"),
-        31 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/31.norito"),
-        _ => unreachable!(),
-    };
+    let bytes = crate::archive_fixture::proof(height);
     norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
         .unwrap()
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn pinned_original_verifies_signer_configuration_and_rejects_gaps() {
     let first = proof(1);
@@ -56,6 +51,7 @@ fn pinned_original_verifies_signer_configuration_and_rejects_gaps() {
     assert_eq!(history.tip().0, 3);
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn source_anchor_binds_verified_archive_edge_and_finalizing_committee() {
     let genesis = proof(1);
@@ -112,6 +108,7 @@ fn source_anchor_binds_verified_archive_edge_and_finalizing_committee() {
     }
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn source_anchor_rejects_genesis_gaps_wrong_roster_and_replayed_edge_without_advancing() {
     let mut history = TairaOriginV1::authenticate(&proof(1))
@@ -135,6 +132,7 @@ fn source_anchor_rejects_genesis_gaps_wrong_roster_and_replayed_edge_without_adv
     history.advance(&proof(3)).unwrap();
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn archive_never_yields_a_stock_authorization() {
     let first = proof(1);
@@ -236,6 +234,7 @@ fn archive_never_yields_a_stock_authorization() {
     assert!(!verifier.uses_taira_archive(28800));
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn restored_lane_proposal_matches_its_actual_commit_only() {
     let merged = proof(31);
@@ -251,6 +250,7 @@ fn restored_lane_proposal_matches_its_actual_commit_only() {
     assert!(history.advance(&merged).is_err());
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn startup_header_cursor_descends_both_original_chains_only_after_success() {
     let genesis = proof(1);

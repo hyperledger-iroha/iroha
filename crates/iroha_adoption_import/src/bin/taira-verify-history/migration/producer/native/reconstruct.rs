@@ -8,7 +8,8 @@ use std::{
 
 use super::super::Wallet;
 use super::{
-    AccountId, AllocationBudget, Files, Generation, PrivateDirectory, Value, hash, identities, json,
+    AccountId, AllocationBudget, Files, Generation, PrivateDirectory, PublicKey, TairaOriginV1,
+    Value, hash, identities, json,
 };
 use iroha_core::state::taira_successor::{cold, encoding};
 use iroha_data_model::{
@@ -122,10 +123,11 @@ pub(in crate::migration) fn verify_transition(
     let state = parts(source)?;
     super::sccp::verify_transfers(state.get("sccp").ok_or(654u32)?, target_sccp)?;
     let original = parts(state.get("world").ok_or(1286u32)?)?;
+    let origin = super::authenticated_origin(inputs).map_err(|_| 1313u32)?;
     super::policy::verify_staking_transition(
         original.get("parameters").ok_or(1300u32)?,
         target_world.get("parameters").ok_or(1300u32)?,
-        &super::policy::recover_staking(inputs)?,
+        &super::policy::recover_staking(inputs, &origin)?,
     )?;
     super::asset_state::verify_reservations(
         target_world.get("smart_contract_state").ok_or(1320u32)?,
@@ -145,7 +147,12 @@ pub(in crate::migration) fn verify_transition(
         target_world.get("smart_contract_state").ok_or(1335u32)?,
         request,
     )?;
-    author_review(source, Some(approvals), Some(target_world))?;
+    author_review(
+        source,
+        Some(approvals),
+        Some(target_world),
+        origin.authority(),
+    )?;
     check_runtime_images(
         target_world,
         &retained,
@@ -246,6 +253,7 @@ struct Census {
 fn account_projection(
     world: &Parts<'_>,
     escrow: &AccountId,
+    authority: &PublicKey,
 ) -> Checked<(Value, BTreeMap<String, String>)> {
     if world.contains_key("account_controllers") {
         return Err(17);
@@ -265,7 +273,7 @@ fn account_projection(
         original.insert(name.to_owned(), value(world.get(name).ok_or(18u32)?)?);
     }
     let mut data = Value::Object(original);
-    let mapping = identities::convert(&mut data, escrow)?;
+    let mapping = identities::convert(&mut data, escrow, authority)?;
     let mut addresses = BTreeMap::new();
     for (old, id) in mapping {
         let address = json::to_value(&id).map_err(|_| 30u32)?;
@@ -278,9 +286,10 @@ fn owners(
     world: &mut Parts<'_>,
     expected: &Parts<'_>,
     escrow: &AccountId,
+    authority: &PublicKey,
     status: &mut Status,
 ) -> Checked<Census> {
-    let (data, addresses) = account_projection(world, escrow)?;
+    let (data, addresses) = account_projection(world, escrow, authority)?;
     let converted = data.as_object().ok_or(19u32)?;
     let get = |k: &str| converted.get(k).ok_or(20u32);
     let accounts = blocks(get("accounts")?)?.len();
@@ -748,6 +757,7 @@ fn materialize(
     g: &Generation,
     files: &Files,
     escrow: &super::AssetId,
+    origin: &TairaOriginV1,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     review: &mut super::contracts::Review,
@@ -765,7 +775,13 @@ fn materialize(
         std::str::from_utf8(files.get(name).ok_or(45u32)?).map_err(|_| 46)
     };
     let staged = parts(component("world.json")?)?;
-    let census = owners(&mut world, &staged, escrow.account(), &mut status)?;
+    let census = owners(
+        &mut world,
+        &staged,
+        escrow.account(),
+        origin.authority(),
+        &mut status,
+    )?;
     // Keep every unsuccessful conversion visible even when a later independent
     // diagnostic fails. A linked set of privacy stores is replaced atomically.
     for (scope, fields, name) in [
@@ -805,7 +821,7 @@ fn materialize(
             archive.len(),
             archive.commitment(),
             archive.journal().to_owned(),
-            super::policy::recover_staking(inputs)?,
+            super::policy::recover_staking(inputs, origin)?,
         ))
     } else {
         None
@@ -1272,6 +1288,7 @@ pub(super) fn check(
     catalog: [u8; 32],
     files: &Files,
     escrow: &super::AssetId,
+    origin: &TairaOriginV1,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     review: &mut super::contracts::Review,
@@ -1288,8 +1305,9 @@ pub(super) fn check(
         return Err(63);
     }
     let raw = std::str::from_utf8(&bytes).map_err(|_| 64u32)?;
-    let (status, counts, diagnostic) =
-        materialize(raw, g, files, escrow, originals, committee, review, mode)?;
+    let (status, counts, diagnostic) = materialize(
+        raw, g, files, escrow, origin, originals, committee, review, mode,
+    )?;
     let mut report = json::Map::new();
     macro_rules! put {
         ($name:literal,$val:expr) => {

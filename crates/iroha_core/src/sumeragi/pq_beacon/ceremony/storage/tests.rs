@@ -265,7 +265,7 @@ fn pq_beacon_storage_authenticates_vault_and_publication_before_reconciling_pins
         .unwrap();
     assert!(matches!(
         deal(&oversized, &round, signer, &custody, &recipients),
-        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
             && error.to_string() == "file exceeds the read bound"
     ));
     assert!(oversized.read_optional(&pin, PIN_BYTES).unwrap().is_none());

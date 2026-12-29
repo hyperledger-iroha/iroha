@@ -1,11 +1,11 @@
 use super::*;
 
-fn source_addresses(world: &Parts<'_>) -> Checked<BTreeMap<String, String>> {
+fn source_addresses(world: &Parts<'_>, authority: &PublicKey) -> Checked<BTreeMap<String, String>> {
     use iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY;
     let _network = super::super::ChainDiscriminantGuard::enter(super::super::TAIRA_DISCRIMINANT);
-    let seed = super::super::genesis_escrow_seed().map_err(|_| 1340u32)?;
+    let seed = authority.to_string().into_bytes();
     let escrow = AccountId::protocol(LOCALNET_GAS_CUSTODY, &[&seed]);
-    account_projection(world, &escrow).map(|(_, addresses)| addresses)
+    account_projection(world, &escrow, authority).map(|(_, addresses)| addresses)
 }
 
 /// Recompute the signed source and native callbacks before requesting any
@@ -15,10 +15,11 @@ pub(in crate::migration) fn author_review(
     source: &str,
     approvals: Option<&str>,
     target: Option<&Parts<'_>>,
+    authority: &PublicKey,
 ) -> Checked<String> {
     let state = parts(source)?;
     let world = parts(state.get("world").ok_or(1340u32)?)?;
-    let addresses = source_addresses(&world)?;
+    let addresses = source_addresses(&world, authority)?;
     let expected = hex::decode("b605b1bd670e72fdefc1e6747db073d2031533dbdc571f86da52e7e107367540")
         .map_err(|_| 1340u32)?
         .try_into()
@@ -77,6 +78,7 @@ pub(in crate::migration) fn review_cut(
     height: u64,
     committee: &[iroha_crypto::PublicKey],
     snapshot: [u8; 32],
+    authority: &PublicKey,
 ) -> Checked<String> {
     #[derive(norito::derive::JsonSerialize)]
     struct Report {
@@ -107,7 +109,7 @@ pub(in crate::migration) fn review_cut(
     let current = parts(tip.get("blocks").ok_or(1357u32)?)?;
     let time = json::from_str::<u64>(current.get("creation_time_ms").ok_or(1357u32)?)
         .map_err(|_| 1357u32)?;
-    let addresses = source_addresses(&world)?;
+    let addresses = source_addresses(&world, authority)?;
     let (storage, evidence) = super::super::asset_state::custody(
         world.get("smart_contract_state").ok_or(1358u32)?,
         &addresses,
@@ -117,7 +119,7 @@ pub(in crate::migration) fn review_cut(
     )?;
     super::super::asset_state::verify_reservations(&storage)?;
     evidence.recheck()?;
-    let requests = author_review(source, None, None)?;
+    let requests = author_review(source, None, None, authority)?;
     let originals = parts(&requests)?.len();
     if originals != 13 {
         return Err(1359);

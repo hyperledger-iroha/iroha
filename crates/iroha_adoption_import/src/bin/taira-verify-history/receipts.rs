@@ -41,10 +41,10 @@ mod tests {
     use super::*;
     use iroha_fs::PrivateDirectory;
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn export_requires_the_pinned_source_and_a_new_output() {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");
+        let root = crate::archive_fixture::directory().to_path_buf();
         let work = tempfile::tempdir().unwrap();
         let private = PrivateDirectory::open_or_create(work.path().join("private")).unwrap();
         let output = private.path().join("receipts.tsv");

@@ -69,7 +69,7 @@ NATIVE_ARTIFACT_WORKFLOWS = (
 NONSHIPPING_WORKFLOW_BUILD_COMMANDS = {
     Path(".github/workflows/mobile_sdk_artifacts.yml"): frozenset({
         (
-            "cargo", "build", "--locked", "-p", "kotlin-fixture-gen",
+            "cargo", "build", "--locked", "--release", "-p", "kotlin-fixture-gen",
             "--features", "dev-tools", "--bin", "kotlin-fixture-gen",
         ),
     }),
@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "55c069e7ee5fc39f6d90b9cf938dc3bb5638ea981200decb24ce17ea5d83e142"
+    "cc7fd380c75505552cb231585f1673f0420ec0925471fd8fd87dbbb5181d44b8"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {

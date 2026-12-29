@@ -1,4 +1,5 @@
-//! Fixtures carry only synthetic identities and an original public genesis.
+//! Fixtures carry only synthetic identities, including the genesis authority.
+use super::super::synthetic_authority;
 use super::*;
 use iroha_adoption_import::{predecessor::predecessor_id_bytes, retired_literal};
 use iroha_crypto::{Algorithm, KeyPair};
@@ -6,7 +7,6 @@ use iroha_data_model::{
     Registrable,
     account::{MultisigMember, MultisigPolicy, recovery::RecoveryGuardian},
     asset::{AssetBalancePolicy, AssetDefinitionId},
-    sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
 };
 fn original(bytes: &[u8]) -> String {
     retired_literal(bytes, TAIRA_DISCRIMINANT).unwrap()
@@ -91,18 +91,7 @@ fn fixture() -> (Value, AccountId) {
         "parameters".to_owned(),
         row(&[("blocks", row(&[])), ("revert", Value::Null)]),
     );
-    let bytes = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/sumeragi/taira-adoption/1.norito"
-    ));
-    let g: SumeragiFinalityProof =
-        norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
-            .unwrap();
-    let seed = TairaOriginV1::authenticate(&g)
-        .unwrap()
-        .authority()
-        .to_string()
-        .into_bytes();
+    let seed = synthetic_authority().to_string().into_bytes();
     let escrow = AccountId::protocol(domains::LOCALNET_GAS_CUSTODY, &[&seed]);
     let old_escrow =
         PredecessorDerivation::NonSigningKey(vec![seed]).retired_id(domains::LOCALNET_GAS_CUSTODY);
@@ -138,7 +127,7 @@ fn translates_holdings_aliases_prior_image_and_weighted_policy_together() {
     );
     table(&mut w, "accounts", "blocks").insert(old(&single(6)), details(None));
     table(&mut w, "accounts", "revert").insert(old(&single(6)), Value::Null);
-    let mapping = convert(&mut w, &escrow).unwrap();
+    let mapping = convert(&mut w, &escrow, &synthetic_authority()).unwrap();
     let target = mapping[&old(&policy())].to_string();
     let converted = table(&mut w, "account_controllers", "blocks");
     assert_eq!(converted.len(), 3);
@@ -210,8 +199,11 @@ fn subject_comes_from_contract_address_and_cannot_sign() {
         "subject",
     )
     .unwrap() = Value::String(old(&single(2)));
-    assert_eq!(convert(&mut broken, &escrow).unwrap_err(), 118);
-    let mapping = convert(&mut w, &escrow).unwrap();
+    assert_eq!(
+        convert(&mut broken, &escrow, &synthetic_authority()).unwrap_err(),
+        118
+    );
+    let mapping = convert(&mut w, &escrow, &synthetic_authority()).unwrap();
     assert_eq!(mapping[&retired], address.subject_id());
     assert!(
         !table(&mut w, "account_controllers", "blocks")
@@ -270,7 +262,7 @@ fn recovery_history_carries_signers_and_prior_subjects() {
     table(&mut w, "account_recovery_policies", "blocks").insert(k.clone(), stored_policy);
     table(&mut w, "account_recovery_requests", "blocks").insert(k.clone(), stored_request);
     let before = w.clone();
-    convert(&mut w, &escrow).unwrap();
+    convert(&mut w, &escrow, &synthetic_authority()).unwrap();
     assert_eq!(
         table(&mut w, "account_recovery_requests", "blocks")[&k],
         encode(&req).unwrap()
@@ -292,7 +284,10 @@ fn recovery_history_carries_signers_and_prior_subjects() {
     )
     .unwrap() = Value::Array(vec![]);
     let changed = w.clone();
-    assert_eq!(convert(&mut w, &escrow).unwrap_err(), 130);
+    assert_eq!(
+        convert(&mut w, &escrow, &synthetic_authority()).unwrap_err(),
+        130
+    );
     assert_eq!(w, changed);
 }
 
@@ -327,8 +322,8 @@ fn present_undo_is_wrapped_and_retains_prior_controller() {
     table(&mut w, "accounts", "revert").insert(owner.clone(), prior.clone());
     let mut malformed = w.clone();
     table(&mut malformed, "accounts", "revert").insert(owner, details(None));
-    assert!(convert(&mut malformed, &escrow).is_err());
-    convert(&mut w, &escrow).unwrap();
+    assert!(convert(&mut malformed, &escrow, &synthetic_authority()).is_err());
+    convert(&mut w, &escrow, &synthetic_authority()).unwrap();
     assert_eq!(table(&mut w, "accounts", "revert")[&id], prior);
     assert_eq!(
         table(&mut w, "account_controllers", "revert")[&id],
@@ -343,7 +338,7 @@ fn controllers_survive_native_storage_order_for_single_and_weighted_keys() {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
     let (mut w, escrow) = fixture();
     table(&mut w, "accounts", "revert").insert(old(&single(17)), wrapped(details(None)));
-    convert(&mut w, &escrow).unwrap();
+    convert(&mut w, &escrow, &synthetic_authority()).unwrap();
     let expected = get(&w, "account_controllers").unwrap();
     let raw = json::to_json_bounded(expected, 1 << 20).unwrap();
     let canonical = owner_table("account_controllers", &raw).unwrap();
@@ -360,4 +355,11 @@ fn controllers_survive_native_storage_order_for_single_and_weighted_keys() {
             assert_eq!(c.account_id().unwrap().to_string(), *literal);
         }
     }
+}
+
+#[test]
+fn account_projection_refuses_escrow_derived_from_a_different_authority() {
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let (mut w, escrow) = fixture();
+    assert_eq!(convert(&mut w, &escrow, &key(81)).unwrap_err(), 113);
 }

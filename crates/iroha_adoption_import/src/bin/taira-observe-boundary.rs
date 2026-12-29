@@ -2,24 +2,24 @@
 //!
 //! No install path. These two attestations are not the four-seat backup
 //! certificate. Check the full archive separately with taira-verify-history.
-//! Supply the 4 identical Kura marker lines then the active and pre-upgrade
+//! Pass `PROOF_DIR` containing the original `1.norito`. Supply stdin with
+//! the 4 identical Kura marker lines then the active and pre-upgrade
 //! manifest/signature pairs in hex. Nothing here selects a signing key or
 //! overrides Kura's durable floor or a node's native snapshot checks.
 
-use iroha_crypto::{Hash, HashOf, Signature};
-use iroha_data_model::{
-    block::BlockHeader,
-    sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
-};
+use iroha_crypto::{HashOf, Signature};
+use iroha_data_model::{block::BlockHeader, sumeragi_finality::taira_history::TairaOriginV1};
 use sha2::{Digest, Sha256};
 use std::{
     error::Error,
     io::{Read, stdin},
+    path::Path,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const GENESIS: &[u8] = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito");
-const ORIGIN: &str = "4978d0bd15fc32b834672b27bbd8a03653b1df060a1eee7e9374d29af3886d91";
+#[path = "support/taira_genesis.rs"]
+mod taira_genesis;
+use taira_genesis::ORIGIN;
 const BLOCK: &str = "9a8febac85ddc17b5d13dac92ffacec7e40544839b461a551d095aeade7e6229";
 const MARKER: &str = "3211e7edd243e1359ef486ac5a0254dbba6b0ae8514a73ef2aeafecc61d26b3a";
 const MANIFEST: &str = "9246adf506119240016194c04272e4d067286f63142780a4c2a293ef089116c0";
@@ -48,17 +48,7 @@ fn pinned<const N: usize>(line: Option<&str>, expected: &str) -> Result<[u8; N]>
     Ok(value)
 }
 
-fn inspect(text: &str) -> Result<[usize; 2]> {
-    let genesis: SumeragiFinalityProof = norito::decode_canonical_with_limits(
-        GENESIS,
-        norito::canonical_decode_limits(GENESIS.len()),
-    )?;
-    let origin = TairaOriginV1::authenticate(&genesis)?;
-    if hex::encode(<[u8; 32]>::from(Hash::from(genesis.block_header.hash()))) != ORIGIN
-        || origin.validators().len() != 4
-    {
-        return Err("wrong genesis".into());
-    }
+fn attestations(text: &str) -> Result<[(Signature, [u8; 32]); 2]> {
     let mut lines = text.lines();
     for _ in 0..4 {
         let marker = pinned::<120>(lines.next(), MARKER)?;
@@ -75,8 +65,7 @@ fn inspect(text: &str) -> Result<[usize; 2]> {
             return Err("different Kura boundary".into());
         }
     }
-    let mut signers = [0; 2];
-    for (signer, expected) in signers.iter_mut().zip(SIGNATURES) {
+    let mut next = |expected: &str| -> Result<(Signature, [u8; 32])> {
         let manifest = pinned::<160>(lines.next(), MANIFEST)?;
         if hex::encode(&manifest[51..83]) != ORIGIN
             || manifest[84..92] != 5527u64.to_le_bytes()
@@ -91,6 +80,18 @@ fn inspect(text: &str) -> Result<[usize; 2]> {
             .chain_update(hex::decode(PAYLOAD)?)
             .chain_update(Sha256::digest(manifest))
             .finalize();
+        Ok((signature, digest.into()))
+    };
+    let attestations = [next(SIGNATURES[0])?, next(SIGNATURES[1])?];
+    if lines.next().is_some() {
+        return Err("unexpected trailing evidence".into());
+    }
+    Ok(attestations)
+}
+
+fn inspect(origin: &TairaOriginV1, text: &str) -> Result<[usize; 2]> {
+    let mut signers = [0; 2];
+    for (signer, (signature, digest)) in signers.iter_mut().zip(attestations(text)?) {
         let mut matches = origin
             .validators()
             .iter()
@@ -101,19 +102,24 @@ fn inspect(text: &str) -> Result<[usize; 2]> {
             return Err("ambiguous foundation signer".into());
         }
     }
-    if lines.next().is_some() || signers[0] == signers[1] {
+    if signers[0] == signers[1] {
         return Err("expected two distinct original signers".into());
     }
     Ok(signers)
 }
 
 fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let (Some(proof_dir), None) = (args.next(), args.next()) else {
+        return Err("usage: taira-observe-boundary PROOF_DIR < EIGHT_ROWS".into());
+    };
+    let origin = taira_genesis::read(Path::new(&proof_dir))?;
     let mut rows = String::new();
     stdin().take(4097).read_to_string(&mut rows)?;
     if rows.len() > 4096 {
         return Err("oversized input".into());
     }
-    let [current, retired] = inspect(&rows)?;
+    let [current, retired] = inspect(&origin, &rows)?;
     println!(
         "height=5527 block={BLOCK} payload={PAYLOAD} markers=4 signer_active={current} signer_retired={retired} backup_quorum=false live_authority=false"
     );
@@ -122,7 +128,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::inspect;
+    use super::{attestations, inspect, taira_genesis};
 
     // Only the public canonical marker, manifest and two BLS attestations.
     const MARKER: &str = "4e5254300000f31206c2e69ecccd1000f6d8e90cc04a0050000000000000008765f8e4afa62ca5020401000000204978d0bd15fc32b834672b27bbd8a03653b1df060a1eee7e9374d29af3886d91089715000000000000209a8febac85ddc17b5d13dac92ffacec7e40544839b461a551d095aeade7e6229";
@@ -134,32 +140,35 @@ mod tests {
     ];
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn matches_original_roster_positions() {
-        assert_eq!(inspect(&LINES.join("\n")).unwrap(), [2, 1]);
+        let origin = taira_genesis::read(&taira_genesis::archive()).unwrap();
+        assert_eq!(inspect(&origin, &LINES.join("\n")).unwrap(), [2, 1]);
     }
 
     #[test]
     fn refuses_substitution_truncation_and_trailing_data() {
+        assert!(attestations(&LINES.join("\n")).is_ok());
         for i in 0..LINES.len() {
             let mut rows = LINES;
             rows[i] = &rows[i][2..];
-            assert!(inspect(&rows.join("\n")).is_err());
+            assert!(attestations(&rows.join("\n")).is_err());
             let mut original = LINES;
             let modified = format!("ff{}", &original[i][2..]);
             original[i] = &modified;
-            assert!(inspect(&original.join("\n")).is_err());
+            assert!(attestations(&original.join("\n")).is_err());
         }
-        assert!(inspect(&LINES[..7].join("\n")).is_err());
-        assert!(inspect(&format!("{}\n{}", LINES.join("\n"), ACTIVE)).is_err());
+        assert!(attestations(&LINES[..7].join("\n")).is_err());
+        assert!(attestations(&format!("{}\n{}", LINES.join("\n"), ACTIVE)).is_err());
     }
 
     #[test]
     fn refuses_duplicate_or_reordered_signers() {
         let mut duplicate = LINES;
         duplicate[7] = ACTIVE;
-        assert!(inspect(&duplicate.join("\n")).is_err());
+        assert!(attestations(&duplicate.join("\n")).is_err());
         let mut swapped = LINES;
         swapped.swap(5, 7);
-        assert!(inspect(&swapped.join("\n")).is_err());
+        assert!(attestations(&swapped.join("\n")).is_err());
     }
 }

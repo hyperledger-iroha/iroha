@@ -427,12 +427,7 @@ mod tests {
     use crate::sumeragi::runtime_availability::tests::fixed_lane_chain;
 
     fn proof(height: u64) -> SumeragiFinalityProof {
-        let bytes: &[u8] = match height {
-            1 => include_bytes!("../../../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-            2 => include_bytes!("../../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-            3 => include_bytes!("../../../../../../fixtures/sumeragi/taira-adoption/3.norito"),
-            _ => unreachable!(),
-        };
+        let bytes = crate::archive_fixture::proof(height);
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap()
     }
@@ -502,6 +497,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn archived_lane_rejection_never_advances_the_original_cursor_or_accepts_a_foreign_context() {
         let genesis = proof(1);
         let origin = TairaOriginV1::authenticate(&genesis).unwrap();

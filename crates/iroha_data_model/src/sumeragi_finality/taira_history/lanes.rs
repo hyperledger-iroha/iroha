@@ -218,6 +218,7 @@ mod tests {
     use super::{TairaOriginV1, section};
     use crate::sumeragi_finality::taira_history::tests::proof;
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn executed_lane_sections_require_the_exact_authenticated_prefix() {
         let genesis = proof(1);

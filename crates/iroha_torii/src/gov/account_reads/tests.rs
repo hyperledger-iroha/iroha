@@ -75,12 +75,12 @@ fn state_with(ids: &[&str]) -> State {
 }
 
 /// A Parliament proposal with content of its own for each `seed`.
-fn deployment(state: &State, seed: u8) -> ProposalKind {
+fn deployment(state: &State, proposer: &AccountId, seed: u8) -> ProposalKind {
     ProposalKind::DeployContract(DeployContractProposal {
-        proposal_operator: ALICE_ID.clone(),
+        proposal_operator: proposer.clone(),
         contract_address: ContractAddress::derive(
             state.network_id_ref(),
-            &ALICE_ID,
+            proposer,
             seed.into(),
             DataSpaceId::UNIVERSAL,
         )
@@ -752,7 +752,7 @@ fn escrow_rows_keep_their_order_and_give_a_cursor_only_when_a_row_follows() {
 #[test]
 fn an_attempt_row_names_its_proposal_and_what_the_caller_may_do() {
     let state = state_with(&[]);
-    let proposal = deployment(&state, 1);
+    let proposal = deployment(&state, &BOB_ID, 1);
     let attempt = inviting_parliament_attempt_for_testing(
         &proposal,
         [&*ALICE_ID, &*BOB_ID, &*CARPENTER_ID]
@@ -805,7 +805,7 @@ fn an_attempt_row_names_its_proposal_and_what_the_caller_may_do() {
 #[test]
 fn attempts_page_in_id_order_and_their_proposals_are_not_referenda() {
     let state = state_with(&["park"]);
-    let proposals = [1_u8, 2, 3].map(|seed| deployment(&state, seed));
+    let proposals = [1_u8, 2, 3].map(|seed| deployment(&state, &ALICE_ID, seed));
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
     let mut tx = block.transaction();
     let mut ids = Vec::new();
@@ -892,6 +892,6 @@ fn proposal_kinds_are_the_published_ones() {
         published_names("GovernanceParliamentAttemptRowV1", "proposal_kind"),
         expected
     );
-    let deployment = deployment(&state_with(&[]), 1);
+    let deployment = deployment(&state_with(&[]), &ALICE_ID, 1);
     assert_eq!(proposal_kind(&deployment), "DEPLOY_CONTRACT");
 }
