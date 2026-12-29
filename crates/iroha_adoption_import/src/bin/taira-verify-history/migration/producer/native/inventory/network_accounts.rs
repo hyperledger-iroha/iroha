@@ -124,7 +124,10 @@ fn rows(world: &Parts<'_>, table: &'static str) -> Result<Vec<(String, Value)>, 
             // A added the row, so it is in the first image.
             Value::Null => {}
             Value::Object(mut prior) if prior.len() == 1 => {
-                rows.push((key, prior.remove("value").ok_or(Refusal::form(table))?));
+                rows.push((
+                    key,
+                    prior.remove("value").ok_or_else(|| Refusal::form(table))?,
+                ));
             }
             _ => return Err(Refusal::form(table)),
         }
@@ -210,7 +213,7 @@ fn holders(world: &Parts<'_>, found: &mut Found) -> Result<(), Refusal> {
             let old: Option<String> = member(&row, account);
             old.zip(id(&key, &row))
                 .and_then(|(old, new)| found.add(old, new))
-                .ok_or(Refusal::form(table))?;
+                .ok_or_else(|| Refusal::form(table))?;
         }
     }
     Ok(())

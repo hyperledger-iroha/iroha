@@ -277,6 +277,9 @@ fn a_binding_needs_exactly_one_stake_tenure() {
     // The two digests belong to different accounts.
     let mixed = source.replace(&old(5, 1)[1], &old(5, 2)[1]);
     assert_eq!(run(&mixed, &SEATS), Err(1656));
+    // The same digests cannot stand for a different owner lane.
+    let moved_lane = source.replace(r#""owner_lane":5"#, r#""owner_lane":0"#);
+    assert_eq!(run(&moved_lane, &SEATS), Err(1656));
     // The right account with another activation height.
     let moved = source.replace(r#""activation_height":1"#, r#""activation_height":2"#);
     assert_eq!(run(&moved, &SEATS), Err(1656));

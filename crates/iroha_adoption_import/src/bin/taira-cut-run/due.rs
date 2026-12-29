@@ -151,7 +151,8 @@ impl Due {
             return Ok((slowest > SLOW).then(|| {
                 format!(
                     "WARNING: {took}. From {} ms on `check` refuses. Stop everything else on \
-                     this host before `vote`. {TOGETHER}",
+                     this host before `vote`. Only use times measured on all four seats at the \
+                     same moment.",
                     LONGEST.as_millis()
                 )
             }));
@@ -171,8 +172,8 @@ impl Due {
         };
         Err(format!(
             "{took}. {why}. If two seats are this slow, A+1 is never made. Do not start `vote`. \
-             {TOGETHER}. Find out why this host is slow, and run `check` on all four seats at the \
-             same moment again"
+             Find out why this host is slow. Repeat `check` and start the timed trials on all \
+             four seats at the same moment."
         )
         .into())
     }
@@ -287,12 +288,19 @@ mod tests {
         assert_eq!(quiet().fast_enough(seconds(3)).unwrap(), None);
         let almost = Duration::from_millis(5_999);
         let warning = quiet().fast_enough(almost).unwrap().unwrap();
-        for part in ["took 5999 ms", "all four seats at the same moment"] {
+        // The seats have already started the trials. Do not repeat the startup prompt.
+        assert!(!warning.contains("press Return"), "{warning}");
+        for part in [
+            "took 5999 ms",
+            "6000 ms",
+            "all four seats at the same moment",
+        ] {
             assert!(warning.contains(part), "{warning}");
         }
         // The apply is not measured, and it must fit into the same view.
         for slow in [6, 13] {
             let reason = quiet().fast_enough(seconds(slow)).unwrap_err().to_string();
+            assert!(!reason.contains("press Return"), "{reason}");
             for part in [
                 "longest view",
                 &format!("took {slow}000 ms"),

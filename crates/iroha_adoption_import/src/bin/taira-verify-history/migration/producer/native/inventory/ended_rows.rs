@@ -67,7 +67,7 @@ fn cast(text: &str) -> Option<String> {
 fn parliament(old: &Parts<'_>, new: &Parts<'_>, archived: &mut Archive) -> Result<(), Refusal> {
     let read = |world: &Parts<'_>, table: &'static str| {
         let images = world.get(table).and_then(|table| texts(table));
-        images.ok_or(Refusal::form(table))
+        images.ok_or_else(|| Refusal::form(table))
     };
     for table in [ATTEMPTS, BALLOTS, CREDENTIALS, DUE] {
         if read(new, table)?.iter().any(|image| !image.is_empty()) {
