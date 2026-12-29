@@ -79,14 +79,15 @@ impl ReleaseCatalog {
                         &implementation.scans,
                     ]
                     .iter()
-                    .any(|ids| ids.contains(&source)))
+                    .any(|ids| ids.binary_search(&source).is_ok()))
                 .then_some(*id)
             })
             .collect();
         let mut project = stock_access_projection(source, target);
-        for id in candidates {
+        let mut projections = Vec::with_capacity(candidates.len());
+        for id in &candidates {
             let DefinitionDescriptorV1::Implementation(mut implementation) =
-                self.definitions[&id].clone()
+                self.definitions[id].clone()
             else {
                 unreachable!()
             };
@@ -100,10 +101,12 @@ impl ReleaseCatalog {
                     *ids = project(ids);
                 }
             }
-            let replacement =
-                self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
-            self.stock.replacements.insert(id, replacement);
+            projections.push(DefinitionDescriptorV1::Implementation(implementation));
         }
+        let replacements = self.publish_projections(projections)?;
+        self.stock
+            .replacements
+            .extend(candidates.into_iter().zip(replacements));
         self.index_stock_rebindings()?;
         for (profile, lifecycle) in self.runtime_lifecycle_compositions.clone() {
             let DefinitionDescriptorV1::Implementation(family) =

@@ -23,9 +23,9 @@ use ivm_abi::{
 
 // Review the transfer path, state fields and ABI before updating either image.
 // An alias or entrypoint name alone never authorizes a debit or deferred payment.
-const ROUTER_HASH: &str = "91A06374EF56B6BAFD83FA6C44A5CF9E8E0758638BABE8E5C420A5182E031ED3";
+const ROUTER_HASH: &str = "4AC87EEDA69480E475967818DE7A5523CACE6AF90B956C097188AE3E32EFC32B";
 const ROUTER_ALIAS: &str = "dlmm_router::dlmm.universal";
-const POOL_HASH: &str = "D8DD8A89DB8B1411A1A86CAEC604904D3FC61B597E81723055E39CFAD5CE2FB7";
+const POOL_HASH: &str = "13755F89EFE94A67A50FF6952A0F13D97732FEA92E58A0ABE4B8D054C842F8A5";
 const POOL_ALIAS: &str = "dlmm_pool::dlmm.universal";
 
 // Each admitted argument is a single bounded leaf. State reads are

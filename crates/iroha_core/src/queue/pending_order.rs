@@ -7,7 +7,7 @@
 //! resident inputs; no stale entry survives a removal.
 
 use core::{num::NonZeroU64, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use iroha_crypto::Hash;
 
@@ -85,8 +85,8 @@ struct GossipFifo {
 pub(super) struct PendingOrderIndex {
     /// Incarnations increase with admission order, so key order is FIFO order.
     fifo: BTreeMap<u64, PendingOrderEntry>,
-    /// Disjoint ranges over that same FIFO. One integer per resident lets the global
-    /// proposer reach either partition without walking an attacker-sized prefix.
+    /// Disjoint ranges over that same FIFO. One integer per resident lets proposal
+    /// selection and queue pressure reads skip the other partition's prefix.
     ordinary: BTreeSet<u64>,
     ballots: BTreeSet<u64>,
     /// Continuation past stale or not-yet-open ballots, independent of ordinary churn.
@@ -108,9 +108,13 @@ impl PendingOrderIndex {
     /// Returns `false` and changes nothing when the incarnation or the exact frame is already
     /// indexed; the queue treats that as an admission invariant failure.
     pub(super) fn insert(&mut self, incarnation: u64, entry: PendingOrderEntry) -> bool {
-        if self.fifo.contains_key(&incarnation) || self.frames.contains_key(&entry.frame) {
+        // Check both identities before changing any index and reuse both search paths.
+        let Entry::Vacant(position) = self.fifo.entry(incarnation) else {
             return false;
-        }
+        };
+        let Entry::Vacant(frame) = self.frames.entry(entry.frame) else {
+            return false;
+        };
         if let Some(deadline) = entry.expires_at {
             self.expiry.insert((deadline, incarnation));
         }
@@ -118,8 +122,8 @@ impl PendingOrderIndex {
             ResidentPartition::Ordinary => self.ordinary.insert(incarnation),
             ResidentPartition::Ballot => self.ballots.insert(incarnation),
         };
-        self.frames.insert(entry.frame, incarnation);
-        self.fifo.insert(incarnation, entry);
+        frame.insert(incarnation);
+        position.insert(entry);
         true
     }
 
@@ -299,13 +303,12 @@ impl PendingOrderIndex {
         self.fifo.is_empty()
     }
 
-    /// The oldest admitted resident input that `counts`, in admission order. The queue's age
-    /// pressure counts ordinary residents only: the ballot partition has its own budget.
-    pub(super) fn front_where(
-        &self,
-        counts: impl Fn(&PendingOrderEntry) -> bool,
-    ) -> Option<&PendingOrderEntry> {
-        self.fifo.values().find(|entry| counts(entry))
+    /// Oldest ordinary admission for age pressure, skipping any leading ballots.
+    pub(super) fn ordinary_front(&self) -> Option<&PendingOrderEntry> {
+        if self.ballots.is_empty() {
+            return self.fifo.first_key_value().map(|(_, entry)| entry);
+        }
+        self.fifo.get(self.ordinary.first()?)
     }
 
     /// Whether a resident input retains exactly this canonical frame digest.
@@ -534,20 +537,27 @@ mod tests {
     }
 
     #[test]
-    fn the_age_front_is_the_oldest_entry_its_caller_counts() {
+    fn ordinary_front_advances_past_a_ballot_prefix_in_admission_order() {
         let mut index = PendingOrderIndex::default();
-        let ballot = PendingOrderEntry {
-            partition: ResidentPartition::Ballot,
-            ..entry(1, None)
-        };
-        assert!(index.insert(1, ballot));
-        assert!(index.insert(2, entry(2, None)));
-        let ordinary = |entry: &PendingOrderEntry| entry.partition == ResidentPartition::Ordinary;
-        assert_eq!(index.front_where(ordinary), Some(&entry(2, None)));
-        assert_eq!(index.front_where(|_| true), Some(&ballot));
-        assert!(index.remove(2).is_some());
-        assert_eq!(index.front_where(ordinary), None);
-        assert_eq!(index.front_where(|_| true), Some(&ballot));
+        assert_eq!(index.ordinary_front(), None);
+        for seed in 1_u8..=128 {
+            let mut ballot = entry(seed, None);
+            ballot.partition = ResidentPartition::Ballot;
+            assert!(index.insert(u64::from(seed), ballot));
+        }
+        assert_eq!(index.ordinary_front(), None);
+        // Even if the clock moves backwards, the earliest admission still counts.
+        let first = entry(130, None);
+        let second = entry(129, None);
+        assert!(index.insert(129, first));
+        assert!(index.insert(130, second));
+        assert_eq!(index.ordinary_front(), Some(&first));
+        assert_eq!(index.remove(129), Some(first));
+        assert_eq!(index.ordinary_front(), Some(&second));
+        assert_eq!(index.remove(130), Some(second));
+        assert_eq!(index.ordinary_front(), None);
+        assert_eq!(index.ballot_len(), 128);
+        assert_eq!(index.fifo.first_key_value().map(|(&id, _)| id), Some(1));
     }
 
     fn hashes(window: &[(u64, EntrypointHash)]) -> Vec<u64> {
@@ -855,20 +865,21 @@ mod tests {
     #[test]
     fn insert_rejects_reused_incarnation_and_frame_without_mutation() {
         let mut index = PendingOrderIndex::default();
-        assert!(index.insert(1, entry(1, Some(10))));
-        assert!(
-            !index.insert(1, entry(2, Some(20))),
-            "incarnations are unique"
+        let original = entry(1, Some(10));
+        assert!(index.insert(1, original));
+        let mut ballot = entry(2, Some(20));
+        ballot.partition = ResidentPartition::Ballot;
+        assert!(!index.insert(1, ballot), "incarnations are unique");
+        ballot.frame = original.frame;
+        assert!(!index.insert(2, ballot), "one resident owner per frame");
+        assert_eq!(index.entries(), [(1, original)]);
+        assert_eq!(
+            index.expiry,
+            BTreeSet::from([(Duration::from_millis(10), 1)])
         );
-        assert!(
-            !index.insert(2, entry(1, Some(30))),
-            "one resident owner per frame"
-        );
-        assert_eq!(index.len(), 1);
-        assert_eq!(index.expiry_len(), 1);
-        assert_eq!(index.frame_len(), 1);
-        assert!(index.holds_frame(&Hash::new([1])));
-        assert!(!index.holds_frame(&Hash::new([2])));
+        assert_eq!(index.frames, BTreeMap::from([(original.frame, 1)]));
+        assert_eq!(index.ordinary, BTreeSet::from([1]));
+        assert!(index.ballots.is_empty());
     }
 
     #[test]
@@ -892,15 +903,13 @@ mod tests {
         assert_eq!(index.expiry_len(), 3);
         assert_eq!(index.frame_len(), 3);
         assert!(!index.holds_frame(&Hash::new([2])));
-        assert_eq!(index.front_where(|_| true), Some(&entry(1, Some(10))));
+        assert_eq!(index.ordinary_front(), Some(&entry(1, Some(10))));
         assert_eq!(
             index.remove(1).map(|removed| removed.hash),
             Some(entry(1, None).hash)
         );
         assert_eq!(
-            index
-                .front_where(|_| true)
-                .map(|front| front.enqueued_at_ms),
+            index.ordinary_front().map(|front| front.enqueued_at_ms),
             Some(3)
         );
         for incarnation in [3, 4] {
@@ -1054,9 +1063,7 @@ mod tests {
         assert!(index.insert(2, entry(2, None)));
         index.rebase(|current| (current.enqueued_at_ms + 100, Some(Duration::from_millis(5))));
         assert_eq!(
-            index
-                .front_where(|_| true)
-                .map(|front| front.enqueued_at_ms),
+            index.ordinary_front().map(|front| front.enqueued_at_ms),
             Some(101)
         );
         assert_eq!(index.expiry_len(), 2);

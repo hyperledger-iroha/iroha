@@ -1150,6 +1150,8 @@ fn ballot_advice_is_exactly_what_the_next_block_accepts() {
             [&ledger.ann, &ledger.ben, &ledger.outsider].map(AccountId::clone);
         let draft = ledger.draft("park");
         let (start, end) = (draft.start_height, draft.end_height);
+        let cast_height = start + 2;
+        let cast_blocks = step.max(end - cast_height);
         ledger.ok(&ann, draft);
         let mut seen = BTreeSet::new();
         while ledger.height <= end {
@@ -1163,7 +1165,9 @@ fn ballot_advice_is_exactly_what_the_next_block_accepts() {
                 } = ledger.advice("park", voter);
                 assert!(!at_capacity);
                 assert_eq!(minimum_amount, Quantity::from(4_u64));
-                if !update {
+                if update {
+                    assert_eq!(blocks, cast_blocks, "an update retains Ann's original lock");
+                } else {
                     assert_eq!(blocks, step.max(end.saturating_sub(ledger.height + 1)));
                 }
                 let try_ballot = |amount, blocks| {
@@ -1180,8 +1184,9 @@ fn ballot_advice_is_exactly_what_the_next_block_accepts() {
                 assert!(!try_ballot(5, blocks - 1));
                 seen.insert(format!("{refusal:?}/{update}"));
             }
-            if ledger.height + 1 == start + 2 {
+            if ledger.height + 1 == cast_height {
                 let blocks = ledger.advice("park", &ann).minimum_duration_blocks;
+                assert_eq!(blocks, cast_blocks);
                 ledger.ok(&ann, advised("park", &ann, false, 4, blocks));
             } else {
                 ledger.block(|_| Ok(())).expect("empty block");

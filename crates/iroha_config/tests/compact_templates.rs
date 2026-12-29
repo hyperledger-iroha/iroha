@@ -398,6 +398,22 @@ fn peer_reference_template_matches_runtime_defaults() {
     explicit.common.chain_discriminant = minimal.common.chain_discriminant.clone();
     explicit.kura.store_dir = minimal.kura.store_dir.clone();
     explicit.snapshot.store_dir = minimal.snapshot.store_dir.clone();
+    // Sumeragi derives these siblings with the native separator. The template
+    // uses forward slashes. Check both paths before aligning their Debug spelling.
+    #[cfg(windows)]
+    for (default, configured) in [
+        (
+            &minimal.sumeragi.records_dir,
+            &mut explicit.sumeragi.records_dir,
+        ),
+        (
+            &minimal.sumeragi.installation_log,
+            &mut explicit.sumeragi.installation_log,
+        ),
+    ] {
+        assert_eq!(default.as_path(), configured.as_path());
+        configured.clone_from(default);
+    }
     let expected = format!("{minimal:#?}");
     let actual = format!("{explicit:#?}");
     for (index, (default, configured)) in expected.lines().zip(actual.lines()).enumerate() {

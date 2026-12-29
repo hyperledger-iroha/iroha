@@ -24,6 +24,18 @@ mod readiness;
 mod renewal;
 use owned::PeerProcesses;
 
+// The frontend directs this worker's stderr to the private supervisor log. These
+// elapsed times are diagnostics only, never a readiness result or a second clock
+// for the protocol. Ignore write errors so a broken log cannot panic the owner.
+fn startup_mark(started: Instant, phase: &'static str) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "managed_startup component=worker phase={phase} elapsed_us={}",
+        started.elapsed().as_micros()
+    );
+}
+
 #[cfg(test)]
 #[derive(Default)]
 pub(in crate::managed) struct FixturePeers(PeerProcesses);
@@ -109,6 +121,7 @@ pub fn run_worker(
         &retained.prepared,
         &retained.root_kind,
     )?;
+    startup_mark(started, "generation_validated");
     let mut status = ManagedStatus {
         context: retained.prepared.context.clone(),
         phase: ManagedPhase::Starting,
@@ -133,8 +146,10 @@ pub fn run_worker(
         budget
             .check()
             .map_err(|failure| Error::Invalid(failure.message()))?;
-        let launcher_program = super::program::NativeProgram::matching(&retained.launcher)?;
-        let daemon_program = super::program::NativeProgram::matching(&retained.daemon)?;
+        let (launcher_program, daemon_program) = super::program::NativeProgram::admit_pair(
+            || super::program::NativeProgram::matching(&retained.launcher),
+            || super::program::NativeProgram::matching(&retained.daemon),
+        )?;
         let current = launcher_program.pin_for_path(&std::env::current_exe()?)?;
         if current.blake3 != retained.launcher.blake3 {
             return Err(Error::Invalid(
@@ -142,6 +157,8 @@ pub fn run_worker(
             ));
         }
         launcher_program.validate()?;
+        daemon_program.validate()?;
+        startup_mark(started, "programs_verified");
         budget
             .check()
             .map_err(|failure| Error::Invalid(failure.message()))?;
@@ -165,6 +182,7 @@ pub fn run_worker(
         Ok(admitted) => admitted,
         Err(error) => return fail_before_session(&directory, &mut status, &budget, error),
     };
+    startup_mark(started, "worker_listeners");
     let prepared = retained.prepared.clone();
     let mut processes = PeerProcesses::with_background(Arc::clone(&cancelled));
     let _cancel_on_exit = CancelOnExit(Arc::clone(&cancelled));
@@ -177,6 +195,8 @@ pub fn run_worker(
             return fail_worker(&directory, &mut status, &mut processes, &cancelled, failure);
         }
     };
+    startup_mark(started, "service_selection");
+    progress.enter(progress::Phase::ValidatorStart);
     if processes
         .start(
             &directory,
@@ -200,6 +220,7 @@ pub fn run_worker(
                 .unwrap_or_else(|| progress.unconfirmed()),
         );
     }
+    startup_mark(started, "validator_listeners");
     status.running_peers = processes.children.len();
     status.validators = processes.running_validators();
     let generated = match processes.generated() {
@@ -214,6 +235,7 @@ pub fn run_worker(
             );
         }
     };
+    startup_mark(started, "generated_handles");
     let background_prepared = prepared.clone();
     let background_budget = Arc::clone(&budget);
     let (sender, mut receiver) = mpsc::sync_channel(1);
@@ -429,6 +451,7 @@ pub fn run_worker(
                             progress::Failure::ObservationExpired,
                         );
                     }
+                    startup_mark(started, "proof_complete");
                     // IPC/background proof and expiry reads may consume the final remainder.
                     if let Err(failure) = budget.check() {
                         return fail_worker(

@@ -63,6 +63,7 @@ pub fn stamped_on(program: &[u8]) -> bool {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use iroha_data_model::isi::error::{InstructionExecutionError, InvalidParameterError};
     use ivm_abi::metadata::HEADER_SIZE;
 
     /// A retired header, in the order of [`STAMPS`].
@@ -106,6 +107,26 @@ pub(crate) mod test_support {
             ivm::ProgramMetadata::parse(&self.stamp(&ivm::ProgramMetadata::default().encode()))
                 .expect_err("a retired header never parses")
                 .to_string()
+        }
+
+        /// Activation reports an artifact error. For a current-width header it describes
+        /// the ABI mismatch without exposing the hashes in the raw metadata trap.
+        pub(crate) fn assert_activation_refusal(self, error: InstructionExecutionError) {
+            let expected = match self {
+                Self::Original | Self::Older => {
+                    "invalid contract artifact: metadata parse failed: unsupported IVM program ABI version 0"
+                }
+                Self::Later => {
+                    "invalid contract artifact: contract interface abi_hash does not match the runtime ABI descriptor"
+                }
+            };
+            assert_eq!(
+                error,
+                InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
+                    expected.into(),
+                )),
+                "{self:?}"
+            );
         }
     }
 }

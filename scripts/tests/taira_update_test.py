@@ -2093,7 +2093,8 @@ class CohortProgressTests(unittest.TestCase):
                        for index, role in enumerate(guest.ROLES)]
 
     def run_catchup(self, sample, *, target=220, timeout=6, max_timeout=30, ready=None, systemd=None,
-                    minimum_heights=None, receipts=None, digest=None):
+                    minimum_heights=None, receipts=None, digest=None, replay=False,
+                    verified=None, after=True):
         def observation(row, **kwargs):
             index = guest.ROLES.index(row['role'])
             result = copy.deepcopy(self.before[index])
@@ -2124,8 +2125,10 @@ class CohortProgressTests(unittest.TestCase):
              patch.object(guest, 'stop_all') as stop:
             try:
                 return guest.wait_for_cohort(
-                    self.rows, self.before, after=True, commit=guest.OLD,
+                    self.rows, self.before, after=after, commit=guest.OLD,
                     retained_tip={'height': target, 'hash': 'c' * 64},
+                    startup_processes=self.before if replay else None, verified=verified,
+                    replay_tips=minimum_heights if replay else None,
                     timeout=timeout, max_timeout=max_timeout,
                     minimum_heights=minimum_heights, sample_receipts=receipts)
             finally:
@@ -2148,6 +2151,139 @@ class CohortProgressTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'anchored retained quorum is not ready'):
                 guest.observe_cohort(self.rows, self.before, after=True, commit=guest.OLD,
                                       retained_tip={'height': 220, 'hash': 'c' * 64})
+
+    def test_startup_replay_reads_one_native_event_for_the_running_validator(self):
+        row = self.before[0]
+        unit = guest.UNITS[0]
+        invocation = self.props[0]['InvocationID']
+        pid = self.props[0]['MainPID']
+        message = ('2026-12-29T05:30:21.853462Z  INFO iroha_core::sumeragi::node: '
+                   'Strict startup replay progress height=8064 stored_height=8237 restored_height=0 '
+                   'elapsed_ms=604341 restore_ms=58 body_read_ms=991 execution_ms=603182 retirement_ms=11')
+        event = {'_SYSTEMD_UNIT': unit, '_SYSTEMD_INVOCATION_ID': invocation,
+                 '_PID': pid, '_TRANSPORT': 'stdout', '__MONOTONIC_TIMESTAMP': '612345678',
+                 'MESSAGE': message}
+
+        def read(raw, *, status=0):
+            response = subprocess.CompletedProcess([], status, stdout=raw, stderr=b'')
+            with patch.object(guest.subprocess, 'run', return_value=response) as query:
+                progress = guest.startup_replay_progress(row, 8237)
+            return progress, query.call_args.args[0]
+
+        progress, argv = read(json.dumps(event).encode())
+        self.assertEqual(progress, (612345678, 0, 8064))
+        self.assertEqual(argv[0], '/usr/bin/journalctl')
+        self.assertEqual(argv[argv.index('-u') + 1], unit)
+        self.assertEqual(argv[argv.index('-n') + 1], '1')
+        self.assertEqual(argv[argv.index('-o') + 1], 'json')
+        self.assertIn('_SYSTEMD_INVOCATION_ID=' + invocation, argv)
+        self.assertIn('_PID=' + pid, argv)
+        self.assertTrue(any(arg.startswith('--grep') for arg in argv))
+        final = message.replace('height=8064', 'height=8237').replace('restored_height=0', 'restored_height=268')
+        self.assertEqual(read(json.dumps(dict(event, MESSAGE=final)).encode())[0], (612345678, 268, 8237))
+        self.assertIsNone(read(b'', status=1)[0])
+        self.assertIsNone(read(b'{')[0])
+        self.assertIsNone(read(json.dumps(event).encode() + b' ' * 65536)[0])
+        for change in (
+            {'_SYSTEMD_UNIT': guest.UNITS[1]}, {'_SYSTEMD_INVOCATION_ID': 'f' * 32},
+            {'_PID': '999'}, {'_TRANSPORT': 'syslog'}, {'__MONOTONIC_TIMESTAMP': 'invalid'},
+            {'MESSAGE': message.replace('sumeragi::node', 'another::node')},
+            {'MESSAGE': message.replace('stored_height=8237', 'stored_height=8238')},
+            {'MESSAGE': message.replace('height=8064', 'height=8320')},
+            {'MESSAGE': message.replace('height=8064', 'height=8065')},
+            {'MESSAGE': message.replace('restored_height=0', 'restored_height=8064')},
+            {'MESSAGE': message.replace('height=8064', 'height=+8064')},
+            {'MESSAGE': message + ' height=8192'},
+        ):
+            with self.subTest(change=change):
+                self.assertIsNone(read(json.dumps(dict(event, **change)).encode())[0])
+
+    def run_cold_start(self, progress, *, available=None, verified=None, after=True,
+                       max_timeout=30, receipts=None):
+        tips = [8192, 8192, 8192, 8190]
+
+        def listener(index):
+            if available is None or not available(index, self.now):
+                raise guest.StartupProbeUnavailable('listener warming')
+
+        def sample(index, now, row):
+            listener(index)
+            return 8192
+
+        def replay(row, stopped_height):
+            index = guest.ROLES.index(row['role'])
+            self.assertEqual(row['systemd'], self.props[index])
+            self.assertEqual(stopped_height, tips[index])
+            return progress(index, int(self.now // 2))
+
+        with patch.object(guest, 'startup_replay_progress', side_effect=replay):
+            return self.run_catchup(
+                sample, ready=lambda index, route: listener(index), target=8192,
+                minimum_heights=tips, replay=True, after=after, verified=verified,
+                max_timeout=max_timeout, receipts=receipts)
+
+    def test_native_replay_can_outlast_startup_only_until_two_fresh_http_confirmations(self):
+        receipts = []
+        result = self.run_cold_start(
+            lambda i, step: (100 + step, 0, 128 * (step + 1)),
+            available=lambda i, now: now >= 8, receipts=receipts)
+        self.assertEqual(self.now, 10)
+        self.assertEqual(len(receipts), 2)
+        self.assertTrue(all(r['quorum_roles'] == list(guest.ROLES) for r in receipts))
+        self.assertTrue(all(row['public']['height'] == 8192 for row in result))
+
+    def test_native_replay_time_is_per_peer_and_requires_newer_taller_same_floor_samples(self):
+        for case, fourth in {
+            'late first': [None, None, (3, 0, 512)],
+            'repeat': [(1, 0, 256)] * 3,
+            'same height': [(1, 0, 256), (2, 0, 256), (3, 0, 256)],
+            'older height': [(1, 0, 512), (2, 0, 384), (3, 0, 256)],
+            'stale time': [(3, 0, 256), (3, 0, 384), (2, 0, 512)],
+            'changed floor': [(1, 0, 256), (2, 128, 384), (3, 256, 512)],
+        }.items():
+            with self.subTest(case=case):
+                self.now = 0
+                def progress(index, step):
+                    if index == 3:
+                        return fourth[min(step, 2)]
+                    return (step + 1, 0, 128 * (step + 1))
+                with self.assertRaisesRegex(RuntimeError, 'cohort observation deadline'):
+                    self.run_cold_start(progress)
+                self.assertEqual(self.now, 6)
+
+    def test_startup_progress_cannot_revive_an_expired_observation(self):
+        def slow_read(index, step):
+            if index == 3 and step == 1:
+                self.now = 6
+            return (100 + step, 0, 128 * (step + 1))
+
+        with self.assertRaisesRegex(RuntimeError, 'cohort observation deadline'):
+            self.run_cold_start(slow_read, available=lambda i, now: now >= 6)
+        self.assertEqual(self.now, 6)
+
+    def test_native_progress_never_substitutes_for_readiness_or_extends_absolute_timeout(self):
+        for listeners in (0, 2, 3):
+            with self.subTest(listeners=listeners):
+                self.now = 0
+                receipts = []
+                with self.assertRaisesRegex(RuntimeError, 'cohort observation deadline.*unverified_roles'):
+                    self.run_cold_start(lambda i, step: (100 + step, 0, 128 * (step + 1)),
+                                        available=lambda i, now: i < listeners,
+                                        max_timeout=10, receipts=receipts)
+                self.assertEqual(self.now, 10)
+                self.assertEqual(receipts, [])
+
+    def test_no_native_grace_after_public_identity_or_outside_initial_candidate_start(self):
+        for phase in ('listener lost', 'final check', 'predecessor'):
+            with self.subTest(phase=phase):
+                self.now = 0
+                with self.assertRaisesRegex(RuntimeError, 'cohort observation deadline'):
+                    self.run_cold_start(
+                        lambda i, step: self.fail('unexpected startup replay query'),
+                        available=lambda i, now: phase == 'listener lost' and now == 0,
+                        verified=self.before if phase == 'final check' else None,
+                        after=phase != 'predecessor')
+                self.assertEqual(self.now, 6)
 
     def test_startup_replay_prefix_waits_for_all_own_tips_and_fresh_anchor(self):
         receipts = []

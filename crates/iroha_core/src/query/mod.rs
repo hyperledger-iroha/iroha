@@ -64,25 +64,31 @@ pub fn evidence_count(state: &impl WorldStateSnapshot) -> usize {
 }
 /// Return the number of persisted evidence entries currently stored in WSV.
 pub fn evidence_count_from_world(world: &impl WorldReadOnly) -> usize {
-    world.consensus_evidence().iter().count()
+    world.consensus_evidence().len()
 }
 /// Snapshot persisted evidence records ordered latest-first.
 pub fn evidence_list_snapshot(state: &impl WorldStateSnapshot) -> Vec<EvidenceRecord> {
     evidence_list_snapshot_from_world(state.world())
 }
-/// Snapshot persisted evidence records ordered latest-first.
+/// Snapshot persisted evidence records ordered latest-first, in storage key order for ties.
 pub fn evidence_list_snapshot_from_world(world: &impl WorldReadOnly) -> Vec<EvidenceRecord> {
+    // Stable-sort references so the sort buffer never holds full evidence records.
     let mut records: Vec<_> = world
         .consensus_evidence()
         .iter()
-        .map(|(_, record)| record.canonical_projection())
+        .map(|(_, record)| record)
         .collect();
-    records.sort_by(|a, b| {
-        (a.recorded_at_height, a.recorded_at_view, a.recorded_at_ms)
-            .cmp(&(b.recorded_at_height, b.recorded_at_view, b.recorded_at_ms))
-            .reverse()
+    records.sort_by_key(|record| {
+        std::cmp::Reverse((
+            record.recorded_at_height,
+            record.recorded_at_view,
+            record.recorded_at_ms,
+        ))
     });
     records
+        .into_iter()
+        .map(crate::state::RetainedEvidenceRecord::canonical_projection)
+        .collect()
 }
 #[cfg(test)]
 mod tests {

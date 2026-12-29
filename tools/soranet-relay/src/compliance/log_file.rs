@@ -1,17 +1,30 @@
 //! The compliance log on disk: custody checks, rotation and the shipping spool.
 use super::{ComplianceError, timestamp_string, writer::RecordSink};
-use crate::config::{ComplianceConfig, effective_uid};
+use crate::config::ComplianceConfig;
+#[cfg(unix)]
+use crate::config::effective_uid;
 use norito::json;
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read as _, Seek as _, SeekFrom, Write as _},
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    fs::File,
+    io::{self, Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::{
+    fs::{self, OpenOptions},
+    io::Write as _,
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+};
+#[cfg(unix)]
 use tempfile::NamedTempFile;
 
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
 const FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
 const DIRECTORY_MODE: u32 = 0o700;
 const SPOOL_NAME_ATTEMPTS: u32 = 1_024;
 const UNFINISHED_PREFIX: &str = ".compliance-spool-";
@@ -28,7 +41,10 @@ pub(super) struct LogFile {
     max_bytes: u64,
     max_backups: u8,
     spool: Option<Spool>,
+    #[cfg(unix)]
     owner: u32,
+    #[cfg(windows)]
+    custody: windows::Custody,
 }
 
 impl LogFile {
@@ -45,6 +61,11 @@ impl LogFile {
                 "compliance rotation size and backup count must be non-zero".to_owned(),
             ));
         }
+        Self::open_native(config, configured)
+    }
+
+    #[cfg(unix)]
+    fn open_native(config: &ComplianceConfig, configured: &Path) -> Result<Self, ComplianceError> {
         let owner = effective_uid().map_err(|error| {
             ComplianceError::Config(format!("failed to determine effective user: {error}"))
         })?;
@@ -67,6 +88,7 @@ impl LogFile {
     }
 
     /// Write complete lines, or leave the file as it was.
+    #[cfg(unix)]
     fn write(&mut self, lines: &str) -> Result<(), ComplianceError> {
         if lines.is_empty() {
             return Ok(());
@@ -93,6 +115,7 @@ impl LogFile {
         }
     }
 
+    #[cfg(unix)]
     fn rotate(&mut self) -> Result<(), ComplianceError> {
         // An interrupted rotation has moved the backups already.
         if self.is_private_file(&self.path)? {
@@ -107,6 +130,7 @@ impl LogFile {
     ///
     /// An interrupted rotation leaves a name free. The backups behind it have moved already, so the
     /// oldest one stays. Without a free name it is replaced.
+    #[cfg(unix)]
     fn shift_backups(&self) -> Result<(), ComplianceError> {
         let mut last = 1;
         while self.is_private_file(&self.backup_path(last))? && last < self.max_backups {
@@ -134,6 +158,7 @@ impl LogFile {
         self.path.with_file_name(name)
     }
 
+    #[cfg(unix)]
     fn is_private_file(&self, path: &Path) -> Result<bool, ComplianceError> {
         match fs::symlink_metadata(path) {
             Ok(metadata) => check_file(path, &metadata, self.owner).map(|()| true),
@@ -165,6 +190,8 @@ impl RecordSink for LogFile {
                 .collect::<Result<Vec<_>, _>>()?,
             None => Vec::new(),
         };
+        #[cfg(windows)]
+        self.finish_rotation()?;
         let mut lines = String::new();
         for record in records() {
             let next = lines.len() + record.len() + 1;
@@ -193,11 +220,23 @@ struct Spool {
     directory: PathBuf,
     /// Names never go back, also when the clock does.
     last_name: u128,
+    #[cfg(unix)]
     owner: u32,
+    #[cfg(windows)]
+    parent: iroha_fs::PrivateDirectory,
 }
 
 impl Spool {
+    fn next_name(&mut self) -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos());
+        self.last_name = now.max(self.last_name + 1);
+        format!("compliance-{}.json", self.last_name)
+    }
+
     /// Use a directory that no other relay writes to.
+    #[cfg(unix)]
     fn open(path: &Path, owner: u32) -> Result<Self, ComplianceError> {
         let directory = private_directory(path, "compliance spool", owner)?;
         // A relay that was killed leaves records behind that nobody will complete. It has not
@@ -221,6 +260,7 @@ impl Spool {
     }
 
     /// Write a record where the shipping program does not look for it.
+    #[cfg(unix)]
     fn prepare(&self, record: &str) -> Result<NamedTempFile, ComplianceError> {
         let mut file = tempfile::Builder::new()
             .prefix(UNFINISHED_PREFIX)
@@ -235,17 +275,13 @@ impl Spool {
     }
 
     /// Make complete records visible to the shipping program.
+    #[cfg(unix)]
     fn publish(&mut self, files: Vec<NamedTempFile>) -> Result<(), ComplianceError> {
         for mut file in files {
             let mut attempts = 0;
             loop {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |time| time.as_nanos());
-                self.last_name = now.max(self.last_name + 1);
-                let path = self
-                    .directory
-                    .join(format!("compliance-{}.json", self.last_name));
+                let name = self.next_name();
+                let path = self.directory.join(name);
                 match file.persist_noclobber(&path) {
                     Ok(_) => break,
                     Err(error)
@@ -271,6 +307,7 @@ fn failed(path: &Path, source: io::Error) -> ComplianceError {
 }
 
 /// Open or create the log. Returns its length and whether its last record is torn.
+#[cfg(unix)]
 fn open_log(path: &Path, owner: u32) -> Result<(File, u64, bool), ComplianceError> {
     let failed = |source| failed(path, source);
     let before = match fs::symlink_metadata(path) {
@@ -303,15 +340,20 @@ fn open_log(path: &Path, owner: u32) -> Result<(File, u64, bool), ComplianceErro
     if before.is_none() {
         sync_parent(path)?;
     }
-    let mut last = *b"\n";
-    if opened.len() > 0 {
-        file.seek(SeekFrom::End(-1))
-            .and_then(|_| file.read_exact(&mut last))
-            .map_err(failed)?;
-    }
-    Ok((file, opened.len(), last != *b"\n"))
+    let torn = has_torn_record(&mut file, opened.len()).map_err(failed)?;
+    Ok((file, opened.len(), torn))
 }
 
+fn has_torn_record(file: &mut File, length: u64) -> io::Result<bool> {
+    let mut last = *b"\n";
+    if length > 0 {
+        file.seek(SeekFrom::End(-1))
+            .and_then(|_| file.read_exact(&mut last))?;
+    }
+    Ok(last != *b"\n")
+}
+
+#[cfg(unix)]
 fn private_log_path(path: &Path, owner: u32) -> Result<PathBuf, ComplianceError> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(ComplianceError::Config(format!(
@@ -323,6 +365,7 @@ fn private_log_path(path: &Path, owner: u32) -> Result<PathBuf, ComplianceError>
 }
 
 /// Resolve a directory that only this user can read or replace.
+#[cfg(unix)]
 fn private_directory(path: &Path, purpose: &str, owner: u32) -> Result<PathBuf, ComplianceError> {
     let refused = |path: &Path, reason: &str| {
         ComplianceError::Config(format!("{purpose} directory `{}` {reason}", path.display()))
@@ -350,6 +393,7 @@ fn private_directory(path: &Path, purpose: &str, owner: u32) -> Result<PathBuf, 
     Ok(canonical)
 }
 
+#[cfg(unix)]
 fn check_file(path: &Path, metadata: &fs::Metadata, owner: u32) -> Result<(), ComplianceError> {
     if !metadata.is_file()
         || metadata.uid() != owner
@@ -364,10 +408,12 @@ fn check_file(path: &Path, metadata: &fs::Metadata, owner: u32) -> Result<(), Co
     Ok(())
 }
 
+#[cfg(unix)]
 fn sync_parent(path: &Path) -> Result<(), ComplianceError> {
     path.parent().map_or(Ok(()), sync_directory)
 }
 
+#[cfg(unix)]
 fn sync_directory(path: &Path) -> Result<(), ComplianceError> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
@@ -377,19 +423,33 @@ fn sync_directory(path: &Path) -> Result<(), ComplianceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt as _, symlink};
+    #[cfg(windows)]
+    use std::{
+        fs::{self, OpenOptions},
+        io::Write as _,
+        os::windows::fs::symlink_file as symlink,
+    };
 
     struct Fixture {
-        directory: tempfile::TempDir,
+        directory: crate::tests::PrivateTestDir,
         config: ComplianceConfig,
     }
     impl Fixture {
         fn new(max_log_bytes: u64, max_backup_files: u8, spool: bool) -> Self {
+            #[cfg(windows)]
+            let directory = crate::tests::private_test_tempdir_in(std::env::temp_dir());
+            #[cfg(unix)]
             let directory = tempfile::tempdir().expect("directory");
+            #[cfg(unix)]
             fs::set_permissions(directory.path(), fs::Permissions::from_mode(DIRECTORY_MODE))
                 .expect("private directory");
             let spool = spool.then(|| {
                 let path = directory.path().join("spool");
+                #[cfg(windows)]
+                iroha_fs::PrivateDirectory::open_or_create(&path).expect("private spool");
+                #[cfg(unix)]
                 fs::DirBuilder::new()
                     .mode(DIRECTORY_MODE)
                     .create(&path)
@@ -509,11 +569,14 @@ mod tests {
         fixture.open().append(&records(&["a"]), 0).expect("append");
         let spool = fixture.config.pipeline_spool_dir().expect("spool");
         let unfinished = spool.join(".compliance-spool-AbCdEf");
+        #[cfg(windows)]
+        drop(iroha_fs::RetainedFile::create_new_private(&unfinished).expect("private stage"));
         fs::write(&unfinished, "{").expect("leftover");
         drop(fixture.open());
         assert!(!unfinished.exists());
         assert_eq!(fixture.spooled(), ["\"a\""]);
     }
+    #[cfg(unix)]
     #[test]
     fn an_unusable_spool_leaves_the_log_untouched() {
         let fixture = Fixture::new(1_024, 1, true);
@@ -522,6 +585,67 @@ mod tests {
         log.append(&records(&["a"]), 0)
             .expect_err("a record that cannot be shipped is refused");
         assert!(fixture.read("log").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unusable_spool_leaves_the_log_untouched() {
+        let fixture = Fixture::new(1_024, 1, true);
+        fixture
+            .open()
+            .append(&records(&["a"]), 0)
+            .expect("first record");
+        let spool = fixture.config.pipeline_spool_dir().expect("spool");
+        // An abandoned stage must never cause recovery to remove a linked original.
+        let alias = spool.join(".compliance-spool-unsafe");
+        let target = spool.join("retained");
+        drop(iroha_fs::RetainedFile::create_new_private(&target).expect("private target"));
+        fs::write(&target, b"original").expect("write target");
+        fs::hard_link(&target, &alias).expect("link");
+        assert!(LogFile::open(&fixture.config).is_err());
+        assert_eq!(fs::read(&alias).expect("still linked"), b"original");
+        assert_eq!(fixture.read("log"), records(&["a"]));
+        assert_eq!(fixture.spooled(), records(&["a"]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spool_collision_preserves_the_previous_record_and_the_new_one() {
+        let fixture = Fixture::new(1_024, 1, true);
+        let mut log = fixture.open();
+        let spool = log.spool.as_mut().expect("spool");
+        spool.last_name = u128::MAX / 2;
+        let name = format!("compliance-{}.json", spool.last_name + 1);
+        spool
+            .parent
+            .write_atomic(name, b"previous", iroha_fs::PublishMode::CreateNew)
+            .expect("occupied name");
+        log.append(&records(&["new"]), 0).expect("no-clobber retry");
+        assert_eq!(fixture.spooled(), ["previous", "\"new\""]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn log_rejects_competing_writers_and_detects_name_substitution() {
+        let fixture = Fixture::new(1_024, 1, true);
+        let mut log = fixture.open();
+        log.append(&records(&["a"]), 0).expect("first record");
+        assert!(LogFile::open(&fixture.config).is_err());
+        let parent = fixture.directory.path();
+        fs::rename(parent.join("log"), parent.join("displaced")).expect("move live name");
+        iroha_fs::PrivateDirectory::open(parent)
+            .expect("parent")
+            .write_atomic("log", b"replacement", iroha_fs::PublishMode::CreateNew)
+            .expect("replacement");
+        log.append(&records(&["b"]), 0)
+            .expect_err("reject changed name");
+        assert_eq!(fixture.read("log"), ["replacement"]);
+        assert_eq!(fixture.read("displaced"), records(&["a"]));
+        assert_eq!(fixture.spooled(), records(&["a"]));
+        assert_eq!(
+            fs::read_dir(parent.join("spool")).expect("spool").count(),
+            1
+        );
     }
 
     #[test]
@@ -543,9 +667,19 @@ mod tests {
         log.append(&records(&["a", "b", "c"]), 0).expect("append");
         // The new file could not be opened after the rename.
         log.shift_backups().expect("first half of a rotation");
+        #[cfg(windows)]
+        assert!(
+            LogFile::open(&fixture.config).is_err(),
+            "the retiring writer must retain the vacant log name"
+        );
         log.append(&records(&["d"]), 0).expect("append");
         assert_eq!(fixture.read("log.1"), records(&["a", "b", "c"]));
         assert_eq!(fixture.read("log"), records(&["d"]));
+        #[cfg(windows)]
+        {
+            drop(log);
+            drop(fixture.open());
+        }
     }
 
     #[test]
@@ -570,11 +704,20 @@ mod tests {
     fn rotation_refuses_a_backup_that_is_a_link() {
         let fixture = Fixture::new(12, 2, false);
         let target = fixture.directory.path().join("target");
+        #[cfg(windows)]
+        drop(iroha_fs::RetainedFile::create_new_private(&target).expect("private original"));
         fs::write(&target, b"operator data").expect("target");
+        #[cfg(unix)]
         fs::set_permissions(&target, fs::Permissions::from_mode(FILE_MODE)).expect("private");
         let mut log = fixture.open();
         log.append(&records(&["a", "b", "c"]), 0).expect("append");
         symlink(&target, fixture.directory.path().join("log.1")).expect("link");
+        #[cfg(windows)]
+        assert!(matches!(
+            log.append(&records(&["d"]), 0),
+            Err(ComplianceError::Io { .. })
+        ));
+        #[cfg(unix)]
         assert!(matches!(
             log.append(&records(&["d"]), 0),
             Err(ComplianceError::Config(_))

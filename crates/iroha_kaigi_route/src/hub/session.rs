@@ -1,6 +1,6 @@
 //! One relay connection, from the TLS handshake to the last close code.
 use super::{
-    HubLimits, Shared,
+    Shared,
     channel::{Channel, Ending, Seat},
     handshakes::Place,
     outbox::{Next, Outbox},
@@ -19,7 +19,7 @@ use iroha_crypto::soranet::replay::ReplayInsertStatus;
 use iroha_data_model::soranet::{
     Digest32,
     kaigi_route::{
-        KaigiHubFrameV1 as Frame, KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteError,
+        KaigiHubCloseV1, KaigiHubFrameV1 as Frame, KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteError,
         KaigiRouteRecordKindV1 as Kind, KaigiRouteTicketV1,
     },
 };
@@ -216,6 +216,7 @@ async fn open(
         hub.limits.media_queue,
         Arc::clone(seat.channel().memory()),
     ));
+    let opening = ticket.digest().map_err(refusal)?;
     seat.join(&ticket.body, &outbox)?;
     hub.channels.relieve(seat.channel());
     Ok(Session {
@@ -223,6 +224,8 @@ async fn open(
         outbox,
         ticket,
         nonce,
+        opening,
+        challenge,
     })
 }
 
@@ -290,13 +293,16 @@ struct Session {
     ticket: KaigiRouteTicketV1,
     // The latest nonce the relay received.
     nonce: Digest32,
+    // Keep the first ticket and holder challenge bound to the socket across renewals.
+    opening: Digest32,
+    challenge: Digest32,
 }
 
 impl Session {
     async fn run(mut self, hub: &Arc<Shared>, socket: Socket) {
         let (sink, mut stream) = socket.split();
         let outbox = Arc::clone(&self.outbox);
-        let mut write = pin!(write(&outbox, &hub.limits, sink));
+        let mut write = pin!(write(&outbox, hub, self.opening, self.challenge, sink));
         let mut writing = true;
         tokio::select! {
             // The transport failed or stalled, or the last record is out already.
@@ -420,7 +426,14 @@ impl Session {
 ///
 /// A ping goes out at a steady rate, also between records. It tells the relay that the hub is
 /// there, and its answer tells the hub the same of the relay.
-async fn write(outbox: &Outbox, limits: &HubLimits, mut sink: SplitSink<Socket, Message>) {
+async fn write(
+    outbox: &Outbox,
+    hub: &Shared,
+    opening: Digest32,
+    challenge: Digest32,
+    mut sink: SplitSink<Socket, Message>,
+) {
+    let limits = &hub.limits;
     let interval = limits.ping_interval();
     let mut ping_at = Instant::now() + interval;
     loop {
@@ -439,7 +452,15 @@ async fn write(outbox: &Outbox, limits: &HubLimits, mut sink: SplitSink<Socket, 
                 Ok(message) => (Message::Binary(message), false),
                 Err(_) => return,
             },
-            Some(Next::Close(code)) => (Message::Binary(record::close(code)), true),
+            Some(Next::Close(code)) => {
+                let Ok(proof) = KaigiHubCloseV1::sign(&opening, challenge, code, hub.identity.key())
+                    .and_then(|proof| proof.encode_wire())
+                else {
+                    // A failed signer cannot issue an authenticated reason.
+                    return;
+                };
+                (Message::Binary(record::message(Kind::HubClose, &proof)), true)
+            }
         };
         let sent = timeout(limits.stall_timeout, sink.send(message)).await;
         if !matches!(sent, Ok(Ok(()))) {

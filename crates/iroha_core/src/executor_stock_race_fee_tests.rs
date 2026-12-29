@@ -9,18 +9,18 @@ use iroha_data_model::{
     account::AccountController,
     execution_proofs::{ExecutionProofEnvelopeV1, ExecutionPublicInputsV1},
     game::{
-        GameAccessV1, GameCheckpointV1, GameCommitmentSetV1, GameInputCommitmentV1, GameManifestV1,
-        GameOutcomeV1, GamePayoutPolicyV1, GameSlotSignatureV1, SignedStockCheckpointV1,
-        stock_replay_profile_id_v1,
+        GameAccessV1, GameCheckpointV1, GameCommitmentSetV1, GameInputCommitmentV1,
+        GameInputRevealV1, GameManifestV1, GameOutcomeV1, GamePayoutPolicyV1, GameSlotSignatureV1,
+        SignedStockCheckpointV1, stock_replay_profile_id_v1,
     },
     isi::game::{
         AdvanceGameDeadlineV1, ChallengeGameSessionV1, ClaimGamePayoutV1, CommitGameInputsV1,
         CommitStockCheckpointV1, ExpireGameSessionV1, JoinGameSessionV1, OpenGameSessionV1,
-        SettleStockSessionV1, StartGameSessionV1,
+        RevealGameInputsV1, SettleStockSessionV1, StartGameSessionV1,
     },
     nexus::{
         FeeSponsorBudgetCounter, FeeSponsorEnrollment, FeeSponsorProgram, FeeSponsorVault,
-        STOCK_RACE_FEE_CAP, STOCK_RACE_REPLAY_MAX_GAS, STOCK_RACE_STEP_MAX_GAS,
+        STOCK_RACE_FEE_CAP, STOCK_RACE_REPLAY_MAX_GAS, STOCK_RACE_STEP_MAX_GAS, StockRaceFeeError,
         StockRaceSponsorLimits, check_stock_race_tariff, max_race_fee, max_replay_fee,
         stock_race_sponsor_revision, stock_race_tariff, stock_race_wire_ids,
     },
@@ -132,18 +132,33 @@ fn largest_steps(asset: &AssetDefinitionId, owner: &AccountId) -> [InstructionBo
     ]
 }
 
-fn dispute_steps() -> [InstructionBox; 3] {
+fn dispute_steps() -> [InstructionBox; 5] {
     let id = session();
-    [
-        ChallengeGameSessionV1::new(id, 0, 0, signature()).into(),
+    let commit = |start_tick| {
         CommitGameInputsV1::new(GameInputCommitmentV1 {
             session_id: id,
             epoch: 0,
-            start_tick: 0,
+            start_tick,
             slot: 0,
             commitment: id,
             signature: signature(),
         })
+        .into()
+    };
+    [
+        ChallengeGameSessionV1::new(id, 0, 0, signature()).into(),
+        commit(0),
+        commit(8_094),
+        RevealGameInputsV1 {
+            reveal: GameInputRevealV1 {
+                session_id: id,
+                epoch: 0,
+                start_tick: 8_094,
+                slot: 0,
+                payload: vec![0; 12],
+                salt: id,
+            },
+        }
         .into(),
         AdvanceGameDeadlineV1::new(id).into(),
     ]
@@ -165,11 +180,12 @@ impl Fixture {
         let (driver, _) = gen_account_in("fee_quote");
         let (id, value) = Account::new(driver.clone()).build(&funded).into_key_value();
         world.accounts.insert(id, value);
-        let shipped = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
-        nexus.fees.base_fee = shipped.base_fee;
-        nexus.fees.per_byte_fee = shipped.per_byte_fee;
-        nexus.fees.per_instruction_fee = shipped.per_instruction_fee;
-        nexus.fees.per_gas_unit_fee = shipped.per_gas_unit_fee;
+        // The Stock terms preserve the root's base and byte rates. Start from
+        // the same zero-byte-price policy as the Taira tariff authoring tests.
+        nexus.fees.base_fee = Quantity::zero();
+        nexus.fees.per_byte_fee = Quantity::zero();
+        nexus.fees.per_instruction_fee = "0.001".parse().unwrap();
+        nexus.fees.per_gas_unit_fee = "0.00005".parse().unwrap();
         assert!(check_stock_race_tariff(&nexus.fees).is_err());
         nexus.fees = stock_race_tariff(nexus.fees).unwrap();
         author_component_fee_policy(&world, &nexus.fees);
@@ -284,6 +300,16 @@ impl Fixture {
 }
 
 #[test]
+fn stock_tariff_refuses_the_default_genesis_byte_price() {
+    let policy = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    assert!(check_stock_race_tariff(&policy).is_err());
+    assert!(matches!(
+        stock_race_tariff(policy),
+        Err(StockRaceFeeError::AboveWalletLimit { .. })
+    ));
+}
+
+#[test]
 fn stock_race_bounds_cover_the_compiled_gas_schedule() {
     let fixture = Fixture::new("10");
     let steps = largest_steps(&fixture.nexus.fees.fee_asset_id, &fixture.driver);
@@ -314,12 +340,17 @@ fn stock_race_bounds_cover_the_compiled_gas_schedule() {
     }
     // All seven steps include a race that starts and one that expires.
     assert!(total <= max_race_fee(&fixture.nexus.fees).unwrap());
-    for step in dispute_steps() {
+    // Commits and reveals pay for the record at their starting tick. The
+    // challenge and deadline reserve a full race even at the first tick.
+    let expected = [5_984, 584, 5_980, 5_855, 5_859];
+    for (step, expected_gas) in dispute_steps().into_iter().zip(expected) {
         let id = iroha_data_model::isi::instruction_wire_id(&step).unwrap();
         assert!(!ids.contains(&id));
-        assert_eq!(
-            gas::meter_instruction(&step, &gas::DEFAULT_ZK_GAS).unwrap(),
-            32_000
+        let used = gas::meter_instruction(&step, &gas::DEFAULT_ZK_GAS).unwrap();
+        assert_eq!(used, expected_gas, "{id}");
+        assert!(
+            used + record <= 32_000,
+            "{id} exceeds the forced-step bound"
         );
     }
 }
@@ -379,12 +410,13 @@ fn stock_race_sponsor_pays_for_enrolled_drivers_and_race_steps_only() {
             Err(FeeRejectionCode::OperationNotAllowed)
         );
     }
-    // Several replays in one transaction exceed the limit for a transaction.
+    // Eighty settlements cost at least 0.008 XOR in instruction fees alone,
+    // above the 0.0076 XOR per-transaction budget even before metering gas.
     assert_eq!(
         fixture.quote(
             &fixture.driver,
             true,
-            [fixture.step(4), fixture.step(4), fixture.step(4)]
+            std::iter::repeat_n(fixture.step(4), 80)
         ),
         Err(FeeRejectionCode::ProgramTransactionLimitExceeded)
     );

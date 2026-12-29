@@ -6,6 +6,10 @@
 //! implementation has. The memo recognizes both by value, so it changes no definition, identity
 //! or error: a descriptor it does not hold is validated and hashed as before.
 
+use std::sync::Arc;
+
+use rayon::prelude::*;
+
 use super::*;
 
 /// Identity lists and identities of the descriptors published so far in one build.
@@ -13,6 +17,8 @@ use super::*;
 pub(super) struct BuildMemo {
     lists: BTreeSet<DefinitionIds>,
     identities: BTreeMap<DefinitionDescriptorV1, DefinitionId>,
+    // A private pool must not initialize the node's global scheduler before it is configured.
+    workers: OnceLock<Option<Arc<rayon::ThreadPool>>>,
 }
 
 impl BuildMemo {
@@ -35,6 +41,65 @@ impl BuildMemo {
         Ok(id)
     }
 
+    /// Resolve independent service replacements against one snapshot of the memo. Keep
+    /// interning and insertion on the caller. Only the pure descriptor checks, canonical
+    /// encodings and hashes run on workers, and the first error is always in input order.
+    fn identify_batch(
+        &mut self,
+        descriptors: &mut [DefinitionDescriptorV1],
+    ) -> Result<Vec<DefinitionId>, DefinitionError> {
+        if descriptors.len() < 8 {
+            return descriptors
+                .iter_mut()
+                .map(|item| self.identify(item))
+                .collect();
+        }
+        let workers = self.workers.get_or_init(|| {
+            // Several validator processes can be cold-starting on the same host.
+            let count = std::thread::available_parallelism().ok()?.get().min(6);
+            (count > 1).then_some(())?;
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(count)
+                .thread_name(|i| format!("catalog-{i}"))
+                .build()
+                .ok()
+                .map(Arc::new)
+        });
+        let Some(pool) = workers else {
+            return descriptors
+                .iter_mut()
+                .map(|item| self.identify(item))
+                .collect();
+        };
+        let pool = Arc::clone(pool);
+        for descriptor in &mut *descriptors {
+            for list in lists(descriptor) {
+                self.share(list);
+            }
+        }
+        let identities = &self.identities;
+        let results: Vec<_> = pool.install(|| {
+            descriptors
+                .par_iter()
+                .map(|descriptor| match identities.get(descriptor) {
+                    Some(&id) => Ok((id, false)),
+                    None => descriptor.id().map(|id| (id, true)),
+                })
+                .collect()
+        });
+        descriptors
+            .iter()
+            .zip(results)
+            .map(|(descriptor, result)| {
+                let (id, fresh) = result?;
+                if fresh {
+                    self.identities.insert(descriptor.clone(), id);
+                }
+                Ok(id)
+            })
+            .collect()
+    }
+
     /// Replace `list` by the equal list an earlier descriptor holds, if there is one.
     fn share(&mut self, list: &mut DefinitionIds) {
         if let Some(held) = self.lists.get(list) {
@@ -42,6 +107,26 @@ impl BuildMemo {
         } else {
             self.lists.insert(list.clone());
         }
+    }
+}
+
+impl ReleaseCatalog {
+    /// Publish a frozen set of independent projections. Their callers still choose the
+    /// original owner order, including when several owners project to the same identity.
+    pub(super) fn publish_projections(
+        &mut self,
+        mut descriptors: Vec<DefinitionDescriptorV1>,
+    ) -> Result<Vec<DefinitionId>, CatalogError> {
+        let Some(memo) = &mut self.memo else {
+            return descriptors
+                .into_iter()
+                .map(|item| self.publish(item))
+                .collect();
+        };
+        let ids = memo.identify_batch(&mut descriptors)?;
+        self.definitions
+            .extend(ids.iter().copied().zip(descriptors));
+        Ok(ids)
     }
 }
 
@@ -137,6 +222,34 @@ mod tests {
                 assert!(list.shares_storage_with(memo.lists.get(list).unwrap()));
             }
         }
+    }
+
+    #[test]
+    fn batch_matches_serial_ids_and_preserves_the_first_error() {
+        let mut batch: Vec<_> = (0..36)
+            .map(|i| implementation(&format!("iroha.test.m{}", i % 12), &[1, 4, 8]))
+            .collect();
+        let mut serial = BuildMemo::default();
+        let expected: Vec<_> = batch
+            .iter_mut()
+            .map(|d| serial.identify(d).unwrap())
+            .collect();
+        let mut memo = BuildMemo::default();
+        for _ in 0..2 {
+            assert_eq!(memo.identify_batch(&mut batch).unwrap(), expected);
+            assert_eq!(memo.identities, serial.identities);
+            assert_eq!(memo.lists, serial.lists);
+        }
+        assert_eq!(memo.identify_batch(&mut batch[..1]).unwrap(), expected[..1]);
+        batch[5] = implementation("iroha.test.unsorted", &[3, 1]);
+        batch[17] = implementation("", &[1, 3]);
+        let first = batch[5].id().unwrap_err();
+        assert_ne!(first, batch[17].id().unwrap_err());
+        assert_eq!(memo.identify_batch(&mut batch), Err(first.clone()));
+        let mut single = BuildMemo::default();
+        single.workers.set(None).unwrap();
+        assert_eq!(single.identify_batch(&mut batch), Err(first));
+        assert_eq!(memo.identities, serial.identities);
     }
 
     #[test]

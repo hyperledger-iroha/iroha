@@ -1450,7 +1450,10 @@ enum HistoryStart {
     /// The original tip: source work is deterministic, as on-chain readers require.
     Tip,
     /// The nearest node-local checkpoint above the interval; off-chain readers only.
-    Checkpoint,
+    Checkpoint {
+        /// Inclusive lower bound of the off-chain page, zero for all readable history.
+        lowest: u64,
+    },
 }
 /// Where a history walk resumes.
 #[derive(Debug, Clone, Copy)]
@@ -1595,10 +1598,21 @@ fn walk_committed_transaction_carriers(
         // CONSENSUS RULE CHANGE: a general walk ends at the first block this release can read.
         // The limit is 1 on every network without the signed Taira boundary.
         let readable = state_ro.kura().first_readable_height();
-        let Some(last) = NonZeroUsize::new(maximum_height).filter(|last| *last >= readable) else {
+        // Respect the collection floor before admitting a frame. A visitor cannot
+        // stop a read of an older carrier once authentication has already begun.
+        let first = match start {
+            HistoryStart::Tip => readable,
+            HistoryStart::Checkpoint { lowest } => {
+                let Ok(lowest) = usize::try_from(lowest) else {
+                    return Ok(true);
+                };
+                NonZeroUsize::new(lowest).map_or(readable, |height| height.max(readable))
+            }
+        };
+        let Some(last) = NonZeroUsize::new(maximum_height).filter(|last| *last >= first) else {
             return Ok(true);
         };
-        (readable, last)
+        (first, last)
     };
     // This query-owned callback returns semantic query outcomes, including its query
     // work limit. Declare that at the source bridge rather than inferring locality from
@@ -1654,7 +1668,7 @@ fn walk_committed_transaction_carriers(
         HistoryStart::Tip => {
             history.visit_executed_backwards_until(first, last, before_read, visit_receipt)
         }
-        HistoryStart::Checkpoint => history.visit_executed_backwards_from_checkpoints(
+        HistoryStart::Checkpoint { .. } => history.visit_transaction_page_from_checkpoints(
             first,
             last,
             before_read,
@@ -1831,7 +1845,7 @@ pub fn visit_committed_transaction_page(
         &CompoundPredicate::PASS,
         (
             TransactionHistoryAnchor::capture(state_ro),
-            HistoryStart::Checkpoint,
+            HistoryStart::Checkpoint { lowest: 0 },
             resume.map(HistoryResume::Before),
         ),
         Some(read_budget),
@@ -1878,6 +1892,9 @@ pub fn visit_committed_transaction_page(
 /// Visit borrowed finalized Network inputs and results for an off-chain history page.
 ///
 /// `read_budget` retains the actual off-chain caller's physical and decoder custody.
+/// The page starts strictly before `resume` and includes the carrier at `lowest`.
+/// Zero selects all readable history. A cursor already below that interval returns
+/// [`TransactionHistoryPageEnd::Exhausted`] without reading a carrier.
 /// This uses the same checkpoint-rooted authentication, complete source/output
 /// validation, source-byte admission and carrier work limits as the proof-bearing
 /// history visitor. No Merkle proof DTO is constructed, encoded or cloned: the
@@ -1897,6 +1914,7 @@ pub fn visit_borrowed_committed_transaction_page(
     state_ro: &impl StateReadOnly,
     read_budget: &CanonicalHistoryReadBudget,
     resume: Option<TransactionHistoryPosition>,
+    lowest: u64,
     max_projection_work: u64,
     max_history_bytes: u64,
     mut completed_block: impl FnMut(u64),
@@ -1920,7 +1938,7 @@ pub fn visit_borrowed_committed_transaction_page(
         state_ro,
         (
             TransactionHistoryAnchor::capture(state_ro),
-            HistoryStart::Checkpoint,
+            HistoryStart::Checkpoint { lowest },
             resume.map(HistoryResume::Before),
         ),
         Some(read_budget),
@@ -3226,6 +3244,7 @@ pub(crate) mod tests {
             &fixture.state.view(),
             &history_page_read_budget(),
             None,
+            0,
             1_000,
             TRANSACTION_HISTORY_MAX_BYTES,
             |_| {},
@@ -3252,6 +3271,7 @@ pub(crate) mod tests {
                     &view,
                     &budget,
                     None,
+                    0,
                     1_000,
                     TRANSACTION_HISTORY_MAX_BYTES,
                     |_| {},
@@ -3333,6 +3353,7 @@ pub(crate) mod tests {
             &view,
             &history_page_read_budget(),
             None,
+            0,
             1_000,
             TRANSACTION_HISTORY_MAX_BYTES,
             |height| completed.push(height),
@@ -3388,6 +3409,7 @@ pub(crate) mod tests {
             &view,
             &history_page_read_budget(),
             None,
+            0,
             1_000,
             TRANSACTION_HISTORY_MAX_BYTES,
             |height| stopped_completions.push(height),
@@ -3408,6 +3430,7 @@ pub(crate) mod tests {
                 &view,
                 &history_page_read_budget(),
                 resume,
+                0,
                 1_000,
                 TRANSACTION_HISTORY_MAX_BYTES,
                 |_| {},
@@ -3440,6 +3463,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn borrowed_transaction_history_honours_the_inclusive_floor_before_io() {
+        let store = crate::kura::tests::CanonicalQueryStore::from_chain(native_query_chain(3, 0));
+        store.corrupt_body(NonZeroUsize::new(2).unwrap());
+        let view = store.state.view();
+        let page = |lowest, height, index| {
+            store.kura.history_checkpoints().clear();
+            store.kura.reset_canonical_query_reads_for_test();
+            let mut completed = Vec::new();
+            let mut rows = Vec::new();
+            let end = visit_borrowed_committed_transaction_page(
+                &view,
+                &history_page_read_budget(),
+                TransactionHistoryPosition::new(height, index),
+                lowest,
+                1_000,
+                TRANSACTION_HISTORY_MAX_BYTES,
+                |height| completed.push(height),
+                |_, _, position, _| {
+                    rows.push((position.height(), position.block_index()));
+                    ControlFlow::Continue(())
+                },
+            );
+            (end, completed, rows)
+        };
+
+        // A cold one-block request still authenticates the tip. Its immediate
+        // predecessor is outside the interval and must never consume the budget.
+        let (end, completed, rows) = page(3, 4, 0);
+        assert_eq!(end.unwrap(), TransactionHistoryPageEnd::Exhausted);
+        assert_eq!(completed, [3]);
+        assert_eq!(rows, [(3, 1), (3, 0)]);
+        assert_eq!(
+            store.kura.canonical_query_reads_for_test(),
+            (2, store.wire_bytes([4, 3]))
+        );
+
+        let (end, completed, rows) = page(3, 3, 1);
+        assert_eq!(end.unwrap(), TransactionHistoryPageEnd::Exhausted);
+        assert_eq!(completed, [3]);
+        assert_eq!(rows, [(3, 0)]);
+        let (end, completed, rows) = page(3, 3, 0);
+        assert_eq!(end.unwrap(), TransactionHistoryPageEnd::Exhausted);
+        assert!(completed.is_empty() && rows.is_empty());
+        assert_eq!(store.kura.canonical_query_reads_for_test(), (0, 0));
+
+        // A corrupt selected block or a broken link above the selected range
+        // remains an error, even when the requested body itself is intact.
+        for (lowest, height) in [(2, 3), (1, 2)] {
+            let (end, completed, rows) = page(lowest, height, 0);
+            assert!(matches!(
+                end,
+                Err(ExecutionAttemptError::Rejected(
+                    QueryExecutionFail::Conversion(_)
+                ))
+            ));
+            assert!(completed.is_empty() && rows.is_empty());
+        }
+    }
+
+    #[test]
     fn borrowed_transaction_history_charges_source_work_and_bytes_before_io() {
         let fixture = canonical_query_fixture();
         let view = fixture.state.view();
@@ -3449,6 +3532,7 @@ pub(crate) mod tests {
                     &view,
                     &history_page_read_budget(),
                     None,
+                    0,
                     work,
                     bytes,
                     |_| {},
@@ -3466,6 +3550,7 @@ pub(crate) mod tests {
                 &view,
                 &history_page_read_budget(),
                 None,
+                0,
                 1_000,
                 1,
                 |_| {},
@@ -3480,6 +3565,7 @@ pub(crate) mod tests {
                 &view,
                 &history_page_read_budget(),
                 TransactionHistoryPosition::new(3, 0),
+                0,
                 1,
                 TRANSACTION_HISTORY_MAX_BYTES,
                 |_| {},
@@ -3498,6 +3584,7 @@ pub(crate) mod tests {
                 &view,
                 &history_page_read_budget(),
                 resume,
+                0,
                 5,
                 TRANSACTION_HISTORY_MAX_BYTES,
                 |_| {},
@@ -3529,6 +3616,7 @@ pub(crate) mod tests {
             &view,
             &history_page_read_budget(),
             None,
+            0,
             1_000,
             TRANSACTION_HISTORY_MAX_BYTES,
             |_| {},
@@ -4234,3 +4322,6 @@ mod canonical_network_query_tests;
 
 #[cfg(test)]
 mod native_carrier_reader_tests;
+
+#[cfg(test)]
+mod taira_history_tests;

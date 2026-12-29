@@ -58,6 +58,7 @@ mod tests {
             Kind::HubNonce,
             Kind::Revocation,
             Kind::Close,
+            Kind::HubClose,
         ] {
             let longest = message(kind, &vec![0; kind.max_body_bytes()]);
             assert!(longest.len() <= MAX_MESSAGE_BYTES, "{kind:?}");

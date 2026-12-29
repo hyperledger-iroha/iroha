@@ -1517,16 +1517,7 @@ impl OwnerDirectory {
         name: impl AsRef<OsStr>,
         original: &File,
     ) -> io::Result<()> {
-        let before = FileSnapshot::of(original, false)?;
-        let named = self
-            .open_regular_optional(name)?
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        if before != FileSnapshot::of(&named, false)?
-            || before != FileSnapshot::of(original, false)?
-        {
-            return Err(changed());
-        }
-        self.revalidate()
+        self.require_same_file(name.as_ref(), original, false)
     }
 
     /// Recheck an original private lock descriptor against this directory's current name.
@@ -1537,12 +1528,30 @@ impl OwnerDirectory {
     /// # Errors
     /// Refuses changed lock identity, unsafe private custody and native observation errors.
     pub fn require_same_lock(&self, name: impl AsRef<OsStr>, original: &File) -> io::Result<()> {
-        let before = FileSnapshot::of(original, true)?;
-        self.require_same_regular_file(name, original)?;
-        if before != FileSnapshot::of(original, true)? {
-            return Err(changed());
-        }
-        self.revalidate()
+        self.require_same_file(name.as_ref(), original, true)
+    }
+
+    // One native name lookup, with the complete ancestry checked on both sides.
+    // There is no intervening caller or suspension. Apply the caller's custody
+    // policy to *both* descriptors and check the exit even on lookup failure.
+    fn require_same_file(&self, name: &OsStr, original: &File, private: bool) -> io::Result<()> {
+        let before = FileSnapshot::of(original, private)?;
+        let name = checked_name(name)?;
+        self.revalidate()?;
+        let result = (|| {
+            let named = self
+                .inner
+                .open_regular_native(name)?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            if before != FileSnapshot::of(&named, private)?
+                || before != FileSnapshot::of(original, private)?
+            {
+                return Err(changed());
+            }
+            Ok(named)
+        })();
+        self.revalidate()?;
+        result.map(drop)
     }
 
     /// Remove a private abandoned staging file through this original directory.

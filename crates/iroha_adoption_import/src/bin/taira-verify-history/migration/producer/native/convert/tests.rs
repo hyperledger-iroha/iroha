@@ -547,8 +547,8 @@ fn open_money_is_checked_before_the_archive_and_before_any_table() {
 }
 
 /// The real case: 52.12 and 1 are open. Without a list the text of the money check arrives here
-/// unchanged. With the exact amounts, from the file or signed, the conversion goes on to the
-/// archive, which does not exist.
+/// unchanged. With the exact amounts, from the file or signed, the next check refuses
+/// the missing account tables in this money-only fixture.
 #[cfg(unix)]
 #[test]
 fn open_money_stops_the_conversion_unless_its_exact_amount_is_accepted() {
@@ -580,7 +580,7 @@ fn open_money_stops_the_conversion_unless_its_exact_amount_is_accepted() {
     let rows = fixture::file(&fixture::exact());
     publish(&root.join(offline_money::RECORD), rows.as_bytes()).unwrap();
     let text = first();
-    assert!(!text.contains("offline_money"), "{text}");
+    assert_eq!(text, "source_state_refused=18");
 
     // The file still accepts both amounts. The signed list decides, and it is empty.
     let again = |rows| {
@@ -590,7 +590,7 @@ fn open_money_stops_the_conversion_unless_its_exact_amount_is_accepted() {
     let text = again(Vec::new());
     assert!(text.starts_with(open), "{text}");
     let text = again(fixture::exact());
-    assert!(!text.contains("offline_money"), "{text}");
+    assert_eq!(text, "source_state_refused=18");
 }
 
 /// The seat of a rehearsal, from the environment. No path or height is in the code.

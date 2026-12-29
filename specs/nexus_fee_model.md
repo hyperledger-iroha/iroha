@@ -371,15 +371,16 @@ settlement paths.
 
 ## Stock race terms
 
-A Stock race moves small stakes and replays a large public input. At the shipped
-rates (0.001 XOR per instruction and 0.00005 XOR per gas unit) one settlement
-costs about 61 XOR, whatever the stake. `iroha_data_model::nexus` therefore
-defines two governed records for a Global root:
+A Stock race moves small stakes and replays a large public input. Its fee
+depends on the root's committed prices and the work and bytes charged.
+`iroha_data_model::nexus` defines two governed records for a Global root.
 
-- `stock_race_tariff` lowers the instruction rate to 0.0001 XOR and the gas rate
-  to 0.000000005 XOR. It keeps every other field of the current policy. An
-  account without a sponsor can then settle, claim and answer a full dispute for
-  less than the 1 XOR that it can win.
+- `stock_race_tariff` sets the instruction rate to 0.0001 XOR and the gas rate
+  to 0.000000005 XOR. It keeps every other field of the current policy.
+  With zero base and byte fees, the maximum replay charge is 0.0076 XOR.
+  The helper refuses a policy if a replay can exceed the wallet limit or a
+  full dispute can consume the 1 XOR a driver stands to win. The default
+  genesis byte rate alone exceeds the wallet limit for a maximum-size replay.
 - `stock_race_sponsor_revision` builds an `enrolled_only` program revision for
   Open, Join, Start, Checkpoint, Settle, Claim and Expire. Its budgets are whole
   races at the current rates. Forced dispute steps are left out, because a driver

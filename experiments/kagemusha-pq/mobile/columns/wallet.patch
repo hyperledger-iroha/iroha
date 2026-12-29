@@ -1,0 +1,106 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,6 +10,8 @@
+ mod auth;
+ mod authorization;
+ mod codec;
++mod column_packet;
++pub use column_packet::read_equation;
+ pub mod grant;
+ mod history;
+ pub mod journal;
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -245,6 +245,11 @@
+ }
+
+ fn execute() -> Result<()> {
++    if env::args_os().len() == 2
++        && env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("check-column-equation"))
++    {
++        return kagemusha_pq_recursive::read_equation();
++    }
+     let args = env::args().skip(1).collect::<Vec<_>>();
+     let arguments = args.iter().map(String::as_str).collect::<Vec<_>>();
+     let (engine, counts) = match arguments.as_slice() {
+--- a/src/recursive/whole/point.rs
++++ b/src/recursive/whole/point.rs
+@@ -435,6 +435,10 @@
+ }
+ fn check_private(v: &Secret, t: &Tape, c: &Claim) -> Result<()> {
+     v.encoded.corresponds(&v.words)?;
++    ensure!(
++        v.columns.same(&v.encoded.0, v.encoded.digest(&v.salt)),
++        "column source"
++    );
+     ensure!(t.digest == v.digest(), "different encoded vector");
+     ensure!(
+         v.encoded.value(&c.point) == c.value,
+@@ -455,6 +459,7 @@
+     let local = timer.elapsed().as_micros();
+     independent(q, &msg, &claim)?;
+     let independent_us = timer.elapsed().as_micros() - local;
++    super::columns::audit(p, t, q, v, &recovered.0, &claim.point, claim.value)?;
+     #[cfg(test)]
+     {
+         for j in [0, 1, 2 * BITS - 4, COUNT - 1] {
+--- a/src/recursive/whole.rs
++++ b/src/recursive/whole.rs
+@@ -27,6 +27,7 @@
+ use sha2::{Digest, Sha384};
+ use std::{array::from_fn, time::Instant};
+ use zeroize::{Zeroize, Zeroizing};
++mod columns;
+ mod point;
+ type E = QuadraticExtension<F>;
+ type Fs = Challenger<F, H>;
+@@ -213,6 +214,7 @@
+ }
+
+ struct Secret {
++    columns: columns::Columns,
+     encoded: point::Encoded,
+     salt: Zeroizing<[u8; 32]>,
+     words: Vec<F>,
+@@ -226,26 +228,29 @@
+ }
+ impl Secret {
+     fn new(v: impl ExactSizeIterator<Item = F>) -> Result<Self> {
+-        let mut secret = Self {
+-            encoded: point::Encoded(Vec::new()),
+-            salt: Zeroizing::new([0; 32]),
+-            words: Vec::with_capacity(v.len() + 2 * MASKS),
+-        };
+-        getrandom::fill(&mut *secret.salt).map_err(|_| anyhow::anyhow!("salt entropy"))?;
++        let mut words = point::Encoded(Vec::with_capacity(v.len() + 2 * MASKS));
++        let mut salt = Zeroizing::new([0; 32]);
++        getrandom::fill(&mut *salt).map_err(|_| anyhow::anyhow!("salt entropy"))?;
+         let mut rng =
+             ChaCha20Rng::try_from_rng(&mut SysRng).map_err(|_| anyhow::anyhow!("mask entropy"))?;
+-        secret.words.extend(v);
++        words.0.extend(v);
+         for _ in 0..MASKS {
+-            secret.words.extend(E::sample(&mut rng).0);
+-        }
+-        secret.encoded = point::Encoded::sample(&secret.words, &mut rng)?;
+-        Ok(secret)
++            words.0.extend(E::sample(&mut rng).0);
++        }
++        let encoded = point::Encoded::sample(&words.0, &mut rng)?;
++        let columns = columns::Columns::commit(&encoded.0, encoded.digest(&salt))?;
++        Ok(Self {
++            columns,
++            encoded,
++            salt,
++            words: std::mem::take(&mut words.0),
++        })
+     }
+     fn mask(&self, i: usize) -> E {
+         let j = self.words.len() - 2 * MASKS + 2 * i;
+         QuadraticExtension([self.words[j], self.words[j + 1]])
+     }
+     fn digest(&self) -> [F; 8] {
+-        self.encoded.digest(&self.salt)
++        self.columns.seal()
+     }
+ }

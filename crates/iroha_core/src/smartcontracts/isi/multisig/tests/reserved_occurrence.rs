@@ -29,10 +29,14 @@ fn multisig_occurrence_reserved_at_the_cut_is_refused_under_both_names() {
         ] = [0x81, 0x82, 0x83].map(proposal);
         let (old, new) = (foreign(1), foreign(2));
         let names = [old, as_mapped, as_original, new];
-        // An unknown name is only not found.
+        // An absent row and a reserved name share the same public query error text.
         for id in &names {
             let absent = proposal_state(tx, account, id).unwrap_err();
-            assert_ne!(absent.to_string(), invalid_proposal_binding().to_string());
+            assert_eq!(
+                absent,
+                ValidationFail::QueryFailed(QueryExecutionFail::NotFound)
+            );
+            assert_ne!(absent, invalid_proposal_binding());
         }
         let table = taira_reservation_rows(&BTreeMap::from([
             (hash(&old), (hash(&as_mapped), Hash::from(instructions))),
@@ -60,7 +64,7 @@ fn multisig_occurrence_reserved_at_the_cut_is_refused_under_both_names() {
                 execute_cancel(tx, account, &cancellation).unwrap_err(),
                 proposal_state(tx, account, &id).unwrap_err(),
             ] {
-                assert_eq!(refusal.to_string(), invalid_proposal_binding().to_string());
+                assert_eq!(refusal, invalid_proposal_binding());
             }
             assert!(!fee_proposal_key_is_unused(&tx.world, account, &id));
         }
@@ -134,10 +138,13 @@ fn refuse_every_act(
             execute_cancel(tx, account, &cancellation).unwrap_err(),
             prune_expired(tx, account, &id, account).unwrap_err(),
         ] {
-            assert_eq!(refusal.to_string(), invalid_proposal_binding().to_string());
+            assert_eq!(refusal, invalid_proposal_binding());
         }
         assert!(!fee_proposal_key_is_unused(&tx.world, account, &id));
-        assert!(read_pending_fee_proposal(&tx.world, account, &id, &hash, 0).is_err());
+        assert!(matches!(
+            read_pending_fee_proposal(&tx.world, account, &id, &hash, 0),
+            Err(Attempt::Rejected(refusal)) if refusal == invalid_proposal_binding()
+        ));
     }
     // An invalidation finds no open proposal, so it closes none a second time.
     let invalidated = invalidate_outstanding_proposals(tx, account).unwrap();
@@ -205,15 +212,24 @@ fn a_carried_proposal_of_a_replaced_controller_cannot_run_and_blocks_both_names(
         for (nonce, id) in carried.nonces.into_iter().zip(carried.names) {
             // Nobody can act for an account that is not registered.
             let again = MultisigPropose::new(replaced.clone(), nonce, inner.clone(), None);
-            assert!(execute_propose(tx, first, &again).is_err());
             let approval = MultisigApprove::new(replaced.clone(), id, hash);
-            assert!(execute_approve(tx, first, &approval).is_err());
             let cancellation = MultisigCancel::new(replaced.clone(), id, hash);
-            assert!(execute_cancel(tx, &replaced, &cancellation).is_err());
+            for refusal in [
+                execute_propose(tx, first, &again).unwrap_err(),
+                execute_approve(tx, first, &approval).unwrap_err(),
+                execute_cancel(tx, &replaced, &cancellation).unwrap_err(),
+            ] {
+                assert_eq!(
+                    refusal,
+                    ValidationFail::InstructionFailed(InstructionExecutionError::Find(
+                        FindError::Account(replaced.clone())
+                    ))
+                );
+            }
             // The account with the new controller finds no proposal under these names either.
             let approval = MultisigApprove::new(account.clone(), id, hash);
             let refusal = execute_approve(tx, first, &approval).unwrap_err();
-            assert_eq!(refusal.to_string(), invalid_proposal_binding().to_string());
+            assert_eq!(refusal, invalid_proposal_binding());
         }
         assert_eq!(contract_state_rows(tx), before);
         let registration = MultisigRegister::new(replaced.clone(), None, policy);
@@ -247,7 +263,10 @@ fn a_carried_direct_cancellation_cannot_run_and_blocks_both_names() {
         let wrapper = MultisigPropose::new(account.clone(), nonce, cancel.clone(), None);
         execute_propose(tx, first, &wrapper).unwrap();
         let approval = MultisigApprove::new(account.clone(), id, HashOf::new(&cancel));
-        assert!(execute_approve(tx, second, &approval).is_err());
+        assert_eq!(
+            execute_approve(tx, second, &approval).unwrap_err(),
+            invalid_proposal_binding()
+        );
         let closed = multisig_proposal_terminal_state_key(account, &carried.names[0]);
         assert!(tx.world.smart_contract_state.get(&closed).is_none());
     });

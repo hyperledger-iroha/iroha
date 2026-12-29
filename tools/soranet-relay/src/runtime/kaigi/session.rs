@@ -16,7 +16,7 @@ use futures_util::{
 use iroha_data_model::soranet::{
     Digest32,
     kaigi_route::{
-        KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteOpenV1,
+        KaigiHubCloseV1, KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteOpenV1,
         KaigiRouteRecordKindV1 as Kind, KaigiRouteRevocationV1,
     },
 };
@@ -62,6 +62,8 @@ pub(super) struct Session<'a, W, R> {
     /// The hub's last message, or the last time this relay came back to reading from it.
     heard: Instant,
     remaining: u64,
+    /// A hub-signed terminal record, forwarded unchanged to the holder for independent verification.
+    hub_close: Option<Bytes>,
 }
 impl<'a, W, R> Session<'a, W, R>
 where
@@ -95,6 +97,7 @@ where
             progressed: now,
             heard: now,
             remaining: 0,
+            hub_close: None,
             route,
         }
     }
@@ -270,7 +273,7 @@ where
                 self.circuit.routes.metrics.kaigi().record_to_hub(charged?);
                 Ok(())
             }
-            Kind::Close | Kind::Accepted | Kind::HubNonce | Kind::HubOpen => Err(End::PROTOCOL),
+            Kind::Close | Kind::Accepted | Kind::HubNonce | Kind::HubOpen | Kind::HubClose => Err(End::PROTOCOL),
         }
     }
 
@@ -313,9 +316,22 @@ where
             }
             Kind::Close => Err(End::new(
                 Close::from_u8(body[0]).ok_or(End::HUB_PROTOCOL)?,
-                "hub_closed",
+                "unsigned_close",
             )),
-            Kind::Frame | Kind::Open | Kind::HubOpen => Err(End::HUB_PROTOCOL),
+            Kind::HubClose if self.live.is_some() => {
+                let proof = KaigiHubCloseV1::decode_wire(body).map_err(|_| End::HUB_PROTOCOL)?;
+                let opening = self.route.open.ticket.digest().map_err(|_| End::HUB_PROTOCOL)?;
+                // Check the signature and one-use ticket here. Only the holder additionally
+                // binds the challenge to the hello it answered. A relay never parses that frame.
+                let code = proof.verify(
+                    &self.route.open.grant.body.hub_public_key,
+                    &opening,
+                    &proof.challenge,
+                ).map_err(|_| End::HUB_PROTOCOL)?;
+                self.hub_close = Some(message.slice(1..));
+                Err(End::new(code, "hub_closed"))
+            }
+            Kind::Frame | Kind::Open | Kind::HubOpen | Kind::HubClose => Err(End::HUB_PROTOCOL),
         }
     }
 
@@ -367,6 +383,7 @@ where
             writer,
             mut to_hub,
             mut from_hub,
+            hub_close,
             ..
         } = self;
         let deadline = Instant::now() + CLOSE_TIMEOUT;
@@ -378,8 +395,14 @@ where
                 while let Some(Ok(_)) = from_hub.next().await {}
             }
         };
+        let member = async {
+            match hub_close {
+                Some(proof) => writer.finish(Kind::HubClose, &proof).await,
+                None => writer.close(code).await,
+            }
+        };
         let (told, _) = tokio::join!(
-            timeout_at(deadline, writer.close(code)),
+            timeout_at(deadline, member),
             timeout_at(deadline, hub)
         );
         matches!(told, Ok(Ok(())))
