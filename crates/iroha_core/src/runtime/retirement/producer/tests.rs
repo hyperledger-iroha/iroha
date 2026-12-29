@@ -644,6 +644,16 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                         Some(missing_alias),
                         "source verification must reach the same unretired alias: {refusal:?}"
                     );
+                    assert!(matches!(
+                        refusal,
+                        source_candidate::CandidateError::Evidence(
+                            crate::execution_attempt::ExecutionAttemptError::Rejected(
+                                crate::runtime::retirement::Error::Invalid(reason)
+                            )
+                        ) if reason == format!(
+                            "reviewed native alias {missing_alias} lacks an original root receipt"
+                        )
+                    ));
                     // The retained native file owner detects changed custody before the digest
                     // comparison. Preserve that original I/O refusal instead of reclassifying it.
                     change_retained_source(

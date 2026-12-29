@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { paddedSessionBase64, sessionByteSource } from "./connectQueueSession.js";
 import { parseStrictLosslessJson } from "./strictLosslessJson.js";
 
 const SCHEMA_VERSION = 1;
@@ -10,88 +11,23 @@ const CONNECT_QUEUE_ROOT_ENV = "IROHA_CONNECT_QUEUE_ROOT";
 const DEFAULT_CONNECT_QUEUE_ROOT = path.join(os.homedir(), ".iroha", "connect");
 
 function bufferFromSessionId(sessionId) {
-  if (sessionId instanceof Uint8Array) {
-    return ensureNonEmptyBytes(Buffer.from(sessionId), "Connect session id");
-  }
-  if (ArrayBuffer.isView(sessionId)) {
-    const view = new Uint8Array(sessionId.buffer, sessionId.byteOffset, sessionId.byteLength);
-    return ensureNonEmptyBytes(Buffer.from(view), "Connect session id");
-  }
-  if (sessionId instanceof ArrayBuffer) {
-    const view = new Uint8Array(sessionId);
-    return ensureNonEmptyBytes(Buffer.from(view), "Connect session id");
-  }
-  if (Array.isArray(sessionId)) {
-    return normalizeByteArray(sessionId, "Connect session id");
-  }
   if (typeof sessionId === "string") {
     const trimmed = sessionId.trim();
-    if (!trimmed) {
-      throw new TypeError("Connect session id must be non-empty");
-    }
-    const decoded = tryDecodeBase64Url(trimmed);
-    return decoded ?? Buffer.from(trimmed, "utf8");
+    if (!trimmed) throw new TypeError("Connect session id must be non-empty");
+    return tryDecodeBase64Url(trimmed) ?? Buffer.from(trimmed, "utf8");
   }
-  if (sessionId && typeof sessionId.length === "number") {
-    return normalizeByteArray(sessionId, "Connect session id");
-  }
-  throw new TypeError("Connect session id must be a string or byte array");
-}
-
-function ensureNonEmptyBytes(bytes, context) {
-  if (bytes.length === 0) {
-    throw new TypeError(`${context} must be non-empty`);
-  }
+  const source = sessionByteSource(sessionId, "Connect session id", TypeError);
+  if (source === null) throw new TypeError("Connect session id must be a string or byte array");
+  const bytes = Buffer.from(source);
+  if (bytes.length === 0) throw new TypeError("Connect session id must be non-empty");
   return bytes;
 }
 
-function normalizeByteArray(value, context) {
-  const bytes = Array.from(value);
-  if (bytes.length === 0) {
-    throw new TypeError(`${context} must be non-empty`);
-  }
-  const normalized = bytes.map((entry, index) => {
-    if (!Number.isInteger(entry) || entry < 0 || entry > 0xff) {
-      throw new TypeError(`${context}[${index}] must be a byte`);
-    }
-    return entry;
-  });
-  return Buffer.from(normalized);
-}
-
 function tryDecodeBase64Url(value) {
-  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
-  let padded = normalized;
-  const paddingIndex = normalized.indexOf("=");
-  if (paddingIndex !== -1) {
-    const head = normalized.slice(0, paddingIndex);
-    const padding = normalized.slice(paddingIndex);
-    if (!/^[0-9A-Za-z+/]*$/.test(head) || !/^={1,2}$/.test(padding)) {
-      return null;
-    }
-    if (normalized.length % 4 !== 0) {
-      return null;
-    }
-  } else {
-    if (!/^[0-9A-Za-z+/]+$/.test(normalized) || normalized.length % 4 === 1) {
-      return null;
-    }
-    const padLength = (4 - (normalized.length % 4)) % 4;
-    padded = normalized + "=".repeat(padLength);
-  }
+  const padded = paddedSessionBase64(value);
+  if (padded === null) return null;
   const decoded = Buffer.from(padded, "base64");
-  if (decoded.toString("base64") !== padded) {
-    return null;
-  }
-  return decoded;
-}
-
-function toBase64Url(buffer) {
-  return Buffer.from(buffer)
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/u, "");
+  return decoded.toString("base64") === padded ? decoded : null;
 }
 
 function connectQueueRootFromConfig(connectConfig) {
@@ -121,7 +57,7 @@ function sessionPaths(sid, options) {
   const bytes = bufferFromSessionId(sid);
   const key = createHash("sha256").update(bytes).digest("hex");
   const directory = path.join(defaultConnectQueueRoot(options), key);
-  return { id: toBase64Url(bytes), directory, statePath: path.join(directory, "state.json") };
+  return { id: bytes.toString("base64url"), directory, statePath: path.join(directory, "state.json") };
 }
 
 export function deriveConnectSessionDirectory(options) {
@@ -200,7 +136,7 @@ function checkSnapshot(snapshot, expectedId) {
   }
   const id = snapshot.session_id_base64;
   const bytes = typeof id === "string" && tryDecodeBase64Url(id);
-  if (!bytes || toBase64Url(bytes) !== id || (expectedId !== undefined && expectedId !== id)) {
+  if (!bytes || bytes.toString("base64url") !== id || (expectedId !== undefined && expectedId !== id)) {
     throw new TypeError("invalid or mismatched Connect queue session_id_base64");
   }
   checkState(snapshot);

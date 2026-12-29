@@ -96,7 +96,7 @@ witness "iroha.instruction.v1::governance::ProposeValidationFeePayoutLifecycle" 
 def changeSet : ChangeSet := ⟨some 55, 1, true, 200, false, [], []⟩
 
 def rt : RT :=
-  ⟨some (⟨10, 0⟩, ⟨20, 0⟩), some (some ([1, 2, 3], 2)), fun _ => false, fun _ => true,
+  ⟨some (⟨10, 0⟩, ⟨20, 0⟩), some (some ([1, 2, 3], 2)), fun _ => false, fun rule _ => rule == .committed,
    10800, fun _ => false, fun _ => [], fun _ => none, 5000⟩
 
 def rc : RuntimeCodec := ⟨fun _ => 1, fun _ => 2⟩

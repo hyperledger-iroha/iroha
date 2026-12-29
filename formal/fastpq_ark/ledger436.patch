@@ -1,0 +1,365 @@
+--- a/Iroha/Core/Events.lean
++++ b/Iroha/Core/Events.lean
+@@ -193,11 +193,11 @@
+   split at h; · cases h
+   split at h; · cases h
+   by_cases heq : s = t
+-  · simp only [if_pos heq] at h
++  · simp only [ite_eq_left heq] at h
+     split at h; · cases h
+     split at h; · cases h
+     cases h; simp [Ledger.setBal, ht]
+-  · simp only [if_neg heq] at h
++  · simp only [ite_eq_right heq] at h
+     split at h; · cases h
+     split at h; · cases h
+     cases h; simp [Ledger.setBal, Ledger.setDebited, hs, ht]
+@@ -266,7 +266,7 @@
+         (hk t (by simp [LedgerEvent.touched])), hb.total_eq d, hs]
+     · rw [hspec] at hd
+       unfold Ledger.relocate at h'
+-      rw [if_neg (fun c => c hdef), if_neg hne, if_neg (fun c => c hnone)] at h'
++      rw [ite_eq_right (fun c => c hdef), ite_eq_right hne, ite_eq_right (fun c => c hnone)] at h'
+       split at h'
+       · cases h'
+       · rename_i q hq
+@@ -302,17 +302,17 @@
+       refine ⟨fun d => ?_, fun d hd k hkd => ?_⟩
+       · by_cases hdd : d = d'
+         · subst hdd
+-          simp only [if_pos]
++          simp only [ite_eq_left]
+           exact total_none (fun k hkd => by simp [Ledger.amount, hkd])
+-        · simp only [if_neg hdd]
++        · simp only [ite_eq_right hdd]
+           rw [← hb.total_eq d]
+           refine Ledger.total_congr (fun k _ hkd => ?_)
+           have : ¬ k.definition = d' := fun e => hdd (hkd ▸ e)
+           simp [Ledger.amount, this]
+       · by_cases hdd : d = d'
+         · simp [hkd, hdd]
+-        · simp only [if_neg hdd] at hd
+-          simp only [hkd, if_neg hdd]
++        · simp only [ite_eq_right hdd] at hd
++          simp only [hkd, ite_eq_right hdd]
+           exact hb.absent d hd k hkd
+ 
+ /-- Every program preserves backing: no instruction can make totals and balances disagree. -/
+--- a/Iroha/Core/Ledger.lean
++++ b/Iroha/Core/Ledger.lean
+@@ -207,7 +207,7 @@
+     · subst hxk
+       have : l'.total d ks = l.total d ks := total_congr (fun k' hk' hd' =>
+         h k' (List.mem_cons_of_mem _ hk') (fun e => hx (e ▸ hk')) hd')
+-      simp only [total, if_pos hd, this]
++      simp only [total, ite_eq_left hd, this]
+       omega
+     · have hk' : k ∈ ks := (List.mem_cons.1 hk).resolve_left (fun e => hxk e.symm)
+       have ih := total_update (l := l) (l' := l') hd hn' hk'
+@@ -261,7 +261,7 @@
+   have hacc : l.account dst.account = true := by simpa using hacc
+   refine ⟨hdef, hsrc ▸ hle, by simp [hfrom], hacc, ⟨s, hs, hq⟩, ?_⟩
+   by_cases heq : src = dst
+-  · simp only [if_pos heq] at h
++  · simp only [ite_eq_left heq] at h
+     split at h
+     · cases h
+     split at h
+@@ -275,7 +275,7 @@
+     by_cases hk : k = src
+     · subst hk; simp [hsrc]; omega
+     · simp [hk]
+-  · simp only [if_neg heq] at h
++  · simp only [ite_eq_right heq] at h
+     split at h
+     · cases h
+     split at h
+--- a/Iroha/Isi/Amx/CoordinatorSteps.lean
++++ b/Iroha/Isi/Amx/CoordinatorSteps.lean
+@@ -22,8 +22,8 @@
+     obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hx
+     refine ⟨y, hy, ?_⟩
+     by_cases hyt : y.begun.tx = e.begun.tx
+-    · rw [if_pos hyt]; exact ⟨rfl, .inl ⟨hyt, rfl, rfl⟩⟩
+-    · rw [if_neg hyt]; exact ⟨rfl, .inr ⟨hyt, rfl⟩⟩
++    · rw [ite_eq_left hyt]; exact ⟨rfl, .inl ⟨hyt, rfl, rfl⟩⟩
++    · rw [ite_eq_right hyt]; exact ⟨rfl, .inr ⟨hyt, rfl⟩⟩
+   have hdec : ∀ d, Record.decision d ∈ (Amx.decide' f e.begun.tx o h t yes).written ↔
+       Record.decision d ∈ f.written ∨ d = ⟨e.begun.tx, o⟩ := fun d => by simp [hw]
+   have hbeg : ∀ b, Record.begun b ∈ (Amx.decide' f e.begun.tx o h t yes).written ↔
+@@ -43,7 +43,6 @@
+     obtain ⟨h1, h2⟩ := hC.tracked b hb
+     refine ⟨h1, h2.imp (fun ⟨y, hy, hb'⟩ => ?_) id⟩
+     refine ⟨_, List.mem_map_of_mem hy, ?_⟩
+-    dsimp only
+     split <;> exact hb'
+   · rcases (hdec d).1 hd with hd | rfl
+     · obtain ⟨b, h1, h2⟩ := hC.decided d hd
+@@ -84,8 +83,8 @@
+     obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hx
+     refine ⟨y, hy, ?_⟩
+     by_cases hyt : y.begun.tx = e.begun.tx
+-    · rw [if_pos hyt]; exact ⟨rfl, rfl, .inl ⟨hyt, rfl⟩⟩
+-    · rw [if_neg hyt]; exact ⟨rfl, rfl, .inr rfl⟩
++    · rw [ite_eq_left hyt]; exact ⟨rfl, rfl, .inl ⟨hyt, rfl⟩⟩
++    · rw [ite_eq_right hyt]; exact ⟨rfl, rfl, .inr rfl⟩
+   refine ⟨?_, fun x hx => ?_, fun b hb => ?_, hC.decided, fun x hx hxn o' => ?_, hC.unique,
+     fun x hx => ?_, hC.unanimous⟩
+   · have : (Amx.recordYes f e.begun.tx yes).entries.map (·.begun.tx) =
+@@ -98,7 +97,6 @@
+     rw [hb]; exact hC.shape y hy
+   · obtain ⟨h1, h2⟩ := hC.tracked b hb
+     refine ⟨h1, h2.imp (fun ⟨y, hy, hb'⟩ => ⟨_, List.mem_map_of_mem hy, ?_⟩) id⟩
+-    dsimp only
+     split <;> exact hb'
+   · obtain ⟨y, hy, hb, hd, _⟩ := hent x hx
+     rw [hb]; exact hC.pending y hy (hd ▸ hxn) o'
+--- a/Iroha/Isi/Amx/Global.lean
++++ b/Iroha/Isi/Amx/Global.lean
+@@ -195,8 +195,9 @@
+     List.all_eq_true, Option.any_eq_true] at hg
+   obtain ⟨h1, _, ⟨win, _, h3, _⟩, ⟨h4, _⟩, h5, h6, h7, _⟩ := hg
+   refine ⟨h1, ?_, h5, h6, h7⟩
+-  simp only [Transaction.begun, Begin.due, Bool.or_eq_false_iff, decide_eq_false_iff_not]
+-  exact ⟨by omega, by omega⟩
++  apply Bool.or_eq_false_iff.mpr
++  exact ⟨decide_eq_false (show ¬ t.deadline < ctx.height by omega),
++    decide_eq_false (show ¬ t.expires ≤ ctx.time by omega)⟩
+ 
+ /-- Anybody may open a transaction; it commits nobody. -/
+ theorem begin_permissionless (ctx : GCtx) (t : Transaction) (w : World GState)
+--- a/Iroha/Isi/Amx/Types.lean
++++ b/Iroha/Isi/Amx/Types.lean
+@@ -171,7 +171,7 @@
+       exact ⟨p, hp, he, valid.1, hn, valid.2⟩
+     · cases h
+   · rintro ⟨p, hp, he, height, boundary, valid⟩
+-    exact ⟨p, hp, he, t.current, boundary, if_pos ⟨height, valid⟩⟩
++    exact ⟨p, hp, he, t.current, boundary, ite_eq_left ⟨height, valid⟩⟩
+ 
+ def Tracker.advance (t : Tracker) (n : Epoch) : Tracker :=
+   { t with current := n, previous := some t.current }
+--- a/Iroha/Isi/Asset/Admission.lean
++++ b/Iroha/Isi/Asset/Admission.lean
+@@ -140,7 +140,7 @@
+   cases he : w.ledger.account d with
+   | true => simp [eq_comm]
+   | false =>
+-    simp only [Bool.false_eq_true, if_false]
++    simp only [Bool.false_eq_true, ite_false]
+     have hf (f : Option Fee) (x y : World σ) :
+         (feeProg charge f).run x = .ok ((),y) ↔ feeResult charge f x y := by
+       cases f <;> simp [feeProg, feeResult, eq_comm]
+@@ -172,8 +172,8 @@
+       refine Prog.Within.bind Prog.Within.view (fun v => Prog.Within.bind
+         (readResult_within _ _) (fun _ => Prog.Within.bind
+           (Prog.Within.ledger _ hr) (fun _ => ?_)))
+-      cases p.role <;> first
+-        | exact Prog.Within.bind (Prog.Within.pure _) (fun _ => Prog.Within.modifyFam hf _)
+-        | exact Prog.Within.bind (Prog.Within.setAuthz ha _) (fun _ => Prog.Within.modifyFam hf _)
++      cases p.role with
++      | none => exact Prog.Within.modifyFam hf _
++      | some _ => exact Prog.Within.bind (Prog.Within.setAuthz ha _) (fun _ => Prog.Within.modifyFam hf _)
+ 
+ end Iroha.Isi.Asset.Admission
+--- a/Iroha/Isi/Asset/ControlsClockAdvance.lean
++++ b/Iroha/Isi/Asset/ControlsClockAdvance.lean
+@@ -111,7 +111,7 @@
+     (ok : project ps w now av = .ok (u,rs)) : Current u now ∧ u.account = w.account := by
+   have calendar : CalendarAt now := bounds_exclusive now
+   unfold project at ok
+-  simp only [check,Bind.bind,Except.bind,Pure.pure,Except.pure] at ok
++  simp only [check,Bind.bind,Except.bind] at ok
+   split at ok <;> simp_all
+   split at ok
+   · split at ok
+--- a/Iroha/Isi/Asset/FeeClock.lean
++++ b/Iroha/Isi/Asset/FeeClock.lean
+@@ -54,10 +54,10 @@
+           | false => simp [plan,hw,hg,lookup,he,Bind.bind,Except.bind,Pure.pure,Except.pure] at ok
+           | true =>
+             cases hv : reserved k (w.fam.reserve k) with
+-            | error e => simp [plan,hw,hg,lookup,he,hv,Bind.bind,Except.bind,Pure.pure,Except.pure] at ok
++            | error e => simp [plan,hw,hg,lookup,he,hv,Bind.bind,Except.bind] at ok
+             | ok av =>
+               simp only [plan,hw,hg,lookup,Option.elim,he,Bool.not_true,Bool.false_eq_true,
+-                if_false,hv,Bind.bind,Except.bind,Pure.pure,Except.pure] at ok
++                ite_false,hv,Bind.bind,Except.bind,Pure.pure,Except.pure] at ok
+               split at ok
+               · cases ok
+               · rename_i result hproj
+--- a/Iroha/Isi/Asset/NumericApply.lean
++++ b/Iroha/Isi/Asset/NumericApply.lean
+@@ -98,14 +98,14 @@
+   have persist : (persistPlan p).Within c := by
+     unfold persistPlan
+     cases p.controlAfter <;> cases p.retail <;>
+-      first | exact Prog.Within.bind (Prog.Within.pure _) (fun _ => Prog.Within.pure _)
+-            | exact Prog.Within.bind (Prog.Within.pure _) (fun _ => mutate_within c hf _)
++      first | exact Prog.Within.pure _
++            | exact mutate_within c hf _
+             | exact Prog.Within.bind (updateControl_within c hf hm _ _) (fun _ => Prog.Within.pure _)
+             | exact Prog.Within.bind (updateControl_within c hf hm _ _) (fun _ => mutate_within c hf _)
+   unfold applyPlan
+   have hp : (recordPayment p).Within c := mutate_within c hf _
+   cases b <;> cases h : shouldRecord p <;> simp only [Bool.not_true, Bool.not_false,
+-    Bool.false_eq_true, if_false, if_true] <;>
++    Bool.false_eq_true, ite_false, ite_true] <;>
+     effects [persist, hp, principal_within c hf hm, settle_within c hf hm, read_within]
+ 
+ theorem observe_ledger {k w w'} (h : (observe k).run w = .ok ((),w')) : w'.ledger = w.ledger := by
+--- a/Iroha/Isi/Asset/NumericBurn.lean
++++ b/Iroha/Isi/Asset/NumericBurn.lean
+@@ -127,7 +127,7 @@
+   obtain ⟨hq,ht,_,_,_,_,supply,bal⟩ := Ledger.burn_ok hb
+   refine ⟨s,k',m,hpre,hresolve,hs,?_,?_,?_⟩
+   · change l.supply k'.definition + q = _
+-    rw [supply,if_pos rfl,Nat.sub_add_cancel ht,hs']
++    rw [supply,ite_eq_left rfl,Nat.sub_add_cancel ht,hs']
+   · simp [bal,hq]
+   · intro d hd; simp [supply,hd,hs']
+ 
+--- a/Iroha/Isi/Asset/NumericFeeFrame.lean
++++ b/Iroha/Isi/Asset/NumericFeeFrame.lean
+@@ -88,9 +88,9 @@
+       (settle p.destination).run n = .ok ((),x) ∧ (principal p).run x = .ok ((),m) ∧
+       (persistPlan p).run m = .ok ((),v) := by
+   cases hb : shouldRecord p <;>
+-    simp only [applyPlan, hb, Bool.not_false, Bool.false_eq_true, if_true, if_false,
+-      bind_ok_iff,read_ok,pure_ok_iff] at ok <;>
+-    simp only [Recorded,hb, Bool.false_eq_true,if_false,if_true,pure_ok_iff] <;> grind
++    simp only [applyPlan, hb, Bool.not_false, Bool.false_eq_true, ite_true, ite_false,
++      bind_ok_iff,read_ok] at ok <;>
++    simp only [Recorded,hb, Bool.false_eq_true,ite_false,ite_true,pure_ok_iff] <;> grind
+ 
+ theorem ready_window_ledger {p w r n x} (ready : ReadyPlan w.fam.maintenance p)
+     (record : Recorded p w r) (src : (settle p.source).run r = .ok ((),n))
+--- a/Iroha/Isi/Asset/PreparedBalance.lean
++++ b/Iroha/Isi/Asset/PreparedBalance.lean
+@@ -22,7 +22,7 @@
+ theorem delta_equations {m c l s t q d} (h : delta m c l s t q = .ok d) :
+     BalanceEquations l s t q d := by
+   cases hz : q != 0 <;>
+-    simp only [delta, hz, Bool.false_eq_true, if_true, if_false, bind_result, check_result,
++    simp only [delta, hz, Bool.false_eq_true, ite_true, ite_false, bind_result, check_result,
+       lookup_result, Pure.pure, Except.pure, Except.ok.injEq, beq_iff_eq] at h
+   all_goals
+     unfold BalanceEquations
+@@ -32,7 +32,7 @@
+     ∃ r, activeRecord m l t = .ok r ∧
+       Maintenance.creditFits m t d.afterDestination (r.bind Controls.Record.holding) = true := by
+   cases hz : q != 0 <;>
+-    simp only [delta, hz, Bool.false_eq_true, if_true, if_false, holding, bind_result,
++    simp only [delta, hz, Bool.false_eq_true, ite_true, ite_false, holding, bind_result,
+       check_result, lookup_result, Pure.pure, Except.pure, Except.ok.injEq] at h
+   all_goals
+     repeat' obtain ⟨y,hy,h⟩ := h
+@@ -56,7 +56,7 @@
+       fromPolicy.all Controls.Record.outgoing = true ∧ activeRecord m l t = .ok toPolicy ∧
+       toPolicy.all Controls.Record.incoming = true := by
+   have hz : (q != 0) = true := by simp [nonzero]
+-  simp only [delta,hz,if_true,bind_result,check_result,lookup_result,Pure.pure,
++  simp only [delta,hz,ite_true,bind_result,check_result,lookup_result,Pure.pure,
+     Except.pure,Except.ok.injEq] at h
+   grind
+ 
+--- a/Iroha/Isi/Asset/RetailCursor.lean
++++ b/Iroha/Isi/Asset/RetailCursor.lean
+@@ -33,13 +33,13 @@
+     simp only [applyReceipts,bind_ok_iff,expect_ok_iff] at h
+     obtain ⟨p,_,⟨_,rfl⟩,h⟩ := h
+     by_cases hc : r.collected > 0 <;>
+-      simp only [hc,if_true,if_false,bind_ok_iff,view_ok_iff,readResult_ok,
+-        pure_ok_iff,setFam_ok_iff] at h
++      simp only [hc,ite_true,ite_false,bind_ok_iff,view_ok_iff,readResult_ok,
++        setFam_ok_iff] at h
+     · obtain ⟨_,m,hc,_,_,⟨rfl,rfl⟩,_,_,⟨_,rfl⟩,_,_,rfl,hr⟩ := h
+       obtain ⟨t,n,g⟩ := ih _ hr
+       obtain ⟨a,b,c⟩ := collect_frame hc
+       exact ⟨t.trans a,n.trans b,g.trans c⟩
+-    · obtain ⟨_,_,⟨_,rfl⟩,_,_,⟨rfl,rfl⟩,_,_,⟨_,rfl⟩,_,_,rfl,hr⟩ := h
++    · obtain ⟨_,_,⟨rfl,rfl⟩,_,_,⟨_,rfl⟩,_,_,rfl,hr⟩ := h
+       obtain ⟨t,n,g⟩ := ih _ hr
+       exact ⟨t,n,g⟩
+ 
+@@ -102,10 +102,10 @@
+           | false => simp [plan,hw,hg,he,lookup,Bind.bind,Except.bind,Pure.pure,Except.pure] at h
+           | true =>
+             cases hv : reserved k (w.fam.reserve k) with
+-            | error e => simp [plan,hw,hg,he,hv,lookup,Bind.bind,Except.bind,Pure.pure,Except.pure] at h
++            | error e => simp [plan,hw,hg,he,hv,lookup,Bind.bind,Except.bind] at h
+             | ok a =>
+               simp only [plan,hw,hg,lookup,Option.elim,he,Bool.not_true,Bool.false_eq_true,
+-                if_false,hv,Bind.bind,Except.bind,Pure.pure,Except.pure] at h
++                ite_false,hv,Bind.bind,Except.bind,Pure.pure,Except.pure] at h
+               split at h
+               · cases h
+               · rename_i result hp
+@@ -116,7 +116,7 @@
+ private theorem ready_of_none {w : World State} {k : AssetKey} (h : plan w k = .ok none) :
+     Ready w.fam k := by
+   intro r ps hw hg he
+-  simp only [plan,hw,hg,lookup,Option.elim,he,Bool.not_true,Bool.false_eq_true,if_false,
++  simp only [plan,hw,hg,lookup,Option.elim,he,Bool.not_true,Bool.false_eq_true,ite_false,
+     Bind.bind,Except.bind,Pure.pure,Except.pure] at h
+   repeat first | contradiction | (cases h; done) | split at h
+ 
+@@ -131,12 +131,12 @@
+   obtain ⟨_,m,hr,h⟩ := bind_ok_iff.mp h
+   obtain ⟨a,b,c⟩ := receipts_frame _ _ _ _ hr
+   by_cases hc : p.receipts.any (fun r => r.collected > 0) = true <;>
+-    simp only [hc,Bool.false_eq_true,if_true,if_false,bind_ok_iff,view_ok_iff,readResult_ok,pure_ok_iff,setFam_ok_iff] at h
++    simp only [hc,Bool.false_eq_true,ite_true,ite_false,bind_ok_iff,view_ok_iff,readResult_ok,setFam_ok_iff] at h
+   · obtain ⟨_,_,⟨rfl,rfl⟩,_,_,rfl,_,_,⟨rfl,rfl⟩,_,_,⟨hw,rfl⟩,rfl⟩ := h
+     obtain ⟨t,n,g⟩ := write_fields hw
+     exact ⟨t.trans (congrArg (fun f => replace f p.after.account (.ok (some p.after))) a),
+       n.trans b,g.trans c⟩
+-  · obtain ⟨_,_,⟨_,rfl⟩,_,_,⟨rfl,rfl⟩,_,_,⟨hw,rfl⟩,rfl⟩ := h
++  · obtain ⟨_,_,⟨rfl,rfl⟩,_,_,⟨hw,rfl⟩,rfl⟩ := h
+     obtain ⟨t,n,g⟩ := write_fields hw
+     exact ⟨t.trans (congrArg (fun f => replace f p.after.account (.ok (some p.after))) a),
+       n.trans b,g.trans c⟩
+--- a/tools/FastpqTransferAuthority.lean
++++ b/tools/FastpqTransferAuthority.lean
+@@ -35,7 +35,7 @@
+       Routing.sourceHint w.fam.routing w.ledger s = .ok hint ∧
+       Routing.resolve w.fam.routing w.ledger s hint = .ok routed ∧
+       sourceAuthority w a routed = true := by
+-  simp only [preAdmission, if_true, bind_ok] at pre
++  simp only [preAdmission, ite_true, bind_ok] at pre
+   obtain ⟨_,_,_,_,_,_,initial,r,_,first,hint,h,routed,t,_,_,_,second,_⟩ := pre
+   exact ⟨initial,hint,routed,r,passed first,h,t,passed second⟩
+ 
+--- a/tools/FastpqTransferBridge.lean
++++ b/tools/FastpqTransferBridge.lean
+@@ -201,14 +201,14 @@
+   · rw [bd,asrc,dest]
+   · rw [move,asrc,ad]
+     by_cases same : p.source = p.destination
+-    · rw [if_pos same] at dest
+-      rw [if_pos same,if_pos same,source]; omega
++    · rw [ite_eq_left same] at dest
++      rw [ite_eq_left same,ite_eq_left same,source]; omega
+     · simp [same,source,debit.2.2]
+   · rw [move,ad]
+     by_cases same : p.source = p.destination
+-    · rw [if_pos same] at dest
+-      rw [if_pos same,← same,source]; omega
+-    · rw [if_neg same] at dest
++    · rw [ite_eq_left same] at dest
++      rw [ite_eq_left same,← same,source]; omega
++    · rw [ite_eq_right same] at dest
+       simp [same,Ne.symm same,credit,dest]
+   · intro k hs hd
+     rw [move]
+@@ -412,8 +412,8 @@
+     · change dictionary c p e.second.path = some (asset p.destination)
+       unfold dictionary
+       by_cases h : e.second.path = c.path p.source
+-      · rw [if_pos h,alias.mp (left.trans h.symm)]
+-      · rw [if_neg h,if_pos right]
++      · rw [ite_eq_left h,alias.mp (left.trans h.symm)]
++      · rw [ite_eq_right h,ite_eq_left right]
+     · exact alias.trans ⟨congrArg asset,fun eq => by
+         change asset p.source = asset p.destination at eq
+         rw [← decode_asset _ hs,← decode_asset _ hd,eq]⟩

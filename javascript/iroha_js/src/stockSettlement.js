@@ -25,7 +25,7 @@ import {
 export { STOCK_APPLICATION_ID_V1, STOCK_REPLAY_PROFILE_ID_V1 } from "./noritoGameRegistry.js";
 export { stockCheckpointDigestV1, stockReplayProofBytesV1 } from "./stockReplay.js";
 export { canonicalStockSessionV1 } from "./stockSession.js";
-export { createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, inspectNativeStockRecoveryV1, verifyNativeStockCheckpointV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockClaimV1, verifyNativeStockSettlementV1 } from "./stockSettlementNative.js";
+export { createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, inspectNativeStockRecoveryV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockClaimV1, verifyNativeStockSettlementV1 } from "./stockSettlementNative.js";
 
 const APPLICATION = gameHashLiteralV1(Buffer.from(STOCK_APPLICATION_ID_V1, "hex"));
 const MAX_WALLET_PAYLOAD = 524_288 - CONNECT_SIGN_REQUEST_TX_FRAME_OVERHEAD_V1;
@@ -33,14 +33,14 @@ const MAX_TTL_MS = 120_000n;
 const MAX_TICKS = 8100;
 const BATCH_TICKS = 6;
 
-/** Decode a wallet-validated signable with exactly one authority-paid entry operation. */
-export function inspectStockEntryPayloadV1(signable, assetDefinitionId, maxAmount, operation) {
+/** Decode a wallet-validated signable with exactly one entry operation. The signer pays unless `feeSponsor` is set. */
+export function inspectStockEntryPayloadV1(signable, assetDefinitionId, maxAmount, operation, feeSponsor) {
   requireStock(["OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitStockCheckpointV1",
     "AdvanceGameDeadlineV1", "ExpireGameSessionV1", "ChallengeGameSessionV1", "CommitGameInputsV1", "RevealGameInputsV1"].includes(operation),
     "unsupported entry operation");
   const verified = validateBrowserInstructionTransactionSignable(signable);
   requireStock(verified.signatureAlgorithm === "ml-dsa", "entry requires ML-DSA-65");
-  return _inspectStockWalletPayloadV1(verified, assetDefinitionId, maxAmount, operation);
+  return _inspectStockWalletPayloadV1(verified, assetDefinitionId, maxAmount, operation, undefined, feeSponsor);
 }
 
 function quantity(value) {
@@ -158,6 +158,10 @@ async function prepareStockRequest(operation, payload, pins, wallet) {
     nativeIdentity, baseUrl } = pins;
   const claim = operation === "ClaimGamePayoutV1";
   const { owner, slot, amount, revision, payoutIdentity } = claim ? pins : {};
+  // The wallet selects the payer. A request cannot add, drop or replace it.
+  const feeSponsor = pins.feeSponsor === undefined ? undefined : Object.freeze({
+    programId: pins.feeSponsor.programId, programRevision: pins.feeSponsor.programRevision,
+  });
   const { readFinalizedSession, isCurrent } = wallet;
   const verify = claim ? wallet.verifyClaim : wallet.verifySettlement;
   requireStock(typeof readFinalizedSession === "function" && typeof verify === "function"
@@ -170,13 +174,14 @@ async function prepareStockRequest(operation, payload, pins, wallet) {
     networkId, networkPrefix, authority, signingPublicKey, payloadBytes, payloadHashHex,
     ...(nativeIdentity === undefined ? {} : { nativeIdentity, baseUrl }),
     ...(payoutIdentity === undefined ? {} : { payoutIdentity }),
+    ...(pins.sponsorIdentity === undefined ? {} : { sponsorIdentity: pins.sponsorIdentity }),
   });
   const algorithm = signable.signatureAlgorithm;
   requireStock(algorithm === "ml-dsa" && isStructurallyValidPublicKey(algorithm, signingPublicKey),
     "requires an ML-DSA-65 authority");
   requireStock(quantity(maxFee).mantissa > 0n, "requires a positive fee cap");
   const { body, creationTimeMs, ttlMs } = _inspectStockWalletPayloadV1(
-    signable, xorAssetDefinition, maxFee, operation, owner,
+    signable, xorAssetDefinition, maxFee, operation, owner, feeSponsor,
   );
   requireStock(body.session_id === sessionId, "instruction differs from the selected session");
   if (claim) {
@@ -233,6 +238,7 @@ async function prepareStockRequest(operation, payload, pins, wallet) {
   const review = Object.freeze({
     ...details, operation,
     networkId: network, networkPrefix, authority, signatureAlgorithm: algorithm, maxFee,
+    ...(feeSponsor === undefined ? {} : { feeSponsor }),
     feeAssetDefinitionId: xorAssetDefinition, creationTimeMs: creationTimeMs.toString(),
     expiresAtMs: expires.toString(), payloadHashHex, payloadByteLength: payloadBytes.length,
   });

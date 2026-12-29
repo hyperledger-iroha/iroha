@@ -12,6 +12,9 @@ mod account_history_multisig_tests;
 #[cfg(test)]
 mod account_permissions_tests;
 
+#[cfg(test)]
+mod adopted_history_tests;
+
 mod account_aliases;
 #[cfg(test)]
 mod account_aliases_tests;
@@ -20,6 +23,7 @@ mod roles;
 pub(crate) mod trigger_completions;
 use account_aliases::AccountAliasJoin;
 
+pub(crate) use super::{HISTORY_START_HEADER, history_start_height, with_history_start};
 use crate::collections::{self, CollectionError, CollectionSpec, Limits, RowPage, specs};
 use iroha_torii_shared::list_query::ListQuery;
 
@@ -74,7 +78,96 @@ pub enum CollectionTarget {
     TriggerCompletions,
 }
 
+/// Answer an exact question about a transaction from before the cut with its height.
+///
+/// The State's own table of committed transactions is asked first, before any walk: the walk
+/// cannot see the transaction, and an empty page would say that it does not exist.
+fn refuse_transaction_before_cut(state: &CoreState, query: &ListQuery) -> Result<()> {
+    let start = history_start_height(state);
+    if start == 1 {
+        return Ok(());
+    }
+    let mut named = BTreeSet::new();
+    if let Some(filter) = &query.filter {
+        collect_named_transactions(filter, true, &mut named);
+    }
+    for hash in named {
+        let height = state
+            .committed_entrypoint_height(&hash)
+            .and_then(|height| u64::try_from(height.get()).ok());
+        if let Some(height) = height.filter(|height| *height < start) {
+            return Err(CollectionError::new(
+                "transaction_before_history_start",
+                "filter",
+                format!(
+                    "transaction {hash} was committed at height {height}, before the cut; \
+                     history starts at height {start}"
+                ),
+            )
+            .with_actual(height.to_string())
+            .with_expected(format!("a transaction from height {start} on"))
+            .with_hint(
+                "the transaction exists; its content is only in the archived blocks, \
+                 which this release cannot read",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Collect every transaction hash whose rows `filter` selects, or excludes if `selects` is false.
+///
+/// A filter that only excludes a hash asks nothing about it, and `not` turns one into the other.
+/// The match has no wildcard: a new operator must be sorted here first.
+fn collect_named_transactions(
+    filter: &crate::filter::FilterExpr,
+    selects: bool,
+    named: &mut BTreeSet<HashOf<TransactionEntrypoint>>,
+) {
+    use crate::filter::{FieldPath, FilterExpr as F};
+    let hash = |field: &FieldPath, value: &Value| -> Option<HashOf<TransactionEntrypoint>> {
+        if !matches!(field.0.as_str(), "entrypoint_hash" | "tx_hash") {
+            return None;
+        }
+        value.as_str()?.parse().ok()
+    };
+    match filter {
+        F::And(nested) | F::Or(nested) => {
+            for filter in nested {
+                collect_named_transactions(filter, selects, named);
+            }
+        }
+        F::Not(nested) => collect_named_transactions(nested, !selects, named),
+        F::Eq(field, value) => named.extend(hash(field, value).filter(|_| selects)),
+        F::Ne(field, value) => named.extend(hash(field, value).filter(|_| !selects)),
+        F::In(field, values) => {
+            let hashes = values.iter().filter_map(|value| hash(field, value));
+            named.extend(hashes.filter(|_| selects));
+        }
+        F::Nin(field, values) => {
+            let hashes = values.iter().filter_map(|value| hash(field, value));
+            named.extend(hashes.filter(|_| !selects));
+        }
+        F::Lt(..) | F::Lte(..) | F::Gt(..) | F::Gte(..) | F::Exists(_) | F::IsNull(_) => {}
+    }
+}
+
 impl CollectionTarget {
+    /// Whether the rows come from committed blocks instead of the current World.
+    const fn reads_history(&self) -> bool {
+        matches!(
+            self,
+            Self::AssetMovements(_)
+                | Self::AccountTransactions(_)
+                | Self::AccountHistory(_)
+                | Self::Transactions
+                | Self::ContractActivity
+                | Self::ContractEvents
+                | Self::TriggerCompletions
+        )
+    }
+
     /// The collection's query surface.
     pub(crate) fn spec(&self) -> &'static CollectionSpec {
         match self {
@@ -464,6 +557,9 @@ fn execute_prepared_collection_local(
     let mut runtime_limits = *limits;
     runtime_limits.bytes = prepared.runtime_bytes();
     let limits = &runtime_limits;
+    if target.reads_history() {
+        refuse_transaction_before_cut(state, query)?;
+    }
     let history_budget = matches!(
         target,
         CollectionTarget::AccountTransactions(_)
@@ -1527,7 +1623,7 @@ fn contract_emission_page(
     let first = highest
         .min(tip)
         .min(after.map_or(u64::MAX, |position| position.0));
-    let lowest = lowest.max(1);
+    let lowest = lowest.max(history_start_height(state));
     if first < lowest {
         return prepared.subrow_page(Vec::new(), None).map_err(Into::into);
     }
@@ -1890,11 +1986,16 @@ pub async fn execute_collection_response_retaining<G: Send + 'static>(
             &limits,
         )?;
         let page = prepared.project(page)?;
-        match owner {
+        let response = match owner {
             Some(owner) => row_page_response_owned(page, limits.bytes, owner),
             // app=None is the explicit standalone engine/benchmark entry point.
             None => standalone_row_page_response(page, limits.bytes),
-        }
+        }?;
+        Ok(if target.reads_history() {
+            with_history_start(&state, response)
+        } else {
+            response
+        })
     })
     .await
 }

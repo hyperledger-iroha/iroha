@@ -1,0 +1,612 @@
+--- a/src/authorization.rs
++++ b/src/authorization.rs
+@@ -7,22 +7,27 @@
+ //! TODO: reserve each intent durably in rollback-resistant custody before
+ //! releasing a witness. A copied software signer can authorize both branches.
+
++#[cfg(test)]
++use crate::B;
+ use anyhow::{Context, Result, anyhow, ensure};
++use plonky2::plonk::config::Hasher;
+ use plonky2::{
+     field::types::{Field, Field64, PrimeField64},
+-    hash::{
+-        hash_types::HashOutTarget, hashing::PlonkyPermutation, poseidon2::Poseidon2Permutation,
+-    },
++    hash::{hashing::PlonkyPermutation, poseidon2::Poseidon2Permutation},
++};
++#[cfg(test)]
++use plonky2::{
++    hash::hash_types::HashOutTarget,
+     iop::{
+         target::{BoolTarget, Target},
+         witness::{PartialWitness, WitnessWrite},
+     },
+-    plonk::config::{AlgebraicHasher, Hasher},
++    plonk::config::AlgebraicHasher,
+ };
+ use zeroize::{Zeroize, Zeroizing};
+
+ use crate::{
+-    B, F,
++    F,
+     history::EVENTS,
+     relation::{Digest, hash},
+     suite::H,
+@@ -91,6 +96,21 @@
+ }
+
+ impl Signature {
++    pub(crate) fn append_monetary(&self, words: &mut Vec<F>) -> Result<()> {
++        ensure!(
++            self.selected.len() == BITS && self.other.len() == BITS,
++            "authorization width"
++        );
++        for (selected, other) in self.selected.iter().zip(&self.other) {
++            words.extend(fields(selected));
++            words.extend(other.elements);
++        }
++        for sibling in &self.path {
++            words.extend(sibling.elements);
++        }
++        Ok(())
++    }
++
+     fn for_retry(&self) -> Self {
+         Self {
+             selected: self.selected.clone(),
+@@ -204,6 +224,7 @@
+
+ // split_le binds the sum modulo Goldilocks. Exclude every integer at or
+ // above p = 0xffffffff00000001 by allowing high = 0xffffffff only if low = 0.
++#[cfg(test)]
+ fn require_canonical(b: &mut B, bits: &[BoolTarget]) {
+     let low = b.le_sum(bits[..32].iter());
+     let high = b.le_sum(bits[32..].iter());
+@@ -214,11 +235,13 @@
+ }
+
+ /// Lamport signature and depth-three authentication path in the step circuit.
++#[cfg(test)]
+ pub(crate) struct Targets {
+     pairs: Vec<(HashOutTarget, HashOutTarget)>,
+     path: [HashOutTarget; DEPTH],
+ }
+
++#[cfg(test)]
+ impl Targets {
+     pub(crate) fn new(b: &mut B) -> Self {
+         Self {
+--- a/src/history.rs
++++ b/src/history.rs
+@@ -6,13 +6,17 @@
+ //! until their proofs meet. A conflict then prevents a joint continuation or
+ //! settlement, so an offline recipient can lose availability of those funds.
+
++use crate::F;
++use plonky2::hash::hash_types::HashOut;
++#[cfg(test)]
+ use plonky2::{
+     field::{extension::Extendable, types::Field},
+-    hash::hash_types::{HashOut, HashOutTarget},
++    hash::hash_types::HashOutTarget,
+     iop::target::{BoolTarget, Target},
+ };
+
+-use crate::{B, F};
++#[cfg(test)]
++use crate::B;
+
+ /// Number of distinct wallet slots in one independently enrolled group.
+ pub(crate) const WALLETS: usize = 4;
+@@ -24,6 +28,7 @@
+ // In Goldilocks, W = 7 is a quadratic nonresidue. Thus x² - W y² is zero
+ // exactly when x and y are both zero. Apply twice to test all four elements
+ // without using a probabilistic projection or four separate inversions.
++#[cfg(test)]
+ fn occupancy(b: &mut B, hash: HashOutTarget) -> Target {
+     let pair = |b: &mut B, x, y| {
+         let square = b.square(x);
+@@ -38,6 +43,7 @@
+ /// Extend authenticated histories with the caller's operation-bound head.
+ /// The caller binds the slot and sequence to the transition, masks the own
+ /// history on Bootstrap, and identifies the only event that imports a peer.
++#[cfg(test)]
+ pub(crate) fn extend(
+     b: &mut B,
+     own: [HashOutTarget; COUNT],
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -130,6 +130,8 @@
+     ensure!((a.balance(), b.balance()) == (90, 10));
+     let second = timed("leg_2", || transfer(&mut b, &mut a, 1, 0, 4, 1))?;
+     ensure!((a.balance(), b.balance()) == (94, 5));
++    let third = timed("leg_3", || transfer(&mut a, &mut b, 0, 1, 3, 0))?;
++    ensure!((a.balance(), b.balance()) == (91, 8));
+     let exit0 = timed("redeem_0", || a.redeem())?;
+     let exit1 = timed("redeem_1", || b.redeem())?;
+     ensure!((a.balance(), b.balance()) == (0, 0));
+@@ -145,6 +147,9 @@
+             ("request2", &second.request),
+             ("payment2", &second.payment),
+             ("credit2", &second.credit),
++            ("request3", &third.request),
++            ("payment3", &third.payment),
++            ("credit3", &third.credit),
+             ("exit0", &exit0),
+             ("exit1", &exit1),
+         ] {
+@@ -161,10 +166,10 @@
+     exit1: &[u8],
+ ) -> Result<Settlement<'a>> {
+     let mut book = Settlement::new(engine, g)?;
+-    ensure!(timed("settle_0", || book.settle(exit0))? == (0, 94));
+-    ensure!(timed("settle_1", || book.settle(exit1))? == (1, 5));
++    ensure!(timed("settle_0", || book.settle(exit0))? == (0, 91));
++    ensure!(timed("settle_1", || book.settle(exit1))? == (1, 8));
+     ensure!(book.remaining() == 1 && book.settle(exit0).is_err() && book.settle(exit1).is_err());
+-    println!("reserve=100 payout_0=94 payout_1=5 fee_retained=1 replay_rejected=true");
++    println!("reserve=100 payout_0=91 payout_1=8 fee_retained=1 replay_rejected=true");
+     Ok(book)
+ }
+
+@@ -186,7 +191,7 @@
+     let pins = AuthoritySet::new(public.try_into()?)?;
+     let grant = Grant::verify(&pins, scope(), engine.key_id(), 100, &read(dir, "grant")?)?;
+     let book = reconcile(engine, &grant, &read(dir, "exit0")?, &read(dir, "exit1")?)?;
+-    for (index, expected) in [(1, (0, 1, 10, 0)), (2, (1, 0, 4, 1))] {
++    for (index, expected) in [(1, (0, 1, 10, 0)), (2, (1, 0, 4, 1)), (3, (0, 1, 3, 0))] {
+         let request = read(dir, &format!("request{index}"))?;
+         let payment = read(dir, &format!("payment{index}"))?;
+         let credit = read(dir, &format!("credit{index}"))?;
+@@ -194,7 +199,12 @@
+             book.covered_transfer(&request, &payment, &credit)? == expected,
+             "wrong terms"
+         );
+-        println!("verified_leg={index}");
++        println!(
++            "verified_leg={index} request_bytes={} payment_bytes={} credit_bytes={}",
++            request.len(),
++            payment.len(),
++            credit.len()
++        );
+     }
+     Ok(())
+ }
+--- a/src/money.rs
++++ b/src/money.rs
+@@ -1,13 +1,15 @@
+ //! Checked monetary arithmetic for the isolated wallet proof.
+
+-use plonky2::{
+-    field::types::Field,
+-    iop::target::{BoolTarget, Target},
+-};
++use crate::F;
++use plonky2::field::types::Field;
++#[cfg(test)]
++use plonky2::iop::target::{BoolTarget, Target};
+
+-use crate::{B, F};
++#[cfg(test)]
++use crate::B;
+
+ /// A u128 in base 2^32, least significant limb first.
++#[cfg(test)]
+ pub(crate) type Word = [Target; 4];
+
+ /// Encode a balance, payment amount or fee for the witness.
+@@ -17,6 +19,7 @@
+
+ /// Bootstrap starts at zero. Send debits the amount and fee. Load and Receive
+ /// credit only the amount. The caller authenticates the operation and inputs.
++#[cfg(test)]
+ pub(crate) fn checked_balance(
+     b: &mut B,
+     old: Word,
+--- a/src/recursive/setup.rs
++++ b/src/recursive/setup.rs
+@@ -148,6 +148,7 @@
+         // Reuse only an independently pinned file or a locally rebuilt
+         // public oracle. Compare every selector, constant and sigma
+         // coefficient with the local circuit before sharing its tree.
++        let whole = whole::Plan::compile(&builder)?;
+         let data = match verifier.fixed.take() {
+             None => builder.build::<Config>(),
+             Some(Ok(fixed::Source::Public(batch))) => {
+@@ -163,6 +164,7 @@
+         let data = Arc::new(data);
+         verifier.fixed = OnceLock::from(Ok(fixed::Source::Shared(data.clone())));
+         Ok(Self {
++            whole,
+             data,
+             targets,
+             verifier,
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -30,6 +30,7 @@
+ #[cfg(test)]
+ pub(crate) use compact::test_transport;
+ mod setup;
++mod whole;
+ pub use setup::MAX_SETUP;
+
+ type VerificationData = plonky2::plonk::circuit_data::VerifierCircuitData<F, Config, 2>;
+@@ -48,6 +49,7 @@
+
+ /// Locally compiled trusted proof parameters and the inactive-parent proof.
+ pub struct Engine {
++    whole: whole::Plan,
+     data: Arc<Data>,
+     targets: Targets,
+     verifier: Verifier,
+@@ -74,7 +76,7 @@
+     // The backend digest does not commit the source of the gate constraints.
+     // Bind the pinned suite and relation version, and separate the inactive key.
+     let mut domain =
+-        b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-22-6-1-CAP0-R40-W53-THIRDS7-STATEMENT65-ZETA-FRI444-SEED-QUARTET-LAMPORT8-INTENT"
++        b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-22-6-1-CAP0-R40-W53-THIRDS7-STATEMENT65-ZETA-FRI444-SEED-QUARTET-LAMPORT8-INTENT-ROUTED-MONEY"
+             .to_vec();
+     domain.push(role);
+     domain.into_iter().map(F::from_canonical_u8).collect()
+@@ -211,6 +213,7 @@
+             };
+             let (builder, targets) = build_step(&shape, Some(&base_key));
+             sizes.push(builder.num_gates());
++            let whole = whole::Plan::compile(&builder)?;
+             let data = builder.build::<Config>();
+             ensure!(
+                 data.verifier_only != base_key,
+@@ -223,6 +226,7 @@
+             let data = Arc::new(data);
+             return Ok((
+                 Self {
++                    whole,
+                     verifier: Verifier {
+                         data: data.verifier_data(),
+                         base_key,
+@@ -283,11 +287,23 @@
+         );
+         let mut pw = PartialWitness::new();
+         let t = &self.targets;
+-        t.step.set(&mut pw, owner, step, signature)?;
++        t.step.set(
++            &mut pw,
++            owner,
++            step,
++            signature,
++            &previous.unwrap_or(&self.base).public_inputs[..WIDTH],
++            &incoming.unwrap_or(&self.base).public_inputs[..WIDTH],
++        )?;
+         pw.set_verifier_data_target(&t.key, &self.data.verifier_only)?;
+         pw.set_proof_with_pis_target(&t.own, previous.unwrap_or(&self.base))?;
+         pw.set_proof_with_pis_target(&t.peer, incoming.unwrap_or(&self.base))?;
++        let public = self.whole.audit(&self.data, &pw)?;
+         let proof = self.data.prove(pw)?;
++        ensure!(
++            proof.public_inputs == public,
++            "monetary witness disagrees with proof"
++        );
+         self.verify(&proof)?;
+         Ok(proof)
+     }
+--- a/src/relation.rs
++++ b/src/relation.rs
+@@ -3,10 +3,10 @@
+ use anyhow::{Result, ensure};
+ use plonky2::{
+     field::types::{Field, PrimeField64},
+-    hash::hash_types::{HashOut, HashOutTarget},
++    hash::hash_types::HashOut,
+     iop::{
+         target::{BoolTarget, Target},
+-        witness::{PartialWitness, WitnessWrite},
++        witness::PartialWitness,
+     },
+     plonk::config::Hasher,
+ };
+@@ -14,12 +14,11 @@
+ use crate::{
+     B, F, authorization,
+     history::{self, COUNT},
+-    money::{Word, checked_balance, limbs},
++    money::limbs,
+     suite::H,
+ };
+
+ pub(crate) type Digest = HashOut<F>;
+-type HT = HashOutTarget;
+ pub(crate) const BOOT: u32 = 0;
+ pub(crate) const LOAD: u32 = 1;
+ pub(crate) const SEND: u32 = 2;
+@@ -53,14 +52,6 @@
+         input.extend_from_slice(p);
+     }
+     H::hash_no_pad(&input)
+-}
+-
+-fn digest(b: &mut B, domain: u32, parts: &[&[Target]]) -> HT {
+-    let mut input = vec![b.constant(F::from_canonical_u32(domain))];
+-    for p in parts {
+-        input.extend_from_slice(p);
+-    }
+-    b.hash_n_to_hash_no_pad::<H>(input)
+ }
+
+ pub(crate) fn transfer_tag(
+@@ -178,257 +169,8 @@
+     }
+ }
+
+-pub(crate) struct Inputs {
+-    op: Target,
+-    slot: Target,
+-    peer: Target,
+-    secret: HT,
+-    tree: HT,
+-    authorization: authorization::Targets,
+-    key_id: HT,
+-    scope: HT,
+-    path: [HT; 2],
+-    opening: HT,
+-    nonce: HT,
+-    allowance: Word,
+-    old: Word,
+-    amount: Word,
+-    fee: Word,
+-}
+-impl Inputs {
+-    pub(crate) fn new(b: &mut B) -> Self {
+-        Self {
+-            op: b.add_virtual_target(),
+-            slot: b.add_virtual_target(),
+-            peer: b.add_virtual_target(),
+-            secret: b.add_virtual_hash(),
+-            tree: b.add_virtual_hash(),
+-            authorization: authorization::Targets::new(b),
+-            key_id: b.add_virtual_hash(),
+-            scope: b.add_virtual_hash(),
+-            path: std::array::from_fn(|_| b.add_virtual_hash()),
+-            opening: b.add_virtual_hash(),
+-            nonce: b.add_virtual_hash(),
+-            allowance: b.add_virtual_target_arr(),
+-            old: b.add_virtual_target_arr(),
+-            amount: b.add_virtual_target_arr(),
+-            fee: b.add_virtual_target_arr(),
+-        }
+-    }
+-    pub(crate) fn set(
+-        &self,
+-        pw: &mut PartialWitness<F>,
+-        owner: &Opening,
+-        step: &Step,
+-        signature: &authorization::Signature,
+-    ) -> Result<()> {
+-        self.authorization.set(pw, signature)?;
+-        for (t, v) in [
+-            (self.slot, owner.slot),
+-            (self.op, step.op),
+-            (self.peer, step.peer),
+-        ] {
+-            pw.set_target(t, F::from_canonical_u32(v))?;
+-        }
+-        for (t, v) in [
+-            (self.secret, owner.secret),
+-            (self.tree, owner.tree),
+-            (self.key_id, owner.key_id),
+-            (self.scope, owner.scope),
+-            (self.path[0], owner.path[0]),
+-            (self.path[1], owner.path[1]),
+-            (self.opening, step.opening),
+-            (self.nonce, step.nonce),
+-        ] {
+-            pw.set_hash_target(t, v)?;
+-        }
+-        for (ts, v) in [
+-            (self.allowance, owner.allowance),
+-            (self.old, step.balance),
+-            (self.amount, step.amount),
+-            (self.fee, step.fee),
+-        ] {
+-            for (t, x) in ts.into_iter().zip(limbs(v)) {
+-                pw.set_target(t, x)?;
+-            }
+-        }
+-        Ok(())
+-    }
+-
+-    fn registry_root(&self, b: &mut B) -> HT {
+-        let bits = b.split_le(self.slot, 2);
+-        for t in self.allowance {
+-            b.range_check(t, 32);
+-        }
+-        let owner = digest(b, OWNER, &[&self.secret.elements]);
+-        let mut node = digest(
+-            b,
+-            LEAF,
+-            &[
+-                &self.scope.elements,
+-                &[self.slot],
+-                &owner.elements,
+-                &self.key_id.elements,
+-                &self.allowance,
+-                &self.tree.elements,
+-            ],
+-        );
+-        for (bit, other) in bits.into_iter().zip(self.path) {
+-            let left = choose(b, bit, other, node);
+-            let right = choose(b, bit, node, other);
+-            node = digest(b, NODE, &[&left.elements, &right.elements]);
+-        }
+-        node
+-    }
+-
+-    /// Return the two selectors that control verification of the local and incoming parents.
+-    pub(crate) fn constrain(
+-        &self,
+-        b: &mut B,
+-        own: &[Target],
+-        peer: &[Target],
+-    ) -> (BoolTarget, BoolTarget) {
+-        let zero = b.zero();
+-        let empty = HT {
+-            elements: [zero; 4],
+-        };
+-        let [boot, load, send, receive, exit] = [BOOT, LOAD, SEND, RECEIVE, REDEEM].map(|kind| {
+-            let value = b.constant(F::from_canonical_u32(kind));
+-            b.is_equal(self.op, value)
+-        });
+-        let selected = b.add_many([boot, load, send, receive, exit].map(|flag| flag.target));
+-        b.assert_one(selected);
+-        let active = b.not(boot);
+-        let payment = b.or(send, receive);
+-        let debit = b.or(send, exit);
+-        let root = self.registry_root(b);
+-        bind(b, active, root, read(own, ROOT));
+-        bind(b, receive, root, read(peer, ROOT));
+-        b.conditional_assert_eq(active.target, self.slot, own[SLOT]);
+-        let redeem = b.constant(F::from_canonical_u32(REDEEM));
+-        let closed = b.is_equal(own[OP], redeem);
+-        b.conditional_assert_eq(active.target, closed.target, zero);
+-        let prev = choose(b, active, read(own, HEAD), empty);
+-        let old = digest(
+-            b,
+-            STATE,
+-            &[
+-                &root.elements,
+-                &self.secret.elements,
+-                &[self.slot, own[SEQ]],
+-                &self.old,
+-                &read(own, EVENT).elements,
+-            ],
+-        );
+-        bind(b, active, old, prev);
+-        let one = b.one();
+-        let next = b.add(own[SEQ], one);
+-        let seq = b.select(boot, zero, next);
+-        let last = b.constant(F::from_canonical_usize(history::EVENTS - 1));
+-        let terminal = b.is_equal(seq, last);
+-        b.conditional_assert_eq(terminal.target, exit.target, one);
+-        bind(b, exit, self.opening, self.key_id);
+-        // Only the immediate successor of a zero-balance Bootstrap can consume the grant.
+-        b.conditional_assert_eq(load.target, own[OP], zero);
+-        for (limb, grant) in self.amount.into_iter().zip(self.allowance) {
+-            b.conditional_assert_eq(load.target, limb, grant);
+-        }
+-
+-        b.range_check(self.peer, 2);
+-        let same = b.is_equal(self.slot, self.peer);
+-        b.conditional_assert_eq(payment.target, same.target, zero);
+-        let sender = b.select(receive, self.peer, self.slot);
+-        let recipient = b.select(receive, self.slot, self.peer);
+-        let opening = choose(b, receive, prev, self.opening);
+-        let terms = digest(
+-            b,
+-            TRANSFER,
+-            &[
+-                &root.elements,
+-                &[sender, recipient],
+-                &opening.elements,
+-                &self.nonce.elements,
+-                &self.amount,
+-                &self.fee,
+-            ],
+-        );
+-        let sent = b.constant(F::from_canonical_u32(SEND));
+-        b.conditional_assert_eq(receive.target, peer[OP], sent);
+-        b.conditional_assert_eq(receive.target, peer[SLOT], self.peer);
+-        bind(b, receive, read(peer, TAG), terms);
+-        let receipt = digest(b, CREDIT, &[&read(peer, HEAD).elements, &terms.elements]);
+-        let redemption = digest(
+-            b,
+-            EXIT,
+-            &[
+-                &root.elements,
+-                &[self.slot],
+-                &self.opening.elements,
+-                &self.amount,
+-            ],
+-        );
+-        let tag = choose(b, send, terms, empty);
+-        let tag = choose(b, receive, receipt, tag);
+-        let tag = choose(b, exit, redemption, tag);
+-
+-        // The receiver proves the same fee in the Send tag but pays none of it.
+-        let charged = self.fee.map(|t| {
+-            b.range_check(t, 32);
+-            b.conditional_assert_eq(exit.target, t, zero);
+-            b.select(receive, zero, t)
+-        });
+-        let new = checked_balance(b, self.old, self.amount, charged, boot, debit);
+-        for t in new {
+-            b.conditional_assert_eq(exit.target, t, zero);
+-        }
+-        let event = digest(b, STEP, &[&prev.elements, &[self.op], &tag.elements]);
+-        let head = digest(
+-            b,
+-            STATE,
+-            &[
+-                &root.elements,
+-                &self.secret.elements,
+-                &[self.slot, seq],
+-                &new,
+-                &event.elements,
+-            ],
+-        );
+-        let own_history =
+-            std::array::from_fn(|i| choose(b, active, read(own, HISTORY + 4 * i), empty));
+-        let peer_history = std::array::from_fn(|i| read(peer, HISTORY + 4 * i));
+-        let history = history::extend(b, own_history, peer_history, receive, self.slot, seq, head);
+-        // The signature is checked against the exact constrained statement,
+-        // including every imported row. No message or leaf index is provided
+-        // by the prover. The cyclic key is separately pinned by the grant.
+-        let mut statement = Vec::with_capacity(WIDTH);
+-        statement.extend_from_slice(&root.elements);
+-        statement.extend_from_slice(&[self.slot, seq, self.op]);
+-        for value in [head, tag, event].into_iter().chain(history) {
+-            statement.extend_from_slice(&value.elements);
+-        }
+-        assert_eq!(statement.len(), WIDTH);
+-        let message = digest(b, INTENT, &[&statement]);
+-        self.authorization.constrain(b, seq, message, self.tree);
+-        b.register_public_inputs(&statement);
+-        assert_eq!(b.num_public_inputs(), WIDTH);
+-        (active, receive)
+-    }
+-}
+-fn read(row: &[Target], offset: usize) -> HT {
+-    HT {
+-        elements: std::array::from_fn(|i| row[offset + i]),
+-    }
+-}
+-fn choose(b: &mut B, yes: BoolTarget, left: HT, right: HT) -> HT {
+-    HT {
+-        elements: std::array::from_fn(|i| b.select(yes, left.elements[i], right.elements[i])),
+-    }
+-}
+-fn bind(b: &mut B, when: BoolTarget, a: HT, c: HT) {
+-    for (x, y) in a.elements.into_iter().zip(c.elements) {
+-        b.conditional_assert_eq(when.target, x, y);
+-    }
+-}
++mod direct;
++pub(crate) use direct::Inputs;
+
+ /// Independently construct the exact statement to authorize before proving.
+ /// The signer sees one fixed-length digest covering the grant, sequence,
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -839,11 +839,11 @@
+         let bytes = original.public_setup()?;
+         let expected: [u8; 48] = Sha384::digest(&bytes).into();
+         let pin = original.key_id();
+-        // Computed with the unmodified backend. This also checks the mobile
++        // Independently compiled routed relation. Also check the mobile
+         // copy cycles, constants, sigma commitments and recursive geometry.
+         assert_eq!(
+             pin.map(|byte| format!("{byte:02x}")).concat(),
+-            "7807752b31e0ec9440fb8cc436b3a07e639f35771aba99be7cece81144246233"
++            "6632cd8337920217f738a961a5e62e962997cf9a490a681194a17f0128a8506e"
+         );
+         let mut changed = bytes.clone();
+         let last = changed.len() - 1;

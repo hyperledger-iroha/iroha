@@ -681,12 +681,14 @@ impl TransactionOperationV1 {
         self.current().and_then(|attempt| attempt.identity)
     }
 
-    /// Guard facts derived from the record and the caller's authorization.
+    /// Guard facts derived from the record, its enclosing workflow and caller authority.
+    /// Standalone operations have no workflow kind.
     #[must_use]
     pub fn guard_facts(
         &self,
         max_identities: u8,
         retransmission_authorized: bool,
+        workflow_kind: Option<WorkflowKindV1>,
     ) -> TransactionGuardFactsV1 {
         let current = self.current();
         TransactionGuardFactsV1 {
@@ -695,6 +697,13 @@ impl TransactionOperationV1 {
                 .is_some_and(|attempt| attempt.dispatch_ordinal < MAX_DISPATCHES_PER_IDENTITY_V1),
             retransmission_authorized,
             possible_admission: current.is_some_and(|attempt| attempt.possible_admissions > 0),
+            undispatched_amx: workflow_kind == Some(WorkflowKindV1::AmxRelay)
+                && self.signed_transaction.is_some()
+                && current.is_some_and(|attempt| {
+                    attempt.identity.is_some()
+                        && attempt.dispatch_ordinal == 0
+                        && attempt.evidence.is_none()
+                }),
         }
     }
 
@@ -710,6 +719,15 @@ impl TransactionOperationV1 {
         input: TransactionInputV1,
         max_identities: u8,
     ) -> Result<TransactionStateV1, WorkflowError> {
+        self.apply_in_workflow(input, max_identities, None)
+    }
+
+    fn apply_in_workflow(
+        &mut self,
+        input: TransactionInputV1,
+        max_identities: u8,
+        workflow_kind: Option<WorkflowKindV1>,
+    ) -> Result<TransactionStateV1, WorkflowError> {
         let event = input.event();
         let retransmission = matches!(
             input,
@@ -717,7 +735,7 @@ impl TransactionOperationV1 {
                 retransmission_after_exact_absence: true
             }
         );
-        let facts = self.guard_facts(max_identities, retransmission);
+        let facts = self.guard_facts(max_identities, retransmission, workflow_kind);
         let Some(next) = transaction_transition(self.state, event, facts) else {
             return Err(WorkflowError::new(
                 WorkflowErrorCode::InvalidInput,
@@ -857,6 +875,14 @@ impl TransactionOperationV1 {
     /// # Errors
     /// Returns the first violated invariant.
     pub fn validate(&self, max_identities: u8) -> Result<(), String> {
+        self.validate_in_workflow(max_identities, None)
+    }
+
+    fn validate_in_workflow(
+        &self,
+        max_identities: u8,
+        workflow_kind: Option<WorkflowKindV1>,
+    ) -> Result<(), String> {
         use TransactionStateV1 as S;
         if self.attempts.len() > usize::from(max_identities) {
             return Err("more transaction identities than the step allows".to_owned());
@@ -882,6 +908,24 @@ impl TransactionOperationV1 {
                 return Err("retained transaction bytes are out of bounds".to_owned());
             }
         }
+        // Apply the same counter rules to superseded identities. Opening a new
+        // attempt cannot make an inconsistent predecessor valid on reload.
+        let closed = |attempt: &TransactionAttemptV1| {
+            attempt.identity.is_some()
+                && match attempt.evidence.as_ref().map(|evidence| evidence.kind) {
+                    Some(AttemptEvidenceKindV1::AdmissionRefused) => {
+                        attempt.possible_admissions == 0 && attempt.dispatch_ordinal == 1
+                    }
+                    Some(AttemptEvidenceKindV1::LedgerRejected) => attempt.possible_admissions >= 1,
+                    Some(AttemptEvidenceKindV1::LedgerExpired) => {
+                        attempt.possible_admissions >= 1
+                            || (workflow_kind == Some(WorkflowKindV1::AmxRelay)
+                                && attempt.dispatch_ordinal == 0
+                                && attempt.possible_admissions == 0)
+                    }
+                    _ => false,
+                }
+        };
         for (index, attempt) in self.attempts.iter().enumerate() {
             if usize::from(attempt.ordinal) != index + 1 {
                 return Err("identity ordinals are not sequential".to_owned());
@@ -907,15 +951,8 @@ impl TransactionOperationV1 {
             {
                 return Err("a transaction identity is repeated".to_owned());
             }
-            if index + 1 < self.attempts.len() {
-                let closed = attempt.identity.is_some()
-                    && attempt
-                        .evidence
-                        .as_ref()
-                        .is_some_and(|evidence| evidence.kind != AttemptEvidenceKindV1::Applied);
-                if !closed {
-                    return Err("an earlier identity is not closed by a refusal".to_owned());
-                }
+            if index + 1 < self.attempts.len() && !closed(attempt) {
+                return Err("an earlier identity is not closed by a refusal".to_owned());
             }
         }
         let Some(current) = self.current() else {
@@ -938,6 +975,8 @@ impl TransactionOperationV1 {
                 current.identity.is_some()
                     && current.dispatch_ordinal >= 1
                     && current.possible_admissions < current.dispatch_ordinal
+                    // Before any possible admission, a non-admission releases its ordinal.
+                    && (current.dispatch_ordinal == 1 || current.possible_admissions > 0)
                     && evidence.is_none()
             }
             S::OutcomeUnknown | S::Pending => {
@@ -948,21 +987,8 @@ impl TransactionOperationV1 {
                     && current.possible_admissions >= 1
                     && evidence == Some(AttemptEvidenceKindV1::Applied)
             }
-            S::Rejected => {
-                current.identity.is_some()
-                    && match evidence {
-                        // A refusal closes an identity only on its one counted dispatch.
-                        Some(AttemptEvidenceKindV1::AdmissionRefused) => {
-                            current.possible_admissions == 0 && current.dispatch_ordinal == 1
-                        }
-                        Some(
-                            AttemptEvidenceKindV1::LedgerRejected
-                            | AttemptEvidenceKindV1::LedgerExpired,
-                        ) => current.possible_admissions >= 1,
-                        _ => false,
-                    }
-            }
-            S::CancelledBeforeSubmission => current.possible_admissions == 0 && evidence.is_none(),
+            S::Rejected => closed(current),
+            S::CancelledBeforeSubmission => current.dispatch_ordinal == 0 && evidence.is_none(),
         };
         if consistent {
             Ok(())
@@ -1624,7 +1650,7 @@ impl WorkflowJournalV1 {
         let maximum = step.descriptor.max_transaction_identities;
         let operation = step.transaction.as_mut().ok_or_else(|| not_a_step(index))?;
         let state = operation
-            .apply(input, maximum)
+            .apply_in_workflow(input, maximum, Some(self.identity.kind))
             .map_err(|error| error.with_step(index))?;
         self.settle();
         Ok(state)
@@ -1731,7 +1757,10 @@ impl WorkflowJournalV1 {
                 u32::try_from(index).map_err(|_| invalid("step index overflow".to_owned()))?;
             match (step.descriptor.kind, &step.transaction, &step.round) {
                 (StepKindV1::Transaction, Some(operation), None) => operation
-                    .validate(step.descriptor.max_transaction_identities)
+                    .validate_in_workflow(
+                        step.descriptor.max_transaction_identities,
+                        Some(self.identity.kind),
+                    )
                     .map_err(|detail| invalid(format!("step {index}: {detail}")))?,
                 (StepKindV1::OffchainRound, None, Some(round)) => round
                     .validate(&step.descriptor, &round_identity(&id, step_index))

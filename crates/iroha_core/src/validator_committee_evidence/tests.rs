@@ -16,7 +16,7 @@ use crate::{
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, Signature};
 use iroha_data_model::{
     block::{
-        CommitCertificate, SignedBlock,
+        BlockHeader as IrohaHeader, CommitCertificate, SignedBlock,
         consensus::ExecWitness,
         execution_output::{ExecutionOutputV1, NetworkExecutionOutputV1},
     },
@@ -203,10 +203,178 @@ fn certify(keys: &[KeyPair], header: &BlockHeader, bytes: &[u8]) -> iroha_sumera
         .collect::<Vec<_>>();
     form_qc(&crypto, 4, &votes.iter().collect::<Vec<_>>()).unwrap()
 }
-fn evidence_fixture() -> ValidatorCommitteeProvisioningEvidenceV1 {
+/// One run of the first beacon's ceremony with `keys`: its session and the share of each seat.
+///
+/// The shares are sealed with fresh randomness, so two runs never have the same transcript.
+pub(crate) fn beacon_fixture(
+    network: NetworkId,
+    keys: &[KeyPair],
+    block: HashOf<IrohaHeader>,
+    budget: &AllocationBudget,
+) -> (
+    crate::beacon::ValidatedGlobalThresholdBeaconSessionV1,
+    Vec<crate::beacon::InMemoryGlobalThresholdBeaconPartialSignerV1>,
+) {
+    let fixture = crate::state::validator_committee::tests::fixture_with_native_selection(
+        7, network, block, [0x31; 32],
+    );
+    let old = fixture
+        .world
+        .view()
+        .global_beacon_key_sessions()
+        .get(&[0x71; 32])
+        .unwrap()
+        .session
+        .adaptive_dkg
+        .session;
+    crate::beacon::prepared_session_and_signers_fixture_for_keys_v1(old, keys, budget)
+}
+
+/// A threshold pulse for `height`, signed by the shares of `keys`.
+fn pulse_fixture(
+    network: NetworkId,
+    keys: &[KeyPair],
+    height: u64,
+    (block, parent): (HashOf<IrohaHeader>, HashOf<IrohaHeader>),
+    context: GlobalThresholdBeaconPulseContextV1,
+    budget: &AllocationBudget,
+) -> iroha_data_model::consensus::FinalizedGlobalThresholdBeaconPulseV1 {
+    let beacon = beacon_fixture(network, keys, block, budget);
+    sign_pulse_fixture(&beacon, height, parent, context)
+}
+
+/// A threshold pulse for `height` from the ceremony that [`beacon_fixture`] ran.
+pub(crate) fn sign_pulse_fixture(
+    (session, signers): &(
+        crate::beacon::ValidatedGlobalThresholdBeaconSessionV1,
+        Vec<crate::beacon::InMemoryGlobalThresholdBeaconPartialSignerV1>,
+    ),
+    height: u64,
+    parent: HashOf<IrohaHeader>,
+    context: GlobalThresholdBeaconPulseContextV1,
+) -> iroha_data_model::consensus::FinalizedGlobalThresholdBeaconPulseV1 {
     use crate::beacon::{
         GlobalThresholdBeaconPartialSignerV1 as _, GlobalThresholdBeaconPulseAggregatorV1,
     };
+    let mut reducer = GlobalThresholdBeaconPulseAggregatorV1::new(
+        session.clone(),
+        height,
+        GlobalThresholdBeaconChainAnchorV1 {
+            height: height - 1,
+            block_hash: parent,
+        },
+        context,
+    )
+    .unwrap();
+    for signer in signers.iter().take(2) {
+        reducer
+            .accept_partial(signer.sign_partial(session, reducer.payload()).unwrap())
+            .unwrap();
+    }
+    reducer.finalize().unwrap()
+}
+
+/// The NPoS boundary that `pulse` selects at `height`, and the World transition it freezes.
+pub(crate) fn boundary_fixture(
+    current: &ValidatorEpochContextV1,
+    height: u64,
+    parent: HashOf<IrohaHeader>,
+    pulse: &iroha_data_model::consensus::FinalizedGlobalThresholdBeaconPulseV1,
+) -> (
+    crate::state::validator_committee::tests::Fixture,
+    ValidatorEpochBoundaryV1,
+) {
+    let network = current.network_id;
+    let seed = crate::sumeragi::epoch_election::election_seed(network, 0, pulse).unwrap();
+    let fixture = crate::state::validator_committee::tests::fixture_with_native_selection(
+        7, network, parent, seed,
+    );
+    assert_eq!(fixture.incumbent, current.generation());
+    let next = ValidatorEpochContextV1 {
+        da_layout: iroha_sumeragi::availability::recommended_data_availability_layout(),
+        version: 1,
+        network_id: network,
+        mode: ConsensusMode::Npos,
+        authorization: fixture.authorization,
+        committee: current.committee.clone(),
+        leader_seed: crate::beacon::global_threshold_beacon_npos_successor_seed_v1(
+            pulse, height, 1,
+        ),
+    };
+    let boundary = ValidatorEpochBoundaryV1 {
+        version: 1,
+        height,
+        predecessor_context_id: current.context_id().unwrap(),
+        selection_anchor: parent,
+        next,
+        preparation: Some(fixture.transition.preparation.clone()),
+    };
+    (fixture, boundary)
+}
+
+/// Complete provisioning evidence over an already certified journal suffix.
+fn sealed_evidence(
+    keys: &[KeyPair],
+    fixture: &crate::state::validator_committee::tests::Fixture,
+    [selecting, latest]: [usize; 2],
+    blocks: Vec<NativeFinalityArtifact>,
+) -> ValidatorCommitteeProvisioningEvidenceV1 {
+    let network = fixture.incumbent.network_id;
+    let prep = &fixture.transition.preparation;
+    let view = fixture.world.view();
+    let record = view
+        .global_beacon_key_sessions()
+        .get(&prep.beacon_session_id().unwrap())
+        .unwrap();
+    let BeaconEpochBindingV1::Installed(active) = fixture.authorization.beacon else {
+        unreachable!()
+    };
+    let mut certificate = ThresholdKeyLifecycleCertificateV1 {
+        version: 1,
+        action: ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey,
+        expected_active_session_id: Some(active.session_id),
+        effective_height: 14,
+        network_id: network,
+        roster_hash: crate::beacon::global_threshold_beacon_roster_hash_v1(
+            &keys
+                .iter()
+                .map(|key| PeerId::new(key.public_key().clone()))
+                .collect::<Vec<_>>(),
+        ),
+        committee_size: 4,
+        quorum: 3,
+        session_id: record.session.session_id,
+        transcript_hash: record.session.transcript_hash,
+        public_state: norito::encode_canonical(record).unwrap(),
+        signatures: Vec::new(),
+    };
+    let preimage = threshold_key_lifecycle_certificate_preimage_v1(&certificate).unwrap();
+    certificate.signatures = keys
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(index, key)| ThresholdKeyLifecycleSignatureV1 {
+            signer_index: u16::try_from(index).expect("fixture value fits u16"),
+            signature: Signature::new(key.private_key(), &preimage),
+        })
+        .collect();
+    ValidatorCommitteeProvisioningEvidenceV1 {
+        status: ValidatorCommitteeStatusV1 {
+            network_id: network,
+            target_epoch: 2,
+            latest_finality: blocks[latest].clone(),
+            selected: Some(ValidatorCommitteeSelectionStatusV1 {
+                transition: fixture.transition.clone(),
+                selecting_finality: blocks[selecting].clone(),
+            }),
+            pending_beacon_session: Some(record.session.record().clone()),
+        },
+        finality_journal: NativeFinalityJournal { blocks },
+        beacon_finalization: certificate,
+    }
+}
+
+fn evidence_fixture() -> ValidatorCommitteeProvisioningEvidenceV1 {
     let mut keys = (1..=4)
         .map(|index| KeyPair::from_seed(vec![index; 32], Algorithm::BlsNormal))
         .collect::<Vec<_>>();
@@ -320,75 +488,20 @@ fn evidence_fixture() -> ValidatorCommitteeProvisioningEvidenceV1 {
             parent_result: parent_result.0,
         };
         let pulse = if height == 9 {
-            let fixture = crate::state::validator_committee::tests::fixture_with_native_selection(
-                7,
+            Some(pulse_fixture(
                 network,
-                block.hash(),
-                [0x31; 32],
-            );
-            let old = fixture
-                .world
-                .view()
-                .global_beacon_key_sessions()
-                .get(&[0x71; 32])
-                .unwrap()
-                .session
-                .adaptive_dkg
-                .session;
-            let (session, signers) =
-                crate::beacon::prepared_session_and_signers_fixture_for_keys_v1(
-                    old,
-                    &keys,
-                    &beacon_budget,
-                );
-            let mut reducer = GlobalThresholdBeaconPulseAggregatorV1::new(
-                session.clone(),
+                &keys,
                 height,
-                GlobalThresholdBeaconChainAnchorV1 {
-                    height: height - 1,
-                    block_hash: parent.hash(),
-                },
+                (block.hash(), parent.hash()),
                 context,
-            )
-            .unwrap();
-            for signer in signers.iter().take(2) {
-                reducer
-                    .accept_partial(signer.sign_partial(&session, reducer.payload()).unwrap())
-                    .unwrap();
-            }
-            Some(reducer.finalize().unwrap())
+                &beacon_budget,
+            ))
         } else {
             None
         };
         let boundary = if height == 10 {
             let pulse = boundary_pulse.as_ref().unwrap();
-            let seed = crate::sumeragi::epoch_election::election_seed(network, 0, pulse).unwrap();
-            let fixture = crate::state::validator_committee::tests::fixture_with_native_selection(
-                7,
-                network,
-                parent.hash(),
-                seed,
-            );
-            assert_eq!(fixture.incumbent, current.generation());
-            let next = ValidatorEpochContextV1 {
-                da_layout: iroha_sumeragi::availability::recommended_data_availability_layout(),
-                version: 1,
-                network_id: network,
-                mode: ConsensusMode::Npos,
-                authorization: fixture.authorization,
-                committee: current.committee.clone(),
-                leader_seed: crate::beacon::global_threshold_beacon_npos_successor_seed_v1(
-                    pulse, height, 1,
-                ),
-            };
-            let boundary = ValidatorEpochBoundaryV1 {
-                version: 1,
-                height,
-                predecessor_context_id: current.context_id().unwrap(),
-                selection_anchor: parent.hash(),
-                next,
-                preparation: Some(fixture.transition.preparation.clone()),
-            };
+            let (fixture, boundary) = boundary_fixture(&current, height, parent.hash(), pulse);
             selected_fixture = Some(fixture);
             Some(boundary)
         } else {
@@ -491,60 +604,11 @@ fn evidence_fixture() -> ValidatorCommitteeProvisioningEvidenceV1 {
             current = boundary.next;
         }
     }
-    let fixture = selected_fixture.unwrap();
-    let prep = &fixture.transition.preparation;
-    let view = fixture.world.view();
-    let record = view
-        .global_beacon_key_sessions()
-        .get(&prep.beacon_session_id().unwrap())
-        .unwrap();
-    let BeaconEpochBindingV1::Installed(active) = fixture.authorization.beacon else {
-        unreachable!()
-    };
-    let mut certificate = ThresholdKeyLifecycleCertificateV1 {
-        version: 1,
-        action: ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey,
-        expected_active_session_id: Some(active.session_id),
-        effective_height: 14,
-        network_id: network,
-        roster_hash: crate::beacon::global_threshold_beacon_roster_hash_v1(
-            &validators.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
-        ),
-        committee_size: 4,
-        quorum: 3,
-        session_id: record.session.session_id,
-        transcript_hash: record.session.transcript_hash,
-        public_state: norito::encode_canonical(record).unwrap(),
-        signatures: Vec::new(),
-    };
-    let preimage = threshold_key_lifecycle_certificate_preimage_v1(&certificate).unwrap();
-    certificate.signatures = keys
-        .iter()
-        .take(3)
-        .enumerate()
-        .map(|(index, key)| ThresholdKeyLifecycleSignatureV1 {
-            signer_index: u16::try_from(index).expect("fixture value fits u16"),
-            signature: Signature::new(key.private_key(), &preimage),
-        })
-        .collect();
     let blocks = history
         .iter()
         .map(|block| NativeFinalityArtifact::from_block(block, limits()).unwrap())
         .collect::<Vec<_>>();
-    ValidatorCommitteeProvisioningEvidenceV1 {
-        status: ValidatorCommitteeStatusV1 {
-            network_id: network,
-            target_epoch: 2,
-            latest_finality: blocks[13].clone(),
-            selected: Some(ValidatorCommitteeSelectionStatusV1 {
-                transition: fixture.transition.clone(),
-                selecting_finality: blocks[9].clone(),
-            }),
-            pending_beacon_session: Some(record.session.record().clone()),
-        },
-        finality_journal: NativeFinalityJournal { blocks },
-        beacon_finalization: certificate,
-    }
+    sealed_evidence(&keys, &selected_fixture.unwrap(), [9, 13], blocks)
 }
 
 fn selection_evidence_fixture() -> ValidatorCommitteeSelectionEvidenceV1 {
@@ -1302,5 +1366,7 @@ fn verified_rotation_attempt_uses_exact_native_selection_source_and_original_wid
     );
 }
 
+#[path = "tests/adopted.rs"]
+mod adopted;
 #[path = "tests/paged.rs"]
 mod paged;

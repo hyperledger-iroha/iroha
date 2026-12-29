@@ -252,11 +252,10 @@ impl std::task::Wake for SnapshotRefundAfterUnlock {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        // Other parallel snapshot tests can briefly own the global lock; allow
-        // their publication to complete, but fail rather than deadlock if this
-        // same synchronous call still owns its guard at notification time.
+        // Each observer runs alone in its test process. The synchronous refund
+        // must be able to reacquire the publication lock immediately.
         let _guard = SNAPSHOT_PUBLICATION_LOCK
-            .try_lock_for(std::time::Duration::from_secs(10))
+            .try_lock()
             .expect("snapshot refund must notify only after publication guards release");
         assert_eq!(
             self.budget.reserved_bytes() - self.waiter_bytes,
@@ -275,6 +274,11 @@ async fn snapshot_read_buffer_writer_notifies_after_unlock_on_success_and_error(
         sync::atomic::Ordering::SeqCst,
         task::{Context, Waker},
     };
+    if crate::unit_test_support::run_in_isolated_harness(
+        "snapshot::tests::snapshot_read_buffer_writer_notifies_after_unlock_on_success_and_error",
+    ) {
+        return;
+    }
     let root = tempdir().unwrap();
     let store = root.path().join("snapshot");
     let state = state_factory();
@@ -399,6 +403,11 @@ fn snapshot_read_buffer_operation_unwind_notifies_after_unlock() {
         sync::atomic::Ordering::SeqCst,
         task::{Context, Waker},
     };
+    if crate::unit_test_support::run_in_isolated_harness(
+        "snapshot::tests::snapshot_read_buffer_operation_unwind_notifies_after_unlock",
+    ) {
+        return;
+    }
     let root = tempdir().unwrap();
     let path = root.path().join(SNAPSHOT_FILE_NAME);
     std::fs::write(&path, b"unwind").unwrap();

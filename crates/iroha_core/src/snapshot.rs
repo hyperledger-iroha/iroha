@@ -10,6 +10,7 @@ use crate::{
     state::{
         LaneIncarnationLineage, SnapshotNexusRuntime, State, ZkConfigInstallError,
         deserialize::KuraSeed, lane_incarnation_lineage_root, snapshot_storage,
+        taira_successor::cold::SnapshotNeeds,
     },
 };
 #[cfg(test)]
@@ -52,6 +53,7 @@ mod errors;
 mod startup_recovery;
 /// Offline extraction of the certified first current Taira State, before commissioning.
 pub mod taira_candidate;
+pub mod taira_cut_write;
 pub mod taira_genesis;
 /// Transfer retained checkpoint bytes with body-independent certified history.
 pub mod transfer;
@@ -2101,6 +2103,18 @@ fn snapshot_payload_preview(bytes: &[u8]) -> String {
 struct SnapshotJsonSummary {
     has_space_directory_manifests: bool,
     block_hash_count: Option<usize>,
+    items: usize,
+    transient_bytes: usize,
+}
+impl SnapshotJsonSummary {
+    /// What a reader of the scanned text must allow.
+    fn needs(&self, payload_bytes: usize) -> SnapshotNeeds {
+        SnapshotNeeds {
+            payload_bytes,
+            decode_items: self.items,
+            transient_bytes: self.transient_bytes,
+        }
+    }
 }
 struct SnapshotJsonBudgetScanner<'a> {
     input: &'a str,
@@ -2165,6 +2179,8 @@ impl<'a> SnapshotJsonBudgetScanner<'a> {
         if self.cursor != self.input.len() {
             return Err(TryReadError::NonCanonicalSnapshotPayload);
         }
+        self.summary.items = self.items;
+        self.summary.transient_bytes = self.transient_bytes;
         Ok(self.summary)
     }
     fn parse_value(
@@ -2658,14 +2674,55 @@ fn validate_snapshot_json_resources(
     SnapshotJsonBudgetScanner::new(input, policy).scan()
 }
 
-/// Use startup's byte and structural limits for a local Taira migration candidate.
+/// No snapshot of the original Taira State is longer than 4 GiB, whatever its reader allows.
+/// Only 64-bit hosts convert it. The other targets just build this code.
+pub(crate) const TAIRA_SNAPSHOT_BOUND: usize = if usize::BITS > 32 {
+    4 << 30
+} else {
+    usize::MAX
+};
+
+/// The length that a reader allows, but never more than [`TAIRA_SNAPSHOT_BOUND`].
+fn taira_snapshot_maximum(reader: NonZeroUsize) -> usize {
+    reader.get().min(TAIRA_SNAPSHOT_BOUND)
+}
+
+/// Resources of the offline steps. They convert one State for all seats and know no seat.
+///
+/// The scan keeps nothing, and the typed decoders behind it have a memory budget of their own. So
+/// the length of the snapshot bounds the counts here. What a seat must allow at its start is
+/// another question. [`taira_snapshot_needs`] answers it, before anybody signs.
+pub(crate) fn taira_offline_resources() -> SnapshotResourcePolicy {
+    SnapshotResourcePolicy {
+        max_decode_items: NonZeroUsize::MAX,
+        max_transient_bytes: NonZeroUsize::MAX,
+        ..SnapshotResourcePolicy::default()
+    }
+}
+
+/// Use startup's byte and structural checks for a local Taira migration candidate, and return
+/// what a node must allow to read it. The caller gives the limits.
 /// No header, signed owner or execution authority follows from this scan.
-pub(crate) fn validate_taira_snapshot_resources(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes.len() <= iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES.get()
-        && validate_snapshot_json_resources(bytes, SnapshotResourcePolicy::default()).is_ok_and(
-            |summary| summary.has_space_directory_manifests && summary.block_hash_count.is_some(),
-        )
+pub(crate) fn taira_snapshot_needs(
+    bytes: &[u8],
+    maximum: NonZeroUsize,
+    policy: SnapshotResourcePolicy,
+) -> Option<SnapshotNeeds> {
+    if bytes.is_empty() || bytes.len() > taira_snapshot_maximum(maximum) {
+        return None;
+    }
+    let summary = validate_snapshot_json_resources(bytes, policy).ok()?;
+    (summary.has_space_directory_manifests && summary.block_hash_count.is_some())
+        .then(|| summary.needs(bytes.len()))
+}
+
+/// Whether a reader with these limits takes a local Taira migration candidate.
+pub(crate) fn validate_taira_snapshot_resources(
+    bytes: &[u8],
+    maximum: NonZeroUsize,
+    policy: SnapshotResourcePolicy,
+) -> bool {
+    taira_snapshot_needs(bytes, maximum, policy).is_some()
 }
 
 fn snapshot_object_field_raw<'a>(
@@ -6342,6 +6399,7 @@ pub(crate) mod tests {
     include!("snapshot/support_policy_tests.rs");
     include!("snapshot/byte_accounting_tests.rs");
     include!("snapshot/write_roundtrip_tests.rs");
+    include!("snapshot/nested_value_tests.rs");
     include!("snapshot/reconciliation_generation_tests.rs");
     include!("snapshot/read_buffer_custody_tests.rs");
     include!("snapshot/transfer_tests.rs");

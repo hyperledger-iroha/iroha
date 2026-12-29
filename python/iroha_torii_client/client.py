@@ -7130,6 +7130,43 @@ class ToriiClient(
         return final_headers
 
     @classmethod
+    def _sorafs_orderbook_anchor_params(
+        cls,
+        height: Any,
+        block_hash_hex: Any,
+        *,
+        context: str,
+        event_cursor: Tuple[Any, ...] = (),
+    ) -> Dict[str, Any]:
+        # Report incomplete groups before inspecting individual field values.
+        if (height is None) != (block_hash_hex is None):
+            raise ValueError(
+                f"{context} requires expected_finalized_height and "
+                "expected_finalized_block_hash_hex together"
+            )
+        supplied = sum(part is not None for part in event_cursor)
+        if supplied not in (0, len(event_cursor)):
+            raise ValueError(
+                f"{context} requires all four finalized event cursor fields or none"
+            )
+        if height is None:
+            return {}
+        return {
+            "expected_finalized_height": cls._require_sorafs_orderbook_uint(
+                height, f"{context}.expected_finalized_height", minimum=1
+            ),
+            "expected_finalized_block_hash_hex": cls._sorafs_orderbook_query_hex32(
+                block_hash_hex, f"{context}.expected_finalized_block_hash_hex", nonzero=True
+            ),
+        }
+
+    @classmethod
+    def _sorafs_orderbook_limit(cls, limit: Any, context: str) -> int:
+        return cls._require_sorafs_orderbook_uint(
+            limit, f"{context}.limit", minimum=1, maximum=_SORAFS_ORDERBOOK_QUERY_MAX_ITEMS
+        )
+
+    @classmethod
     def _sorafs_orderbook_read_params(
         cls,
         *,
@@ -7139,39 +7176,15 @@ class ToriiClient(
         limit: Optional[Any] = None,
         context: str,
     ) -> Optional[Dict[str, Any]]:
-        cls._validate_sorafs_orderbook_finalized_anchor(
-            expected_finalized_height,
-            expected_finalized_block_hash_hex,
-            context=context,
+        params = cls._sorafs_orderbook_anchor_params(
+            expected_finalized_height, expected_finalized_block_hash_hex, context=context
         )
-        params: Dict[str, Any] = {}
-        if expected_finalized_height is not None:
-            params["expected_finalized_height"] = cls._sorafs_orderbook_query_uint(
-                expected_finalized_height,
-                f"{context}.expected_finalized_height",
-                minimum=1,
-                maximum=(1 << 64) - 1,
-            )
-            params["expected_finalized_block_hash_hex"] = (
-                cls._sorafs_orderbook_query_hex32(
-                    expected_finalized_block_hash_hex,
-                    f"{context}.expected_finalized_block_hash_hex",
-                    nonzero=True,
-                )
-            )
         if after_id_hex is not None:
             params["after_id_hex"] = cls._sorafs_orderbook_query_hex32(
-                after_id_hex,
-                f"{context}.after_id_hex",
-                nonzero=False,
+                after_id_hex, f"{context}.after_id_hex", nonzero=False
             )
         if limit is not None:
-            params["limit"] = cls._sorafs_orderbook_query_uint(
-                limit,
-                f"{context}.limit",
-                minimum=1,
-                maximum=_SORAFS_ORDERBOOK_QUERY_MAX_ITEMS,
-            )
+            params["limit"] = cls._sorafs_orderbook_limit(limit, context)
         return params or None
 
     @classmethod
@@ -7187,98 +7200,30 @@ class ToriiClient(
         limit: Optional[Any] = None,
         context: str,
     ) -> Optional[Dict[str, Any]]:
-        cls._validate_sorafs_orderbook_finalized_anchor(
+        params = cls._sorafs_orderbook_anchor_params(
             expected_finalized_height,
             expected_finalized_block_hash_hex,
             context=context,
+            event_cursor=(
+                after_sequence, after_block_height, after_block_hash_hex, after_event_index
+            ),
         )
-        cursor_parts = (
-            after_sequence,
-            after_block_height,
-            after_block_hash_hex,
-            after_event_index,
-        )
-        supplied_cursor_parts = sum(part is not None for part in cursor_parts)
-        if supplied_cursor_parts not in (0, len(cursor_parts)):
-            raise ValueError(
-                f"{context} requires all four finalized event cursor fields or none"
+        if after_sequence is not None:
+            params["after_sequence"] = cls._require_sorafs_orderbook_uint(
+                after_sequence, f"{context}.after_sequence", minimum=1
             )
-        params: Dict[str, Any] = {}
-        if expected_finalized_height is not None:
-            params["expected_finalized_height"] = cls._sorafs_orderbook_query_uint(
-                expected_finalized_height,
-                f"{context}.expected_finalized_height",
-                minimum=1,
-                maximum=(1 << 64) - 1,
-            )
-            params["expected_finalized_block_hash_hex"] = (
-                cls._sorafs_orderbook_query_hex32(
-                    expected_finalized_block_hash_hex,
-                    f"{context}.expected_finalized_block_hash_hex",
-                    nonzero=True,
-                )
-            )
-        if supplied_cursor_parts:
-            params["after_sequence"] = cls._sorafs_orderbook_query_uint(
-                after_sequence,
-                f"{context}.after_sequence",
-                minimum=1,
-                maximum=(1 << 64) - 1,
-            )
-            params["after_block_height"] = cls._sorafs_orderbook_query_uint(
-                after_block_height,
-                f"{context}.after_block_height",
-                minimum=1,
-                maximum=(1 << 64) - 1,
+            params["after_block_height"] = cls._require_sorafs_orderbook_uint(
+                after_block_height, f"{context}.after_block_height", minimum=1
             )
             params["after_block_hash_hex"] = cls._sorafs_orderbook_query_hex32(
-                after_block_hash_hex,
-                f"{context}.after_block_hash_hex",
-                nonzero=True,
+                after_block_hash_hex, f"{context}.after_block_hash_hex", nonzero=True
             )
-            params["after_event_index"] = cls._sorafs_orderbook_query_uint(
-                after_event_index,
-                f"{context}.after_event_index",
-                minimum=0,
-                maximum=(1 << 32) - 1,
+            params["after_event_index"] = cls._require_sorafs_orderbook_uint(
+                after_event_index, f"{context}.after_event_index", maximum=(1 << 32) - 1
             )
         if limit is not None:
-            params["limit"] = cls._sorafs_orderbook_query_uint(
-                limit,
-                f"{context}.limit",
-                minimum=1,
-                maximum=_SORAFS_ORDERBOOK_QUERY_MAX_ITEMS,
-            )
+            params["limit"] = cls._sorafs_orderbook_limit(limit, context)
         return params or None
-
-    @classmethod
-    def _validate_sorafs_orderbook_finalized_anchor(
-        cls,
-        height: Optional[Any],
-        block_hash_hex: Optional[Any],
-        *,
-        context: str,
-    ) -> None:
-        if (height is None) != (block_hash_hex is None):
-            raise ValueError(
-                f"{context} requires expected_finalized_height and "
-                "expected_finalized_block_hash_hex together"
-            )
-
-    @classmethod
-    def _sorafs_orderbook_query_uint(
-        cls,
-        value: Any,
-        context: str,
-        *,
-        minimum: int,
-        maximum: int,
-    ) -> int:
-        if type(value) is not int:
-            raise TypeError(f"{context} must be an integer")
-        if not minimum <= value <= maximum:
-            raise ValueError(f"{context} must be within {minimum}..={maximum}")
-        return value
 
     @classmethod
     def _sorafs_orderbook_query_hex32(

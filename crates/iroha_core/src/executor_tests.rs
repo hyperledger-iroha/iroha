@@ -9,6 +9,8 @@ mod proved_refusal;
 mod restricted_dataspace_read;
 #[path = "executor_runtime_obligation_profile_tests.rs"]
 mod runtime_obligation_profile;
+#[path = "executor_stock_race_fee_tests.rs"]
+mod stock_race_fees;
 
 use super::*;
 use crate::{

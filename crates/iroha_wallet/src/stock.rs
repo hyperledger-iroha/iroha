@@ -36,10 +36,10 @@ pub use deployment::{StockDeploymentPolicyV1, TairaStockFinalityPolicyV1};
 
 #[path = "stock_entry.rs"]
 mod entry;
-pub use entry::{stock_checkpoint_result_v1, validate_stock_lobby_v1};
+pub use entry::validate_stock_lobby_v1;
 #[path = "stock_recovery.rs"]
 mod recovery;
-pub use recovery::{StockRecoveryV1, validate_stock_refund_v1};
+pub use recovery::{StockRecoveryV1, stock_certificate_outcome_v1, validate_stock_refund_v1};
 #[path = "stock_evidence.rs"]
 mod evidence;
 pub use evidence::{
@@ -278,7 +278,9 @@ impl StockTrustV1 {
         }
         // Both publisher and verifier replay their own selected state. A mirror
         // can supply a witness but cannot supply the expected proof or awards.
-        let settlement = if matches!(session.phase, GamePhaseV1::Lobby | GamePhaseV1::Playing) {
+        let settlement = if session.phase == GamePhaseV1::Lobby
+            || (session.phase == GamePhaseV1::Playing && session.next_tick == 0)
+        {
             validate_stock_lobby_v1(session)?;
             None
         } else if session.phase == GamePhaseV1::Cancelled {
@@ -292,7 +294,8 @@ impl StockTrustV1 {
             None
         } else if matches!(
             session.phase,
-            GamePhaseV1::SelectingCheckpoint
+            GamePhaseV1::Playing
+                | GamePhaseV1::SelectingCheckpoint
                 | GamePhaseV1::ForcedCommit
                 | GamePhaseV1::ForcedReveal
         ) && execution_proofs::derive_stock_settlement_v1(session).is_err()

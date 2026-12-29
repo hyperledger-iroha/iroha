@@ -22,6 +22,14 @@ fn terminal_result_scope_comes_from_the_signed_root() {
     let context = decoder(&view.execution_budget());
     let mut reader = context.with(|| CertifiedChain::new(&view)).unwrap();
     let terminal = context.with(|| reader.certified_terminal_amx(3)).unwrap();
+    assert!(terminal.belongs_to(&view.execution_budget()));
+    assert!(!terminal.belongs_to(&AllocationBudget::new(
+        view.execution_budget().limit_bytes()
+    )));
+    assert_eq!(
+        terminal.schedule.remaining_bytes(),
+        schedule_custody::outcome_bytes().unwrap()
+    );
     assert_eq!(
         iroha_data_model::sumeragi_finality::CertifiedResultScope::from(
             terminal.committed().root_scope()
@@ -62,6 +70,83 @@ fn target_pointer<V: StateReadOnly + ?Sized>(
     reader
         .terminal_target_for_test()
         .expect("actual retained target")
+}
+
+#[test]
+fn amx_terminal_starts_at_the_audited_parent_and_funds_the_native_suffix() {
+    use crate::state::native_execution_tip::taira_fixture::AdoptedTairaStore;
+    let store = AdoptedTairaStore::new(3, 3);
+    let archived = store.last_archived();
+    let view = store.state().view();
+    let budget = view.execution_budget();
+    for target in [archived + 1, archived + 3] {
+        let context = decoder(&budget);
+        let mut start = AmxChainInitialization::new(&view).unwrap();
+        let mut reader = context.with(|| start.complete()).unwrap();
+        assert!(matches!(
+            context.with(|| reader.certified_terminal_amx(archived)),
+            Err(ExecutionAttemptError::Rejected(ChainReadError::Archived { height })) if height == archived
+        ));
+        let receipt = context
+            .with(|| reader.certified_terminal_amx(target))
+            .unwrap();
+        assert!(receipt.belongs_to(&budget));
+        assert_eq!(receipt.block_hash(), store.hash(target));
+        assert_eq!(receipt.result(), store.suffix(target).result);
+    }
+}
+
+#[test]
+fn terminal_amx_portable_join_retains_funded_parent_and_exact_native_successor() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            use crate::sumeragi::node::{PrepareInputs, prepare};
+            let fixture = crate::snapshot::tests::transferred_checkpoint_fixture();
+            let (events, _) = tokio::sync::broadcast::channel(64);
+            let _node = prepare(PrepareInputs {
+                state: fixture.restored.clone(),
+                events,
+                genesis: None,
+                genesis_account: fixture.source.genesis_account().clone(),
+                consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+            })
+            .unwrap();
+            let view = fixture.restored.view();
+            let budget = view.execution_budget();
+            let context = decoder(&budget);
+            let mut start = AmxChainInitialization::new(&view).unwrap();
+            let mut reader = context.with(|| start.complete()).unwrap();
+            let loan = pressure(&mut reader, &budget);
+            assert!(matches!(
+                context.with(|| reader.certified_terminal_amx(3)),
+                Err(ExecutionAttemptError::Deferred(ref cause))
+                    if matches!(cause.allocation_refusal(), Some(AllocationRefusal::Capacity { .. }))
+            ));
+            let join = reader.terminal.as_mut().unwrap().join.as_mut().unwrap();
+            let parent = join.parent.as_mut_slice()[0].borrowed();
+            let PrefixAuthority::Funded(authority) = parent.authority else {
+                panic!("portable predecessor must retain a paid authority");
+            };
+            assert!(authority.belongs_to(&budget));
+            assert!(funded_authority::FundedPrefixAuthority::belongs_to(authority, &budget));
+            assert_eq!(parent.tip.height, 2);
+            let authority_ptr = std::ptr::from_ref(parent.authority.material());
+            let target = reader.terminal_target_for_test().unwrap().block().clone();
+            assert!(reader.prefix.lock().is_none());
+            drop(loan.lock().unwrap().take());
+            let terminal = context.with(|| reader.certified_terminal_amx(3)).unwrap();
+            assert!(terminal.belongs_to(&budget));
+            assert_eq!(terminal.block_hash(), fixture.source.committed(3).block_hash());
+            assert!(SharedSignedBlock::ptr_eq(terminal.block(), &target));
+            let join = reader.terminal.as_mut().unwrap().join.as_mut().unwrap();
+            let parent = join.parent.as_mut_slice()[0].borrowed();
+            assert!(std::ptr::eq(authority_ptr, parent.authority.material()));
+            assert!(reader.prefix.lock().is_none());
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|err| std::panic::resume_unwind(err));
 }
 
 #[test]
@@ -417,18 +502,14 @@ fn terminal_amx_original_scratch_admission(rs16_only: bool) {
     };
     drop(table);
 
-    // Only the RS16 control supplies the existing funded artifact owner; this eliminates
-    // ordinary QC/table decoding and proposal projection without replacing any validator.
-    // The other control takes the exact None-artifact branch used by terminal AMX.
-    let artifacts = |prepared: bool| {
-        prepared.then(|| {
-            context.with(|| {
-                artifacts::PrefixArtifactsRead::new(original_body.clone(), budget.clone())
-                    .complete(&budget)
-                    .unwrap_or_else(|(_, cause)| panic!("original artifacts: {cause}"))
-            })
-        })
-    };
+    // Use the very same funded metadata owner as the actual terminal reader for RS16.
+    // The other control measures the portable kernel's independent payload admission.
+    let original = gap
+        .artifacts
+        .complete(&original_body, &budget)
+        .unwrap()
+        .clone();
+    let artifacts = |prepared: bool| prepared.then(|| original.clone());
     let retained = budget.reserved_bytes();
     let refused_artifacts = artifacts(rs16_only);
     let refused = context.with(|| {
@@ -559,6 +640,7 @@ fn terminal_late_result_slot(gap: bool, cancel: bool) {
     reader.terminal = Some(TerminalSelection {
         target,
         gap: original_gap,
+        join: None,
         height: 3,
         delivered: false,
         budget: budget.clone(),

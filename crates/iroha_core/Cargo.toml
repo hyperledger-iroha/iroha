@@ -67,6 +67,12 @@ test-network-private-settlement-evidence = []
 # uses this to derive proof-valid beacon and TLE shares for its exact validator seat;
 # default/node/release feature sets never include it.
 test-network-parliament-signers = []
+# Non-shipping one-time source for the governed cut of the original Taira network.
+# It lets the separate program `taira-cut-run` (working choice 17) execute, vote and
+# finish A+1 and A+2 on a private copy of a store that ends at A, the last archived
+# block. The node package never enables it, so a node start keeps every refusal.
+# TODO: remove with its gated code after the adoption.
+taira-cut = []
 runtime = ["json", "bls", "zk-ipa-native"]
 node = [
     "runtime",
@@ -149,7 +155,7 @@ dev-tests = []
 # Enable internal test helpers (e.g., Topology and synthetic executor fixtures)
 # when building core tests. Production node builds must leave this disabled so
 # every user-provided executor path runs the admitted guest bytecode.
-iroha-core-tests = ["iroha_sccp/test-fixtures", "iroha_core_zk/test-utils", "iroha_core_privacy/test-utils", "iroha_core_timed_ovn/test-utils"]
+iroha-core-tests = ["iroha_data_model/test-fixtures", "iroha_sccp/test-fixtures", "iroha_core_zk/test-utils", "iroha_core_privacy/test-utils", "iroha_core_timed_ovn/test-utils"]
 
 # Ignored genuine-proof merchant acceptance (100 payers, one merchant) through iroha_core_zk's
 # software-key wallet simulator. Non-shipping; enable explicitly.

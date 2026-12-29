@@ -382,10 +382,18 @@ impl StateBlock<'_> {
             // Check shape and supplied digests before legacy digest finalization.
             self.validate_fastpq_source_transcript_shape()?;
             let prepared = std::mem::take(&mut self.prepared_transfer_digests);
-            let missing = crate::fastpq::validate_precomputed_transfer_transcript_digests_in_map(
-                &self.fastpq_transcripts,
-                &prepared,
-            )?;
+            let covered = self
+                .state_ref
+                .pipeline_parallelism()
+                .pool()
+                .is_some_and(|pool| {
+                    prepared.all_prepared_transcripts_match(&self.fastpq_transcripts, &pool)
+                });
+            let missing = !covered
+                && crate::fastpq::validate_precomputed_transfer_transcript_digests_in_map(
+                    &self.fastpq_transcripts,
+                    &prepared,
+                )?;
             drop(prepared);
             if missing {
                 crate::fastpq::fill_missing_transfer_digests_in_map(

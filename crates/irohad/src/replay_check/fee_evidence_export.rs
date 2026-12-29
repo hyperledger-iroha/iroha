@@ -15,7 +15,7 @@ use iroha_core::{
         MAX_FEE_EVIDENCE_ANCHOR_BYTES as MAX_ANCHOR_BYTES, MAX_FEE_EVIDENCE_WINDOW_BYTES,
         fee_evidence_windows,
     },
-    sumeragi::finality::{build_checkpoint, build_proof},
+    sumeragi::finality::{build_checkpoint, build_proof, build_taira_checkpoint},
 };
 use iroha_data_model::fee_evidence::FeeEvidenceTrustAnchorV1;
 use iroha_fs::{PrivateDirectory, PublishMode};
@@ -46,6 +46,9 @@ pub struct Options {
             "rehearse_sorafs_repair", "rehearse_taira_activation", "rehearse_taira_keyed_state",
             "runtime_addition_review_request", "world_payout_export_request", "ironwood_context_export_request"])]
     pub(crate) fee_evidence_output: Option<PathBuf>,
+    /// Portable checkpoint of the original Taira network, the trust root of its clients.
+    #[command(flatten)]
+    pub(crate) taira_checkpoint: super::taira_checkpoint_export::TairaCheckpointOptions,
 }
 
 fn range(input: &str) -> Result<(u64, u64), String> {
@@ -206,8 +209,15 @@ impl Options {
                 if closing > matched.tip_height {
                     return Err("anchor closing height exceeds the matched replay tip".into());
                 }
+                // The original Taira network has no decodable genesis. Its checkpoints start
+                // at the audited archive, and every other network keeps the ordinary builder.
                 let opening_checkpoint =
-                    build_checkpoint(&view, opening).map_err(|error| error.to_string())?;
+                    if matched.state.kura().taira_encoding_boundary().is_some() {
+                        build_taira_checkpoint(&view, opening)
+                    } else {
+                        build_checkpoint(&view, opening)
+                    }
+                    .map_err(|error| error.to_string())?;
                 let closing_block_hash = build_proof(&view, closing)
                     .map_err(|error| error.to_string())?
                     .block_header

@@ -12,18 +12,17 @@ mod tests;
 
 use super::{
     CapturedStateSnapshot, EmergencyFastSnapshotManifestV1, SNAPSHOT_FAST_MANIFEST_VERSION,
-    geometry_checkpoint_from_snapshot, snapshot_bundle_auth_digest,
+    geometry_checkpoint_from_snapshot, snapshot_bundle_auth_digest, taira_snapshot_maximum,
     validate_snapshot_json_resources,
 };
 use crate::{
-    state::{NativeExecutionTip, State},
+    state::{NativeExecutionTip, State, taira_successor::cold::SnapshotNeeds},
     sumeragi::finality::pq::archive::PqArchivedDecisionV1,
 };
-use iroha_config::parameters::{
-    actual::SnapshotResourcePolicy, defaults::snapshot::MAX_PAYLOAD_BYTES,
-};
+use iroha_config::parameters::actual::SnapshotResourcePolicy;
 use iroha_crypto::{HashOf, Signature};
 use iroha_data_model::{
+    NetworkId,
     block::{BlockHeader, consensus::SumeragiRootScope},
     parameter::system::ConsensusMode,
     sumeragi_finality::{
@@ -96,6 +95,13 @@ pub enum TairaCandidateError {
     /// Missing or invalid original snapshot proof, archive or foundation.
     #[error("unverified Taira predecessor")]
     Source,
+    /// The signature of one validator does not belong to the original snapshot. The seats count
+    /// from 1, in the order of the committee that finalized A.
+    #[error("the original snapshot signature of seat {seat} is wrong")]
+    SourceSignature {
+        /// The first seat with a wrong signature.
+        seat: usize,
+    },
     /// Missing current certificate, illegal continuity or wrong native tip.
     #[error("unverified Taira successor pair")]
     Successors,
@@ -145,7 +151,12 @@ fn check_pins(pins: &TairaEncodingBoundaryV1) -> Result<()> {
 
 // The original policy is signed by the source validators. The new release's
 // genesis-policy function must never select a replacement for that digest.
-fn original_manifest(pins: &TairaEncodingBoundaryV1, size: u64) -> Result<Vec<u8>> {
+fn original_manifest(
+    network_id: NetworkId,
+    height: u64,
+    block: HashOf<BlockHeader>,
+    size: u64,
+) -> Result<Vec<u8>> {
     let mut policy = [0; 32];
     hex::decode_to_slice(
         "0c55e052733d028f5452a1f5c1ece4a74ed9db76051d7f2a9a91033f3dcf4fb7",
@@ -156,9 +167,9 @@ fn original_manifest(pins: &TairaEncodingBoundaryV1, size: u64) -> Result<Vec<u8
         version: SNAPSHOT_FAST_MANIFEST_VERSION,
         payload_len: size,
         chain_id: TAIRA_CHAIN_ID_V1.parse().map_err(|_| Error::Source)?,
-        network_id: pins.network,
-        committed_height: pins.last_archived,
-        tip_hash: Some(pins.archived_block),
+        network_id,
+        committed_height: height,
+        tip_hash: Some(block),
         sccp_policy_hash: policy,
     }
     .encode())
@@ -171,18 +182,54 @@ fn check_source(input: &TairaCandidateInputs<'_>, anchor: &TairaSourceAnchorV1) 
         || anchor.height() != pins.last_archived
         || anchor.block_hash() != pins.archived_block
         || anchor.result() != pins.archived_result
-        || anchor.commitment().schedule.current.mode != ConsensusMode::Npos
-        || anchor.committee().len() != 4
     {
         return Err(Error::Source);
     }
-    let size = u64::try_from(input.source_payload.len()).map_err(|_| Error::Source)?;
-    let digest = snapshot_bundle_auth_digest(&input.source_sha256, &original_manifest(pins, size)?);
-    for (seat, bytes) in anchor.committee().iter().zip(input.source_signatures) {
+    verify_source_signatures(
+        anchor,
+        input.source_payload.len(),
+        input.source_sha256,
+        input.source_signatures,
+    )
+}
+
+/// Verify the four signatures of the original snapshot at A.
+///
+/// This needs no new block, so a seat asks before the order. [`capture`] asks again with the same
+/// lines, after both new blocks exist. No later step can repair a wrong signature.
+///
+/// `source_length` and `source_sha256` belong to the original payload. The signatures stand in the
+/// order of the committee that finalized A.
+///
+/// # Errors
+/// Refuses a committee that does not have four seats, and names the first seat whose signature is
+/// damaged, swapped, made with another key or made for another snapshot.
+pub fn verify_source_signatures(
+    anchor: &TairaSourceAnchorV1,
+    source_length: usize,
+    source_sha256: [u8; 32],
+    signatures: &[[u8; 96]; 4],
+) -> std::result::Result<(), TairaCandidateError> {
+    let committee = anchor.committee();
+    if anchor.commitment().schedule.current.mode != ConsensusMode::Npos
+        || committee.len() != signatures.len()
+    {
+        return Err(Error::Source);
+    }
+    let size = u64::try_from(source_length).map_err(|_| Error::Source)?;
+    let manifest = original_manifest(
+        anchor.network_id(),
+        anchor.height(),
+        anchor.block_hash(),
+        size,
+    )?;
+    let digest = snapshot_bundle_auth_digest(&source_sha256, &manifest);
+    for (index, (member, bytes)) in committee.iter().zip(signatures).enumerate() {
+        let wrong = Error::SourceSignature { seat: index + 1 };
         Signature::try_from_bytes(bytes)
-            .map_err(|_| Error::Source)?
-            .verify(seat.validator.public_key(), &digest)
-            .map_err(|_| Error::Source)?;
+            .map_err(|_| wrong)?
+            .verify(member.validator.public_key(), &digest)
+            .map_err(|_| wrong)?;
     }
     Ok(())
 }
@@ -274,7 +321,7 @@ fn check_tip(
 fn checked_geometry(
     snapshot: &CapturedStateSnapshot,
     policy: SnapshotResourcePolicy,
-) -> Result<super::DurableSnapshotGeometryCheckpoint> {
+) -> Result<(super::DurableSnapshotGeometryCheckpoint, SnapshotNeeds)> {
     let identity = &snapshot.identity;
     let bytes = snapshot.json.as_bytes();
     identity.validate_bytes(bytes).map_err(|_| Error::Capture)?;
@@ -294,12 +341,74 @@ fn checked_geometry(
     {
         return Err(Error::Capture);
     }
-    Ok(geometry)
+    Ok((geometry, summary.needs(bytes.len())))
+}
+
+/// Whether this is a State of the original network in a disposable store.
+fn isolated(state: &State) -> bool {
+    state.kura().is_temporary_staging()
+        && !state.kura().emergency_fast_startup_enabled()
+        && state.chain_id_ref().as_str() == TAIRA_CHAIN_ID_V1
+        && state.network_id_ref().as_bytes() == &TAIRA_NETWORK_ID_V1
+}
+
+/// The text of a State, the identities in it, and what its reader must allow.
+struct Written {
+    snapshot: CapturedStateSnapshot,
+    geometry: super::DurableSnapshotGeometryCheckpoint,
+    needs: SnapshotNeeds,
+}
+
+fn write(state: &State, maximum: NonZeroUsize, policy: SnapshotResourcePolicy) -> Result<Written> {
+    let snapshot =
+        encoding::bounded(state, taira_snapshot_maximum(maximum)).map_err(|_| Error::Capture)?;
+    let (geometry, needs) = checked_geometry(&snapshot, policy)?;
+    Ok(Written {
+        snapshot,
+        geometry,
+        needs,
+    })
+}
+
+/// Write and check the State at A as [`capture`] later writes and checks the State at A+1, and
+/// return what a reader must allow.
+///
+/// A seat asks this before the order, with its own depth, string and blob limits. To learn the
+/// counts also when its other limits are too small, it gives `NonZeroUsize::MAX` for `maximum`,
+/// `max_decode_items` and `max_transient_bytes`, and compares the counts itself.
+///
+/// The text is dropped. Beside the State this needs memory for about twice the length of the
+/// text: the World is written once by itself and then copied without the members that this State
+/// does not have. While the copy grows, an allocator that moves it needs a third text.
+///
+/// # Errors
+/// Refuses the same State as [`capture`]: another network, a live store, a member that the encoder
+/// cannot write, more text than `maximum` or 4 GiB, a limit of `policy`, and a text that does not
+/// name the blocks of the State.
+pub fn rehearse(
+    state: &State,
+    maximum: NonZeroUsize,
+    policy: SnapshotResourcePolicy,
+) -> std::result::Result<SnapshotNeeds, TairaCandidateError> {
+    if !isolated(state) {
+        return Err(Error::Inputs);
+    }
+    write(state, maximum, policy).map(|written| written.needs)
+}
+
+/// Whether the original snapshot has a length that this change takes.
+///
+/// No node reads that file, so the settings of a seat do not count here.
+fn source_length(bytes: usize) -> bool {
+    bytes != 0 && bytes <= taira_snapshot_maximum(NonZeroUsize::MAX)
 }
 
 /// Capture the typed State after the isolated executor has actually published
 /// A+1. The proof for A+2 is supplied independently. No migration signature,
 /// installed commission, live Kura or caller-provided target bytes are needed.
+///
+/// `maximum` and `policy` are `snapshot.max_payload_bytes` and `snapshot.resources` of the seat
+/// that will read this candidate. A maximum above 4 GiB counts as 4 GiB.
 ///
 /// # Errors
 /// Requires the original signed snapshot, exact archive, two valid current
@@ -312,13 +421,9 @@ pub fn capture(
     policy: SnapshotResourcePolicy,
 ) -> std::result::Result<TairaCandidateSnapshot, TairaCandidateError> {
     check_pins(&input.pins)?;
-    if !state.kura().is_temporary_staging()
-        || state.kura().emergency_fast_startup_enabled()
-        || state.chain_id_ref().as_str() != TAIRA_CHAIN_ID_V1
-        || *state.network_id_ref() != input.pins.network
-        || maximum > MAX_PAYLOAD_BYTES
-        || input.source_payload.is_empty()
-        || input.source_payload.len() > MAX_PAYLOAD_BYTES.get()
+    // `check_pins` has compared the network of the pins with the same constant.
+    if !isolated(state)
+        || !source_length(input.source_payload.len())
         || input.source_world.0 == [0; 32]
     {
         return Err(Error::Inputs);
@@ -328,8 +433,9 @@ pub fn capture(
         return Err(Error::Source);
     }
     let generation = state.state_view_generation();
-    let snapshot = encoding::bounded(state, maximum.get()).map_err(|_| Error::Capture)?;
-    let geometry = checked_geometry(&snapshot, policy)?;
+    let Written {
+        snapshot, geometry, ..
+    } = write(state, maximum, policy)?;
     let (anchor, first, certified) = authenticated_pair(input, &geometry.block_hashes)?;
     let tip = snapshot.identity.native_tip.ok_or(Error::Successors)?;
     let previous = snapshot

@@ -4,7 +4,7 @@
 //! It never installs a snapshot, grants deployment authority, or changes startup.
 //! Both inputs must be independent, stopped, native replays. Retain the original
 //! signed ledger and full snapshot under the old network for historical reads.
-use super::{CapturedStateSnapshot, validate_taira_snapshot_resources};
+use super::{CapturedStateSnapshot, taira_offline_resources, validate_taira_snapshot_resources};
 use crate::state::taira_opening::Bindings;
 use crate::{
     state::{
@@ -29,6 +29,7 @@ use iroha_logger::Level;
 use iroha_model_base::peer::PeerId;
 use mv::storage::StorageReadOnly;
 use sha2::{Digest, Sha256};
+use std::num::NonZeroUsize;
 
 const MARKER: &str = "iroha.taira.opening.v1/";
 
@@ -72,8 +73,11 @@ impl Cut {
                 .map_err(|_| Refusal::State)?;
         let id = &image.identity;
         let tip = id.native_tip.ok_or(Refusal::History)?;
-        if !validate_taira_snapshot_resources(image.json.as_bytes())
-            || id.tip != Some(tip.iroha_hash())
+        if !validate_taira_snapshot_resources(
+            image.json.as_bytes(),
+            NonZeroUsize::MAX,
+            taira_offline_resources(),
+        ) || id.tip != Some(tip.iroha_hash())
             || u64::try_from(id.height).ok() != Some(tip.height())
             || id.height != state.kura().blocks_count()
             || tip.root_scope() != SumeragiRootScope::Global

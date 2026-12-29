@@ -540,6 +540,44 @@ pub enum TriggerDataFamily {
     Configuration,
     Executor,
 }
+impl TriggerDataFamily {
+    /// Canonical spelling in a structured data filter.
+    pub(crate) const fn source_name(self) -> &'static str {
+        match self {
+            Self::Peer => "peer",
+            Self::Domain => "domain",
+            Self::Account => "account",
+            Self::Asset => "asset",
+            Self::AssetDefinition => "asset_definition",
+            Self::Nft => "nft",
+            Self::Rwa => "rwa",
+            Self::Trigger => "trigger",
+            Self::Role => "role",
+            Self::Configuration => "configuration",
+            Self::Executor => "executor",
+        }
+    }
+
+    /// Resolve a family keyword without accepting alternative spellings.
+    pub(crate) fn from_source_name(name: &str) -> Option<Self> {
+        [
+            Self::Peer,
+            Self::Domain,
+            Self::Account,
+            Self::Asset,
+            Self::AssetDefinition,
+            Self::Nft,
+            Self::Rwa,
+            Self::Trigger,
+            Self::Role,
+            Self::Configuration,
+            Self::Executor,
+        ]
+        .into_iter()
+        .find(|family| family.source_name() == name)
+    }
+}
+
 /// Event kind selector inside a structured data trigger.
 #[derive(Debug, PartialEq, Clone)]
 pub enum TriggerDataEventKind {

@@ -718,6 +718,164 @@ const PINNED_CHANGE_SET_IDS: [&str; 3] = [
     "a3e21a6cb34e3f24f8ff413158ebaf8ca4fdae5273001903708d0c40528498b3",
 ];
 
+/// Reproduce the two ordinary catalog steps that determine the public selection.
+/// The fixture network and evidence are synthetic and grant no signing authority.
+pub(in crate::runtime) fn parliament_with_signing_keys() -> (
+    NetworkId,
+    RootSelectionV1,
+    BTreeMap<DefinitionId, Descriptor>,
+) {
+    use crate::runtime::catalog::additions::{ACCOUNT_SIGNING_KEYS, PARLIAMENT_ANONYMOUS};
+
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"parliament-signing-key-fixture",
+    )));
+    let mut current = catalog.baseline.clone();
+    let mut published = catalog
+        .baseline_definitions
+        .iter()
+        .map(|id| (*id, catalog.definitions[id].clone()))
+        .collect::<BTreeMap<_, _>>();
+    for (addition, height, id) in [
+        (
+            PARLIAMENT_ANONYMOUS,
+            2291,
+            "e908d52f269631a7d086f6f12cc75491be9858d2b04931e3edd6f19a9d11a269",
+        ),
+        (ACCOUNT_SIGNING_KEYS, 3720, parliament::PREDECESSOR),
+    ] {
+        let applied = catalog
+            .activation(
+                addition.module,
+                &current,
+                &published,
+                network,
+                height,
+                [1; 32],
+            )
+            .unwrap()
+            .apply(&current, &published)
+            .unwrap();
+        current = applied.selection;
+        published.extend(applied.published);
+        assert_eq!(current.id().unwrap().to_string(), id);
+    }
+    (network, current, published)
+}
+
+#[test]
+fn parliament_and_signing_keys_survive_the_governed_time_ironwood_cutover() {
+    use crate::runtime::catalog::{
+        additions::ACCOUNT_SIGNING_KEYS,
+        parliament_runtime_enactment::{TIMED_OVN_ADMISSION_WIRE_IDS, require_production_support},
+    };
+    use iroha_data_model::{
+        governance::anonymous_ballot::{
+            AnonymousRuntimeUpgradeRequestV1, CreateAnonymousRuntimeUpgradeAttemptV1,
+        },
+        runtime::{definition::RestrictionV1, lifecycle::RuntimeUpgradeActionV1},
+    };
+
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let (network, current, mut published) = parliament_with_signing_keys();
+    let change =
+        activation_change_set_for_selection(network, 4000, [9; 32], &current, &published).unwrap();
+    assert_eq!(change.network, network);
+    assert_eq!(change.predecessor, current.id().unwrap());
+    assert_eq!(change.qualification, [9; 32]);
+    assert_eq!(change.root, RootScopeV1::Universal);
+    assert!(
+        change
+            .publish
+            .iter()
+            .all(|definition| !published.contains_key(&definition.id().unwrap()))
+    );
+    let applied = change.apply(&current, &published).unwrap();
+    let next = &applied.selection;
+    assert!(supports_identity_cutover(
+        &current,
+        next,
+        &published,
+        &applied.published
+    ));
+    published.extend(applied.published);
+    assert_eq!(next.kernel, current.kernel);
+    assert_eq!(next.commitment_profile, current.commitment_profile);
+    assert!(
+        current
+            .bindings
+            .iter()
+            .all(|old| next.bindings.iter().any(|new| new.wire_id == old.wire_id))
+    );
+    assert_eq!(next.bindings.len(), current.bindings.len() + 3);
+    assert_eq!(next.restrictions.len(), 2);
+    for wire in TIMED_OVN_ADMISSION_WIRE_IDS {
+        let closed = |selection: &RootSelectionV1, from| {
+            let binding = selection
+                .bindings
+                .iter()
+                .find(|b| b.wire_id == wire)
+                .unwrap();
+            assert!(selection.restrictions.iter().any(|entry| {
+                entry.definition == binding.interface
+                    && entry.restriction == RestrictionV1::AdmissionClosed(from)
+            }));
+            binding.interface
+        };
+        assert_ne!(closed(&current, 2291), closed(next, 4000));
+    }
+    assert_eq!(catalog.unsupported(next), None);
+    assert!(crate::runtime::trigger_lifecycle_enabled(next).unwrap());
+    assert!(enabled_with_definitions(next, &published));
+    require_production_support(next).unwrap();
+    assert!(catalog.supports_lifecycle_bindings(next));
+    for table in ACCOUNT_SIGNING_KEYS.storage {
+        let id = catalog.world_storage[table.field()];
+        assert!(current.installed_storage.contains(&id) && next.installed_storage.contains(&id));
+    }
+    let mut forged = next.clone();
+    let wire = ACCOUNT_SIGNING_KEYS.instructions[0];
+    let binding = forged
+        .bindings
+        .iter_mut()
+        .find(|b| b.wire_id == wire)
+        .unwrap();
+    let old = current.bindings.iter().find(|b| b.wire_id == wire).unwrap();
+    assert_ne!(binding.implementation, old.implementation);
+    assert_ne!(binding.interface, old.interface);
+    binding.implementation = old.implementation;
+    assert!(!catalog.supports_lifecycle_bindings(&forged));
+    let creator = CreateAnonymousRuntimeUpgradeAttemptV1 {
+        request: AnonymousRuntimeUpgradeRequestV1::Initial {
+            action: RuntimeUpgradeActionV1::Schedule(change),
+            provenance: Vec::new(),
+        },
+    };
+    assert!(norito::canonical_frame_len(&creator).unwrap() <= 1 << 20);
+}
+
+#[test]
+fn parliament_ironwood_draft_rejects_different_policy_and_incomplete_inventory() {
+    let (network, current, mut published) = parliament_with_signing_keys();
+    let draft =
+        |previous: &RootSelectionV1, height: u64, known: &BTreeMap<DefinitionId, Descriptor>| {
+            activation_change_set_for_selection(network, height, [1; 32], previous, known)
+        };
+    assert!(draft(&current, 3720, &published).is_err());
+    let mut other = current.clone();
+    other.restrictions.pop();
+    assert!(draft(&other, 4000, &published).is_err());
+    let Some(original) = published.remove(&current.services_profile) else {
+        panic!("predecessor profile was not published");
+    };
+    assert!(draft(&current, 4000, &published).is_err());
+    published.insert(current.services_profile, original);
+    let wrong = published[&current.kernel].clone();
+    published.insert(current.services_profile, wrong);
+    assert!(draft(&current, 4000, &published).is_err());
+}
+
 #[test]
 fn ironwood_and_time_service_closure_compose_in_both_current_selection_orders() {
     let base = super::super::release_catalog().unwrap();

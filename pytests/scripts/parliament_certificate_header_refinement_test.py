@@ -27,6 +27,21 @@ def test_checked_output_matches_live_header(checker, source):
     assert checker.generate(source) == checker.OUTPUT.read_text()
 
 
+@pytest.mark.parametrize(("before", "after"), [
+    ("0x19, 0x05, 0x16, 0x8a", "0x18, 0x05, 0x16, 0x8a"),
+    ("0x4b, 0x51, 0x7b, 0x5d", "0x4a, 0x51, 0x7b, 0x5d"),
+])
+def test_historical_pair_is_pinned_on_regeneration(checker, source, monkeypatch, before, after):
+    path = checker.ROOT / checker.BASE / "purpose.rs"
+    original = path.read_text()
+    assert original.count(before) == 1
+    read = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *args, **kwargs:
+                        original.replace(before, after) if self == path else read(self, *args, **kwargs))
+    with pytest.raises(ValueError, match="expected one declaration"):
+        checker.generate(source)
+
+
 @pytest.mark.parametrize(("name", "before", "after"), [
     ("ctx", "> self.policy.sortition_policy.max_governance_attempt_retries",
      ">= self.policy.sortition_policy.max_governance_attempt_retries"),
@@ -47,6 +62,8 @@ def test_changed_threshold_flows_into_lean(checker, source, name, before, after)
      "identities.attempt(self.proposal_content_id, 0)"),
     ("ctx", "if self.body_bindings.is_empty()", "if false"),
     ("purpose", "qualification == Some(*digest)", "true"),
+    ("bootstrap", "self.authorization_digest == TAIRA_2536_COMMITTED_AUTHORIZATION", "true"),
+    ("bootstrap", "self.plan == TAIRA_2536_COMMITTED_PLAN", "self.plan != [0; 32]"),
     ("policy", "&self.lifecycle_policy,", "&other.lifecycle_policy,"),
     ("parts", "check_body_size(required.body, required.target_seats, required.alternate_cap)?;", ""),
     ("sortfields", "!is_integral_bond(minimum_citizenship_bond)", "false"),

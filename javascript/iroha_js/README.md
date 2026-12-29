@@ -6661,13 +6661,17 @@ and compare the bytes with the reviewed payload before signing.
 
 Use `inspectStockEntryPayloadV1` on a validated signable with the locally
 selected operation, XOR definition and quoted cap. Confirm all fields of
-the returned body in the wallet. Before Join, Start or cooperative checkpoint
-publication, authenticate the source with `verifyNativeStockFinalityV1` and
-inspect its rules, participants and phase with `inspectNativeStockLobbyV1`.
-The latter performs local validation only. The checkpoint additionally
-requires `verifyNativeStockCheckpointV1` on the initial playing record
-and the entire signed checkpoint. Refresh the source before signing and
-before releasing a signature.
+the returned body in the wallet. Before Join or Start, authenticate the source
+with `verifyNativeStockFinalityV1` and inspect its rules, participants and phase
+with `inspectNativeStockLobbyV1`. The latter performs local validation only.
+
+Use `inspectNativeStockRecoveryV1` for a checkpoint and for every dispute step.
+It applies the exact instruction to the authenticated record at the given
+height. For a checkpoint it replays the entire signed history and returns the
+certified tick, whether that ends the race, and the winners. A certificate that
+all drivers signed for a later tick is also the answer to a dispute that a rival
+opened early. Refresh the source before signing and before releasing a
+signature.
 
 Open creates a new lobby without moving stake. Its execution is bound by
 `verifyNativeStockOpenReceiptV1`. For all subsequent actions retain the

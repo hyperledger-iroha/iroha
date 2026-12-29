@@ -34,7 +34,10 @@ use ivm::gas::native::{
     OWNERSHIP_TRANSFER_SURCHARGE, PEER_REGISTRATION_SURCHARGE, PER_BYTE_JSON,
     TRIGGER_REGISTRATION_SURCHARGE,
 };
-use norito::{codec::Encode as _, decode_canonical};
+use norito::{
+    codec::{Decode as _, Encode as _},
+    decode_canonical,
+};
 use std::borrow::Borrow;
 /// Per-instruction family base costs.
 /// Chosen to be small compared to the default per-block gas limit.
@@ -109,12 +112,133 @@ const PARLIAMENT_RELEASE_VERIFY: u64 = 250_000;
 const PARLIAMENT_AGGREGATE_OPEN: u64 = 250_000;
 /// Cost per canonical public record inspected from committed lifecycle state.
 const PER_PARLIAMENT_CACHED_RECORD: u64 = 500;
-// Provisional Stock replay weights. Keep state-dependent work deterministic
-// and charge for both sets of signatures when a frontier is published.
-// Funding remains disabled until the measured validator schedule is qualified.
-const STOCK_SLOT_TICK: u64 = 10;
-const STOCK_SIGNATURE: u64 = 40_000;
-const STOCK_MAX_SLOT_TICKS: u64 = iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8;
+// Stock weights use one native Transfer (180 gas) as the unit of work.
+// The optimised stock_instruction_timings benchmark measured 91.8 µs per
+// transfer. See docs/source/stock_replay.md for the fit and its limits.
+/// Read, check and rewrite one session record without its roster and race.
+const BASE_GAME_STEP: u64 = 75;
+/// Account, gameplay key, admission data and certificate signature of one driver.
+const GAME_DRIVER: u64 = 48;
+/// Verify one gameplay signature.
+const GAME_SIGNATURE: u64 = 125;
+/// One driver's controls for this many ticks cost one unit to replay.
+const STOCK_REPLAY_TICKS_PER_GAS: u64 = 14;
+/// One driver's controls for this many ticks cost one unit to read, hash and write
+/// back with the stored record.
+const STOCK_RECORD_TICKS_PER_GAS: u64 = 12;
+/// Check that every possible number of winners divides the pool exactly.
+const GAME_PAYOUT_CASE: u64 = 16;
+/// Encode and hash this many bytes of an instruction for one unit.
+const GAME_BYTES_PER_GAS: u64 = 64;
+/// An item or resource admission reads its own policy, attestation and ownership.
+const GAME_ITEM_STEP: u64 = 32_000;
+const STOCK_MAX_DRIVERS: u64 = iroha_data_model::execution_proofs::RACE_MAX_PLAYERS_V1 as u64;
+const STOCK_MAX_TICKS: u64 = iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64;
+
+/// Rewrite the record of `drivers` whose race has reached `tick`.
+fn game_record_gas(drivers: u64, tick: u64) -> u64 {
+    let slot_ticks = drivers.saturating_mul(tick.min(STOCK_MAX_TICKS));
+    BASE_GAME_STEP
+        .saturating_add(drivers.saturating_mul(GAME_DRIVER))
+        .saturating_add(slot_ticks.div_ceil(STOCK_RECORD_TICKS_PER_GAS))
+}
+
+/// Settlement reads the race state that the ledger already computed. It hashes the
+/// retained record and pays each award. The declared result fixes the number of
+/// drivers, ticks and awards. The ledger compares that result, and refuses a record
+/// longer than the declared race, before it hashes the race.
+fn stock_settlement_gas(settlement: &dm_isi::game::SettleStockSessionV1) -> u64 {
+    let outcome = &settlement.outcome;
+    let drivers =
+        iroha_data_model::execution_proofs::RaceResultV1::decode(&mut outcome.result.as_slice())
+            .map_or(STOCK_MAX_DRIVERS, |result| result.standings.len() as u64)
+            .min(STOCK_MAX_DRIVERS);
+    // Every stake goes back when nobody wins.
+    let awards = match outcome.winner_slots.len() as u64 {
+        0 => drivers,
+        winners => winners,
+    };
+    game_record_gas(drivers, u64::from(outcome.terminal_tick))
+        .saturating_add(awards.saturating_mul(BASE_TRANSFER))
+        .saturating_add((settlement.encode().len() as u64).div_ceil(GAME_BYTES_PER_GAS))
+}
+
+/// Charge for one step of a session, or `None` for every other instruction.
+fn game_step_gas(instr: &InstructionBox) -> Option<u64> {
+    let any = instr.as_any();
+    // The instruction does not name the roster, so a step pays for the largest one.
+    let lobby = game_record_gas(STOCK_MAX_DRIVERS, 0);
+    let race = |tick| game_record_gas(STOCK_MAX_DRIVERS, u64::from(tick));
+    let longest = game_record_gas(STOCK_MAX_DRIVERS, STOCK_MAX_TICKS);
+    if let Some(settlement) = any.downcast_ref::<dm_isi::game::SettleStockSessionV1>() {
+        return Some(stock_settlement_gas(settlement));
+    }
+    if let Some(publication) = any.downcast_ref::<dm_isi::game::CommitStockCheckpointV1>() {
+        // One replay from the grid, every signature and the rewritten record.
+        let signed = &publication.checkpoint;
+        let frontier = publication
+            .frontier
+            .as_ref()
+            .map_or(0, |frontier| frontier.signatures.len());
+        let signatures = signed.signatures.len().saturating_add(frontier) as u64;
+        let slot_ticks = signed.replay.len() as u64;
+        return Some(
+            game_record_gas(signed.signatures.len() as u64, 0)
+                .saturating_add(slot_ticks.div_ceil(STOCK_REPLAY_TICKS_PER_GAS))
+                .saturating_add(slot_ticks.div_ceil(STOCK_RECORD_TICKS_PER_GAS))
+                .saturating_add(signatures.saturating_mul(GAME_SIGNATURE)),
+        );
+    }
+    if let Some(session) = any.downcast_ref::<dm_isi::game::OpenGameSessionV1>() {
+        let seats = u64::from(session.manifest.max_participants.min(32));
+        let payout_cases = if session.stake.is_zero() {
+            0
+        } else {
+            seats * (seats + 1) / 2
+        };
+        return Some(
+            BASE_GAME_STEP
+                .saturating_add(BASE_REGISTER)
+                .saturating_add(payout_cases.saturating_mul(GAME_PAYOUT_CASE))
+                .saturating_add((session.encode().len() as u64).div_ceil(GAME_BYTES_PER_GAS)),
+        );
+    }
+    if let Some(join) = any.downcast_ref::<dm_isi::game::JoinGameSessionV1>() {
+        return Some(if join.resources.is_empty() {
+            lobby + GAME_SIGNATURE + BASE_TRANSFER
+        } else {
+            GAME_ITEM_STEP
+        });
+    }
+    if any.is::<dm_isi::game::StakeGameItemV1>() {
+        return Some(GAME_ITEM_STEP);
+    }
+    if any.is::<dm_isi::game::StartGameSessionV1>() {
+        return Some(lobby);
+    }
+    // An unstarted lobby returns every stake.
+    if any.is::<dm_isi::game::ExpireGameSessionV1>() {
+        return Some(
+            lobby + BASE_TRANSFER * iroha_data_model::game::GAME_MAX_PARTICIPANTS_V1 as u64,
+        );
+    }
+    if let Some(commit) = any.downcast_ref::<dm_isi::game::CommitGameInputsV1>() {
+        return Some(race(commit.input.start_tick) + GAME_SIGNATURE);
+    }
+    if let Some(reveal) = any.downcast_ref::<dm_isi::game::RevealGameInputsV1>() {
+        return Some(race(reveal.reveal.start_tick));
+    }
+    if any.is::<dm_isi::game::ChallengeGameSessionV1>() {
+        return Some(longest + GAME_SIGNATURE);
+    }
+    if any.is::<dm_isi::game::AdvanceGameDeadlineV1>() {
+        return Some(longest);
+    }
+    if any.is::<dm_isi::game::ClaimGamePayoutV1>() {
+        return Some(longest + BASE_TRANSFER);
+    }
+    None
+}
 /// Default gas charged for a single confidential proof verification before any other factors.
 pub const DEFAULT_ZK_GAS_BASE_VERIFY: u64 = 250_000;
 /// Default gas multiplier per public input exposed by a confidential proof.
@@ -551,11 +675,8 @@ fn meter_instruction_without_proof_attachment(
     // Unclassified instructions use the fixed first-release base cost.
     let any = instr.as_any();
     // Native game charges reserve bounded record traversal and crypto before execution.
-    if any.is::<dm_isi::game::SettleStockSessionV1>() {
-        // The compact certificate selects up to 64,800 slot-ticks from the migrated row.
-        return DEFAULT_ZK_GAS_BASE_VERIFY
-            + STOCK_MAX_SLOT_TICKS * STOCK_SLOT_TICK
-            + 8 * STOCK_SIGNATURE;
+    if let Some(gas) = game_step_gas(instr) {
+        return gas;
     }
     if let Some(proof) = any.downcast_ref::<dm_isi::game::SettleGameSessionV1>() {
         return 250_000_u64
@@ -570,46 +691,6 @@ fn meter_instruction_without_proof_attachment(
     }
     if let Some(checkpoint) = any.downcast_ref::<dm_isi::game::CommitGameCheckpointV1>() {
         return 40_000_u64.saturating_add((checkpoint.encode().len() as u64).saturating_mul(5));
-    }
-    if let Some(checkpoint) = any.downcast_ref::<dm_isi::game::CommitStockCheckpointV1>() {
-        let bytes = checkpoint.encode().len() as u64;
-        let replay = checkpoint.checkpoint.replay.len() as u64;
-        if replay != 0 {
-            let signatures = checkpoint.checkpoint.signatures.len().saturating_add(
-                checkpoint
-                    .frontier
-                    .as_ref()
-                    .map_or(0, |f| f.signatures.len()),
-            ) as u64;
-            return 40_000_u64
-                .saturating_add(bytes)
-                .saturating_add(replay.saturating_mul(STOCK_SLOT_TICK))
-                .saturating_add(signatures.saturating_mul(STOCK_SIGNATURE));
-        }
-        return 40_000_u64.saturating_add(bytes.saturating_mul(5));
-    }
-    if let Some(session) = any.downcast_ref::<dm_isi::game::OpenGameSessionV1>() {
-        let seats = u64::from(session.manifest.max_participants.min(32));
-        let payout_cases = if session.stake.is_zero() {
-            0
-        } else {
-            seats * (seats + 1) / 2
-        };
-        return 32_000_u64
-            .saturating_add(payout_cases.saturating_mul(1_024))
-            .saturating_add((session.encode().len() as u64).saturating_mul(5));
-    }
-    if any.is::<dm_isi::game::JoinGameSessionV1>()
-        || any.is::<dm_isi::game::StartGameSessionV1>()
-        || any.is::<dm_isi::game::ChallengeGameSessionV1>()
-        || any.is::<dm_isi::game::CommitGameInputsV1>()
-        || any.is::<dm_isi::game::RevealGameInputsV1>()
-        || any.is::<dm_isi::game::AdvanceGameDeadlineV1>()
-        || any.is::<dm_isi::game::ExpireGameSessionV1>()
-        || any.is::<dm_isi::game::ClaimGamePayoutV1>()
-        || any.is::<dm_isi::game::StakeGameItemV1>()
-    {
-        return 32_000;
     }
     // Register
     if let Some(reg) = any.downcast_ref::<dm_isi::register::RegisterBox>() {
@@ -995,12 +1076,14 @@ mod tests {
     use iroha_model_base::domain::DomainId;
 
     #[test]
-    fn stock_maximum_checkpoint_frontier_and_settlement_fit_shipped_gas() {
+    fn stock_charges_follow_the_work_and_fit_shipped_gas() {
         use iroha_crypto::{Algorithm, Hash, HashOf, Signature};
         use iroha_data_model::{
             NetworkId,
             block::BlockHeader,
-            execution_proofs::{ExecutionProofEnvelopeV1, ExecutionPublicInputsV1},
+            execution_proofs::{
+                ExecutionProofEnvelopeV1, ExecutionPublicInputsV1, RaceResultV1, RaceStandingV1,
+            },
             game::{
                 GameCheckpointV1, GameCommitmentSetV1, GameOutcomeV1, GameSlotSignatureV1,
                 SignedStockCheckpointV1, stock_replay_profile_id_v1,
@@ -1067,16 +1150,88 @@ mod tests {
             meter_instruction(&original, &DEFAULT_ZK_GAS).unwrap(),
             250_000 + 52 * 5
         );
-        let settlement: InstructionBox =
-            dm_isi::game::SettleStockSessionV1::new(id, proposal, outcome).into();
-        let publish = meter_instruction(&publication, &DEFAULT_ZK_GAS).unwrap();
-        let settle = meter_instruction(&settlement, &DEFAULT_ZK_GAS).unwrap();
-        assert!(publish >= 16 * STOCK_SIGNATURE + 8094 * 8 * STOCK_SLOT_TICK);
-        assert_eq!(settle, 1_218_000);
+        let settle = |drivers: u8, terminal_tick: u32, winners: u8| {
+            let winner_slots = (0..winners).collect::<Vec<_>>();
+            let result = RaceResultV1 {
+                ticks: terminal_tick,
+                standings: (0..drivers)
+                    .map(|slot| RaceStandingV1 {
+                        slot,
+                        finish_tick: Some(terminal_tick),
+                        dnf_tick: None,
+                        progress_mm: 6_000_000,
+                    })
+                    .collect(),
+                winners: winner_slots.clone(),
+            }
+            .encode();
+            let settlement: InstructionBox = dm_isi::game::SettleStockSessionV1::new(
+                id,
+                proposal.clone(),
+                GameOutcomeV1 {
+                    terminal_tick,
+                    winner_slots,
+                    result,
+                },
+            )
+            .into();
+            meter_instruction(&settlement, &DEFAULT_ZK_GAS).unwrap()
+        };
+        // Keep the original 1,980-gas ceiling independently of the network tariff.
+        for ticks in [2_520, 4_116, 5_364] {
+            assert!(settle(2, ticks, 1) <= 1_980, "{}", settle(2, ticks, 1));
+        }
+        // More drivers, ticks or awards cost more. A refund pays every driver.
+        assert!(settle(3, 2_520, 1) > settle(2, 2_520, 1));
+        assert!(settle(2, 2_526, 1) > settle(2, 2_520, 1));
+        assert!(settle(2, 2_520, 2) > settle(2, 2_520, 1) + BASE_TRANSFER - 1);
+        // One tick of controls need not fill a whole charged unit.
+        assert_eq!(game_record_gas(2, 1), game_record_gas(2, 0) + 1);
+        let largest = settle(8, 8_100, 0);
+        assert!(largest >= game_record_gas(8, 8_100) + 8 * BASE_TRANSFER);
+        // A result that does not decode pays for the largest roster.
+        let garbled: InstructionBox =
+            dm_isi::game::SettleStockSessionV1::new(id, proposal.clone(), outcome).into();
         assert!(
-            publish < 1_680_000 && settle < 1_680_000,
-            "{publish}, {settle}"
+            meter_instruction(&garbled, &DEFAULT_ZK_GAS).unwrap()
+                >= game_record_gas(8, 8_100) + BASE_TRANSFER
         );
+        let publish = meter_instruction(&publication, &DEFAULT_ZK_GAS).unwrap();
+        assert_eq!(
+            publish,
+            game_record_gas(8, 0)
+                + 16 * GAME_SIGNATURE
+                + (8_094_u64 * 8).div_ceil(STOCK_REPLAY_TICKS_PER_GAS)
+                + (8_094_u64 * 8).div_ceil(STOCK_RECORD_TICKS_PER_GAS)
+        );
+        assert!(publish < 1_680_000 && largest < 1_680_000);
+
+        // Steps without a declared tick reserve the longest race.
+        let advance: InstructionBox = dm_isi::game::AdvanceGameDeadlineV1::new(id).into();
+        assert_eq!(
+            meter_instruction(&advance, &DEFAULT_ZK_GAS).unwrap(),
+            game_record_gas(8, 8_100)
+        );
+        let reveal = |start_tick| {
+            let reveal: InstructionBox = dm_isi::game::RevealGameInputsV1 {
+                reveal: iroha_data_model::game::GameInputRevealV1 {
+                    session_id: id,
+                    epoch: 0,
+                    start_tick,
+                    slot: 0,
+                    payload: vec![0; 12],
+                    salt: id,
+                },
+            }
+            .into();
+            meter_instruction(&reveal, &DEFAULT_ZK_GAS).unwrap()
+        };
+        assert_eq!(reveal(0), game_record_gas(8, 0));
+        assert_eq!(
+            reveal(8_094),
+            reveal(0) + (8_094_u64 * 8).div_ceil(STOCK_RECORD_TICKS_PER_GAS)
+        );
+        assert_eq!(reveal(u32::MAX), reveal(8_100));
     }
 
     #[test]

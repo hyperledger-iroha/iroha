@@ -2487,6 +2487,28 @@ fn transaction_payload_preserves_prefix_refusal_and_rejects_partial_field_consum
 }
 
 #[test]
+fn signed_fields_reject_corrupt_payload_and_retry_with_fresh_record_scope() {
+    use norito::core::{WireLayout, WireLayoutGuard, effective_layout};
+    let _layout = WireLayoutGuard::enter(WireLayout::Compact);
+    let signed = sample_signed_transaction();
+    let bytes = norito::codec::encode_bare_with_layout(&signed, WireLayout::Compact).unwrap();
+    let mut envelope = split_default_norito_fields(&bytes, 4);
+    let mut payload = split_default_norito_fields(&envelope[1], 9);
+    // Corrupt the fee field after the instruction decoder has returned.
+    // The next transaction must start at its own signature with fresh flags.
+    payload[6].clear();
+    envelope[1] = encode_default_norito_fields(&payload);
+    let malformed = encode_default_norito_fields(&envelope);
+    assert!(SignedTransaction::decode_from_slice(&malformed).is_err());
+    assert_eq!(effective_layout(), WireLayout::Compact);
+    let (decoded, used) = SignedTransaction::decode_from_slice(&bytes).unwrap();
+    assert_eq!(used, bytes.len());
+    assert_eq!(decoded, signed);
+    assert_eq!(decoded.hash_as_entrypoint(), signed.hash_as_entrypoint());
+    assert_eq!(effective_layout(), WireLayout::Compact);
+}
+
+#[test]
 fn signed_transaction_decode_from_slice_rejects_trailing_bytes() {
     let signed_tx = sample_signed_transaction();
     let mut bytes = norito::codec::encode_adaptive(&signed_tx);

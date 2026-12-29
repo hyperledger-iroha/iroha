@@ -184,19 +184,61 @@ fn validate_source(session: &ReplayGameSessionV1) -> Result<RaceStateV1, Error> 
     Ok(state)
 }
 
-fn terminal(state: &RaceStateV1) -> bool {
+// `removals` also counts a driver who stopped answering after its car finished.
+// That car keeps its result, but it cannot keep the remaining race open.
+fn terminal(state: &RaceStateV1, removals: &[Option<u32>]) -> bool {
     state.tick == RACE_MAX_TICKS_V1
         || (state.tick.is_multiple_of(BATCH)
             && (state
                 .cars
                 .iter()
                 .all(|car| car.finish_tick.is_some() || car.dnf_tick.is_some())
-                || state
-                    .cars
-                    .iter()
-                    .filter(|car| car.dnf_tick.is_none())
-                    .count()
-                    < 2))
+                || removals.iter().filter(|at| at.is_none()).count() < 2))
+}
+
+/// Remove the drivers who missed a deadline before the batch at `tick`.
+fn remove_drivers(
+    state: &mut RaceStateV1,
+    removals: &mut [Option<u32>],
+    tick: u32,
+    slots: &[u8],
+) -> Result<(), Error> {
+    let racing = !terminal(state, removals);
+    for &slot in slots {
+        let at = removals.get_mut(usize::from(slot)).ok_or(Error::History)?;
+        if at.replace(tick).is_some() {
+            return Err(Error::History);
+        }
+    }
+    let mut retired = slots.to_vec();
+    retired.retain(|slot| state.cars[usize::from(*slot)].finish_tick.is_none());
+    if racing && !retired.is_empty() {
+        apply_race_dnf_v1(state, &retired).map_err(|_| Error::Replay)?;
+    }
+    Ok(())
+}
+
+/// Drive one batch of checked controls. The first terminal state never changes.
+fn drive_batch(
+    state: &mut RaceStateV1,
+    removals: &[Option<u32>],
+    inputs: &[Vec<u8>],
+    frame: &mut RaceInputFrameV1,
+) -> Result<(), Error> {
+    if terminal(state, removals) {
+        return Ok(());
+    }
+    for word in 0..BATCH as usize {
+        frame.tick = state.tick;
+        frame.controls.clear();
+        frame.controls.extend(
+            inputs
+                .iter()
+                .map(|input| input.get(2 * word).copied().map_or(0, u16::from)),
+        );
+        step_race_v1(state, frame).map_err(|_| Error::Replay)?;
+    }
+    Ok(())
 }
 
 fn verify_signers(
@@ -237,11 +279,14 @@ fn transcript_root(session: &ReplayGameSessionV1, transcript: &GameTranscriptV1)
 struct Replay {
     checkpoint: GameCheckpointV1,
     state: RaceStateV1,
+    terminal: bool,
     transcript_root: Hash,
 }
 
 // A checkpoint covers [0, checkpoint_tick). A forced DNF at its right edge
 // therefore changes eligibility *after* validating that checkpoint and anchor.
+// It never changes a terminal race or a car that already finished. Otherwise a
+// losing driver could wait for the winner to leave and collect the pool.
 fn replay(session: &ReplayGameSessionV1, prefix: &[u8], through: u32) -> Result<Replay, Error> {
     let mut state = validate_source(session)?;
     let count = session.participants.len();
@@ -264,6 +309,10 @@ fn replay(session: &ReplayGameSessionV1, prefix: &[u8], through: u32) -> Result<
     let mut epoch = 0;
     let mut removals = vec![None; count];
     let mut last_anchor = None;
+    let mut frame = RaceInputFrameV1 {
+        tick: 0,
+        controls: Vec::with_capacity(count),
+    };
     for tick in (0..=through).step_by(BATCH as usize) {
         if tick == checkpoint_tick {
             if state.tick != tick {
@@ -275,7 +324,7 @@ fn replay(session: &ReplayGameSessionV1, prefix: &[u8], through: u32) -> Result<
                 tick,
                 transcript_root: transcript_root(session, &transcript),
                 state_root: race_state_root_v1(&session.network_id, &state),
-                terminal: terminal(&state),
+                terminal: terminal(&state, &removals),
             });
         }
         if let Some(anchor) = anchors.next_if(|a| a.tick == tick) {
@@ -302,19 +351,11 @@ fn replay(session: &ReplayGameSessionV1, prefix: &[u8], through: u32) -> Result<
                 if last_anchor.is_none() {
                     return Err(Error::History);
                 }
-                for &slot in &batch.dnf_slots {
-                    let at = removals.get_mut(usize::from(slot)).ok_or(Error::History)?;
-                    if at.replace(tick).is_some() {
-                        return Err(Error::History);
-                    }
-                }
+                remove_drivers(&mut state, &mut removals, tick, &batch.dnf_slots)?;
                 transcript.dnf_events.push(GameDnfEventV1 {
                     tick,
                     slots: batch.dnf_slots.clone(),
                 });
-                if state.tick == tick {
-                    apply_race_dnf_v1(&mut state, &batch.dnf_slots).map_err(|_| Error::Replay)?;
-                }
             }
         } else if tick >= checkpoint_tick {
             return Err(Error::History);
@@ -352,25 +393,7 @@ fn replay(session: &ReplayGameSessionV1, prefix: &[u8], through: u32) -> Result<
         }
         // Keep checking every later batch, including forced removals, but never
         // mutate the first terminal state or advance physics beyond it.
-        if !terminal(&state) {
-            for frame in 0..BATCH as usize {
-                let controls = inputs
-                    .iter()
-                    .map(|input| {
-                        if input.is_empty() {
-                            0
-                        } else {
-                            u16::from(input[2 * frame])
-                        }
-                    })
-                    .collect();
-                let frame = RaceInputFrameV1 {
-                    tick: state.tick,
-                    controls,
-                };
-                step_race_v1(&mut state, &frame).map_err(|_| Error::Replay)?;
-            }
-        }
+        drive_batch(&mut state, &removals, &inputs, &mut frame)?;
         transcript.batches.push(GameTranscriptBatchV1 {
             start_tick: tick,
             inputs,
@@ -386,10 +409,17 @@ fn replay(session: &ReplayGameSessionV1, prefix: &[u8], through: u32) -> Result<
     {
         return Err(Error::History);
     }
+    let checkpoint = checkpoint.ok_or(Error::History)?;
     Ok(Replay {
-        checkpoint: checkpoint.ok_or(Error::History)?,
+        terminal: terminal(&state, &removals),
         state,
-        transcript_root: transcript_root(session, &transcript),
+        // A checkpoint at the end of the history already names this transcript.
+        transcript_root: if checkpoint.tick == through {
+            checkpoint.transcript_root
+        } else {
+            transcript_root(session, &transcript)
+        },
+        checkpoint,
     })
 }
 
@@ -401,13 +431,19 @@ pub fn derive_stock_checkpoint_v1(
     session: &ReplayGameSessionV1,
     prefix: &[u8],
 ) -> Result<GameCheckpointV1, Error> {
+    Ok(replay_checkpoint(session, prefix)?.checkpoint)
+}
+
+fn replay_checkpoint(session: &ReplayGameSessionV1, prefix: &[u8]) -> Result<Replay, Error> {
     let old = session.checkpoint.as_ref().ok_or(Error::History)?;
     let count = session.participants.len();
     if !matches!(
         session.phase,
-        GamePhaseV1::Playing | GamePhaseV1::SelectingCheckpoint | GamePhaseV1::ForcedCommit
-    ) || session.pending_certificate.is_some()
-        || !(2..=8).contains(&count)
+        GamePhaseV1::Playing
+            | GamePhaseV1::SelectingCheckpoint
+            | GamePhaseV1::ForcedCommit
+            | GamePhaseV1::ForcedReveal
+    ) || !(2..=8).contains(&count)
         || prefix.len() > count * RACE_MAX_TICKS_V1 as usize
         || prefix.is_empty()
         || !prefix.starts_with(&old.replay)
@@ -418,14 +454,20 @@ pub fn derive_stock_checkpoint_v1(
         return Err(Error::History);
     }
     let tick = (prefix.len() / count) as u32;
-    if tick < session.next_tick {
+    // Only a later history signed by every driver can supersede certified controls.
+    if tick < session.next_tick
+        || session
+            .pending_certificate
+            .as_ref()
+            .is_some_and(|frontier| tick <= frontier.start_tick)
+    {
         return Err(Error::History);
     }
     let result = replay(session, prefix, tick)?;
     if result.checkpoint.epoch != session.epoch {
         return Err(Error::History);
     }
-    Ok(result.checkpoint)
+    Ok(result)
 }
 
 /// Validate the data behind a proposed checkpoint. The ledger separately verifies
@@ -437,10 +479,104 @@ pub fn validate_stock_checkpoint_v1(
     session: &ReplayGameSessionV1,
     signed: &SignedStockCheckpointV1,
 ) -> Result<(), Error> {
-    if signed.checkpoint != derive_stock_checkpoint_v1(session, &signed.replay)? {
+    accept_stock_checkpoint_v1(session, signed).map(drop)
+}
+
+/// Validate a proposed checkpoint and return the race state at its tick.
+///
+/// The ledger stores that state with the certificate, so the race is replayed
+/// once when the certificate arrives and not again when it settles. The caller
+/// separately verifies every gameplay signature.
+///
+/// # Errors
+/// Rejects any mismatch with the state and history reproduced from the proposed prefix.
+pub fn accept_stock_checkpoint_v1(
+    session: &ReplayGameSessionV1,
+    signed: &SignedStockCheckpointV1,
+) -> Result<Vec<u8>, Error> {
+    let checked = replay_checkpoint(session, &signed.replay)?;
+    if signed.checkpoint != checked.checkpoint {
         return Err(Error::History);
     }
-    Ok(())
+    Ok(checked.state.encode())
+}
+
+/// Race state of a started session before its first tick.
+///
+/// # Errors
+/// Rejects an unsupported manifest or driver count.
+pub fn initial_stock_state_v1(manifest: &GameManifestV1, count: u8) -> Result<Vec<u8>, Error> {
+    Ok(initial(manifest, count)?.encode())
+}
+
+fn retained_state(session: &ReplayGameSessionV1) -> Result<RaceStateV1, Error> {
+    let mut bytes = session.simulation_state.as_slice();
+    let state = RaceStateV1::decode(&mut bytes).map_err(|_| Error::History)?;
+    if !bytes.is_empty()
+        || state.encode() != session.simulation_state
+        || state.track != track(&session.manifest)?
+        || state.cars.len() != session.participants.len()
+        || state.tick > session.next_tick
+    {
+        return Err(Error::History);
+    }
+    Ok(state)
+}
+
+fn removal_ticks(session: &ReplayGameSessionV1) -> Vec<Option<u32>> {
+    session
+        .participants
+        .iter()
+        .map(|player| player.dnf_at_tick)
+        .collect()
+}
+
+/// Apply the newest forced batch to the retained race state. Call it after the
+/// batch, its removals and the next tick are in the session. Returns whether the
+/// race is over.
+///
+/// # Errors
+/// Rejects a batch that does not extend the retained state.
+pub fn advance_stock_state_v1(session: &mut ReplayGameSessionV1) -> Result<bool, Error> {
+    let mut state = retained_state(session)?;
+    let batch = session.forced_batches.last().ok_or(Error::History)?;
+    let mut removals = removal_ticks(session);
+    for &slot in &batch.dnf_slots {
+        let at = removals.get_mut(usize::from(slot)).ok_or(Error::History)?;
+        if at.take() != Some(batch.start_tick) {
+            return Err(Error::History);
+        }
+    }
+    if terminal(&state, &removals)
+        || state.tick != batch.start_tick
+        || batch.start_tick.checked_add(BATCH) != Some(session.next_tick)
+        || batch.inputs.len() != state.cars.len()
+    {
+        return Err(Error::History);
+    }
+    if !batch.dnf_slots.is_empty() {
+        remove_drivers(
+            &mut state,
+            &mut removals,
+            batch.start_tick,
+            &batch.dnf_slots,
+        )?;
+    }
+    for (input, removed) in batch.inputs.iter().zip(&removals) {
+        if removed.is_none() {
+            controls(input)?;
+        } else if !input.is_empty() {
+            return Err(Error::History);
+        }
+    }
+    let mut frame = RaceInputFrameV1 {
+        tick: state.tick,
+        controls: Vec::with_capacity(state.cars.len()),
+    };
+    drive_batch(&mut state, &removals, &batch.inputs, &mut frame)?;
+    let over = terminal(&state, &removals);
+    session.simulation_state = state.encode();
+    Ok(over)
 }
 
 fn retained_history(session: &ReplayGameSessionV1) -> Result<Replay, Error> {
@@ -451,15 +587,16 @@ fn retained_history(session: &ReplayGameSessionV1) -> Result<Replay, Error> {
         return Err(Error::History);
     }
     let checked = replay(session, &signed.replay, session.next_tick)?;
-    if checked.checkpoint != signed.checkpoint {
+    if checked.checkpoint != signed.checkpoint || checked.state.encode() != session.simulation_state
+    {
         return Err(Error::History);
     }
     verify_signers(session, signed)?;
     Ok(checked)
 }
 
-fn outcome(state: &RaceStateV1) -> Result<GameOutcomeV1, Error> {
-    if !terminal(state) {
+fn outcome(state: &RaceStateV1, terminal: bool) -> Result<GameOutcomeV1, Error> {
+    if !terminal {
         return Err(Error::History);
     }
     let result = race_result_v1(state).map_err(|_| Error::Replay)?;
@@ -496,7 +633,7 @@ fn verification_id(session: &ReplayGameSessionV1, statement: &ExecutionPublicInp
 }
 
 fn validate_settled(session: &ReplayGameSessionV1, replay: &Replay) -> Result<(), Error> {
-    let expected = outcome(&replay.state)?;
+    let expected = outcome(&replay.state, replay.terminal)?;
     let statement = statement(session, replay.transcript_root, &expected);
     if session.result.as_ref() != Some(&expected)
         || session.pending_certificate.is_some()
@@ -553,7 +690,7 @@ pub fn validate_retained_stock_history_v1(session: &ReplayGameSessionV1) -> Resu
     if session.phase == GamePhaseV1::Settled {
         return validate_settled(session, &checked);
     }
-    if session.phase == GamePhaseV1::AwaitingProof && !terminal(&checked.state) {
+    if session.phase == GamePhaseV1::AwaitingProof && !checked.terminal {
         return Err(Error::History);
     }
     Ok(())
@@ -575,7 +712,7 @@ pub fn derive_stock_settlement_v1(
         return Err(Error::History);
     }
     let checked = retained_history(session)?;
-    let outcome = outcome(&checked.state)?;
+    let outcome = outcome(&checked.state, checked.terminal)?;
     let proof = ExecutionProofEnvelopeV1 {
         version: 1,
         profile_id: session.profile_id,
@@ -583,6 +720,110 @@ pub fn derive_stock_settlement_v1(
         proof_bytes: stock_source_commitment_v1(session).to_vec(),
     };
     Ok((proof, outcome))
+}
+
+/// Complete input transcript of the retained history, without driving the race.
+fn retained_transcript(session: &ReplayGameSessionV1) -> Result<GameTranscriptV1, Error> {
+    let signed = session.checkpoint.as_ref().ok_or(Error::History)?;
+    let count = session.participants.len();
+    let through = signed.checkpoint.tick;
+    if signed.replay.len() != through as usize * count {
+        return Err(Error::History);
+    }
+    let mut transcript = GameTranscriptV1 {
+        batches: Vec::with_capacity((session.next_tick / BATCH) as usize),
+        dnf_events: Vec::new(),
+    };
+    let removals = removal_ticks(session);
+    for (index, rows) in signed
+        .replay
+        .chunks_exact(count * BATCH as usize)
+        .enumerate()
+    {
+        let start_tick = index as u32 * BATCH;
+        transcript.batches.push(GameTranscriptBatchV1 {
+            start_tick,
+            inputs: (0..count)
+                .map(|slot| {
+                    if removals[slot].is_some_and(|at| at <= start_tick) {
+                        return Vec::new();
+                    }
+                    rows.iter()
+                        .skip(slot)
+                        .step_by(count)
+                        .flat_map(|control| u16::from(*control).to_le_bytes())
+                        .collect()
+                })
+                .collect(),
+        });
+    }
+    for batch in &session.forced_batches {
+        if !batch.dnf_slots.is_empty() {
+            transcript.dnf_events.push(GameDnfEventV1 {
+                tick: batch.start_tick,
+                slots: batch.dnf_slots.clone(),
+            });
+        }
+        if batch.start_tick >= through {
+            transcript.batches.push(GameTranscriptBatchV1 {
+                start_tick: batch.start_tick,
+                inputs: batch.inputs.clone(),
+            });
+        }
+    }
+    Ok(transcript)
+}
+
+/// Settle from the race state that the ledger already computed.
+///
+/// Every accepted checkpoint and forced batch was replayed when it arrived, and
+/// the certificate's signatures were verified then. This check therefore repeats
+/// neither. Its work is bounded by the size of the retained record. Recovery, the
+/// wallet and every other reader outside consensus must keep using
+/// [`verify_stock_settlement_v1`], which replays the complete race.
+///
+/// # Errors
+/// Rejects unsealed or nonterminal sessions, wrong statements and wrong results.
+pub fn settle_stock_v1(
+    session: &ReplayGameSessionV1,
+    proof: &ExecutionProofEnvelopeV1,
+    result: &GameOutcomeV1,
+) -> Result<(), Error> {
+    if session.phase != GamePhaseV1::AwaitingProof || session.pending_certificate.is_some() {
+        return Err(Error::History);
+    }
+    validate_envelope(proof)?;
+    let state = retained_state(session)?;
+    let expected = outcome(&state, terminal(&state, &removal_ticks(session)))?;
+    // Compare the declared result first. The fee follows its length and drivers,
+    // and the hashes below are the only work that grows with them.
+    if result != &expected {
+        return Err(Error::Statement);
+    }
+    let transcript = if session.forced_batches.is_empty() {
+        let signed = session.checkpoint.as_ref().ok_or(Error::History)?;
+        signed.checkpoint.transcript_root
+    } else {
+        transcript_root(session, &retained_transcript(session)?)
+    };
+    if proof.statement != statement(session, transcript, &expected)
+        || proof.proof_bytes != stock_source_commitment_v1(session)
+    {
+        return Err(Error::Statement);
+    }
+    Ok(())
+}
+
+fn validate_envelope(proof: &ExecutionProofEnvelopeV1) -> Result<(), Error> {
+    if proof.version != 1
+        || proof.profile_id != stock_replay_profile_id_v1()
+        || proof.proof_bytes.len() != 52
+        || !proof.proof_bytes.starts_with(b"SCP1")
+        || proof.encode().len() > profile().maximum_proof_bytes as usize
+    {
+        return Err(Error::Envelope);
+    }
+    Ok(())
 }
 
 /// Recompute the public statement and every result byte from current ledger state.
@@ -594,14 +835,7 @@ pub fn verify_stock_settlement_v1(
     proof: &ExecutionProofEnvelopeV1,
     outcome: &GameOutcomeV1,
 ) -> Result<(), Error> {
-    if proof.version != 1
-        || proof.profile_id != stock_replay_profile_id_v1()
-        || proof.proof_bytes.len() != 52
-        || !proof.proof_bytes.starts_with(b"SCP1")
-        || proof.encode().len() > profile().maximum_proof_bytes as usize
-    {
-        return Err(Error::Envelope);
-    }
+    validate_envelope(proof)?;
     let (expected, result) = derive_stock_settlement_v1(session)?;
     if proof != &expected || outcome != &result {
         return Err(Error::Statement);
@@ -697,6 +931,8 @@ mod tests {
             revision: 0,
             epoch: 0,
             deadline_height: 300,
+            deadline_ms: 0,
+            simulation_state: Vec::new(),
             checkpoint: Some(SignedStockCheckpointV1 {
                 checkpoint,
                 signatures: Vec::new(),
@@ -718,14 +954,22 @@ mod tests {
             &session_id,
             &GameAdmissionBodyV1::from_replay_session(&session),
         );
+        session.simulation_state = initial_stock_state_v1(&session.manifest, count).unwrap();
         refresh(&mut session);
         session
     }
 
-    fn publish(session: &mut ReplayGameSessionV1, replay: Vec<u8>) {
-        let checkpoint = derive_stock_checkpoint_v1(session, &replay).unwrap();
+    /// Settle from the retained state and by a full replay. Both must agree.
+    fn settle_both(session: &ReplayGameSessionV1) -> (ExecutionProofEnvelopeV1, GameOutcomeV1) {
+        let (proof, outcome) = derive_stock_settlement_v1(session).unwrap();
+        verify_stock_settlement_v1(session, &proof, &outcome).unwrap();
+        settle_stock_v1(session, &proof, &outcome).unwrap();
+        (proof, outcome)
+    }
+
+    fn sign(session: &ReplayGameSessionV1, replay: Vec<u8>) -> SignedStockCheckpointV1 {
         let mut signed = SignedStockCheckpointV1 {
-            checkpoint,
+            checkpoint: derive_stock_checkpoint_v1(session, &replay).unwrap(),
             signatures: Vec::new(),
             replay,
         };
@@ -736,7 +980,14 @@ mod tests {
                 signature: Signature::new(key(slot).private_key(), &message),
             });
         }
+        signed
+    }
+
+    fn publish(session: &mut ReplayGameSessionV1, replay: Vec<u8>) {
+        let signed = sign(session, replay);
+        let checkpoint = signed.checkpoint;
         validate_stock_checkpoint_v1(session, &signed).unwrap();
+        session.simulation_state = accept_stock_checkpoint_v1(session, &signed).unwrap();
         session.checkpoint = Some(signed);
         session.next_tick = checkpoint.tick;
         if checkpoint.terminal {
@@ -779,14 +1030,24 @@ mod tests {
         });
         session.epoch += 1;
         session.next_tick += BATCH;
-        session.phase = if session
-            .participants
-            .iter()
-            .filter(|p| p.dnf_at_tick.is_none())
-            .count()
-            < 2
-            || session.next_tick == RACE_MAX_TICKS_V1
-        {
+        // The ledger never adds a batch to a finished race. The full replay still
+        // accepts such a record, so these tests keep building them.
+        let over =
+            session.phase == GamePhaseV1::AwaitingProof || advance_stock_state_v1(session).unwrap();
+        session.phase = if over {
+            GamePhaseV1::AwaitingProof
+        } else {
+            GamePhaseV1::ForcedCommit
+        };
+        refresh(session);
+    }
+
+    /// Replace the controls of the newest batch, then drive it from the state before it.
+    fn redrive(session: &mut ReplayGameSessionV1, before: &ReplayGameSessionV1) {
+        session
+            .simulation_state
+            .clone_from(&before.simulation_state);
+        session.phase = if advance_stock_state_v1(session).unwrap() {
             GamePhaseV1::AwaitingProof
         } else {
             GamePhaseV1::ForcedCommit
@@ -806,7 +1067,7 @@ mod tests {
         assert_eq!(proof.proof_bytes.len(), 52);
         assert_eq!(&proof.proof_bytes[..4], b"SCP1");
         assert!(super::super::verify_execution_proof_v1(&proof).is_err());
-        verify_stock_settlement_v1(&session, &proof, &outcome).unwrap();
+        settle_both(&session);
         let canonical = session.encode();
         assert_eq!(
             ReplayGameSessionV1::decode(&mut &canonical[..]).unwrap(),
@@ -842,7 +1103,7 @@ mod tests {
         assert!(result.winner_slots.is_empty());
         assert_eq!(result.terminal_tick, 6);
         verify_stock_settlement_v1(&session, &proof, &result).unwrap();
-        for mutation in 0..7 {
+        for mutation in 0..8 {
             let mut other = session.clone();
             let cp = other.checkpoint.as_mut().unwrap();
             match mutation {
@@ -863,6 +1124,9 @@ mod tests {
                 }
                 5 => {
                     other.participants[0].dnf_at_tick = None;
+                }
+                6 => {
+                    other.simulation_state = initial_stock_state_v1(&other.manifest, 2).unwrap();
                 }
                 _ => {
                     other.forced_batches[0].inputs[0] = vec![0; 12];
@@ -900,10 +1164,9 @@ mod tests {
     fn maximum_checkpoint_can_settle_without_more_driver_signatures() {
         let mut session = fixture(RaceTrackV1::NeonTokyo, 8);
         publish(&mut session, vec![0; RACE_MAX_TICKS_V1 as usize * 8]);
-        let (proof, outcome) = derive_stock_settlement_v1(&session).unwrap();
+        let (proof, outcome) = settle_both(&session);
         assert_eq!(outcome.terminal_tick, RACE_MAX_TICKS_V1);
         assert!(proof.encode().len() <= profile().maximum_proof_bytes as usize);
-        verify_stock_settlement_v1(&session, &proof, &outcome).unwrap();
         session.phase = GamePhaseV1::Settled;
         session.result = Some(outcome);
         session.terminal_at_height = Some(410);
@@ -978,14 +1241,16 @@ mod tests {
             let (prefix, last) = bytes.split_at(bytes.len() - 12);
             let mut session = fixture(track, 2);
             publish(&mut session, prefix.to_vec());
+            let before = session.clone();
             force(&mut session, &[]);
             for (slot, words) in session.forced_batches[0].inputs.iter_mut().enumerate() {
                 for (tick, frame) in last.chunks_exact(2).enumerate() {
                     words[2 * tick] = frame[slot];
                 }
             }
-            refresh(&mut session);
-            let (proof, outcome) = derive_stock_settlement_v1(&session).unwrap();
+            redrive(&mut session, &before);
+            assert_eq!(session.phase, GamePhaseV1::AwaitingProof);
+            let (proof, outcome) = settle_both(&session);
             assert_eq!(outcome.terminal_tick, terminal_tick);
             assert_eq!(outcome.winner_slots, [winner]);
             let result = RaceResultV1::decode(&mut outcome.result.as_slice()).unwrap();
@@ -993,10 +1258,11 @@ mod tests {
                 assert_eq!(car.finish_tick, Some(finish[usize::from(car.slot)]));
             }
 
+            // The winner can leave as soon as the race is over.
             let mut at_boundary = session.clone();
             force(&mut at_boundary, &[winner]);
-            let (_, corrected) = derive_stock_settlement_v1(&at_boundary).unwrap();
-            assert_eq!(corrected.winner_slots, [1 - winner]);
+            let (_, unchanged) = derive_stock_settlement_v1(&at_boundary).unwrap();
+            assert_eq!(unchanged, outcome);
             force(&mut session, &[]);
             force(&mut session, &[winner]);
             let (late_proof, late) = derive_stock_settlement_v1(&session).unwrap();
@@ -1012,6 +1278,276 @@ mod tests {
             assert!(derive_stock_settlement_v1(&session).is_err());
         }
     }
+    #[test]
+    fn a_finished_driver_can_leave_while_the_others_still_race() {
+        let bytes: &[u8] = include_bytes!("../../tests/fixtures/stock/harbor.controls");
+        // Slot 1 finishes at 4100 and slot 0 at 4112. Leave at the boundary between them.
+        let tick = 4_104;
+        for (absent, winners) in [(1, vec![1_u8]), (0, vec![1])] {
+            let mut session = fixture(RaceTrackV1::Harbor, 2);
+            publish(&mut session, bytes[..tick * 2].to_vec());
+            assert!(!session.checkpoint.as_ref().unwrap().checkpoint.terminal);
+            session.phase = GamePhaseV1::ForcedCommit;
+            assert!(derive_stock_settlement_v1(&session).is_err());
+            force(&mut session, &[absent]);
+            session.phase = GamePhaseV1::AwaitingProof;
+            validate_retained_stock_history_v1(&session).unwrap();
+            let (_, outcome) = settle_both(&session);
+            assert_eq!(outcome.winner_slots, winners);
+            assert_eq!(outcome.terminal_tick as usize, tick);
+        }
+        // Three drivers. The remaining two finish their race after the winner leaves.
+        let mut session = fixture(RaceTrackV1::Harbor, 3);
+        let widen = |rows: &[u8]| -> Vec<u8> {
+            rows.chunks_exact(2)
+                .flat_map(|row| [row[0], row[1], 0])
+                .collect()
+        };
+        publish(&mut session, widen(&bytes[..tick * 2]));
+        session.phase = GamePhaseV1::ForcedCommit;
+        force(&mut session, &[1]);
+        assert!(derive_stock_settlement_v1(&session).is_err());
+        force(&mut session, &[0]);
+        let (_, outcome) = derive_stock_settlement_v1(&session).unwrap();
+        assert_eq!(outcome.winner_slots, [1]);
+        // Nobody finished, so a driver that leaves still forfeits.
+        let mut session = fixture(RaceTrackV1::Harbor, 2);
+        publish(&mut session, bytes[..1200].to_vec());
+        force(&mut session, &[1]);
+        let (_, outcome) = derive_stock_settlement_v1(&session).unwrap();
+        assert_eq!(outcome.winner_slots, [0]);
+    }
+
+    #[test]
+    fn a_later_joint_history_supersedes_unresolved_controls() {
+        use iroha_data_model::game::GameCommitmentSetV1;
+        let mut session = fixture(RaceTrackV1::NeonTokyo, 2);
+        publish(&mut session, vec![1; 12]);
+        let checkpoint = session.checkpoint.as_ref().unwrap().checkpoint;
+        session.pending_certificate = Some(GameCommitmentSetV1 {
+            session_id: session.session_id,
+            epoch: 0,
+            start_tick: 6,
+            parent_transcript_root: checkpoint.transcript_root,
+            commitments: vec![Hash::new(b"a"), Hash::new(b"b")],
+            signatures: Vec::new(),
+        });
+        for phase in [
+            GamePhaseV1::Playing,
+            GamePhaseV1::SelectingCheckpoint,
+            GamePhaseV1::ForcedCommit,
+            GamePhaseV1::ForcedReveal,
+        ] {
+            session.phase = phase;
+            assert!(derive_stock_checkpoint_v1(&session, &[1; 12]).is_err());
+            assert_eq!(
+                derive_stock_checkpoint_v1(&session, &[1; 24]).unwrap().tick,
+                12
+            );
+            let mut changed = [1; 24];
+            changed[0] = 2;
+            assert!(derive_stock_checkpoint_v1(&session, &changed).is_err());
+        }
+        // A resolved batch starts a new epoch. Older certificates cannot replace it.
+        session.pending_certificate = None;
+        let old = derive_stock_checkpoint_v1(&session, &[1; 24]).unwrap();
+        force(&mut session, &[]);
+        let mut replay = vec![1; 12];
+        replay.extend([0; 24]);
+        let new = derive_stock_checkpoint_v1(&session, &replay).unwrap();
+        assert_eq!((old.epoch, new.epoch), (0, 1));
+        assert!(derive_stock_checkpoint_v1(&session, &[1; 36]).is_err());
+        session.phase = GamePhaseV1::AwaitingProof;
+        assert!(derive_stock_checkpoint_v1(&session, &replay).is_err());
+    }
+
+    const RACES: [(RaceTrackV1, &[u8]); 3] = [
+        (
+            RaceTrackV1::NeonTokyo,
+            include_bytes!("../../tests/fixtures/stock/tokyo.controls"),
+        ),
+        (
+            RaceTrackV1::Harbor,
+            include_bytes!("../../tests/fixtures/stock/harbor.controls"),
+        ),
+        (
+            RaceTrackV1::Sakura,
+            include_bytes!("../../tests/fixtures/stock/sakura.controls"),
+        ),
+    ];
+
+    #[test]
+    fn the_retained_state_settles_exactly_like_a_full_replay() {
+        for (track, bytes) in RACES {
+            // One certificate for the whole race, the usual cooperative ending.
+            let mut whole = fixture(track, 2);
+            publish(&mut whole, bytes.to_vec());
+            let (_, cooperative) = settle_both(&whole);
+
+            // The same controls through six forced batches after a shorter certificate.
+            // The ledger drives each batch from the state that it kept.
+            let split = bytes.len() - 6 * 12;
+            let mut forced = fixture(track, 2);
+            publish(&mut forced, bytes[..split].to_vec());
+            for rows in bytes[split..].chunks_exact(12) {
+                assert_ne!(forced.phase, GamePhaseV1::AwaitingProof);
+                assert!(settle_stock_v1(&forced, &empty_proof(&forced), &cooperative).is_err());
+                let before = forced.clone();
+                force(&mut forced, &[]);
+                for (slot, words) in forced
+                    .forced_batches
+                    .last_mut()
+                    .unwrap()
+                    .inputs
+                    .iter_mut()
+                    .enumerate()
+                {
+                    for (tick, row) in rows.chunks_exact(2).enumerate() {
+                        words[2 * tick] = row[slot];
+                    }
+                }
+                redrive(&mut forced, &before);
+                validate_retained_stock_history_v1(&forced).unwrap();
+            }
+            assert_eq!(forced.phase, GamePhaseV1::AwaitingProof);
+            assert_eq!(forced.simulation_state, whole.simulation_state);
+            let (proof, outcome) = settle_both(&forced);
+            assert_eq!(outcome, cooperative);
+            // A finished race takes no further batch.
+            assert!(advance_stock_state_v1(&mut forced.clone()).is_err());
+
+            // Any other state fails the full replay that a restart and a wallet run.
+            let state = retained_state(&forced).unwrap();
+            for change in 0..8 {
+                let mut other = state.clone();
+                let car = &mut other.cars[0];
+                match change {
+                    0 => car.progress_mm -= 1,
+                    1 => car.lateral_mm += 1,
+                    2 => car.speed_mm_per_tick ^= 1,
+                    3 => car.lateral_velocity_mm_per_tick ^= 1,
+                    4 => car.boost_energy ^= 1,
+                    5 => car.finish_tick = Some(1),
+                    6 => car.dnf_tick = Some(0),
+                    _ => other.cars.swap(0, 1),
+                }
+                let mut altered = forced.clone();
+                altered.simulation_state = other.encode();
+                refresh(&mut altered);
+                assert!(
+                    validate_retained_stock_history_v1(&altered).is_err(),
+                    "change {change}"
+                );
+                assert!(derive_stock_settlement_v1(&altered).is_err());
+            }
+            for malformed in [
+                Vec::new(),
+                [forced.simulation_state.as_slice(), &[0]].concat(),
+                forced.simulation_state[..forced.simulation_state.len() - 1].to_vec(),
+                fixture(track, 3).simulation_state,
+            ] {
+                let mut altered = forced.clone();
+                altered.simulation_state = malformed;
+                refresh(&mut altered);
+                assert!(settle_stock_v1(&altered, &proof, &outcome).is_err());
+                assert!(validate_retained_stock_history_v1(&altered).is_err());
+            }
+
+            // The ledger's shorter check refuses every wrong statement and result.
+            for change in 0..9 {
+                let (mut proof, mut outcome) = (proof.clone(), outcome.clone());
+                let mut session = forced.clone();
+                match change {
+                    0 => proof.proof_bytes[4] ^= 1,
+                    1 => proof.statement.transcript_root = Hash::new(b"other"),
+                    2 => proof.statement.outcome_hash = Hash::new(b"other"),
+                    3 => proof.statement.dispute_root = Hash::new(b"other"),
+                    4 => outcome.winner_slots = vec![1 - outcome.winner_slots[0]],
+                    5 => outcome.terminal_tick -= BATCH,
+                    6 => outcome.result.push(0),
+                    7 => session.revision += 1,
+                    _ => session.phase = GamePhaseV1::ForcedCommit,
+                }
+                assert!(
+                    settle_stock_v1(&session, &proof, &outcome).is_err(),
+                    "change {change}"
+                );
+            }
+        }
+    }
+
+    fn empty_proof(session: &ReplayGameSessionV1) -> ExecutionProofEnvelopeV1 {
+        let none = Hash::new([]);
+        ExecutionProofEnvelopeV1 {
+            version: 1,
+            profile_id: session.profile_id,
+            proof_bytes: stock_source_commitment_v1(session).to_vec(),
+            statement: ExecutionPublicInputsV1 {
+                network_id: session.network_id,
+                session_id: session.session_id,
+                manifest_hash: session.manifest_hash,
+                roster_hash: session.roster_hash,
+                transcript_root: none,
+                dispute_root: session.dispute_root,
+                outcome_hash: none,
+            },
+        }
+    }
+
+    /// Times behind the Stock gas weights in `iroha_core::gas`.
+    #[test]
+    #[ignore = "diagnostic: run alone in release mode with --nocapture"]
+    fn stock_work_timings() {
+        use std::{hint::black_box, time::Instant};
+        fn best<T>(mut run: impl FnMut() -> T) -> f64 {
+            (0..60)
+                .map(|_| {
+                    let start = Instant::now();
+                    black_box(run());
+                    start.elapsed().as_secs_f64() * 1e6
+                })
+                .fold(f64::MAX, f64::min)
+        }
+        let real = RACES[2].1;
+        for (name, count, replay) in [
+            ("real race", 2_u8, real.to_vec()),
+            ("longest race", 2, vec![0; RACE_MAX_TICKS_V1 as usize * 2]),
+            ("longest race", 8, vec![0; RACE_MAX_TICKS_V1 as usize * 8]),
+        ] {
+            let before = fixture(RaceTrackV1::Sakura, count);
+            let signed = sign(&before, replay.clone());
+            let mut after = before.clone();
+            publish(&mut after, replay);
+            let (proof, outcome) = settle_both(&after);
+            let mut disputed = before.clone();
+            let slots = usize::from(count);
+            let cut = signed.replay.len() - slots * BATCH as usize;
+            publish(&mut disputed, signed.replay[..cut].to_vec());
+            let state = disputed.simulation_state.clone();
+            force(&mut disputed, &[]);
+            disputed.simulation_state = state;
+            let message = stock_checkpoint_message_v1(&before, &signed);
+            let row = (
+                &signed.signatures[0].signature,
+                &before.participants[0].input_key,
+            );
+            println!(
+                "STOCK_WORK {name} drivers={count} ticks={} record_bytes={} accept_us={:.0} signature_us={:.0} message_us={:.0} settle_us={:.0} full_replay_settle_us={:.0} forced_step_us={:.0} encode_us={:.0} source_hash_us={:.0} dispute_us={:.0}",
+                signed.checkpoint.tick,
+                after.encode().len(),
+                best(|| accept_stock_checkpoint_v1(&before, &signed).unwrap()),
+                best(|| row.0.verify(row.1, &message).unwrap()),
+                best(|| stock_checkpoint_message_v1(&before, &signed)),
+                best(|| settle_stock_v1(&after, &proof, &outcome).unwrap()),
+                best(|| verify_stock_settlement_v1(&after, &proof, &outcome).unwrap()),
+                best(|| advance_stock_state_v1(&mut disputed.clone()).unwrap()),
+                best(|| after.encode()),
+                best(|| stock_source_commitment_v1(&after)),
+                best(|| replay_game_dispute_root_v1(&after)),
+            );
+        }
+    }
+
     /// Re-run this named test with --nocapture to supply the isolated SDK
     /// integration runner with the public Torii and bare Norito originals.
     #[test]

@@ -4,7 +4,7 @@
 //! Here the exact signed changes link those receipts to the historical support
 //! in the pinned donor. The original signatures remain in the evidence only.
 use super::{
-    CUTS, Checked, ClosedHistory, REPAIRED, SCHEDULES, TAIRA_NETWORK_ID_V1, Verified,
+    Checked, ClosedHistory, EARLIEST, REPAIRED, SCHEDULES, TAIRA_NETWORK_ID_V1, Verified,
     committee_digest,
 };
 use iroha_crypto::{Hash, PublicKey};
@@ -19,7 +19,6 @@ use sha2::{Digest, Sha256};
 const DOMAIN: &[u8] = b"iroha:taira:archive:consumed-activations:v1\0";
 const MAX_EVIDENCE: usize = 4 << 20;
 const MAX_INDEX: usize = 16 << 10;
-const CUT: (u64, &str) = CUTS[1];
 const CHANGES: &str = "39122bbc32d1d90699835faecd40a9ac6fb181522829c7c84025842f8f5e130e";
 const SELECTION: &str = "97690277494b92054ad964d6dc230d337e3f455fe4e0cdf000c453c42f533447";
 const COMMITTEE: &str = "39efec28b12f80dcea51c060e268c834375258fe5dc1c404c8c4b0aa4a840327";
@@ -71,22 +70,17 @@ fn digest(raw: &str) -> String {
     hex::encode(Sha256::digest(raw.as_bytes()))
 }
 
+/// Accept a source only with the exact certified change-set and selection fields and the
+/// original committee. No new activation may use this path.
 pub(super) fn check_source(
     raw: &str,
     selection: &str,
     height: u64,
-    snapshot: [u8; 32],
     committee: &[PublicKey],
 ) -> Checked<()> {
-    if height != CUT.0 || hex::encode(snapshot) != CUT.1 {
+    if height < EARLIEST {
         return Err(1260);
     }
-    check_fields(raw, selection, committee)
-}
-
-// Compare an independently authenticated later snapshot to the exact
-// previously certified history. No new activation may use this path.
-pub(super) fn check_fields(raw: &str, selection: &str, committee: &[PublicKey]) -> Checked<()> {
     // Check exact field bytes before allocating any donor-controlled vectors.
     if raw.len() > MAX_EVIDENCE
         || selection.len() > MAX_EVIDENCE
@@ -296,7 +290,13 @@ pub(super) fn terminal_journal(verified: &Verified) -> Checked<String> {
     Ok(bytes)
 }
 
-pub(super) fn seal<'a>(raw: &'a str, history: &Verified) -> Checked<ClosedHistory<'a>> {
+/// The terminal native journal alone, after the same clock checks as [`seal`].
+pub(super) fn journal(history: &Verified) -> Checked<String> {
+    consumed(history)?;
+    terminal_journal(history)
+}
+
+fn consumed(history: &Verified) -> Checked<Vec<Consumed>> {
     let mut consumed = Vec::with_capacity(SCHEDULES.len());
     for ((scheduled, activated, _), boundary) in SCHEDULES.into_iter().zip(&BOUNDARIES) {
         let (id, row) = history.by_activation.get(&activated).ok_or(1266u32)?;
@@ -321,11 +321,20 @@ pub(super) fn seal<'a>(raw: &'a str, history: &Verified) -> Checked<ClosedHistor
             scheduling_receipt_sha256: boundary.receipt.into(),
         });
     }
+    Ok(consumed)
+}
+
+pub(super) fn seal<'a>(
+    raw: &'a str,
+    history: &Verified,
+    height: u64,
+    snapshot: [u8; 32],
+) -> Checked<ClosedHistory<'a>> {
     let index = ArchiveIndex {
         schema: "iroha.taira.archive.consumed_activations.v1".into(),
         network: hex::encode(TAIRA_NETWORK_ID_V1),
-        source_height: CUT.0,
-        source_snapshot_sha256: CUT.1.into(),
+        source_height: height,
+        source_snapshot_sha256: hex::encode(snapshot),
         source_selection_sha256: SELECTION.into(),
         evidence_sha256: digest(raw),
         original_committee_digest: COMMITTEE.into(),
@@ -334,7 +343,7 @@ pub(super) fn seal<'a>(raw: &'a str, history: &Verified) -> Checked<ClosedHistor
         preceding_repair_parent: REPAIR_PARENT.into(),
         preceding_repair_successor: REPAIRED.into(),
         preceding_repair_receipt_sha256: REPAIR_RECEIPT.into(),
-        consumed,
+        consumed: consumed(history)?,
         trigger_lifecycle: trigger_profile(history)?,
     };
     let index = json::to_json_bounded(&index, MAX_INDEX).map_err(|_| 1267u32)?;
@@ -355,20 +364,21 @@ mod tests {
     };
 
     #[test]
-    fn only_the_exact_field_pinned_cut_can_be_indexed() {
-        let pin = |h: &str| hex::decode(h).unwrap().try_into().unwrap();
-        for (cut, expected) in [(CUTS[0], 1260), (CUT, 1261)] {
-            let result = super::super::project("{}", "{}", cut.0, pin(cut.1), &[]);
+    fn only_the_exact_certified_fields_can_be_indexed_at_any_later_cut() {
+        for (height, expected) in [
+            (EARLIEST - 1, 1260),
+            (EARLIEST, 1261),
+            (EARLIEST + 72, 1261),
+            (u64::MAX, 1261),
+        ] {
+            let result = super::super::project("{}", "{}", height, [7; 32], &[]);
             assert_eq!(
-                super::super::retained_journal("{}", "{}", cut.0, &[]),
+                super::super::retained_journal("{}", "{}", height, &[]),
                 Err(expected)
             );
             assert_eq!(result.err(), Some(expected));
+            assert_eq!(check_source("{}", "{}", height, &[]), Err(expected));
         }
-        assert_eq!(
-            check_source("{}", "{}", CUT.0, pin(CUTS[0].1), &[]),
-            Err(1260)
-        );
     }
 
     #[test]

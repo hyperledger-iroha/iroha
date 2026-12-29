@@ -86,21 +86,21 @@ theorem rooted_lookup {w : World (State A)} (h : Sound c net w) {i : Nat} {s : S
 
 theorem start_sound {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
     (h : Sound c net w) (hr : (start ctx id).run w = .ok ((), w')) : Sound c net w' := by
-  obtain ⟨s, r, d, hs, hg, _, _, _, rfl⟩ := start_ok.1 hr
+  obtain ⟨s, r, image, d, hs, hg, _, _, _, _, rfl⟩ := start_ok.1 hr
   simp only [startGuards, passed_cons, Bool.and_eq_true, beq_iff_eq] at hg
-  exact h.store_free (m := w) (t := sealed ctx (started ctx s r d)) (rooted_lookup h hs)
+  exact h.store_free (m := w) (t := sealed ctx (started ctx s r image d)) (rooted_lookup h hs)
     rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl (by simp [sealed, started, hg.1.1.1, Phase.closed])
 
 theorem commitCheckpoint_sound {ctx : Ctx A} {a : CheckpointArgs} {w w' : World (State A)}
     (h : Sound c net w) (hr : (commitCheckpoint ctx a).run w = .ok ((), w')) :
     Sound c net w' := by
-  obtain ⟨s, d, hs, hg, _, _, rfl⟩ := commitCheckpoint_ok.1 hr
+  obtain ⟨s, image, d, hs, hg, _, _, _, rfl⟩ := commitCheckpoint_ok.1 hr
   simp only [checkpointGuards, passed_cons, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hg
-  refine h.store_free (m := w) (t := sealed ctx (checkpointed s a d)) (rooted_lookup h hs)
+  refine h.store_free (m := w) (t := sealed ctx (checkpointed s a image d)) (rooted_lookup h hs)
     rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl ?_
-  rcases hg.1 with (hp | ⟨hp, _⟩) | hp <;>
+  rcases hg.1 with ((hp | ⟨hp, _⟩) | hp) | hp <;>
     cases ht : a.checkpoint.body.terminal <;>
-    simp [sealed, checkpointed, hp, ht, Phase.closed]
+    simp [sealed, checkpointed, Session.forced, hp, ht, Phase.closed]
 
 theorem challenge_sound {ctx : Ctx A} {id epoch slot : Nat} {g : Sig} {w w' : World (State A)}
     (h : Sound c net w) (hr : (challenge ctx id epoch slot g).run w = .ok ((), w')) :
@@ -130,8 +130,8 @@ theorem advanceBatch_frame {ctx : Ctx A} {s t : Session} {e : Bool}
   split at h
   · split at h
     · simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
-      obtain ⟨an, _, d, _, rfl⟩ := h
-      refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, by simp [batchDone, markDnf], ?_⟩
+      obtain ⟨an, _, result, _, d, _, rfl⟩ := h
+      refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, by simp [batchDone, batchRecorded, markDnf], ?_⟩
       simp only [batchDone]
       split <;> rfl
     · cases h

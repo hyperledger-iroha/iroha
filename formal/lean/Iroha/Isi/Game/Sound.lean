@@ -127,11 +127,11 @@ theorem replay_debits {ms : List Move} {l l' : Ledger} {k : AssetKey}
       omega
 
 /-- The preparation phase leaves every custody balance alone. -/
-theorem Movement.prepared {c : Crypto} {k : Kernel A} {net h : Nat} {p : Purpose}
+theorem Movement.prepared {c : Crypto} {k : Kernel A} {net h time : Nat} {p : Purpose}
     {who : AccountId} {id : Nat} {legs : List Move} {w w' : World (State A)} {b : Bool}
-    (hk : k.Clean c net) (hm : Movement ⟨h, net, c, k, caller, entryPolicy⟩ p who id legs w b w') :
+    (hk : k.Clean c net) (hm : Movement ⟨h, time, net, c, k, caller, entryPolicy⟩ p who id legs w b w') :
     ∃ s l₁, w.fam.sessions id = some s ∧
-      Passed (capability ⟨h, net, c, k, caller, entryPolicy⟩ w.ledger s p who legs) ∧
+      Passed (capability ⟨h, time, net, c, k, caller, entryPolicy⟩ w.ledger s p who legs) ∧
       (∀ i d, l₁.amount ⟨c.custody net i d, d, .global⟩ =
         w.ledger.amount ⟨c.custody net i d, d, .global⟩) ∧
       ((b = true ∧ (∀ m ∈ legs, custodySafe w.fam p m = true) ∧

@@ -272,6 +272,7 @@ Request problems return `400` with the standard error envelope:
 | `invalid_include_total` | non-boolean values |
 | `query_scan_limit_exceeded` | reads that exceed the row, group, distinct-value or byte budget, and history pages that exhaust their budget without a safe continuation |
 | `asset_movements_not_retained` | asset movement reads that need movements below the node's retained floor (`details.expected`) |
+| `transaction_before_history_start` | an exact `entrypoint_hash` or `tx_hash` of a transaction that was committed before the first height this node can read (`details.actual` is its height) |
 
 `details.field` names the control; when a data field is at fault,
 `details.actual` names it and `details.expected` lists the accepted fields as a
@@ -453,6 +454,30 @@ rows do not replace consumers' verification of authenticated finality.
   page examines: `block_height >= 1200` ends the walk below height 1200, and
   `block_height <= 1500` starts the walk just above height 1500. `filter=block_height >= 1200 and result_ok = true`
   examines only that range.
+- On a network that changed its block encoding through a governed cut, history
+  starts at the first block after the cut. A page that reaches it ends normally,
+  and every history page carries that height in the header
+  `x-iroha-history-starts-at`. Other networks do not send the header. A filter
+  that asks for the hash of an older transaction, alone or inside any other
+  condition, gets no page: it fails with `transaction_before_history_start`. A
+  filter that only excludes the hash gets an ordinary page. The node does not
+  know the execution hash of an older event or trigger run, so a filter for one
+  gets a page without it.
+- The contract rollups (`GET /v1/contracts/rollups/...`) count the same blocks
+  and carry the same header. `GET /v1/ledger/headers` is no collection, but it
+  follows the rule: a page ends at the first block after the cut and carries the
+  header. A `from` below that block fails with `400`, code
+  `query_validation_failed`, and a message that names the height.
+- The exact reads `GET /v1/pipeline/transactions/status` and
+  `POST /v1/pipeline/transactions/details` follow the same rule on such a
+  network, without the header and without an error code of their own. The hash of
+  an older transaction fails with `400`, code `query_validation_failed`, and a
+  message that names its height. The transaction was committed, so a client must
+  not report it as absent and must not send it again; the node cannot tell
+  whether it succeeded. A hash that no block holds yet gets the same `404` as on
+  every network, and the client keeps waiting. Signed `POST /v1/query` reads no
+  transactions on any network; see
+  [Admission](../query_json.md#admission-on-signed-v1query).
 
 ### Contract activity and native events
 
@@ -556,6 +581,8 @@ committed block once into a local index, so a page costs the same at any chain l
   the node cannot project raises the floor above it.
 - The index changes nothing the chain executes, so it ships with an in-place node update and
   covers the existing history.
+- After a governed cut the index starts at the first block after it.
+  `asset_movements_not_retained` is not used for the older heights.
 
 ## Aggregates
 

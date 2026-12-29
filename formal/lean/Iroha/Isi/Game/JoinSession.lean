@@ -51,7 +51,7 @@ theorem joinSession_authority {ctx : Ctx A} {who : AccountId} {a : JoinArgs} {w 
     (h : (joinSession ctx who a).run w = .ok ((), w')) :
     ∃ s, w.fam.sessions a.id = some s ∧ w.ledger.account who = true ∧
       a.manifestHash = s.manifestHash ∧ a.asset = s.asset ∧ a.stake = s.stake ∧
-      s.phase = .lobby ∧ ctx.height ≤ s.deadline ∧ who ≠ s.custody ∧
+      s.phase = .lobby ∧ ctx.height ≤ s.deadline.height ∧ who ≠ s.custody ∧
       (∀ p ∈ s.players, p.account ≠ who ∧ p.key ≠ a.key) ∧
       (s.stake ≠ 0 →
         (s.profile = ctx.crypto.stockProfile ∧ stockEntry ctx s who a = true) ∨
@@ -158,7 +158,7 @@ def wagered (ctx : Ctx A) (s : Session) (slot : Nat) (a : ItemArgs) (i : NftItem
       ctx.crypto.metadataHash i.content, none, false⟩ s.items }
 
 def itemGuards (ctx : Ctx A) (l : Ledger) (s : Session) (slot : Nat) (a : ItemArgs) : Guards :=
-  [ (s.phase == .lobby && decide (ctx.height ≤ s.deadline) && a.manifestHash == s.manifestHash &&
+  [ (s.phase == .lobby && decide (ctx.height ≤ s.deadline.height) && a.manifestHash == s.manifestHash &&
       decide (s.items.length < 32) && !s.items.any (fun i => i.slot == slot), .policy),
     (decide (slot ≤ 255), .arithmetic),
     (s.players.all (fun p => l.account p.account), .notFound),
@@ -220,7 +220,7 @@ theorem stakeItem_authority {ctx : Ctx A} {who : AccountId} {a : ItemArgs} {w w'
     (h : (stakeItem ctx who a).run w = .ok ((), w')) :
     ∃ s i, w.fam.sessions a.id = some s ∧ (∃ p ∈ s.players, p.account = who) ∧
       w.fam.nft.items a.nft = some i ∧ i.owner = who ∧ s.phase = .lobby ∧
-      ctx.height ≤ s.deadline ∧ ∀ p ∈ s.players, w.ledger.account p.account = true := by
+      ctx.height ≤ s.deadline.height ∧ ∀ p ∈ s.players, w.ledger.account p.account = true := by
   obtain ⟨s, slot, i, hs, hq, hg, hi, hr, _⟩ := stakeItem_ok.1 h
   simp only [itemGuards, passed_cons, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hg
   simp only [reserveGuards, passed_cons, List.all_cons, List.all_nil, Bool.and_true, hi,

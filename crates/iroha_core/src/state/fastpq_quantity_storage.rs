@@ -161,17 +161,18 @@ impl QuantityStorageTransaction<'_, '_, AssetId, AssetValue> {
         after: AssetValue,
         plan: Option<&mut QuantityWritePlan<QuantityWriteKey, Quantity>>,
     ) -> Result<(), AssetValue> {
-        let Some(slot) = self.inner.get_mut(key) else {
-            return Err(after);
-        };
-        let permit = plan.and_then(|plan| {
-            plan.consume_balance(key, slot.as_ref(), after.as_ref())
-                .ok()
-        });
-        if permit.is_none() {
-            self.raw_write = true;
-        }
-        *slot = after;
+        let permit = self
+            .inner
+            .replace_present_with(key, after, |before, after| {
+                let permit = plan.and_then(|plan| {
+                    plan.consume_balance(key, before.as_ref(), after.as_ref())
+                        .ok()
+                });
+                if permit.is_none() {
+                    self.raw_write = true;
+                }
+                permit
+            })?;
         if let Some(permit) = permit {
             permit.applied();
         }

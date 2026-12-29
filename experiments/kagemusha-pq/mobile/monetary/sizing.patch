@@ -1,0 +1,48 @@
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -298,7 +298,12 @@
+         pw.set_verifier_data_target(&t.key, &self.data.verifier_only)?;
+         pw.set_proof_with_pis_target(&t.own, previous.unwrap_or(&self.base))?;
+         pw.set_proof_with_pis_target(&t.peer, incoming.unwrap_or(&self.base))?;
+-        let public = self.whole.audit(&self.data, &pw)?;
++        let public = self.whole.audit(
++            &self.data,
++            &pw,
++            #[cfg(test)]
++            [previous, incoming],
++        )?;
+         let proof = self.data.prove(pw)?;
+         ensure!(
+             proof.public_inputs == public,
+--- a/src/recursive/whole.rs
++++ b/src/recursive/whole.rs
+@@ -525,7 +525,12 @@
+             target: y - cell.residual(self, t) + dot(&gamma, &tape.wires) - known,
+         })
+     }
+-    pub(super) fn audit(&self, data: &Data, pw: &PartialWitness<F>) -> Result<Vec<F>> {
++    pub(super) fn audit(
++        &self,
++        data: &Data,
++        pw: &PartialWitness<F>,
++        #[cfg(test)] parents: [Option<&super::Proof>; 2],
++    ) -> Result<Vec<F>> {
+         let start = Instant::now();
+         ensure!(
+             data.prover_only.public_inputs == self.public
+@@ -549,6 +554,8 @@
+         let q = self.query(&public, &tape)?;
+         let read = start.elapsed().as_micros();
+         q.check_private(&tape, &secret)?;
++        #[cfg(test)]
++        measure::observe(self, &public, &tape, q.target, parents)?;
+         #[cfg(test)]
+         {
+             // Exercise the full public adjoint on each genuine transition.
+@@ -673,3 +680,6 @@
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod measure;

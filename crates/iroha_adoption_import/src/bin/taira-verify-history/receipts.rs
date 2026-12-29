@@ -13,10 +13,20 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let root = Path::new(root);
     migration::directory(root)?;
     let (parent, name) = migration::destination(Path::new(output), &[root])?;
+    // The library knows only that a block could not be read. Keep which one, and why.
+    let mut unread = None;
     let inventory =
         RetainedHistory::from_archive(height.parse()?, digest(hash)?, digest(result)?, |h| {
-            proof(root, h).map_err(|_| HistoryError::Read)
-        })?;
+            proof(root, h).map_err(|error| {
+                unread = Some(error);
+                HistoryError::Read
+            })
+        });
+    let inventory = match (inventory, unread) {
+        (Ok(inventory), _) => inventory,
+        (Err(_), Some(error)) => return Err(error),
+        (Err(error), None) => return Err(error.into()),
+    };
     let bytes = inventory.to_tsv()?;
     if RetainedHistory::read(bytes.as_slice(), inventory.through())? != inventory {
         return Err("predecessor receipt projection did not round-trip".into());
@@ -56,6 +66,13 @@ mod tests {
             output.to_str().unwrap().to_owned(),
         ];
         assert!(run(&args[..4]).is_err());
+        // The folder above the right one: the first run of the day must say so.
+        let mut above = args.clone();
+        above[0] = root.parent().unwrap().to_str().unwrap().to_owned();
+        let error = run(&above).unwrap_err().to_string();
+        assert!(error.contains("1.norito"), "{error}");
+        assert!(error.contains("`pq-finality/taira-history`"), "{error}");
+        assert!(!output.exists());
         for (index, replacement) in [
             (1, "1".to_owned()),
             (1, "4".to_owned()),

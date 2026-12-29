@@ -74,13 +74,27 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
     /// so genesis cannot escape the request's cumulative source allowance. This performs
     /// no execution authentication: native reads still require the original State tip.
     ///
+    /// On a store adopted from the original Taira network this admits and rechecks the two
+    /// archived frames that its root names, genesis and the last archived block, instead.
+    ///
     /// # Errors
     /// Refuses missing or changed canonical genesis, source/decode resource exhaustion,
     /// and genesis that does not authenticate this State's network and chain instance.
     pub fn new_with_source_admission(
         view: &'v V,
-        before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+        mut before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
     ) -> Result<Self, ExecutionAttemptError<QueryExecutionFail>> {
+        if let Some(root) =
+            TairaRoot::from_kura(view.kura()).map_err(|error| query_chain_failure(error.into()))?
+        {
+            for height in [GENESIS_HEIGHT, root.last_archived()] {
+                let length = bounded_native_carrier_extent(view, height, usize::MAX)
+                    .map_err(query_chain_failure)?;
+                before_read(1, length as u64)?;
+            }
+            // The constructor binds the same root to this view and rereads both frames.
+            return Self::new(view).map_err(query_chain_failure);
+        }
         let genesis = view.canonical_history().block_with_admission(
             NonZeroUsize::new(usize::try_from(GENESIS_HEIGHT).expect("genesis height fits usize"))
                 .expect("genesis height is nonzero"),
@@ -195,6 +209,19 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             )
             .into());
         };
+        if let Some(root) = self.taira_root() {
+            let at = height.get() as u64;
+            root.require_current(at)
+                .map_err(|error| query_chain_failure(error.into()))?;
+            if at == root.first_current() {
+                return first_current_execution::<USE_CHECKPOINTS>(
+                    root,
+                    *view,
+                    height,
+                    before_read,
+                );
+            }
+        }
         self.verification_context()
             .read_execution_pair::<USE_CHECKPOINTS>(*view, height, before_read)
     }
@@ -247,6 +274,8 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
     /// scope cover the whole walk; the ancestry walk never restarts. The constructor's
     /// signed-genesis read remains separately admitted.
     /// An immediately preceding selection reuses the original owned parent receipt.
+    /// On a store adopted from the original Taira network the walk ends at the first current
+    /// block, and a selection inside the archive is refused as soon as it is made.
     ///
     /// # Errors
     /// Rejects unavailable or changed ancestry, invalid certificates, exhausted
@@ -290,13 +319,22 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                 "certificate read requires original State authority",
             ));
         };
+        let root = self.taira_root();
+        if let Some(root) = root {
+            root.require_current(height.get() as u64)
+                .map_err(|error| query_chain_failure(error.into()))?;
+        }
+        let floor = usize::try_from(self.first_current_height())
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| invalid("first current height exceeds this platform"))?;
         let mut select = Some(select);
         let mut target_height = height.get() as u64;
         let mut target = None;
         let mut latest = None;
         let mut ancestor = None;
         view.canonical_history().visit_executed_backwards_until(
-            NonZeroUsize::new(1).expect("genesis height is nonzero"),
+            floor,
             height,
             before_read,
             |receipt| {
@@ -315,6 +353,9 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                                 "selected ancestor must precede the target and follow genesis",
                             ));
                         }
+                        self.root
+                            .require_current(selected.get() as u64)
+                            .map_err(|error| query_chain_failure(error.into()))?;
                         target_height = selected.get() as u64;
                     } else {
                         ancestor = Some(certified);
@@ -327,6 +368,26 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                 Ok(core::ops::ControlFlow::Continue(()))
             },
         )?;
+        // The archive holds the parent of the first current block, so the walk above ended with
+        // that receipt still waiting for its parent's authority.
+        if let (Some(root), Some(current)) = (root, target.take()) {
+            let certified = root
+                .verify_first_execution(current, &view.execution_budget())
+                .map_err(verification_attempt_failure)?;
+            if let Some(select) = select.take() {
+                if let Some(selected) = select(&certified)? {
+                    return Err(query_chain_failure(
+                        ChainReadError::Archived {
+                            height: selected.get() as u64,
+                        }
+                        .into(),
+                    ));
+                }
+                latest = Some(certified);
+            } else {
+                ancestor = Some(certified);
+            }
+        }
         let latest = latest.ok_or_else(|| invalid("authenticated target is absent"))?;
         if select.is_none() && target_height != height.get() as u64 && ancestor.is_none() {
             return Err(invalid("authenticated selected ancestor is absent"));
@@ -370,6 +431,32 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             &self.original_execution_budget()?,
         )
     }
+}
+
+// Authenticate the first current receipt through the State's native tip, then certify it
+// against the sealed archived decision that owns its electorate.
+fn first_current_execution<const USE_CHECKPOINTS: bool>(
+    root: &TairaRoot,
+    view: &(impl StateReadOnly + ?Sized),
+    height: NonZeroUsize,
+    before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
+    let mut current = None;
+    let history = view.canonical_history();
+    let retain = |receipt: CommittedBlock| {
+        current = Some(receipt);
+        Ok(core::ops::ControlFlow::Continue(()))
+    };
+    if USE_CHECKPOINTS {
+        history.visit_executed_backwards_from_checkpoints(height, height, before_read, retain)?;
+    } else {
+        history.visit_executed_backwards_until(height, height, before_read, retain)?;
+    }
+    let current = current.ok_or_else(|| {
+        QueryExecutionFail::Conversion("authenticated first current block is absent".into())
+    })?;
+    root.verify_first_execution(current, &view.execution_budget())
+        .map_err(verification_attempt_failure)
 }
 
 // Both State-view readers and the event-only source adapter use this same successor
@@ -536,7 +623,48 @@ impl PrefixVerifierContext {
     ) -> Result<CertificateVerdict, VerificationReadError> {
         check_result_scope(parent, self.root_scope)?;
         check_result_scope(current, self.root_scope)?;
-        let mut authority = executed_successor_authority(parent, current, budget)?;
+        let authority = executed_successor_authority(parent, current, budget)?;
+        self.prepare_authorized_successor(
+            &ParentProjection::from_original(parent),
+            current,
+            authority,
+            workers,
+            source,
+        )
+    }
+
+    /// Verify the first successor of the original Taira archive with its projected
+    /// parent, using the same certificate and boundary checks as ordinary blocks.
+    pub(super) fn prepare_projected_successor(
+        &self,
+        parent: CheckedFrameRef<'_>,
+        current: &CommittedBlock,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<CertificateVerdict, VerificationReadError> {
+        check_projected_result_scope(&parent, self.root_scope)?;
+        check_result_scope(current, self.root_scope)?;
+        let authority = executed_projected_successor_authority(
+            parent,
+            CheckedFrameRef::from_original(current),
+            budget,
+        )?;
+        self.prepare_authorized_successor(
+            &parent.parent,
+            current,
+            authority,
+            None,
+            CertificateSource::Original(current),
+        )
+    }
+
+    fn prepare_authorized_successor(
+        &self,
+        parent: &ParentProjection,
+        current: &CommittedBlock,
+        mut authority: FundedExecutionAuthority<'_>,
+        workers: Option<std::sync::Arc<rayon::ThreadPool>>,
+        source: CertificateSource<'_>,
+    ) -> Result<CertificateVerdict, VerificationReadError> {
         authority.set_availability_pool(workers);
         let certificate = self.prepare_certificate_source_with_admission(
             source,
@@ -546,7 +674,11 @@ impl PrefixVerifierContext {
             &mut query_scratch_admission,
             None,
         )?;
-        verify_boundary_source(current, parent, authority.projection())?;
+        verify_projected_boundary_source(
+            &CheckedFrameRef::from_original(current),
+            parent,
+            authority.projection(),
+        )?;
         Ok(certificate)
     }
 }
@@ -1658,6 +1790,10 @@ impl ParentServicePreparation {
         view: &(impl StateReadOnly + ?Sized),
         parent: &SignedBlock,
     ) -> Result<iroha_data_model::consensus::NposParentServiceCommitQc, ParentServiceError> {
+        #[cfg(feature = "taira-cut")]
+        if self.is_at_cut() {
+            return self.proposal_original_at_cut(view, parent);
+        }
         self.require_producer_relation(view, parent)?;
         let original = self.native_current()?;
         self.producer_copy

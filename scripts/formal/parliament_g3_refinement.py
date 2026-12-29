@@ -16,6 +16,9 @@ import subprocess
 import sys
 import tempfile
 
+from parliament_certificate_header_refinement import (
+    COMMITTED_2536_AUTHORIZATION, COMMITTED_2536_DECLARATIONS, COMMITTED_2536_PLAN,
+)
 from sumeragi_rust_source import _declaration, _source_code, _token_pattern, read_body
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,6 +36,7 @@ STORAGE = "crates/mv/src/storage.rs"
 DEFERRED = "crates/mv/src/storage/deferred_transaction.rs"
 
 MODULES = {
+    PURPOSE: COMMITTED_2536_DECLARATIONS,
     "crates/iroha_core/src/governance/mod.rs": ("pub mod parliament_anonymous;",),
     ATTEMPT: ("pub(crate) mod world_pass;",),
     DISPATCH: ("mod runtime_upgrade;",),
@@ -44,7 +48,16 @@ MODULES = {
         cell::{Block as CellBlock, Cell, Transaction as CellTransaction, View as CellView},
         storage::{Block as StorageBlock, DeferredTransaction as WorldMap, Storage,
             Transaction as StorageTransaction, View as StorageView,},
-    };"""),
+    };""", """macro_rules! apply_world_fields {
+    ($($owner:ident.$field:ident.$method:ident();)+) => {
+        $($owner.$field.$method();)+
+        $(apply_world_fields!(@finish $owner.$field, $method);)+
+    };
+    (@finish $owner:ident.$field:ident, apply) => {};
+    (@finish $owner:ident.$field:ident, apply_in_place) => {
+        ::std::mem::forget::<WorldMap<'_, '_, _, _>>($owner.$field);
+    };
+}"""),
     "crates/mv/src/lib.rs": ("pub mod storage;",),
     STORAGE: ("pub use block::{Block, Transaction};",
               '#[path = "storage/deferred_transaction.rs"] mod deferred_transaction;',
@@ -77,8 +90,10 @@ DEFERRED_METHODS = {
         } else {
             Self::apply_initialized(self.journal.take().expect("original deferred map parent"));
         }
+        let Self { parent, journal } = self;
+        debug_assert!(parent.is_none() && journal.is_none());
     }""",
-    "commit_journal": """#[inline(never)]
+    "commit_journal": """#[cold] #[inline(never)]
         #[expect(clippy::boxed_local,
             reason = "move the journal out of its box here to keep it off the inlined World caller's stack"
         )]
@@ -229,9 +244,32 @@ more("time_stmt", """if at.timestamp_ms < due_ms {return Err(
     "  guard (!(atPass.time < deadline))\n")
 rule("time_stmt", "Ok(())", "  pure ()")
 rule("recognized", """#[must_use] pub fn is_recognized(&self) -> bool {
-    (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1) && self.plan != [0;32]
-}""", """def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
-  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0
+    ((self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1) && self.plan != [0;32])
+        || (self.authorization_digest == TAIRA_2536_COMMITTED_AUTHORIZATION && self.plan == TAIRA_2536_COMMITTED_PLAN)
+}""", f"""def committed2536Authority : Nat := {COMMITTED_2536_AUTHORIZATION}
+def committed2536Plan : Nat := {COMMITTED_2536_PLAN}
+
+def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
+  ((authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) ||
+    (authorization == committed2536Authority && plan == committed2536Plan)) && plan != 0
+
+/-- Factoring out the nonzero guard preserves the exact two branches of is_recognized. -/
+theorem rustRecognized_exact (c : Context) (authorization plan : Nat) :
+    rustRecognized c authorization plan =
+      (((authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0) ||
+        (authorization == committed2536Authority && plan == committed2536Plan)) := by
+  by_cases hz : plan = 0
+  · simp [rustRecognized, hz, committed2536Plan]
+  · have hn : (plan != 0) = true := by simpa using hz
+    simp [rustRecognized, hn]
+
+/-- The historical authorization is separate from the two ordinary owner decisions. -/
+theorem committed2536_exact (c : Context) (plan : Nat)
+    (a : committed2536Authority ≠ c.ownerAuthorization)
+    (b : committed2536Authority ≠ c.otherOwnerAuthorization) :
+    rustRecognized c committed2536Authority plan = true ↔ plan = committed2536Plan := by
+  rw [rustRecognized_exact]
+  simp [a, b]
 
 """)
 rule("validate", """fn validate_with(&self, qualification: Option<Digest512>,) ->
@@ -421,6 +459,7 @@ rule("pub_stmt", "transaction.publish_parliament_enactment(selected, receipt, re
 # the actual ordered list of independent field applications in WorldTransaction::apply.
 # All three projected tables drain their deferred journals in place. Keep
 # both the table and terminal method in the grammar for every field.
+# MODULES checks the macro itself, including the second pass over empty slots.
 # The final transfers recycle the emptied event vectors in block-local scratch.
 # Match their conditions and destinations exactly, after all table publications.
 for method, body in DEFERRED_METHODS.items():
@@ -431,7 +470,7 @@ rule("world", """#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Sel
     let Self {$($fields:tt)*} = self.as_ref();
     self.dataspace_catalog.apply();
     if !self.external_event_buf.is_empty() {self.external_event_sink.append(&mut self.external_event_buf);}
-    $(self.$field:ident.$method:ident();)*
+    apply_world_fields! { $(self.$field:ident.$method:ident();)+ }
     if self.external_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY {
         self.event_scratch.external = self.external_event_buf;
     }

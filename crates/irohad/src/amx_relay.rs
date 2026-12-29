@@ -74,7 +74,7 @@ use ledger::{Observation, RelayAccount, RelayLedger};
 use pending_custody::{CustodyError, PendingCustody, PendingObservationLease};
 
 const ID_DOMAIN: &[u8] = b"iroha:native-amx-relay:v1\0";
-// Service policy: authenticated rejections permit bounded fee-funded replacement.
+// Certified rejection or expiry permits bounded fee-funded replacement.
 const MAX_CARRIER_IDENTITIES: u8 = 3;
 
 // At most one cursor per configured route, scoped to the immutable source and

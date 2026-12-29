@@ -1,5 +1,7 @@
 //! Genuine native interval source/authority, finite work and retirement controls.
 
+#[path = "exact_singleton.rs"]
+mod exact_singleton;
 #[path = "maximum_payment.rs"]
 mod maximum_payment;
 

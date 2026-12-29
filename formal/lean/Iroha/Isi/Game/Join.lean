@@ -70,7 +70,7 @@ def joinGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) (who : Acc
     (joinFunding ctx s who a, .policy),
     (s.phase == .lobby, .policy),
     (who != s.custody, .policy),
-    (decide (ctx.height ≤ s.deadline), .policy),
+    (decide (ctx.height ≤ s.deadline.height), .policy),
     (decide (s.players.length < s.manifest.maxPlayers), .policy),
     (decide (a.data.length ≤ s.manifest.maxData), .policy),
     (a.key.suite == ctx.crypto.suite s.profile && ctx.crypto.authority s.profile who, .policy),

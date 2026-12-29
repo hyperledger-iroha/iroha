@@ -41653,7 +41653,7 @@ mod advert_tests {
             )
             .layer(axum::middleware::from_fn_with_state(
                 context.app.clone(),
-                crate::inject_remote_addr_header,
+                crate::enforce_preauth,
             ))
             .with_state(context.app.clone());
         let request = |headers: HeaderMap, remote: ConnectInfo<SocketAddr>| {

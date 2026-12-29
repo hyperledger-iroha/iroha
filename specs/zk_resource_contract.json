@@ -19204,20 +19204,6 @@
         ]
       },
       {
-        "reason": "Geometry of circuit gadgets and of their prover-side scheduling: sources per lane and per job of the dense Pasta MSM and the size of its scheduler memo, the lanes of the native Pasta Poseidon machine and the field count of the test-only Poseidon candidate. They fix the shape of a circuit or bound prover memory; none bounds bytes that travel.",
-        "files": [
-          {
-            "path": "crates/iroha_core_zk/src/ram_lfe_poseidon.rs",
-            "symbols": [
-              "MAX_FIELDS"
-            ],
-            "exprs": {
-              "MAX_FIELDS": "2054"
-            }
-          }
-        ]
-      },
-      {
         "path": "crates/iroha_data_model/src/zk.rs",
         "symbols": [
           "ZK_ACE_MAX_ALLOWED_ACCOUNTS"
@@ -19245,6 +19231,28 @@
         "reason": "Capacity of one committed phone-control provider policy: the provider keys one identifier namespace may hold, in every lifecycle state. It bounds that record and the key lookup of one credential verification. No transaction or proof meets it today, because no Core, Torii or SDK path consumes the provider policy; R.4 wires the claim transition and classifies the bound it enforces there.",
         "exprs": {
           "PHONE_CONTROL_V1_MAX_PROVIDER_KEYS": "32"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/runtime/lifecycle_activation.rs",
+        "symbols": [
+          "FIRST_ORDINARY_HEIGHT"
+        ],
+        "reason": "Height 2 identifies the first ordinary block after genesis for a lifecycle policy enabled at foundation. It selects when coverage begins and bounds no resource consumption.",
+        "exprs": {
+          "FIRST_ORDINARY_HEIGHT": "2"
+        }
+      },
+      {
+        "path": "crates/iroha_torii/src/oracle_pending.rs",
+        "symbols": [
+          "MAX_WINDOWS",
+          "MAX_PROVIDER_ROWS"
+        ],
+        "reason": "The provider-only pending observation read limits the number of request windows and total provider rows returned for one feed slot. Exceeding either cap refuses the entire read without affecting admission or ledger execution.",
+        "exprs": {
+          "MAX_WINDOWS": "64",
+          "MAX_PROVIDER_ROWS": "1024"
         }
       },
       {
@@ -21559,7 +21567,7 @@
         ]
       },
       {
-        "reason": "Game sessions have their own participant, resource, reservation, admission frame and signed checkpoint replay limits. The Stock gas charge reserves all eight slots for the full race tick limit. The race relation also limits players. The native execution-proof catalog caps the canonical proof envelope at 4 MiB. Every transaction carrying these records remains subject to transaction.max_tx_bytes (10 MiB) and transaction.max_instructions.",
+        "reason": "Game sessions bound their own participants, resources, reservations, admission frames and signed checkpoint replays. The native execution-proof catalog caps the canonical proof envelope at 4 MiB. Stock gas pricing uses the race limits of eight drivers and 8,100 ticks to price record updates. Settlement uses the declared standings and terminal tick within these limits. These dimensions affect the charge for one operation. The transaction and block budgets still apply independently.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/execution_proofs.rs",
@@ -21617,10 +21625,36 @@
           {
             "path": "crates/iroha_core/src/gas.rs",
             "symbols": [
-              "STOCK_MAX_SLOT_TICKS"
+              "STOCK_MAX_DRIVERS",
+              "STOCK_MAX_TICKS"
             ],
             "exprs": {
-              "STOCK_MAX_SLOT_TICKS": "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8"
+              "STOCK_MAX_DRIVERS": "iroha_data_model::execution_proofs::RACE_MAX_PLAYERS_V1 as u64",
+              "STOCK_MAX_TICKS": "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "The Stock tariff and sponsor revision builders estimate ordinary step, replay and dispute costs from gas, transaction sizes and the number of forced commits and reveals. The wallet fee ceiling and these estimates guide fee policy proposals. Validators charge the executed instructions under the selected policy. These estimates impose no transaction size, gas or step limit on admission or execution.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/nexus/stock_race_fees.rs",
+            "symbols": [
+              "STOCK_RACE_STEP_MAX_GAS",
+              "STOCK_RACE_REPLAY_MAX_GAS",
+              "STOCK_RACE_MAX_BYTES",
+              "STOCK_RACE_MAX_FORCED_STEPS",
+              "STOCK_RACE_FEE_CAP",
+              "FORCED_STEP_MAX_BYTES"
+            ],
+            "exprs": {
+              "STOCK_RACE_STEP_MAX_GAS": "80_000",
+              "STOCK_RACE_REPLAY_MAX_GAS": "1_500_000",
+              "STOCK_RACE_MAX_BYTES": "524_288",
+              "STOCK_RACE_MAX_FORCED_STEPS": "2 * 1_350",
+              "STOCK_RACE_FEE_CAP": "\"0.0125\"",
+              "FORCED_STEP_MAX_BYTES": "16_384"
             }
           }
         ]
@@ -22564,6 +22598,253 @@
               "BIT_VALUE": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: WIDTH"
               ]
+            }
+          }
+        ]
+      },
+      {
+        "path": "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs",
+        "reason": "The RAM-LFE worker prepares at most four jobs per local Rayon batch. Callers process the full block sequence in successive windows, including the final partial window. The check limits concurrent staging independently of the number of blocks in the proof.",
+        "symbols": [
+          "WINDOW"
+        ],
+        "exprs": {
+          "WINDOW": "4"
+        }
+      },
+      {
+        "reason": "Fixed byte padding and the corresponding bit widths of the RAM-LFE proof records. The two KEY expressions convert the same backend width to bits. These dimensions do not authorize a request or raise a proof carrier limit.",
+        "files": [
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/backend.rs",
+            "symbols": [
+              "PAD_BYTES"
+            ],
+            "exprs": {
+              "PAD_BYTES": "LEVEL.bytes()"
+            },
+            "term_of": {
+              "PAD_BYTES": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs: KEY",
+                "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs: KEY"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs",
+            "symbols": [
+              "KEY"
+            ],
+            "exprs": {
+              "KEY": "backend::PAD_BYTES * 8"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs",
+            "symbols": [
+              "KEY"
+            ],
+            "exprs": {
+              "KEY": "backend::PAD_BYTES * 8"
+            }
+          }
+        ]
+      },
+      {
+        "path": "crates/iroha_parliament_ballot_proof/src/proving.rs",
+        "reason": "The import scan reaches the ballot proof pad under the same name as the RAM-LFE backend pad. This declaration fixes the local ballot record layout and grants no additional attachment space.",
+        "symbols": [
+          "PAD_BYTES"
+        ],
+        "exprs": {
+          "PAD_BYTES": "32"
+        },
+        "term_of": {
+          "PAD_BYTES": [
+            "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs: KEY",
+            "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs: KEY"
+          ]
+        }
+      },
+      {
+        "reason": "The affine profile fixes 32,768 coefficients per execution row. Input proofs partition them into 128 blocks of 256 records. Decryption uses 256 blocks of 128 records. Each verifier requires its exact block count.",
+        "files": [
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/input.rs",
+            "symbols": [
+              "WIDTH",
+              "N",
+              "BLOCKS"
+            ],
+            "exprs": {
+              "WIDTH": "256",
+              "N": "32768",
+              "BLOCKS": "N / WIDTH"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/input/relation.rs",
+            "symbols": [
+              "BLOCKS"
+            ],
+            "exprs": {
+              "BLOCKS": "128"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs",
+            "symbols": [
+              "N",
+              "BLOCKS"
+            ],
+            "exprs": {
+              "N": "32_768",
+              "BLOCKS": "N / WIDTH"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "128"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs",
+            "symbols": [
+              "N"
+            ],
+            "exprs": {
+              "N": "32_768"
+            }
+          }
+        ]
+      },
+      {
+        "path": "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs",
+        "reason": "The shared transition trait declares the block count without a default. Its index check uses the exact number of blocks supplied by its implementation. The input and decryption counts are pinned separately.",
+        "symbols": [
+          "BLOCKS"
+        ],
+        "exprs": {
+          "BLOCKS": ""
+        }
+      },
+      {
+        "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs",
+        "reason": "Offsets in the canonical RAM-LFE frame header. The header width includes the CRC offset and nine more bytes. The separate frame size checks remain pinned as literal sites.",
+        "symbols": [
+          "CRC",
+          "HEADER"
+        ],
+        "exprs": {
+          "CRC": "31",
+          "HEADER": "CRC + 9"
+        },
+        "term_of": {
+          "CRC": [
+            "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs: HEADER"
+          ]
+        }
+      },
+      {
+        "reason": "The shared arithmetic, client encryption, decryption and encrypted product circuits use 50-bit residues. Machine registers and packed transform words each use nine bits. These widths determine the representation of one operand.",
+        "files": [
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/arithmetic.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "50"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/input/arithmetic.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "50"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/arithmetic.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "50"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/product.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "50"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/machine.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "9"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "9"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Each RATE fixes the amount consumed per hash block. The RAM-LFE circuit processes 104 bytes, FASTPQ SHA3 continuations process 136 bytes and the two Poseidon implementations process two field elements per block. Longer inputs use additional blocks.",
+        "files": [
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs",
+            "symbols": [
+              "RATE"
+            ],
+            "exprs": {
+              "RATE": "104"
+            }
+          },
+          {
+            "path": "crates/fastpq_isi/src/poseidon.rs",
+            "symbols": [
+              "RATE"
+            ],
+            "exprs": {
+              "RATE": "2"
+            }
+          },
+          {
+            "path": "crates/fastpq_prover/src/keccak_batch.rs",
+            "symbols": [
+              "RATE"
+            ],
+            "exprs": {
+              "RATE": "136"
+            }
+          },
+          {
+            "path": "crates/iroha_pasta/src/poseidon/mod.rs",
+            "symbols": [
+              "RATE"
+            ],
+            "exprs": {
+              "RATE": "2"
             }
           }
         ]
@@ -23820,6 +24101,11 @@
               "MAX_PAYLOAD_BYTES": "64 * 1024 * 1024",
               "MAX_CHUNK_SIZE_BYTES": "2 * 1024 * 1024",
               "MAX_DATA_CHUNKS": "1024"
+            },
+            "term_of": {
+              "MAX_PAYLOAD_BYTES": [
+                "crates/iroha_torii_shared/src/da/upload.rs: DA_UPLOAD_MAX_BYTES"
+              ]
             }
           },
           {
@@ -30176,14 +30462,20 @@
       },
       {
         "path": "crates/iroha_p2p/src/peer/receive_credit/record.rs",
-        "reason": "Compression eligibility and successor grants affect only P2P gossip delivery. The transport frame limits apply independently.",
+        "reason": "Compression eligibility, idle codec workspace per thread and successor grants affect only P2P gossip delivery. The transport frame limits apply independently.",
         "symbols": [
           "GOSSIP_ZSTD_LIMITS",
-          "GOSSIP_ADVANCE_MAX"
+          "GOSSIP_ADVANCE_MAX",
+          "SMALL_GOSSIP_MAX",
+          "MAX_ENCODER_WORKSPACE",
+          "MAX_DECODER_WORKSPACE"
         ],
         "exprs": {
           "GOSSIP_ZSTD_LIMITS": "[4 * 1024, 1024 * 1024]",
-          "GOSSIP_ADVANCE_MAX": "16 * 1024"
+          "GOSSIP_ADVANCE_MAX": "512 * 1024",
+          "SMALL_GOSSIP_MAX": "16 * 1024",
+          "MAX_ENCODER_WORKSPACE": "640 * 1024",
+          "MAX_DECODER_WORKSPACE": "128 * 1024"
         }
       },
       {
@@ -30263,13 +30555,13 @@
         }
       },
       {
-        "reason": "The two keyed State changes use a bounded JSON recipe from authenticated genesis. The runtime reads this founding parameter separately from later transactions and proofs.",
+        "reason": "Authenticated genesis can schedule the two keyed State changes and three optional Stock race changes. The JSON ceiling applies only to that founding recipe. Later transactions and snapshots cannot supply it.",
         "path": "crates/iroha_core/src/runtime/keyed_state/genesis.rs",
         "symbols": [
           "MAX_BYTES"
         ],
         "exprs": {
-          "MAX_BYTES": "1_024"
+          "MAX_BYTES": "2_048"
         }
       },
       {
@@ -30480,7 +30772,7 @@
         ]
       },
       {
-        "reason": "These sizes bound offline Taira recovery. They cap export of the replay index, canonical re-encoding of rekeyed owner tables and World components, and readback of the consensus key registry. Exceeding one stops construction or verification of a migration package before installation. The live transaction and proof paths use their own budgets.",
+        "reason": "Taira recovery caps the archived replay index and the reconstructed transaction membership at the importer's entry count. Snapshot conversion and readback allow up to 4 GiB on 64-bit hosts, subject to the reader's own limit. An individual World component or table may occupy the whole snapshot. The consensus key registry has its own field limit. Exceeding a limit stops local conversion or recovery without changing live transaction or proof budgets.",
         "files": [
           {
             "path": "crates/iroha_core/src/state/taira_replay_membership.rs",
@@ -30488,7 +30780,25 @@
               "MAX_ENTRIES"
             ],
             "exprs": {
-              "MAX_ENTRIES": "262_144"
+              "MAX_ENTRIES": "1 << 24"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/snapshot.rs",
+            "symbols": [
+              "TAIRA_SNAPSHOT_BOUND"
+            ],
+            "exprs": {
+              "TAIRA_SNAPSHOT_BOUND": "if usize::BITS > 32 { 4 << 30 } else { usize::MAX }"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/state/taira_successor/cold/rows.rs",
+            "symbols": [
+              "LIMIT"
+            ],
+            "exprs": {
+              "LIMIT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND"
             }
           },
           {
@@ -30497,7 +30807,7 @@
               "LIMIT"
             ],
             "exprs": {
-              "LIMIT": "64 << 20"
+              "LIMIT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND"
             }
           },
           {
@@ -30512,10 +30822,12 @@
           {
             "path": "crates/iroha_core/src/state/taira_successor.rs",
             "symbols": [
-              "MAX_COMPONENT"
+              "MAX_COMPONENT",
+              "MAX_TRANSACTIONS"
             ],
             "exprs": {
-              "MAX_COMPONENT": "64 << 20"
+              "MAX_COMPONENT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND",
+              "MAX_TRANSACTIONS": "1 << 24"
             }
           }
         ]
@@ -30563,19 +30875,17 @@
         ]
       },
       {
-        "reason": "Fixed facts of the one commissioned Taira migration. Heights 22,483 (the last block of the old runtime), 22,484 (the first of the new one) and 22,436 (the anchor of the SCCP transfer history), the committed timestamp of archived block 10,471 and the 87 pairs of old and new multisig proposal identifiers each match exactly one pinned archive, and a digest pins the same content again. LIMIT and HISTORY_LIMIT cap the stored migration receipt (8 KiB) and the re-encoded five-row runtime journal (4 MiB) before those digests are compared. Only the Taira network reads them, and none is a ceiling of a live transaction, block or proof.",
+        "reason": "Block 22,483 is the earliest Taira cut that contains the reviewed runtime journal. The validators sign the actual cut. Block 22,436 anchors the archived SCCP transfer history, and AT_MS pins the timestamp of block 10,471. LIMIT and HISTORY_LIMIT cap only the migration receipt and the re-encoded journal used to verify the handover. These checks grant no capacity to live transactions, blocks or proofs.",
         "files": [
           {
             "path": "crates/iroha_core/src/runtime/taira_migration.rs",
             "symbols": [
-              "LAST",
-              "FIRST",
+              "EARLIEST",
               "LIMIT",
               "HISTORY_LIMIT"
             ],
             "exprs": {
-              "LAST": "22_483",
-              "FIRST": "LAST + 1",
+              "EARLIEST": "22_483",
               "LIMIT": "8192",
               "HISTORY_LIMIT": "4 << 20"
             }
@@ -30587,15 +30897,6 @@
             ],
             "exprs": {
               "AT_MS": "1_794_054_860_464"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-            "symbols": [
-              "PAIRS"
-            ],
-            "exprs": {
-              "PAIRS": "87"
             }
           },
           {
@@ -30630,222 +30931,164 @@
         }
       },
       {
-        "path": "crates/iroha_torii/src/oracle_pending.rs",
-        "reason": "The Torii pending-observation query refuses an incomplete response once its window or total provider-row ceiling would be exceeded. These read-side response counts do not govern Oracle observation admission or block validity.",
-        "symbols": [
-          "MAX_WINDOWS",
-          "MAX_PROVIDER_ROWS"
-        ],
-        "exprs": {
-          "MAX_WINDOWS": "64",
-          "MAX_PROVIDER_ROWS": "1024"
-        }
-      },
-      {
-        "path": "crates/iroha_core/src/runtime/lifecycle_activation.rs",
-        "reason": "The first ordinary block follows genesis at height one. This lifecycle boundary selects when output coverage starts and does not bound work per block.",
-        "symbols": [
-          "FIRST_ORDINARY_HEIGHT"
-        ],
-        "exprs": {
-          "FIRST_ORDINARY_HEIGHT": "2"
-        }
-      },
-      {
-        "reason": "Fixed byte padding and the corresponding bit widths of the RAM-LFE proof records. The two KEY expressions convert the same backend width to bits. These dimensions do not authorize a request or raise a proof carrier limit.",
+        "reason": "The FASTPQ worker pool clamps the local thread stack size to the same range as Tokio. These settings govern local thread creation and leave transaction admission unchanged.",
         "files": [
           {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/backend.rs",
+            "path": "crates/iroha_config/src/parameters/defaults.rs",
             "symbols": [
-              "PAD_BYTES"
+              "TOKIO_STACK_BYTES_MIN",
+              "TOKIO_STACK_BYTES_MAX"
             ],
             "exprs": {
-              "PAD_BYTES": "LEVEL.bytes()"
+              "TOKIO_STACK_BYTES_MIN": "8 * 1024 * 1024",
+              "TOKIO_STACK_BYTES_MAX": "64 * 1024 * 1024"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "These constants specify the exact signature widths of the BLS and ML-DSA suites and the SCCP compressed signature. The import scan matches them by name when it follows SIGNATURE_LEN in the archived lane record. That record uses the Sumeragi width. The transport limits apply to the whole signature bundle.",
+        "files": [
+          {
+            "path": "crates/iroha_crypto/src/signature/bls/consensus.rs",
+            "symbols": [
+              "SIGNATURE_LEN"
+            ],
+            "exprs": {
+              "SIGNATURE_LEN": "96"
             },
             "term_of": {
-              "PAD_BYTES": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs: KEY",
-                "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs: KEY"
+              "SIGNATURE_LEN": [
+                "crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"
               ]
             }
           },
           {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs",
+            "path": "crates/iroha_crypto/src/signature/mldsa_consensus.rs",
             "symbols": [
-              "KEY"
+              "SIGNATURE_LEN"
             ],
             "exprs": {
-              "KEY": "backend::PAD_BYTES * 8"
+              "SIGNATURE_LEN": "ML_DSA_65_SIGNATURE_BYTES"
+            },
+            "term_of": {
+              "SIGNATURE_LEN": [
+                "crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"
+              ]
             }
           },
           {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs",
+            "path": "crates/iroha_crypto/src/signature/mldsa_settlement.rs",
             "symbols": [
-              "KEY"
+              "SIGNATURE_LEN"
             ],
             "exprs": {
-              "KEY": "backend::PAD_BYTES * 8"
+              "SIGNATURE_LEN": "ML_DSA_65_SIGNATURE_BYTES"
+            },
+            "term_of": {
+              "SIGNATURE_LEN": [
+                "crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_sccp/src/v1/committee.rs",
+            "symbols": [
+              "SIGNATURE_LEN"
+            ],
+            "exprs": {
+              "SIGNATURE_LEN": "96"
+            },
+            "term_of": {
+              "SIGNATURE_LEN": [
+                "crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"
+              ]
             }
           }
         ]
       },
       {
-        "reason": "Internal RAM-LFE batch window and circuit rate. They fix the grouping of work on a record. The separate end-to-end RAM-LFE workload budgets remain required.",
+        "reason": "The optional multisig evidence response codec bounds its reference, expanded frame and compressed output. Torii can serve the complete Norito response when compression is unsuitable. These read-side limits leave execution and proof admission unchanged.",
         "files": [
           {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs",
+            "path": "crates/iroha_torii_shared/src/multisig_execution_evidence/dictionary.rs",
             "symbols": [
-              "WINDOW"
+              "MAX_ORIGINAL",
+              "MAX_ENCODED"
             ],
             "exprs": {
-              "WINDOW": "4"
-            }
-          },
-          {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs",
-            "symbols": [
-              "RATE"
-            ],
-            "exprs": {
-              "RATE": "104"
+              "MAX_ORIGINAL": "32 * 1024 * 1024",
+              "MAX_ENCODED": "2 * 1024 * 1024"
             }
           }
         ]
       },
       {
-        "reason": "The RAM-LFE record layouts use fixed-width arithmetic and product rows, fixed-width machine and transform rows, and fixed blocks in the decryption and execution representations. These internal dimensions determine indexing and grouping. They provide no independent allowance for input, receipts or validator memory.",
-        "files": [
-          {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/arithmetic.rs",
-            "symbols": [
-              "WIDTH"
-            ],
-            "exprs": {
-              "WIDTH": "50"
-            }
-          },
-          {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs",
-            "symbols": [
-              "WIDTH"
-            ],
-            "exprs": {
-              "WIDTH": "128"
-            }
-          },
-          {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs",
-            "symbols": [
-              "N",
-              "BLOCKS"
-            ],
-            "exprs": {
-              "N": "32_768",
-              "BLOCKS": "N / WIDTH"
-            }
-          },
-          {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs",
-            "symbols": [
-              "N"
-            ],
-            "exprs": {
-              "N": "32_768"
-            }
-          },
-          {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/machine.rs",
-            "symbols": [
-              "WIDTH"
-            ],
-            "exprs": {
-              "WIDTH": "9"
-            }
-          },
-          {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/product.rs",
-            "symbols": [
-              "WIDTH"
-            ],
-            "exprs": {
-              "WIDTH": "50"
-            }
-          },
-          {
-            "path": "crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs",
-            "symbols": [
-              "WIDTH"
-            ],
-            "exprs": {
-              "WIDTH": "9"
-            }
-          }
-        ]
-      },
-      {
-        "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs",
-        "reason": "Offsets in the canonical RAM-LFE frame header. The header width includes the CRC offset and nine more bytes. The separate frame size checks remain pinned as literal sites.",
+        "reason": "The safety record handover checks the public key length in a local predecessor record. This check only governs which stored record the validator may read for its key and instance.",
+        "path": "crates/iroha_sumeragi/src/safety/predecessor.rs",
         "symbols": [
-          "HEADER",
-          "CRC"
+          "MAX_KEY_BYTES"
         ],
         "exprs": {
-          "HEADER": "CRC + 9",
-          "CRC": "31"
-        },
-        "term_of": {
-          "CRC": [
-            "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs: HEADER"
-          ]
+          "MAX_KEY_BYTES": "128"
         }
       },
       {
-        "reason": "The import scan also reaches public RATE constants of these workspace crates. They set fixed local processing widths for the corresponding implementations. Matching a name does not establish a RAM-LFE dependency or a carrier limit.",
+        "reason": "The synthetic Taira finality fixture starts from the archived block at height 31. This test height selects the sample boundary and sets no resource budget.",
+        "path": "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/taira_cut.rs",
+        "symbols": [
+          "LAST_ARCHIVED"
+        ],
+        "exprs": {
+          "LAST_ARCHIVED": "31"
+        }
+      },
+      {
+        "reason": "Offline installation checks the existing encoding boundary file of a stopped Taira store before publishing the cut. The ceiling applies only to that local file.",
+        "path": "crates/iroha_core/src/kura/taira_append.rs",
+        "symbols": [
+          "ENCODING_PINS_MAX_BYTES"
+        ],
+        "exprs": {
+          "ENCODING_PINS_MAX_BYTES": "1024"
+        }
+      },
+      {
+        "reason": "The Taira lane inventory reads one archived finality proof at a time and checks native contexts and stored lane frames under local memory limits. A refusal stops the archive check without changing the limits for current proposals or proof verification.",
+        "path": "crates/iroha_core/src/sumeragi/lanes/original/table.rs",
+        "symbols": [
+          "PROOF_LIMIT",
+          "CONTEXT_LIMIT",
+          "READ_BUDGET"
+        ],
+        "exprs": {
+          "PROOF_LIMIT": "MAX_FINALITY_BLOCK_BYTES + 1024 * 1024",
+          "CONTEXT_LIMIT": "NonZeroUsize::new(64 * 1024 * 1024).unwrap()",
+          "READ_BUDGET": "512 * 1024 * 1024"
+        }
+      },
+      {
+        "reason": "The certified Taira lane cut identifies the stored frames with original encoding. A fixed-width entry tag bounds the count that can fit in those bytes. The certificate read ceiling covers its metadata, signer bitmap and fixed aggregate. Both checks apply only to archived lane frames.",
         "files": [
           {
-            "path": "crates/fastpq_isi/src/poseidon.rs",
+            "path": "crates/iroha_core/src/sumeragi/lanes/original.rs",
             "symbols": [
-              "RATE"
+              "ENTRY_TAG_BYTES"
             ],
             "exprs": {
-              "RATE": "2"
+              "ENTRY_TAG_BYTES": "size_of::<u32>()"
             }
           },
           {
-            "path": "crates/fastpq_prover/src/keccak_batch.rs",
+            "path": "crates/iroha_core/src/sumeragi/lanes/record/original.rs",
             "symbols": [
-              "RATE"
+              "MAX_ORIGINAL_QC_BYTES"
             ],
             "exprs": {
-              "RATE": "136"
-            }
-          },
-          {
-            "path": "crates/iroha_pasta/src/poseidon/mod.rs",
-            "symbols": [
-              "RATE"
-            ],
-            "exprs": {
-              "RATE": "2"
+              "MAX_ORIGINAL_QC_BYTES": "1024 + MAX_BITMAP_BYTES + SIGNATURE_LEN"
             }
           }
         ]
-      },
-      {
-        "path": "crates/iroha_parliament_ballot_proof/src/proving.rs",
-        "reason": "The import scan reaches the ballot proof pad under the same name as the RAM-LFE backend pad. This declaration fixes the local ballot record layout and grants no additional attachment space.",
-        "symbols": [
-          "PAD_BYTES"
-        ],
-        "exprs": {
-          "PAD_BYTES": "32"
-        },
-        "term_of": {
-          "PAD_BYTES": [
-            "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs: KEY",
-            "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs: KEY"
-          ]
-        }
       }
     ],
     "literals": {
@@ -30853,6 +31096,112 @@
       "minimum": 2,
       "why": "A comparison with 0 or 1 tests presence, emptiness, sign or a single item. It is not a size, count or work bound and is not scanned.",
       "groups": [
+        {
+          "reason": "An identifier claim must have an original lease of at most two minutes. Restoration checks the interval between verification and expiry independently of work and payload budgets.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/identifier.rs",
+              "sites": {
+                "expires - self.verified_at_ms <= 120_000": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The internal row builder checks the supported RAM-LFE profile. Input, execution and decryption pass the fixed degree of 32,768 for every row. The modulus checks validate the parameter domain.",
+          "files": [
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs",
+              "sites": {
+                "prime < 2": 1,
+                "(1..=32_768).contains(&n)": 1,
+                "prime <= 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "These checks select or validate the numeric representation of fixed-width fields. The signed digit threshold, output and error ranges, scalar range and limb positions do not change the number of fields processed.",
+          "files": [
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/arithmetic.rs",
+              "sites": {
+                "d >= size / 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/input.rs",
+              "sites": {
+                "profile.error_bound() > 31": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/input/relation.rs",
+              "sites": {
+                "bound > 31": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs",
+              "sites": {
+                "plan.output_shape().bound().bit_len() > 63": 1,
+                "profile.error_bound() > 31": 1,
+                "error.unsigned_abs() > 31": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs",
+              "sites": {
+                "scalar <= 256": 1,
+                "scalar > 128": 1,
+                "limb < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The canonical state frame is constructed internally. Its layout probe and the corresponding bit count assertion check the same fixed 1,024-byte layout envelope before indexing the frame.",
+          "files": [
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs",
+              "sites": {
+                "zero.len() > 1024": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/initialize.rs",
+              "sites": {
+                "frame_bits <= 1024 * 8": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Execution addresses a fixed layout of columns 0 through 64. Windowing ends at the last column. The machine selects the allowed positions for each instruction and distinguishes the final column within the same fixed layout.",
+          "files": [
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs",
+              "sites": {
+                "column > 64": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs",
+              "sites": {
+                "i..(i + WINDOW).min(65)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/machine.rs",
+              "sites": {
+                "i < 6": 1,
+                "i < 5": 1,
+                "i < 2": 2,
+                "i < 64": 1
+              }
+            }
+          ]
+        },
         {
           "reason": "A Unix storage test probes whether the fixture volume leaves a 64 KiB hole sparse. Allocated 512-byte sectors below 32 KiB establish this filesystem capability for the extent test.",
           "files": [
@@ -31290,7 +31639,7 @@
             {
               "path": "crates/iroha_core/src/sumeragi/finality.rs",
               "sites": {
-                "height > 2": 1
+                "chain.first_current_height().max(2)": 1
               }
             },
             {
@@ -32712,10 +33061,11 @@
             {
               "path": "crates/iroha_data_model/src/sumeragi_finality/checkpoint.rs",
               "sites": {
-                "self.height().min(3)": 1,
+                "height.saturating_sub(base.saturating_sub(1)).min(3)": 1,
                 "tip.height().min(3)": 1,
-                "tip.height().saturating_sub(2).max(1)": 2,
-                "self.height().saturating_sub(2).max(1)": 1
+                "tip.height().saturating_sub(2).max(1)": 1,
+                "tip.height().saturating_sub(2).max(base)": 1,
+                "self.height().saturating_sub(2).max(base)": 1
               }
             },
             {
@@ -32825,6 +33175,12 @@
               "path": "crates/iroha_torii/src/torii_app_routed_read_collect.rs",
               "sites": {
                 "maximum.min(4096)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_torii/src/lib.rs",
+              "sites": {
+                "body.capacity().saturating_mul(2).clamp(next_len, ceiling)": 1
               }
             },
             {
@@ -32957,6 +33313,18 @@
               "path": "crates/iroha_core/src/state/output_publication.rs",
               "sites": {
                 "events.len() >= 256": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "At 256 transcript bundles and two workers, the output seal can check prepared payment digests on the pipeline pool. Any uncovered preimage or worker refusal returns the complete map to the ordered validator. These thresholds only select local scheduling.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/fastpq/transfer_digest_plan.rs",
+              "sites": {
+                "transcripts.len() < 256": 1,
+                "pool.current_num_threads() < 2": 1
               }
             }
           ]
@@ -34596,7 +34964,7 @@
               "sites": {
                 "count < 128": 1,
                 "count.min(32_768)": 1,
-                "Err(Some(slot)) if self.len() < slots.capacity() / 2": 1
+                "Err(Some((slot, tag))) if self.len() < slots.capacity() / 2": 1
               }
             },
             {
@@ -34627,12 +34995,13 @@
           ]
         },
         {
-          "reason": "The first two port index entries fit inline. Both representations reserve the complete index layout and enforce identical write plan limits.",
+          "reason": "The first two port index entries fit inline and need at most one key comparison. Larger indexes use the general sort. Both representations reserve the complete index layout, break ties by occurrence and enforce identical write plan limits.",
           "files": [
             {
               "path": "crates/iroha_core/src/state/fastpq_quantity_write_plan.rs",
               "sites": {
-                "count > 2": 1
+                "count > 2": 1,
+                "ports > 2": 1
               }
             }
           ]
@@ -35196,7 +35565,7 @@
             {
               "path": "crates/iroha_core/src/sumeragi/finality/retained.rs",
               "sites": {
-                "tip.height() <= 2": 1
+                "walk_floor(&kura).max(2)": 1
               }
             },
             {
@@ -35810,16 +36179,17 @@
               "sites": {
                 "count < 2": 1
               }
-            }
-          ]
-        },
-        {
-          "reason": "The offline Taira replay index writer bounds the combined prefix and tip rows it can reconstruct and reopen. A larger migration cut fails before any live State is published.",
-          "files": [
+            },
             {
-              "path": "crates/iroha_core/src/state/taira_successor.rs",
+              "path": "crates/iroha_core/src/kura/taira_append.rs",
               "sites": {
-                "prefix.len().saturating_add(tip.len()) > 500_000": 1
+                "checkpoint.height < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/node/taira_cut.rs",
+              "sites": {
+                "height > self.archived.height() + 2": 1
               }
             }
           ]
@@ -35870,17 +36240,6 @@
           ]
         },
         {
-          "reason": "The restored Taira multisig reservations are exactly two rows for each of the 87 pinned pairs. This comparison stops the walk at the first surplus row; the exact count and the pinned digest decide afterwards.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-              "sites": {
-                "count > 2 * PAIRS": 1
-              }
-            }
-          ]
-        },
-        {
           "reason": "Start of a VPN quote before its signature: the named clock allowance, but at most a tenth of the lease, so that a short lease keeps most of its paid time. The literal is a fraction of a time. Torii only proposes the quote; the ledger requires the exact lease duration between its two times.",
           "files": [
             {
@@ -35925,106 +36284,69 @@
           ]
         },
         {
-          "reason": "An identifier claim must have an original lease of at most two minutes. Restoration checks the claimed interval without a local clock. This is a lease validity rule independent of work and payload budgets.",
+          "reason": "The AXT source reader requires an ordinary block after genesis. It stops counting matches for the source call at two because any second match rejects the claim. Neither comparison sets the source block or byte budget.",
           "files": [
             {
-              "path": "crates/iroha_data_model/src/identifier.rs",
+              "path": "crates/iroha_core/src/query/native_context_archive/fastpq_source/read/axt.rs",
               "sites": {
-                "expires - self.verified_at_ms <= 120_000": 1
+                "finalized_height < 2": 1,
+                ".take(2)": 1
               }
             }
           ]
         },
         {
-          "reason": "The shared Torii frame appender doubles capacity within the caller\u2019s ceiling. The proxy bounds retained retry bodies and the unverified upload reader supplies its request byte limit.",
+          "reason": "A finality reader can wait for a publication for at most half its remaining deadline or 400 ms. This scheduling choice reserves time for reading and encoding the response.",
           "files": [
             {
-              "path": "crates/iroha_torii/src/lib.rs",
+              "path": "crates/iroha_torii/src/finality_interval.rs",
               "sites": {
-                "body.capacity().saturating_mul(2).clamp(next_len, ceiling)": 1
+                "(deadline.saturating_duration_since(Instant::now()) / 2).min(Duration::from_millis(400))": 1
               }
             }
           ]
         },
         {
-          "reason": "RAM-LFE batch input checks for the local parameters and the supported element count. These guard the internal representation, independent of the number or size of transactions admitted.",
+          "reason": "Torii attempts dictionary compression only for sufficiently large multisig evidence responses and caps the encoded result at half the original size. The response always represents the same evidence.",
           "files": [
             {
-              "path": "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs",
+              "path": "crates/iroha_torii/src/multisig_execution_evidence.rs",
               "sites": {
-                "prime < 2": 1,
-                "(1..=32_768).contains(&n)": 1,
-                "prime <= 2": 1
+                "(64 * 1024..=MAX_ORIGINAL).contains(&original.len())": 1,
+                "MAX_ENCODED.min(original.len() / 2)": 1
               }
             }
           ]
         },
         {
-          "reason": "RAM-LFE decryption representation checks for the signed digit boundary, output bit width, profile error field and the individual reported error. These constraints do not define the resource budget for a submitted proof.",
+          "reason": "The Taira snapshot converter checks whether the host can represent its offline snapshot ceiling. Only 64-bit hosts perform the conversion.",
           "files": [
             {
-              "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/arithmetic.rs",
+              "path": "crates/iroha_core/src/snapshot.rs",
               "sites": {
-                "d >= 8": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs",
-              "sites": {
-                "plan.output_shape().bound().bit_len() > 63": 1,
-                "profile.error_bound() > 31": 1,
-                "error.unsigned_abs() > 31": 1
+                "usize::BITS > 32": 1
               }
             }
           ]
         },
         {
-          "reason": "RAM-LFE execution uses fixed column and window endpoints and a bounded scalar and limb representation. These are internal index and representation checks independent of the number of requests or receipts.",
+          "reason": "The adopted-store fixture requires at least two native blocks after the archive for its reader tests.",
           "files": [
             {
-              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs",
+              "path": "crates/iroha_core/src/state/native_execution_tip/taira_fixture.rs",
               "sites": {
-                "i..(i + WINDOW).min(65)": 1,
-                "scalar <= 256": 1,
-                "scalar > 128": 1,
-                "limb < 2": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs",
-              "sites": {
-                "column > 64": 1
+                "adoption.stored >= 2": 1
               }
             }
           ]
         },
         {
-          "reason": "The RAM-LFE frame builder limits the canonical State frame to 1,024 bytes. Initialization checks the corresponding bit width. This internal frame ceiling grants no additional envelope or validator scratch capacity.",
+          "reason": "Restoring a retained AMX tracker checks that each committee has 3f + 1 members, with 4 through 31 validators. This is the same membership rule as the signed epoch.",
           "files": [
             {
-              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs",
+              "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/space.rs",
               "sites": {
-                "zero.len() > 1024": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/initialize.rs",
-              "sites": {
-                "frame_bits <= 1024 * 8": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Internal RAM-LFE machine index branches select fields of the fixed record. Both occurrences of the two-element split and the separate 64-element boundary are pinned independently.",
-          "files": [
-            {
-              "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/machine.rs",
-              "sites": {
-                "i < 6": 1,
-                "i < 5": 1,
-                "i < 2": 2,
-                "i < 64": 1
+                "(4..=MAX_VALIDATORS).contains(&count)": 1
               }
             }
           ]

@@ -112,6 +112,8 @@ macro_rules! decode {
     }};
 }
 
+#[path = "producer/lane_table.rs"]
+pub(super) mod lane_table;
 #[cfg(feature = "native-successor")]
 #[path = "producer/native.rs"]
 pub(super) mod native;

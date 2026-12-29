@@ -345,3 +345,73 @@ fn taira_2536_scope_is_bound_to_one_owner_decision() {
         assert!(wrong.validate().is_err());
     }
 }
+
+#[test]
+fn committed_2536_receipt_authenticates_the_exact_plan_and_four_signatures() {
+    use crate::governance::anonymous_ballot::ParliamentNetworkBootstrapV1;
+    use sha2::{Digest, Sha256};
+    // Canonical public InstructionBox of the sole transaction in Taira 2536 block 2,282.
+    let bytes = include_bytes!("taira-2536-block-2282.nrt");
+    assert_eq!(
+        hex::encode(Sha256::digest(bytes)),
+        "6e9dae8b5d709e24165d93b28b386157be99585508545c20995a9e1e96519c18"
+    );
+    let instruction: InstructionBox = norito::decode_canonical(bytes).expect("public instruction");
+    assert_eq!(
+        norito::encode_canonical(&instruction).unwrap(),
+        bytes.as_slice()
+    );
+    let cert = &instruction
+        .as_any()
+        .downcast_ref::<ScheduleTairaParliamentBootstrapV1>()
+        .expect("Parliament schedule")
+        .certificate;
+    let p = &cert.plan;
+    assert!(p.is_committed_2536());
+    assert!(!p.matches_2536_decision(TAIRA_2536_PROPOSER_SHA256));
+    assert_eq!(p.id().unwrap(), TAIRA_2536_COMMITTED_PLAN);
+    assert_eq!(p.change_set.effective_height, 2291);
+    assert_eq!(
+        p.notice,
+        RuntimeNoticeV1 {
+            blocks: 1,
+            ms: 1_800_000,
+            approval_cushion_ms: 0
+        }
+    );
+    let frame = cert.to_bytes().expect("verify all four signatures");
+    assert_eq!(
+        TairaParliamentBootstrapCertificateV1::from_bytes(&frame).unwrap(),
+        *cert
+    );
+    let purpose = ParliamentNetworkBootstrapV1 {
+        authorization_digest: p.authorization_digest,
+        plan: p.id().unwrap(),
+    };
+    assert!(purpose.is_recognized());
+    for plan in [[0; 32], [1; 32]] {
+        assert!(!ParliamentNetworkBootstrapV1 { plan, ..purpose }.is_recognized());
+    }
+    for change in [
+        |p: &mut TairaParliamentBootstrapPlanV1| p.operation_id[0] ^= 1,
+        |p: &mut TairaParliamentBootstrapPlanV1| p.notice = TAIRA_2536_NOTICE,
+        |p: &mut TairaParliamentBootstrapPlanV1| p.notice.ms += 1,
+        |p: &mut TairaParliamentBootstrapPlanV1| p.change_set.effective_height += 1,
+        |p: &mut TairaParliamentBootstrapPlanV1| p.change_set.predecessor.0[0] ^= 1,
+        |p: &mut TairaParliamentBootstrapPlanV1| p.runtime_proposer = proposer(),
+        |p: &mut TairaParliamentBootstrapPlanV1| {
+            p.authorization_digest = TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+        },
+        |p: &mut TairaParliamentBootstrapPlanV1| p.network_id = network(1),
+    ] {
+        let mut altered = p.clone();
+        change(&mut altered);
+        assert!(altered.validate().is_err());
+    }
+    let mut wrong = cert.clone();
+    wrong.signatures.swap(0, 1);
+    assert!(matches!(
+        wrong.verify(),
+        Err(TairaParliamentBootstrapErrorV1::BadSignature(_))
+    ));
+}

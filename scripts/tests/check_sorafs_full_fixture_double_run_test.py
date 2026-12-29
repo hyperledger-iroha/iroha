@@ -38,7 +38,7 @@ def test_fixed_path_generators_run_in_two_detached_clean_worktrees() -> None:
     for generator in (
         "--bin export_vectors",
         "--bin provider_admission_fixtures",
-        "--example gen_pin_snapshot",
+        "--example gen_pin_snapshot --features iroha-core-tests",
     ):
         assert fixed_runner.count(generator) == 1
     assert 'local sf1_stage="${fixture_snapshot_root}/sf1-stage-${worktree##*/}"' in fixed_runner

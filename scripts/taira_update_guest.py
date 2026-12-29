@@ -3,7 +3,9 @@
 
 Python reads public units/status and metadata only. Retained file metadata binds
 private configuration; the native daemon alone consumes config/key contents.
-Native alone retires zk.halo2 and the shipped soracloud_runtime.egress defaults.
+Native alone retires zk.halo2 and the shipped soracloud_runtime.egress defaults
+and migrates the exact non-provider storage profile. Before migration the guest
+checks room for the Kura increase on each retained canonical filesystem.
 Python never reads or rewrites config/key contents. No ledger removal, reset,
 or Python signing. Retired epoch
 worker services and state are rejected without process or journal mutation.
@@ -193,6 +195,28 @@ def load_capacity(plan, capacity_source):
     return capacity
 
 
+def kura_growth_allocations(plan):
+    """Charge the 1 GiB to 2 GiB Kura transition once per seat on its own filesystem."""
+    deployment = plan['deployment']
+    # Artifact preparation uses a v1 envelope even for v2 deployments. Legacy
+    # deployments have no native config migration and keep their original bounds.
+    if deployment['schema'] == 'taira.runtime-deployment.v1':
+        return []
+    journal = deployment.get('kura_hash_journal')
+    roles = deployment['roles']
+    need(deployment['schema'] == 'taira.runtime-deployment.v2'
+         and roles == [f'taira-validator-{i}' for i in range(1, 5)]
+         and journal in ('storage/blocks/canonical/blocks.hashes',
+                         'storage/kura/blocks/canonical/blocks.hashes'),
+         'invalid retained Kura storage layout')
+    # Native receipts deliberately omit profile contents. Neither a completed
+    # predecessor nor a changed config proves which profile a seat runs. Each
+    # check observes free space afresh and creates no persistent reservation.
+    return [dict(path=str((Path(deployment['state_root']) / role / journal).parent),
+                 label='Kura growth ' + role, bytes=1024**3, inodes=0)
+            for role in roles]
+
+
 def storage_capacity(plan, capacity_source, phase, *, replay=None):
     """Observe every allocating guest filesystem through the maintained checker."""
     need(phase in ('prepare', 'apply'), 'unknown update storage phase')
@@ -202,6 +226,7 @@ def storage_capacity(plan, capacity_source, phase, *, replay=None):
     # Evidence allowances are explicit working budgets, not a promise that an
     # arbitrary service can run forever without consuming its filesystem reserve.
     requirements = [(runtime, 'update evidence and publication', 64 * 1024**2, 1024, 8)]
+    growth = kura_growth_allocations(plan)
     if replay is not None:
         # The native check takes a second, Strict copy in the same private TMPDIR.
         size = files = directories = 0
@@ -235,6 +260,15 @@ def storage_capacity(plan, capacity_source, phase, *, replay=None):
         observed = observations[path]
         bound = capacity['allocation_bound'](size, files, directories, observed['fragment_bytes'])
         allocations.append(dict(path=path, label=label, **bound))
+    for row in growth:
+        # inspect_filesystem can fall back to an ancestor for new output paths.
+        # An existing ledger must have its own canonical directory already.
+        path = row['path']
+        observations[path] = capacity['inspect_filesystem'](Path(path))
+        need(observations[path]['anchor'] == path,
+             'retained canonical Kura directory unavailable for storage admission')
+        # This is free space for growing retained stores, not a new file payload.
+        allocations.append(row)
     devices = set()
     for path, observed in observations.items():
         if observed['device'] not in devices:
@@ -246,11 +280,14 @@ def storage_capacity(plan, capacity_source, phase, *, replay=None):
     need(result['passed'], 'insufficient guest capacity before ' + phase + ': ' + '; '.join(result['errors']))
     need({row['device'] for row in result['filesystems']} == devices,
          'guest allocation filesystems changed during admission')
+    need(all(observations[allocation['path']]['device'] == row['device']
+             for row in result['filesystems'] for allocation in row['allocations']),
+         'guest allocation filesystems changed during admission')
     guest_filesystems = {}
     for path, observed in observations.items():
         current = capacity['inspect_filesystem'](Path(path))
         expected = {key: observed[key] for key in ('device', 'fragment_bytes')}
-        need({key: current[key] for key in expected} == expected,
+        need({key: current[key] for key in expected} == expected and current['anchor'] == observed['anchor'],
              'guest allocation path changed filesystem during admission')
         guest_filesystems[path] = expected
     return dict(schema='taira.update-storage-admission.v1', operation=plan['operation'],

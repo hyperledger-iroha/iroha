@@ -112,6 +112,7 @@ def prepareLeg (book : State) (purpose : Purpose) (a : AccountId) (src dst : Ass
     let k ← Routing.resolve w.fam.routing w.ledger src hint
     Numeric.noPrivate w k
     if purpose == .funding then
+      check (Numeric.sourceAuthority w a k) .unauthorized
       let before ← Numeric.activeRecord w.fam.maintenance w.ledger src
       return (before, ← Numeric.outbound w.fam.maintenance.controls.now q before)
     return (none,none)

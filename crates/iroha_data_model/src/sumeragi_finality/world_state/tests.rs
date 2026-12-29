@@ -1183,3 +1183,60 @@ fn every_qualified_native_schema_still_requires_its_exact_certified_root_and_typ
         assert!(foreign.authenticate(&block).is_err());
     }
 }
+
+#[test]
+fn prepared_ranges_preserve_exact_roots_across_shifts_changes_and_invalid_boundaries() {
+    let original = boundary_cells(ROOT_REFERENCE_RANGE * 3 + 7, 24);
+    let prepared = WorldStateRootReferenceV1::new(original.clone()).unwrap();
+    let tip = certify(&original);
+    assert_eq!(
+        prepared.authenticate(&original, &tip).unwrap().world_root(),
+        original.root().unwrap()
+    );
+    for size in [0, 1, ROOT_REFERENCE_RANGE, original.entries.len()] {
+        let mut current = original.clone();
+        current.entries.truncate(size);
+        assert_eq!(
+            prepared.root_for(&current).unwrap(),
+            current.root().unwrap()
+        );
+    }
+    let mut changed = original.clone();
+    changed.entries[ROOT_REFERENCE_RANGE * 2].value_hash = Hash::new([44]);
+    changed.entries.remove(0);
+    let mut extra = changed.entries[0].clone();
+    extra.field_id = "world.aaa".into();
+    changed.entries.insert(0, extra);
+    assert_eq!(
+        prepared.root_for(&changed).unwrap(),
+        changed.root().unwrap()
+    );
+    assert_ne!(
+        prepared.root_for(&changed).unwrap(),
+        original.root().unwrap()
+    );
+    assert!(prepared.authenticate(&changed, &tip).is_err());
+    changed.schema_hash = Hash::new([45]);
+    assert_eq!(
+        prepared.root_for(&changed).unwrap(),
+        changed.root().unwrap()
+    );
+
+    for index in [
+        0,
+        ROOT_REFERENCE_RANGE - 1,
+        ROOT_REFERENCE_RANGE,
+        original.entries.len() - 2,
+    ] {
+        let mut malformed = original.clone();
+        malformed.entries.swap(index, index + 1);
+        assert!(prepared.root_for(&malformed).is_err());
+        assert!(WorldStateRootReferenceV1::new(malformed).is_err());
+    }
+    let mut duplicate = original.clone();
+    duplicate.entries.insert(
+        ROOT_REFERENCE_RANGE,
+        duplicate.entries[ROOT_REFERENCE_RANGE - 1].clone(),
+    );
+    assert!(prepared.root_for(&duplicate).is_err());
+}

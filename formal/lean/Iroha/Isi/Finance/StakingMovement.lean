@@ -84,7 +84,7 @@ def measure (p : Numeric.Plan) (a : AccountId) (call : Nat) (leg : Leg) :=
   Transcript.wrap Numeric.transcriptLens Numeric.maintenanceLens a call [p.toTranscript]
     (if leg == .deposit then Numeric.applyPlan p false else applyRetained p)
 
-def prepare (leg : Leg) (a : AccountId) (src dst : AssetKey) (q : Nat) (genesis : Bool) :
+def prepare (leg : Leg) (_a : AccountId) (src dst : AssetKey) (q : Nat) (genesis : Bool) :
     Prog State Numeric.Plan := do
   let w ← view
   let n := w.fam.numeric
@@ -94,7 +94,8 @@ def prepare (leg : Leg) (a : AccountId) (src dst : AssetKey) (q : Nat) (genesis 
     if genesis then require (w.fam.genesis && w.fam.emptyBlockHashes && src.account == k.account) .unauthorized
     else require (Numeric.sourceAuthority ⟨w.ledger,w.authz,n⟩ src.account k) .unauthorized
   (if leg == .deposit then
-    Numeric.prepare a src dst q false (Numeric.existing dst.account) .payment none
+    -- The source owner carries the debit. The transcript can have a different signer.
+    Numeric.prepare src.account src dst q (!genesis) (Numeric.existing dst.account) .payment none
    else prepareRetained leg src dst q).lift numericLens
 
 def heldChange (s : State) (key : VKey) (asset : AssetKey) (q : Nat) (credit : Bool) :
@@ -179,7 +180,7 @@ theorem applyRetained_within (p) : (applyRetained p).Within Effects.transfers :=
     Numeric.principal_within Effects.transfers rfl rfl, Numeric.mutate_within Effects.transfers rfl]
 
 theorem prepare_within (leg a s t q g) : (prepare leg a s t q g).Within Effects.transfers := by
-  have hd : (Numeric.prepare a s t q false (Numeric.existing t.account) .payment none).Within Effects.transfers :=
+  have hd : (Numeric.prepare s.account s t q (!g) (Numeric.existing t.account) .payment none).Within Effects.transfers :=
     Numeric.prepare_within _ rfl rfl _ _ _ _ _ _ _ _ (Numeric.read_within _ _)
   unfold prepare
   effects [readResult_within, Prog.Within.lift numericLens, hd, prepareRetained_within]

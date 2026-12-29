@@ -55,14 +55,14 @@ def transfer (enc : Encoding) (kind : Kind) (digest : Nat) (auth : AccountId) (s
     (q : Nat) : Prog Numeric.State Unit := do
   let bytes ← expect (enc.binding (bound kind digest dst q)) .malformed
   let _ ← Numeric.read fun w => outer kind w auth src
-  let p ← Numeric.prepare auth src dst q false (Numeric.existing dst.account) .payment none
+  let p ← Numeric.prepare auth src dst q (kind == .send) (Numeric.existing dst.account) .payment none
   let hash ← Numeric.read fun w => identity enc kind bytes auth w p
   Transcript.wrap Numeric.transcriptLens Numeric.maintenanceLens auth hash [p.toTranscript] (consume kind p)
 
 def Moved (enc : Encoding) (kind : Kind) (digest : Nat) (auth : AccountId) (src dst : AssetKey)
     (q : Nat) (w v : Numeric.W) : Prop :=
   ∃ bytes resolved p m hash, enc.binding (bound kind digest dst q) = some bytes ∧ outer kind w auth src = .ok resolved ∧
-    Numeric.Prepared auth src dst q false (Numeric.existing dst.account) .payment none w p m ∧
+    Numeric.Prepared auth src dst q (kind == .send) (Numeric.existing dst.account) .payment none w p m ∧
     identity enc kind bytes auth m p = .ok hash ∧
     Transcript.Wrapped Numeric.transcriptLens Numeric.maintenanceLens auth hash [p.toTranscript] (consume kind p) m () v
 
@@ -88,7 +88,7 @@ theorem consume_within (k p) : (consume k p).Within Effects.transfers := by
 
 theorem transfer_within (enc k d a src dst q) :
     (transfer enc k d a src dst q).Within Effects.transfers := by
-  have prep := Numeric.prepare_within Effects.transfers rfl rfl a src dst q false (Numeric.existing dst.account)
+  have prep := Numeric.prepare_within Effects.transfers rfl rfl a src dst q (k == .send) (Numeric.existing dst.account)
     .payment none (Numeric.read_within Effects.transfers _)
   unfold transfer
   effects [prep, Numeric.read_within, Transcript.wrap_within _ _ _ _ _ _ Effects.transfers rfl (consume_within ..)]

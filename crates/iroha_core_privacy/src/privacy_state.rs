@@ -4556,6 +4556,14 @@ pub fn privacy_public_reserve_owner_v1(
     commitments: &impl StorageReadOnly<PrivacyCommitmentKeyV1, PrivacyStateItemRecordV1>,
     reserve_asset_id: &AssetId,
 ) -> Result<Option<PrivacyPublicReserveOwnerV1>, String> {
+    // No protocol can own a row in an empty live overlay. Check it on each
+    // lookup, including after a sibling inserts or removes its first row.
+    // At a fresh unmetered root AssetId encodes fixed-width components and
+    // its scope without value-dependent refusal. Nested or metered callers
+    // still run the original key derivations, even for an empty overlay.
+    if commitments.is_empty() && norito::core::unmetered_encode_root() {
+        return Ok(None);
+    }
     let mut found = None;
     // Every protocol's key hashes the same canonical asset encoding, which is pure outside a
     // bounded encode-work scope: derive it once, where the first key originally derived it.

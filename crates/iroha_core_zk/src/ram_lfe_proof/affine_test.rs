@@ -1,4 +1,4 @@
-//! Stream the evaluator and opener proofs for the same full-degree BGV result.
+//! Stream the client, evaluator and opener proofs for the same full-degree BGV result.
 
 use std::sync::mpsc::sync_channel;
 
@@ -35,7 +35,7 @@ fn affine_opening_proves_derivation_and_rejects_substitutions() {
 }
 
 #[test]
-#[ignore = "370 proofs totalling 4.60 GB, streamed without persistent storage"]
+#[ignore = "498 proofs totalling 3.14 GB, streamed without persistent storage"]
 fn complete_affine_claim_stream() {
     exercise_claim(true);
 }
@@ -43,7 +43,7 @@ fn complete_affine_claim_stream() {
 fn exercise_claim(complete: bool) {
     let key = IdentifierKey::generate().unwrap();
     let profile = BgvProfile::new(BgvCandidate::AffineF257.review_parameters().unwrap()).unwrap();
-    let (prover, public, policy, request, result, tape, encrypted, evaluation) = {
+    let (prover, public, policy, request, result, tape, encrypted, client, evaluation) = {
         let plan = RamLfeBgvAffinePlanV1::for_proof(&profile).unwrap();
         let (prover, public, evaluation) =
             RamLfeBgvAffineProverV1::generate(&profile, &plan).unwrap();
@@ -88,7 +88,13 @@ fn exercise_claim(complete: bool) {
             bytes[slot - 1] = value;
         }
         let input = RamLfeReferenceInputV1::from_bytes(&bytes).unwrap();
-        let encrypted = plan.encrypt(&policy, &profile, &public, &input).unwrap();
+        let (encrypted, client) = input::InputMaterial {
+            policy: &policy,
+            profile: &profile,
+            public: &public,
+        }
+        .encrypt(&input)
+        .unwrap();
         let ad = b"affine opening";
         let request = RamLfeRequestV1::from_ciphertext(
             RamLfeExecutionContextV1 {
@@ -118,7 +124,7 @@ fn exercise_claim(complete: bool) {
             .evaluate(&encrypted, ad, request.context.id().unwrap())
             .unwrap();
         (
-            prover, public, policy, request, result, tape, encrypted, evaluation,
+            prover, public, policy, request, result, tape, encrypted, client, evaluation,
         )
     };
     let receipt =
@@ -167,9 +173,23 @@ fn exercise_claim(complete: bool) {
     // Rendezvous channels bound memory even if the opener is ready long
     // before the final product. Move the senders into the producers so
     // that EOF means the producer actually returned. Run the same path in
-    // the ordinary suite, stopping each producer after its first part.
+    // the ordinary suite, ending the client stream after one transition.
     let mut first_packed = None;
+    let mut input_prefix = Vec::new();
     std::thread::scope(|scope| {
+        let (inputs, input_rx) = sync_channel(0);
+        let submitted = &request;
+        let sender = scope.spawn(move || {
+            client.prove(submitted, 1, |part| {
+                let is_header = matches!(part, input::InputPart::Commitments { .. });
+                inputs.send(part).map_err(|_| Error::Incomplete)?;
+                if complete || is_header {
+                    Ok(())
+                } else {
+                    Err(Error::Incomplete)
+                }
+            })
+        });
         let (products, execution_rx) = sync_channel(0);
         let (openings, opening_rx) = sync_channel(0);
         let program = &tape;
@@ -195,17 +215,42 @@ fn exercise_claim(complete: bool) {
                 }
             })
         });
-        let mut counts = [0u64; 4];
-        let [columns, blocks, transitions, headers] = &mut counts;
-        let mut bytes = [0u64; 4];
+        let mut counts = [0u64; 5];
+        let [input_blocks, columns, blocks, transitions, headers] = &mut counts;
+        let mut bytes = [0u64; 5];
         let [
+            input_bytes,
             projection_bytes,
             product_bytes,
             decryption_bytes,
             derivation_bytes,
         ] = &mut bytes;
-        let verified = context().verify_execution_and_opening(
+        let verified = context().verify_claim(
             execution_material,
+            input_rx.into_iter().inspect(|part| match part {
+                input::InputPart::Commitments { message, blocks } => {
+                    assert_eq!(blocks.len(), input::BLOCKS);
+                    if !complete {
+                        input_prefix.push(input::InputPart::Commitments {
+                            message: *message,
+                            blocks: blocks.clone(),
+                        });
+                    }
+                }
+                input::InputPart::Block { next, proof } => {
+                    if !complete {
+                        input_prefix.push(input::InputPart::Block {
+                            next: *next,
+                            proof: proof.clone(),
+                        });
+                    }
+                    *input_blocks += 1;
+                    *input_bytes += proof.len() as u64;
+                    if complete && (*input_blocks).is_multiple_of(16) {
+                        eprintln!("Received {input_blocks} client blocks");
+                    }
+                }
+            }),
             execution_rx.into_iter().inspect(|part| match part {
                 execution::ExecutionPart::Projection(p) => {
                     *columns += 1;
@@ -239,9 +284,11 @@ fn exercise_claim(complete: bool) {
                 }
             }),
         );
+        let client_result = sender.join().unwrap();
         let execution_result = evaluator.join().unwrap();
         let opening_result = opener.join().unwrap();
         if complete {
+            client_result.unwrap();
             execution_result.unwrap();
             opening_result.unwrap();
             assert_eq!(verified.unwrap(), expected.identifier);
@@ -251,18 +298,30 @@ fn exercise_claim(complete: bool) {
                 bytes,
                 schedule.map(|row| row.repetitions * row.proof_bytes as u64)
             );
-            assert_eq!(bytes.iter().sum::<u64>(), 4_598_369_648);
+            assert_eq!(bytes.iter().sum::<u64>(), 3_141_303_188);
             eprintln!("Verified {counts:?} proofs and {bytes:?} proof bytes by relation");
         } else {
+            assert!(matches!(client_result, Err(Error::Incomplete)));
             assert!(matches!(execution_result, Err(Error::Incomplete)));
             assert!(matches!(opening_result, Err(Error::Incomplete)));
             assert!(matches!(verified, Err(Error::Incomplete)));
-            assert_eq!(counts, [1, 0, 0, 1]);
+            assert_eq!(counts, [1, 0, 0, 0, 1]);
         }
     });
     if complete {
         return;
     }
+    check_input_prefix(
+        input::InputMaterial {
+            policy: &policy,
+            profile: &profile,
+            public: &public,
+        },
+        &request,
+        execution_material.input,
+        &input_prefix,
+    );
+    drop(input_prefix);
     execution::check_real_execution(&execution, execution_material, &tape);
     let mut proof =
         decryption::tests::check_real_opening(&context(), &key, &prover, material, &result);
@@ -274,7 +333,7 @@ fn exercise_claim(complete: bool) {
         )
     };
     assert!(matches!(
-        context().verify_execution_and_opening(execution_material, [], [header(&proof)]),
+        context().verify_claim(execution_material, [], [], [header(&proof)]),
         Err(Error::Incomplete)
     ));
     context().verify_derivation(&proof).unwrap();
@@ -285,7 +344,7 @@ fn exercise_claim(complete: bool) {
     proof.packed_plaintext[47] ^= 1;
     let no_execution = std::iter::from_fn(|| panic!("invalid opening consumed execution"));
     assert!(matches!(
-        context().verify_execution_and_opening(execution_material, no_execution, [header(&proof)]),
+        context().verify_claim(execution_material, [], no_execution, [header(&proof)]),
         Err(Error::Rejected)
     ));
     assert!(matches!(
@@ -332,7 +391,7 @@ fn exercise_claim(complete: bool) {
         let no_read = std::iter::from_fn(|| panic!("invalid authority consumed a proof"));
         assert!(
             changed
-                .verify_execution_and_opening(execution_material, no_read, [header(&proof)])
+                .verify_claim(execution_material, [], no_read, [header(&proof)])
                 .is_err()
         );
     }
@@ -368,4 +427,120 @@ fn exercise_claim(complete: bool) {
     proof.identifier[0] ^= 1;
     assert!(proof.proof.pop().is_some());
     assert!(context().verify_derivation(&proof).is_err());
+}
+
+fn check_input_prefix(
+    material: input::InputMaterial<'_>,
+    request: &RamLfeRequestV1,
+    ciphertext: &iroha_fhe::bgv::Ciphertext,
+    prefix: &[input::InputPart],
+) {
+    use input::InputPart::{Block, Commitments};
+
+    let [Commitments { message, blocks }, Block { next, proof }] = prefix else {
+        panic!("expected the client header and first transition");
+    };
+    let header = || Commitments {
+        message: *message,
+        blocks: blocks.clone(),
+    };
+    let block = || Block {
+        next: *next,
+        proof: proof.clone(),
+    };
+    // A valid prefix reaches EOF. A bad transition must take precedence
+    // over the EOF encountered while filling the same verification window.
+    assert!(matches!(
+        material.verify(request, 1, ciphertext, [header(), block()]),
+        Err(Error::Incomplete)
+    ));
+    let reject = |parts| {
+        assert!(matches!(
+            material.verify(request, 1, ciphertext, parts),
+            Err(Error::Rejected)
+        ));
+    };
+    reject(vec![block(), header()]);
+    reject(vec![header(), header()]);
+    reject(vec![header(), block(), block()]);
+    reject(vec![Commitments {
+        message: *message,
+        blocks: blocks[1..].to_vec(),
+    }]);
+    let mut changed_message = *message;
+    changed_message[0] ^= 1;
+    reject(vec![
+        Commitments {
+            message: changed_message,
+            blocks: blocks.clone(),
+        },
+        block(),
+    ]);
+    // The first transition must bind the order of the final two commitments.
+    let mut reordered = blocks.clone();
+    reordered.swap(input::BLOCKS - 2, input::BLOCKS - 1);
+    reject(vec![
+        Commitments {
+            message: *message,
+            blocks: reordered,
+        },
+        block(),
+    ]);
+    let mut changed_next = *next;
+    changed_next[0] ^= 1;
+    reject(vec![
+        header(),
+        Block {
+            next: changed_next,
+            proof: proof.clone(),
+        },
+    ]);
+    reject(vec![
+        header(),
+        Block {
+            next: *next,
+            proof: proof[..proof.len() - 1].to_vec(),
+        },
+    ]);
+
+    let mut nonce = request.clone();
+    nonce.context.replay.nonce[0] ^= 1;
+    let mut recipient = request.clone();
+    recipient.beneficiary = beneficiary();
+    let mut ad = request.clone();
+    ad.associated_data = iroha_crypto::RamLfeAssociatedDataHashV1::commit(b"other data").unwrap();
+    let mut extended = request.clone();
+    extended.expires_at_ms += 1;
+    for changed in [nonce, recipient, ad, extended] {
+        assert!(matches!(
+            material.verify(&changed, 1, ciphertext, [header(), block()]),
+            Err(Error::Rejected)
+        ));
+    }
+
+    let no_read = || std::iter::from_fn(|| panic!("invalid client material consumed a proof"));
+    assert!(matches!(
+        material.verify(request, request.expires_at_ms, ciphertext, no_read()),
+        Err(Error::Policy)
+    ));
+    let (other, _) = material
+        .encrypt(&RamLfeReferenceInputV1::from_bytes(b"other input").unwrap())
+        .unwrap();
+    assert!(matches!(
+        material.verify(request, 1, other.ciphertext(), no_read()),
+        Err(Error::Policy)
+    ));
+    let wrong_policy = RamLfePolicyV1 {
+        encryption_key: iroha_crypto::RamLfeEncryptionKeyCommitmentV1::commit(b"other key")
+            .unwrap(),
+        ..material.policy.clone()
+    };
+    let wrong_key = input::InputMaterial {
+        policy: &wrong_policy,
+        ..material
+    };
+    assert!(matches!(
+        wrong_key.verify(request, 1, ciphertext, no_read()),
+        Err(Error::Policy)
+    ));
 }

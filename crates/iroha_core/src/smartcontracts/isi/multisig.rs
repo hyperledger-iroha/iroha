@@ -8,7 +8,10 @@ pub(crate) use fee_proposal::{
     read_settled_fee_proposal,
 };
 pub(crate) use reservations::validate_reservation_history;
-pub use reservations::{taira_reservation_rows, verify_taira_reservations};
+pub use reservations::{
+    TairaReservationCommitment, measure_taira_reservations, taira_reservation_rows,
+    verify_restored_reservations, verify_taira_reservations,
+};
 
 #[cfg(test)]
 pub(crate) use fee_proposal::install_executed_fee_proposal_fixture;
@@ -3558,6 +3561,7 @@ mod tests {
     }
     include!("multisig/core_execution_tests.rs");
     include!("multisig/tests/occurrence.rs");
+    include!("multisig/tests/reserved_occurrence.rs");
     include!("multisig/tests/deferred_consent.rs");
     fn runtime_state(
         world: World,

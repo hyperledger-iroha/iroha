@@ -199,7 +199,7 @@ const TRANSFER_INPUT_FIELDS = new Set([
   FIELD_NETWORK_PREFIX,
 ]);
 const INSTRUCTION_INPUT_FIELDS = new Set([
-  "nativeIdentity", "baseUrl", "payoutIdentity",
+  "nativeIdentity", "baseUrl", "payoutIdentity", "sponsorIdentity",
   FIELD_NETWORK_ID,
   FIELD_AUTHORITY,
   FIELD_INSTRUCTIONS,
@@ -236,6 +236,7 @@ const FEE_PAYMENT_FIELDS = new Set([
   "chargeLimits",
   "gasLimit",
 ]);
+const STOCK_FEE_SPONSOR_FIELDS = new Set(["programId", TEXT_PROGRAM_REVISION]);
 const FEE_CHARGE_LIMIT_FIELDS = new Set([
   "kind",
   "assetDefinitionId",
@@ -251,7 +252,7 @@ const LEGACY_FEE_METADATA_KEYS = Object.freeze([
   "gas_asset_id",
 ]);
 const SIGNABLE_FIELDS = new Set([
-  "nativeIdentity", "baseUrl", "payoutIdentity",
+  "nativeIdentity", "baseUrl", "payoutIdentity", "sponsorIdentity",
   FIELD_NETWORK_ID,
   FIELD_NETWORK_PREFIX,
   "payloadBytes",
@@ -513,7 +514,7 @@ function normalizeNetworkPrefix(value, context) {
 function accountInfo(value, context, expectedDiscriminant, inspection) {
   const literal = exactString(value, context, { maxBytes: 32 * 1024 });
   if (inspection?.nativeIdentity !== undefined || inspection?.baseUrl !== undefined ||
-      inspection?.payoutIdentity !== undefined) {
+      inspection?.payoutIdentity !== undefined || inspection?.sponsorIdentity !== undefined) {
     let admitted, id;
     try {
       admitted = requireToriiNativeIdentity(inspection.nativeIdentity, {
@@ -534,13 +535,14 @@ function accountInfo(value, context, expectedDiscriminant, inspection) {
       nativeIdentity: inspection.nativeIdentity, networkId: inspection.networkId, baseUrl: admitted.baseUrl,
     };
     const info = { ...single, literal, discriminant: expectedDiscriminant, inspectedAtMs: admitted.inspectedAtMs, inspection: receipt };
+    if (inspection.sponsorIdentity !== undefined) receipt.sponsorIdentity = inspection.sponsorIdentity;
     if (inspection.payoutIdentity !== undefined) {
       if (inspection.payoutIdentity === inspection.nativeIdentity) {
         fail(INVALID_ACCOUNT, "game payout requires an independent destination inspection");
       }
       const destination = Object.getOwnPropertyDescriptor(inspection.payoutIdentity ?? {}, "accountId")?.value;
       const payout = accountInfo(destination, "game payout destination", expectedDiscriminant, {
-        ...receipt, nativeIdentity: inspection.payoutIdentity,
+        ...receipt, nativeIdentity: inspection.payoutIdentity, sponsorIdentity: undefined,
       });
       if (single.algorithm !== "ml-dsa" || payout.algorithm !== "ml-dsa") {
         fail(UNSUPPORTED_ALGORITHM, "browser Stock payout requires ML-DSA-65 accounts");
@@ -703,10 +705,17 @@ function normalizeFeeProgramId(value, authority, context) {
       `${context} must use <canonical-sponsor-account>/<program-name>`,
     );
   }
+  // A browser has no native address parser. It needs a Torii inspection of the
+  // sponsor under the same network and URL as the inspected signer.
+  const { networkId, baseUrl, sponsorIdentity } = authority.inspection ?? {};
+  if (authority.inspection?.nativeIdentity !== undefined && sponsorIdentity === undefined) {
+    fail(INVALID_ACCOUNT, `${context}.sponsor is not a Torii-inspected account`);
+  }
   const sponsor = accountInfo(
     literal.slice(0, separator),
     `${context}.sponsor`,
     authority.discriminant,
+    sponsorIdentity === undefined ? undefined : { networkId, baseUrl, nativeIdentity: sponsorIdentity },
   );
   const name = normalizeFeeProgramName(
     literal.slice(separator + 1),
@@ -2667,19 +2676,23 @@ function inspectTransactionPayloadBindings(
 
 /**
  * @internal Restrict a validated Stock signable to one direct native Stock operation
- * with the wallet's exact, independently chosen fee. Canonical re-encoding of
- * the whole fee archive also excludes sponsorship, gas and additional charges.
+ * with the wallet's exact, independently chosen fee and payer. Canonical
+ * re-encoding of the whole fee archive excludes gas, additional charges and any
+ * other payer. Without `feeSponsor` the signer pays.
  */
-export function _inspectStockWalletPayloadV1(signable, assetDefinitionId, maxAmount, operation, owner) {
+export function _inspectStockWalletPayloadV1(signable, assetDefinitionId, maxAmount, operation, owner, feeSponsor) {
   const bindings = inspectCanonicalTransactionPayloadBindings(
     signable.payloadBytes,
     null, // validateBrowserInstructionTransactionSignable already bound this authority.
     signable.networkPrefix,
   );
   const expectedFee = normalizeFeePayment({
-    payer: "authority",
+    ...(feeSponsor === undefined ? { payer: "authority" } : {
+      payer: "sponsor",
+      ...snapshotAllowedFields(feeSponsor, STOCK_FEE_SPONSOR_FIELDS, "feeSponsor"),
+    }),
     chargeLimits: [{ kind: "nexus", assetDefinitionId, maxAmount }],
-  });
+  }, { discriminant: signable.networkPrefix, inspection: signable });
   if (!feePaymentArchive(expectedFee).equals(bindings.feePaymentArchive)) {
     fail(INVALID_FEE_PAYMENT, "Stock settlement requires the exact approved Nexus fee");
   }

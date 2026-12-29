@@ -26,7 +26,7 @@ def rulesOk (ctx : Ctx A) (a : OpenArgs) : Bool :=
   m.maxInput != 0 && decide (m.maxInput ≤ 4096) && decide (m.maxData ≤ 4096) &&
   decide (m.parameters.length ≤ 65536) && !(m.payout == .noPayout && a.stake != 0) &&
   decide (ctx.height < a.deadline) &&
-  (ctx.deadline 300).any (fun d => decide (a.deadline ≤ d))
+  (ctx.deadline 300).any (fun d => decide (a.deadline ≤ d.height))
 
 /-- The frozen payout scale, when the stake is admissible. -/
 def openScale (f : State A) (l : Ledger) (a : OpenArgs) : Option Nat :=
@@ -78,8 +78,9 @@ def newSession (ctx : Ctx A) (scale : Nat) (a : OpenArgs) : Session where
   phase := .lobby
   revision := 0
   epoch := 0
-  deadline := a.deadline
+  deadline := ⟨a.deadline, 0⟩
   checkpoint := none
+  simulation := []
   pending := none
   nextTick := 0
   commitments := []

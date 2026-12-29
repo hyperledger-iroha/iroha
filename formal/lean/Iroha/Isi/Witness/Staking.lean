@@ -123,8 +123,22 @@ theorem key_lead_and_proof_shape :
     let late := {s with keyLead := 6}
     (candidateAdmission late candidate).isOk = false ∧
       (candidateAdmission late {candidate with activation := 47}).isOk = true ∧
-      (candidateAdmission {s with allowedSuites := [.bls]} candidate).isOk = false ∧
+      (candidateAdmission {s with allowedSuites := [.bls]} candidate).isOk = true ∧
       (candidateAdmission {s with schedule := {s.schedule with popBytes := fun _ => 96}} candidate).isOk = false := by
+  decide +kernel
+
+/-- An open order can admit an unlisted suite for a global candidate. A lane
+committee still needs a listed suite. Test the key check independently of
+the earlier eligibility check so that rejection cannot hide a missing guard. -/
+theorem unlisted_candidate_needs_global_admission :
+    let global := {globalState (.ok (some order)) with allowedSuites := [.bls]}
+    let closed := {globalState (.ok none) with allowedSuites := [.bls]}
+    let localKey := {candidate with registration := {candidate.registration with key := (1,⟨8⟩)}}
+    (preparePeer global candidate 21).isOk = true ∧
+      (preparePeer closed candidate 21).isOk = false ∧
+      (candidateAdmission closed candidate).isOk = false ∧
+      (preparePeer global localKey 21).isOk = false ∧
+      (preparePeer {global with allowedSuites := [.bls,.mlDsa]} localKey 21).isOk = true := by
   decide +kernel
 
 theorem pq_roster_requires_uniform_ml_dsa :

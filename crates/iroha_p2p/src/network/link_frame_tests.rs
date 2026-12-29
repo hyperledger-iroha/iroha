@@ -173,6 +173,8 @@ async fn direct_delivery_reuses_the_endpoint_until_the_address_book_overrides_it
     let_test_network!(network, DummyMsg);
     let peer = test_peer(socket_addr!(127.0.0.1:47_101));
     let _receivers = connect_link_test_peer(&mut network, &peer, 47_101, RelayRole::Disabled);
+    let tenure = test_reply_tenure(&network.reply_route_owner, peer.id().clone(), 47_101, 1);
+    network.reply_route_tenures.insert(47_101, tenure);
     let (tx, mut rx) = mpsc::channel(1);
     network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
     let replacement = socket_addr!(127.0.0.1:47_102);
@@ -184,6 +186,7 @@ async fn direct_delivery_reuses_the_endpoint_until_the_address_book_overrides_it
         }
         let via = peer.clone();
         let origin = peer.id().clone();
+        let origin_allocation = origin.public_key().to_bytes().1.as_ptr();
         let expected_address = address.as_ref().unwrap_or_else(|| peer.address());
         let expected_key = if via.address() == expected_address {
             via.id()
@@ -203,6 +206,16 @@ async fn direct_delivery_reuses_the_endpoint_until_the_address_book_overrides_it
             delivered.peer.id().public_key().to_bytes().1.as_ptr(),
             allocation
         );
+        let route = delivered.reply_route().expect("active direct tenure");
+        assert_eq!(route.semantic_target(), peer.id());
+        assert!(route.is_authenticated_via(peer.id()));
+        if expected_address == peer.address() {
+            assert_eq!(
+                route.semantic_target().public_key().to_bytes().1.as_ptr(),
+                origin_allocation,
+                "the route should own the decoded key when the endpoint keeps its own key"
+            );
+        }
         assert_eq!(network.last_active[peer.id()], tokio::time::Instant::now());
     }
 }

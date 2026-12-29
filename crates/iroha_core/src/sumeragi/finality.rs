@@ -174,6 +174,11 @@ impl<V: StateReadOnly> FinalityProofReader<'_, V> {
             proof_from_chain(chain, height)
         } else {
             let mut chain = CertifiedChain::new(self.view)?;
+            if chain.taira_root().is_some() {
+                // A cursor rooted in the Taira archive has no genesis wire to join, so it is
+                // never kept warm. This read is already the complete original producer.
+                return proof_from_chain(&chain, height);
+            }
             chain.enable_proof_source_cut();
             let result = proof_from_chain(&chain, height);
             if result.is_ok() {
@@ -242,10 +247,15 @@ fn current_prefix_source(view: &impl StateReadOnly, height: u64) -> Option<Hash>
     first.same_journal_image(&after).then_some(digest)
 }
 
+// An archived height of the original Taira network is served in the bytes that its nodes
+// committed and that existing clients verify. Those bytes are not a current-format block.
 fn proof_from_chain<V: StateReadOnly>(
     chain: &CertifiedChain<'_, V>,
     height: u64,
 ) -> Result<SumeragiFinalityProof, ProofError> {
+    if height != 0 && height < chain.first_current_height() {
+        return Ok(chain.archived(height)?.into_proof());
+    }
     proof_from_certified(chain.certified(height)?, height)
 }
 
@@ -298,17 +308,19 @@ fn proof_from_certified(
 /// verification and its resource limits remain owned by `CertifiedChain`.
 ///
 /// # Errors
-/// Missing history, invalid finality or any failure to retain the exact checkpoint.
+/// Missing history, invalid finality or any failure to retain the exact checkpoint. The original
+/// Taira network has no current-format genesis, so it has no checkpoint of this kind.
 pub fn build_checkpoint(
     view: &impl StateReadOnly,
     height: u64,
 ) -> Result<SumeragiFinalityCheckpoint, ProofError> {
     let chain = CertifiedChain::new(view)?;
+    let signed_genesis = chain.signed_genesis()?;
     // Refuse an unavailable target before walking any prefix.
     let tip = proof_from_chain(&chain, height)?;
     let genesis = proof_from_chain(&chain, 1)?;
     let mut verifier = SumeragiFinalityVerifier::new(
-        chain.genesis(),
+        signed_genesis,
         view.chain_id().as_ref(),
         genesis.committee.clone(),
     )?;
@@ -330,6 +342,68 @@ pub fn build_checkpoint(
         )?;
     }
     Err(ProofError::UnverifiedCommittee(height))
+}
+
+/// Export a portable checkpoint of the original Taira network above its last archived block.
+///
+/// [`build_checkpoint`] refuses that network, because this release cannot decode its genesis.
+/// This entry starts at the last archived block instead. It takes the archived proofs only from
+/// the archive that this node has audited, and it verifies every later block. The checkpoint
+/// has the ordinary format, and its genesis field carries the archived root. The rule for its
+/// use is the same: a client must select its trust root independently of the served response.
+///
+/// # Errors
+/// Any network without an audited Taira archive, a height at or below the last archived block,
+/// missing history, invalid finality or any failure to retain the exact checkpoint.
+pub fn build_taira_checkpoint(
+    view: &impl StateReadOnly,
+    height: u64,
+) -> Result<SumeragiFinalityCheckpoint, ProofError> {
+    use crate::execution_attempt::ExecutionAttemptError;
+
+    let kura = view.kura();
+    let (Some(boundary), Some(anchor)) =
+        (kura.taira_encoding_boundary(), kura.taira_archived_parent())
+    else {
+        return Err(FinalityError(
+            "this node has no audited archive of the original Taira network".into(),
+        )
+        .into());
+    };
+    let last_archived = boundary.last_archived;
+    if height <= last_archived {
+        return Err(FinalityError(format!(
+            "checkpoint height {height} is not above the last archived Taira block {last_archived}"
+        ))
+        .into());
+    }
+    let chain = CertifiedChain::new(view)?;
+    // Refuse an unavailable target before walking any prefix.
+    let tip = proof_from_chain(&chain, height)?;
+    let budget = view.execution_budget();
+    let archived = |at: u64| {
+        kura.taira_audited_slot(at, &budget)
+            .map(|(_, proof)| proof)
+            .map_err(|error| match error {
+                ExecutionAttemptError::Rejected(reason) => {
+                    ProofError::Portable(FinalityError(reason))
+                }
+                ExecutionAttemptError::Deferred(local) => ProofError::Deferred(local),
+            })
+    };
+    let opening = anchor.epoch_opening_height().map(&archived).transpose()?;
+    let mut verifier = anchor.start_current(
+        boundary,
+        &archived(1)?,
+        &archived(last_archived)?,
+        opening.as_ref(),
+    )?;
+    for at in last_archived + 1..height {
+        verifier.verify(&proof_from_chain(&chain, at)?)?;
+        verifier.retain_recent_decisions(3);
+    }
+    verifier.verify(&tip)?;
+    Ok(verifier.export_checkpoint(&tip)?)
 }
 
 /// Build a network-bound current proof bundle from one immutable state view.
@@ -413,7 +487,8 @@ pub fn status_is_consistent(status: &SumeragiStatus) -> bool {
 /// Sign an exact durable-tip capture using the installed current node identity.
 ///
 /// Past H2, ordinary State-backed captures join the current certificate to the
-/// genesis successor through the original execution ancestry. Every native frame
+/// genesis successor through the original execution ancestry. On the original Taira network
+/// they join it to the first block after the archive. Every native frame
 /// remains required, while intervening local quorum witnesses need no independent
 /// re-verification. Standalone exports and active Norito callers retain their
 /// full-prefix verification contract.
@@ -536,7 +611,7 @@ fn attestation_proofs(
         attestation_genesis_proof(&proof_chain).map_err(Error::GenesisFinalityProof)?;
     let (tip, admission) = if height == 1 {
         (genesis.clone(), RetainedAdmission::CompleteWalk)
-    } else if height > 2 && !norito::core::decode_limits_active() {
+    } else if height > joint_height(&proof_chain) && !norito::core::decode_limits_active() {
         let admission = view
             .kura()
             .retained_attestation()
@@ -577,8 +652,16 @@ fn attestation_proofs(
     Ok((genesis, tip, admission))
 }
 
+// The lowest block whose certificate names its parent's decision: H2, or the first block after
+// the archive of the original Taira network.
+fn joint_height<V: StateReadOnly>(chain: &CertifiedChain<'_, V>) -> u64 {
+    chain.first_current_height().max(2)
+}
+
 // Coordinates of the exact native receipt projected into the returned genesis proof.
 // A signed genesis proposal alone never authenticates its attached execution R.
+// On the original Taira network these are the coordinates of the archived decision A, which
+// the complete archive audit derived from the pinned genesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GenesisDecision {
     block_hash: iroha_crypto::HashOf<iroha_data_model::block::BlockHeader>,
@@ -592,6 +675,15 @@ struct GenesisDecision {
 fn attestation_genesis_proof<V: StateReadOnly>(
     chain: &CertifiedChain<'_, V>,
 ) -> Result<(GenesisDecision, SumeragiFinalityProof), ProofError> {
+    if let Some(root) = chain.taira_root() {
+        let (block_hash, core_hash, result) = root.decision();
+        let decision = GenesisDecision {
+            block_hash,
+            core_hash,
+            result,
+        };
+        return Ok((decision, chain.archived(1)?.into_proof()));
+    }
     let native_genesis = chain.certified(1)?;
     let decision = GenesisDecision {
         block_hash: native_genesis.block_hash(),
@@ -614,13 +706,17 @@ fn current_execution_proof<V: StateReadOnly>(
         .ok()
         .and_then(std::num::NonZeroUsize::new)
         .ok_or(ChainReadError::NotInView { height })?;
+    let joint = usize::try_from(joint_height(chain))
+        .ok()
+        .and_then(std::num::NonZeroUsize::new)
+        .ok_or(ChainReadError::NotInView { height })?;
     // The existing single reverse walk retains bounded receipts and uses the original
     // State allocation pool. No codec scope, allowance or imported trust is installed.
     chain
         .certified_with_ancestor_from_execution_into(
             target,
             |_, _| Ok(()),
-            |_| Ok(std::num::NonZeroUsize::new(2)),
+            |_| Ok(Some(joint)),
             |tip, anchor| finish_current_execution_proof(tip, anchor, height, genesis),
         )
         .map_err(|error| match error {
@@ -643,14 +739,15 @@ fn finish_current_execution_proof(
     height: u64,
     genesis: GenesisDecision,
 ) -> Result<SumeragiFinalityProof, ProofError> {
-    let anchor = anchor.ok_or(ProofError::UnverifiedCommittee(2))?;
-    if anchor.height() != 2
-        || anchor.block().header().prev_block_hash() != Some(genesis.block_hash)
+    // The caller selected this receipt's height, and the walk returns no other.
+    let anchor = anchor.ok_or(ProofError::UnverifiedCommittee(height))?;
+    if anchor.block().header().prev_block_hash() != Some(genesis.block_hash)
         || !anchor.header().is_some_and(|header| {
             header.parent_hash == genesis.core_hash && header.parent_result == genesis.result
         })
     {
-        return Err(ChainReadError::Discontinuous { height: 2 }.into());
+        let height = anchor.height();
+        return Err(ChainReadError::Discontinuous { height }.into());
     }
     drop(anchor);
     // Clients still receive and independently verify the same complete portable proof.
@@ -1167,5 +1264,11 @@ impl From<iroha_data_model::sumeragi_finality::FinalityReadError> for ProofError
 }
 
 #[cfg(test)]
+mod adopted_store_tests;
+#[cfg(test)]
 #[path = "finality/proof_reader_tests.rs"]
 mod proof_reader_tests;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+mod taira_checkpoint_fixture;
+#[cfg(test)]
+mod taira_checkpoint_tests;

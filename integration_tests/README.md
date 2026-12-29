@@ -262,7 +262,9 @@ In the healthy case, Bank B preinstalls both signing controllers. The primary
 account starts with exactly one Prepare fee (130 units under the fixture's
 signed schedule), and its recovery account starts with 10,000 units. The audit
 requires the certified absence of Bank B's primary fee balance and an exact
-Settle burn from the separate recovery account. No top-up is submitted.
+Settle burn from the separate recovery account. Each signer pays once for
+its successful instruction. The audit meters both carriers and rejects any
+additional debit, including a paid rejection. No top-up is submitted.
 The case restarts all twelve validators and the relay journals at the
 final quiescent tips, rechecks the exact settlement carriers and requires no
 successor blocks. The final polling round starts after the entire quiet interval
@@ -270,6 +272,11 @@ so each validator is checked again. Misaligned heights reset the interval.
 Every validator reopens its own signed genesis under the
 original expected hash. Service restart requires current-run HTTP readiness
 and applied State on all four validators within the same 120-second deadline.
+The harness polls State immediately. The first Sumeragi diagnostic is due
+after ten seconds. If validator startup expires, the harness reports each
+process's running flag, observed HTTP readiness, last lifecycle event and
+any lost events from this restart. These observations never authorize
+settlement or replace the applied State check.
 Observers compare the complete signed wire digest as well as
 the transaction identifier and reject a second successful Prepare or Settle.
 The fee audit authenticates principal supply and checks the full inventory of
@@ -343,6 +350,14 @@ or the last quiescent height observation.
 
 The subsequent 240-second settlement deadline covers both banks. Failure
 diagnostics report their certified heights, carriers and balance checks separately.
+Before pausing for Prepare or Settle, setup requires exactly one unresolved
+identity with at least one possible admission. A dispatch intent alone cannot
+satisfy this check. The paused journal must remain unchanged.
+The delayed Settle report includes the journal sequence, state, dispatch
+ordinal, possible admissions and any retained signed deadline. On failure it
+follows the original identity through any replacement, even before signing,
+and reports the original outcome category and whether the current wire matches.
+It omits transaction bytes and free-form evidence details.
 This P0 isolation deliberately pauses the Global relay and is separate from the
 autonomous healthy/idle-finality cases above.
 

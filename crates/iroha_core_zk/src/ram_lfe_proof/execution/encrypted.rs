@@ -506,7 +506,7 @@ fn check_product_proofs(
     let link = batch.link(0);
     assert_eq!(
         (link.witness_bits(), link.constraints()),
-        (1_814_736, 1_814_687)
+        (1_809_784, 1_809_735)
     );
     let parts = batch.prove_blocks(columns).unwrap();
     assert_eq!(parts.len(), BLOCKS);

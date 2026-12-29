@@ -993,6 +993,18 @@ fn authenticated_staking_epoch(
     Ok(current)
 }
 
+/// Whether staking admits the signing algorithm of `peer` at `execution_height`.
+///
+/// The consensus key check asks this for a key outside the committed list. It is the rule of
+/// staking admission itself, so the two checks cannot disagree.
+pub(super) fn staking_admits_peer(
+    state: &impl crate::state::StateReadOnly,
+    execution_height: u64,
+    peer: &PeerId,
+) -> Result<(), Attempt<Error>> {
+    authenticated_staking_epoch(state, execution_height, Some(peer)).map(drop)
+}
+
 fn ensure_staking_peer_suite(
     state: &mut StateTransaction<'_, '_>,
     lane_id: LaneId,
@@ -1631,7 +1643,7 @@ impl Execute for RegisterPublicLaneCandidate {
             } else {
                 iroha_data_model::consensus::ConsensusKeyRole::Committee
             };
-            super::world::isi::prepare_peer_identity_with_pop(
+            super::world::isi::prepare_staking_peer_identity_with_pop(
                 registration.peer_id.clone(),
                 self.proof_of_possession,
                 Some(key_activation_height),

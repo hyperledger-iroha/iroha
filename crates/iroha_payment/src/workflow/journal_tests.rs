@@ -658,6 +658,89 @@ fn cancellation_drops_bytes_when_the_in_flight_dispatch_admitted_nothing() {
 }
 
 #[test]
+fn undispatched_expiry_is_scoped_to_amx_and_checked_across_replacement() {
+    for kind in [
+        WorkflowKindV1::Dkg,
+        WorkflowKindV1::NativePayment,
+        WorkflowKindV1::AmxRelay,
+    ] {
+        let mut plan = plan();
+        plan.kind = kind;
+        let mut journal = WorkflowJournalV1::new(&plan, &binding(), 1_000_000).unwrap();
+        journal.sequence = 1;
+        for input in [
+            TransactionInputV1::OpenAttempt,
+            TransactionInputV1::BuildStarted,
+            TransactionInputV1::PayloadBuilt {
+                payload: b"payload:0#1".to_vec(),
+            },
+            signed("0#1"),
+        ] {
+            journal.apply_transaction(0, input).unwrap();
+        }
+        let before = journal.clone();
+        let mut standalone = before.steps[0].transaction.clone().unwrap();
+        assert!(
+            standalone
+                .apply(TransactionInputV1::ReconciledExpired, 2)
+                .is_err()
+        );
+        let expiry = journal.apply_transaction(0, TransactionInputV1::ReconciledExpired);
+        if kind != WorkflowKindV1::AmxRelay {
+            assert_eq!(expiry.unwrap_err().code, WorkflowErrorCode::InvalidInput);
+            assert_eq!(journal, before);
+            continue;
+        }
+        assert_eq!(expiry.unwrap(), TransactionStateV1::Rejected);
+        for (dispatches, possible) in [(1, 0), (0, 1), (1, 1)] {
+            let mut invalid = before.clone();
+            let attempt = &mut invalid.steps[0].transaction.as_mut().unwrap().attempts[0];
+            attempt.dispatch_ordinal = dispatches;
+            attempt.possible_admissions = possible;
+            assert!(
+                invalid
+                    .apply_transaction(0, TransactionInputV1::ReconciledExpired)
+                    .is_err()
+            );
+        }
+        // Restoration checks the counters on both the current and the prior slot.
+        for replaced in [false, true] {
+            if replaced {
+                journal
+                    .apply_transaction(0, TransactionInputV1::OpenAttempt)
+                    .unwrap();
+            }
+            let bytes = journal.encode_record().unwrap();
+            assert_eq!(WorkflowJournalV1::decode_record(&bytes).unwrap(), journal);
+            for (dispatches, possible, evidence) in [
+                (1, 0, AttemptEvidenceKindV1::LedgerExpired),
+                (0, 1, AttemptEvidenceKindV1::LedgerExpired),
+                (0, 0, AttemptEvidenceKindV1::LedgerRejected),
+                (0, 0, AttemptEvidenceKindV1::AdmissionRefused),
+            ] {
+                let mut invalid = journal.clone();
+                let attempt = &mut invalid.steps[0].transaction.as_mut().unwrap().attempts[0];
+                attempt.dispatch_ordinal = dispatches;
+                attempt.possible_admissions = possible;
+                attempt.evidence.as_mut().unwrap().kind = evidence;
+                assert!(invalid.validate().is_err());
+            }
+            let mut other = self::journal();
+            other.steps[0].transaction = journal.steps[0].transaction.clone();
+            assert!(other.validate().is_err());
+            assert!(
+                other.steps[0]
+                    .transaction
+                    .as_ref()
+                    .unwrap()
+                    .validate(2)
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn a_refusal_after_a_possible_admission_keeps_the_identity_unknown() {
     let mut journal = journal();
     for input in [
@@ -1046,6 +1129,87 @@ pub(super) fn encode_unchecked(journal: &WorkflowJournalV1) -> Vec<u8> {
         journal: journal.clone(),
     })
     .expect("record")
+}
+
+#[test]
+fn superseded_attempts_require_consistent_refusal_and_dispatch_counts() {
+    let mut original = journal();
+    to_pending(&mut original, 0, "0#1");
+    original
+        .apply_transaction(
+            0,
+            TransactionInputV1::ReconciledRejected {
+                detail: "rejected".to_owned(),
+            },
+        )
+        .unwrap();
+    to_pending(&mut original, 0, "0#2");
+    let bytes = original.encode_record().unwrap();
+    assert_eq!(WorkflowJournalV1::decode_record(&bytes).unwrap(), original);
+
+    for (kind, dispatches, possible) in [
+        (AttemptEvidenceKindV1::AdmissionRefused, 1, 1),
+        (AttemptEvidenceKindV1::AdmissionRefused, 2, 0),
+        (AttemptEvidenceKindV1::LedgerRejected, 0, 0),
+        (AttemptEvidenceKindV1::LedgerExpired, 1, 0),
+        (AttemptEvidenceKindV1::Applied, 1, 1),
+    ] {
+        let mut broken = original.clone();
+        let previous = &mut broken.steps[0].transaction.as_mut().unwrap().attempts[0];
+        previous.evidence.as_mut().unwrap().kind = kind;
+        previous.dispatch_ordinal = dispatches;
+        previous.possible_admissions = possible;
+        // Recompute the digest to isolate structural checks on the old slot.
+        let error = WorkflowJournalV1::decode_record(&encode_unchecked(&broken))
+            .expect_err("a replacement cannot validate inconsistent prior evidence");
+        assert_eq!(error.code, WorkflowErrorCode::StorageCorrupted);
+        assert_eq!(
+            broken.encode_record().unwrap_err().code,
+            WorkflowErrorCode::InvalidInput
+        );
+    }
+}
+
+#[test]
+fn recovery_refuses_a_retransmission_without_a_possible_admission() {
+    let mut current = journal();
+    for input in [
+        TransactionInputV1::OpenAttempt,
+        TransactionInputV1::BuildStarted,
+        TransactionInputV1::PayloadBuilt {
+            payload: b"payload:0#1".to_vec(),
+        },
+        signed("0#1"),
+        TransactionInputV1::DispatchIntent {
+            retransmission_after_exact_absence: false,
+        },
+    ] {
+        current.apply_transaction(0, input).unwrap();
+    }
+    for (state, ordinal) in [
+        (TransactionStateV1::Submitting, 2),
+        (TransactionStateV1::CancelledBeforeSubmission, 1),
+    ] {
+        let op = current.steps[0].transaction.as_ref().unwrap();
+        assert_eq!(op.state, state);
+        assert_eq!(op.attempts[0].possible_admissions, 0);
+        let bytes = current.encode_record().unwrap();
+        assert_eq!(WorkflowJournalV1::decode_record(&bytes).unwrap(), current);
+        let mut broken = current.clone();
+        broken.steps[0].transaction.as_mut().unwrap().attempts[0].dispatch_ordinal = ordinal;
+        assert_eq!(
+            WorkflowJournalV1::decode_record(&encode_unchecked(&broken))
+                .unwrap_err()
+                .code,
+            WorkflowErrorCode::StorageCorrupted
+        );
+        if state == TransactionStateV1::Submitting {
+            assert!(current.request_cancel());
+            current
+                .apply_transaction(0, TransactionInputV1::DispatchNotAdmitted)
+                .unwrap();
+        }
+    }
 }
 
 #[test]

@@ -130,12 +130,11 @@ fn root_census_accepts_the_exact_limit_and_rejects_one_more_row() {
     let rows = std::iter::repeat_n((&id, &value), MAX_RETIREMENT_DEFINITIONS);
     validate_root_definitions(rows.clone()).unwrap();
     let excess = rows.chain(std::iter::once((&id, &value)));
-    let error = validate_root_definitions(excess).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("definition census exceeds capacity")
-    );
+    assert!(matches!(
+        validate_root_definitions(excess),
+        Err(Attempt::Rejected(Error::Invalid(reason)))
+            if reason == "source candidate definition census exceeds capacity"
+    ));
 }
 
 #[test]
@@ -150,12 +149,11 @@ fn compiled_census_verifies_the_last_descriptor() {
     validate_compiled_definitions(&compiled).unwrap();
     let first = compiled.first_key_value().unwrap().1.clone();
     *compiled.last_entry().unwrap().get_mut() = first;
-    let error = validate_compiled_definitions(&compiled).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("differs from its immutable identity")
-    );
+    assert!(matches!(
+        validate_compiled_definitions(&compiled),
+        Err(Attempt::Rejected(Error::Invalid(reason)))
+            if reason == "source candidate descriptor differs from its immutable identity"
+    ));
 }
 
 #[test]

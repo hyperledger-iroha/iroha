@@ -264,6 +264,18 @@ impl EntryBundleReservationTransaction<'_> {
         Ok(EntryBundleOwner { entry_hash, inner })
     }
 
+    /// Inspect a retained entry without cloning its owner. Check the original
+    /// ledger, context and generation even on a hit in the recent binding.
+    pub(crate) fn existing_usage(
+        &self,
+        entry_hash: Hash,
+    ) -> Result<Option<SourceUsage>, ReservationError> {
+        self.bindings
+            .get(&entry_hash)
+            .map(|owner| self.inner.owner_usage(owner))
+            .transpose()
+    }
+
     /// Look up an already-retained invocation without minting execution authority.
     pub(crate) fn existing_entry(
         &self,
@@ -346,6 +358,7 @@ impl EntryBundleReservationTransaction<'_> {
             && self.inner.validate_owner(&owner.inner).is_ok()
     }
 
+    #[cfg(test)]
     /// Exact usage for the complete logical entry across committed/staged fragments.
     pub(crate) fn owner_usage(
         &self,

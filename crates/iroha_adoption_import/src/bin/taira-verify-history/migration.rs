@@ -7,6 +7,12 @@ mod commission;
 mod producer;
 #[path = "readback.rs"]
 mod readback;
+// `taira-cut-run` includes this module tree. It converts the State at A again and repeats the
+// check of the offline money with the signed list.
+#[cfg(feature = "cut-run")]
+pub(crate) use producer::native::node_settings;
+#[cfg(feature = "native-successor")]
+pub(crate) use producer::native::{convert, offline_money};
 // Exercise signed change-set and undo checks in the lightweight verifier tests too.
 #[cfg(all(test, not(feature = "native-successor")))]
 #[path = "migration/producer/native/runtime.rs"]
@@ -14,33 +20,49 @@ mod runtime;
 use super::{
     File, Hash, OpenOptions, Path, Read, Result, SumeragiFinalityProof, Write, digest, proof,
 };
-use iroha_adoption_import::genesis_stakes::{
-    BondedPrincipalV1, GenesisSelfStakeV1, reconcile_genesis_stakes, stage_genesis_stakes,
-};
-use iroha_adoption_import::issued_assets::migration::{IssueMigration, MigratedIssueV1};
+use iroha_adoption_import::OLD_SNAPSHOT_LIMIT;
+use iroha_adoption_import::genesis_stakes::GenesisSelfStakeV1;
+use iroha_adoption_import::issued_assets::migration::MigratedIssueV1;
 use iroha_adoption_import::retained_history::RetainedHistory;
 use iroha_adoption_import::retained_history::producer::{OriginalBuilder, OriginalStore};
-use iroha_adoption_import::transition_consensus::TransitionConsensus;
-use iroha_crypto::{HashOf, Signature};
+use iroha_adoption_import::taira_cut::{
+    AllowedTransactions, CHOICES_FILE, CarriedState, Choices, FACTS_FILE, NamedTransaction,
+    OriginalAddresses, RunBlock, RunFacts, SignedChoices, SourceCut,
+    replaced::{EVIDENCE_FILE, EVIDENCE_LIMIT, Earlier, Programs},
+};
+use iroha_adoption_import::transition_consensus::{SeatObligations, TransitionConsensus};
+use iroha_crypto::Signature;
 use iroha_data_model::sumeragi_finality::taira_history::{
-    TairaHistoryV1, TairaSourceAnchorV1,
+    TairaEncodingBoundaryV1, TairaHistoryV1, TairaSourceAnchorV1,
     migration::{
         FOUNDATION_HEIGHT, TairaMigrationCertificateV1, TairaMigrationEvidenceV1,
         TairaMigrationPlanV1,
     },
 };
 use iroha_data_model::{
-    account::AccountId, parameter::system::ConsensusMode, permission::Permission,
-    sumeragi_finality::pq::TAIRA_CHAIN_ID_V1,
+    account::AccountId, block::SignedBlock, parameter::system::ConsensusMode,
+    permission::Permission, sumeragi_finality::pq::TAIRA_CHAIN_ID_V1,
 };
 use iroha_fs::PrivateDirectory;
 use sha2::{Digest, Sha256};
 use std::io::BufReader;
 
-const HISTORY_LIMIT: usize = 64 << 20;
+/// The files about every transaction and about the consensus records of the old network. They grow
+/// with the chain, so a stranger must not reach their limit before the one of the State.
+const HISTORY_LIMIT: usize = OLD_SNAPSHOT_LIMIT;
+
+/// Rows of the old State without a use in the converted one, as the comparison found them.
+#[cfg(feature = "native-successor")]
+type ArchivedRows = std::collections::BTreeSet<producer::native::inventory::ArchivedRow>;
+/// A build that cannot compare the States has no such row.
+#[cfg(not(feature = "native-successor"))]
+type ArchivedRows = std::collections::BTreeSet<std::convert::Infallible>;
 
 pub(super) fn directory(dir: &Path) -> Result<()> {
-    if !dir.symlink_metadata()?.is_dir() || dir.join("INCOMPLETE").try_exists()? {
+    let found = dir
+        .symlink_metadata()
+        .map_err(|error| format!("{}: {error}", dir.display()))?;
+    if !found.is_dir() || dir.join("INCOMPLETE").try_exists()? {
         return Err("expected complete proof directory".into());
     }
     Ok(())
@@ -200,22 +222,36 @@ fn authenticate(
 const ISSUE_LIMIT: usize = 16 << 20;
 const USAGE: &str = "usage: taira-verify-history --migration ARCHIVE A A_BLOCK A_RESULT RECEIPTS.tsv \
     (stage-history NEW | readback-history RESTORED_DIR NEW | \
-    stage-consensus NEW | stage-stakes PRINCIPALS SHA256 NEW | \
+    stage-consensus NEW | \
     (produce-records|produce-escrow|produce-custody) LOCAL SNAPSHOT_SHA256 INPUT_SHA256 NEW_DIR | \
-    evidence LOCAL NEXT_BLOCK NEXT_RESULT NEW | statement LOCAL NEXT_BLOCK NEXT_RESULT NEW | \
-    assemble LOCAL NEXT_BLOCK NEXT_RESULT SIGNATURES NEW | \
-    boundary LOCAL NEXT_BLOCK NEXT_RESULT CURRENT CERTIFICATE NEW | \
-    ACTION CURRENT_DIR A1_BLOCK A1_RESULT A2_BLOCK A2_RESULT LOCAL_EVIDENCE LOCAL_EVIDENCE_SHA256 TARGET_HISTORY TAIL)\n\
+    (evidence|statement) LOCAL PINS CURRENT NEW | assemble LOCAL PINS CURRENT SIGNATURES NEW | \
+    boundary LOCAL PINS CURRENT CERTIFICATE NEW | \
+    ACTION CURRENT_DIR PINS LOCAL_EVIDENCE LOCAL_EVIDENCE_SHA256 TARGET_HISTORY TAIL)\n\
+    PINS: A1_BLOCK A1_RESULT A2_BLOCK A2_RESULT, the two blocks that this seat's own run made\n\
+    Every command with PINS belongs to operation 4 and needs a build with native-successor.\n\
     ACTION and TAIL: prepare-handoff NEW_SIGNING_BYTES | assemble-handoff SIG1 SIG2 SIG3 SIG4 NEW_CERTIFICATE | verify-handoff CERTIFICATE\n\
     With native-successor, commissioning actions also accept the following arguments.\n\
-    native-boundary-review SNAPSHOT SOURCE_REVIEW_HEX | \
+    native-boundary-review SNAPSHOT SOURCE_REVIEW_HEX SOURCE_REVIEW_SHA256 | \
     commission-source SNAPSHOT_SHA256 NEW_DIR | \
-    commission-runtime-request SNAPSHOT_SHA256 LOCAL PACKAGE NEW_DIR | \
-    commission-runtime-assemble SNAPSHOT_SHA256 LOCAL PACKAGE SIGNATURES NEW_DIR | \
-    commission-author-request SNAPSHOT_SHA256 LOCAL NEW_DIR | \
-    commission-author-verify SNAPSHOT_SHA256 LOCAL APPROVALS NEW_DIR | \
-    commission-request SNAPSHOT_SHA256 LOCAL PACKAGE NEXT_BLOCK NEXT_RESULT NEW_DIR | \
-    commission-approve SNAPSHOT_SHA256 LOCAL PACKAGE NEXT_BLOCK NEXT_RESULT SIGNATURES NEW_DIR";
+    commission-runtime-request SOURCE_REVIEW_SHA256 LOCAL PACKAGE NEW_DIR | \
+    commission-runtime-assemble SOURCE_REVIEW_SHA256 LOCAL PACKAGE SIGNATURES NEW_DIR | \
+    commission-consent-request SOURCE_REVIEW_SHA256 LOCAL PACKAGE FIRST LAST UNTIL_MS NEW_DIR | \
+    commission-consent-assemble SOURCE_REVIEW_SHA256 LOCAL PACKAGE FIRST LAST UNTIL_MS SIGNATURES NEW_DIR | \
+    commission-consent-review SOURCE_REVIEW_SHA256 LOCAL PACKAGE CONSENTS NEW_DIR | \
+    commission-dispositions SOURCE_REVIEW_SHA256 LOCAL PACKAGE NEW_DIR | \
+    commission-lanes SOURCE_REVIEW_SHA256 LOCAL STORE_ROOT LANE_STORES NEW_DIR | \
+    commission-request SOURCE_REVIEW_SHA256 LOCAL PACKAGE NEW_DIR | \
+    commission-approve SOURCE_REVIEW_SHA256 LOCAL PACKAGE SIGNATURES NEW_DIR | \
+    commission-facts SOURCE_REVIEW_SHA256 LOCAL CURRENT_DIR NEW_DIR\n\
+    Order: operation 1 (runtime), 3 (consent), 2 (request, approve), the trial and the run by \
+    taira-cut-run, then operation 4 (facts, assemble-handoff).\n\
+    A later release on the adopted network needs no archive:\n\
+    taira-verify-history --migration \
+    (commission-successor-request RUNNING APPROVAL_SHA256 RUNNING_PACKAGE PACKAGE NEW_DIR | \
+    commission-successor-approve RUNNING APPROVAL_SHA256 RUNNING_PACKAGE PACKAGE SIGNATURES NEW_DIR | \
+    offline-money SNAPSHOT SNAPSHOT_SHA256 | \
+    convert-state [--node-directory FOLDER] ARCHIVE A A_BLOCK A_RESULT SNAPSHOT_DIR LOCAL \
+    RELEASE NODE_CONFIG NEW_DIR [SIGNED_CHOICES])";
 
 fn file_digest(path: &Path, limit: usize) -> Result<[u8; 32]> {
     let mut file = regular(path, limit)?;
@@ -241,159 +277,282 @@ fn file_digest(path: &Path, limit: usize) -> Result<[u8; 32]> {
 }
 
 // LOCAL belongs to a single verifier. The operator independently verifies
-// authorization and release manifests and restores both Worlds in isolation.
+// the signed choices and the release and restores both Worlds in isolation.
 // A certificate never supplies or selects these local pins.
-fn local_evidence(
-    dir: &Path,
-    inventory: &RetainedHistory,
-    consensus: &TransitionConsensus,
-) -> Result<TairaMigrationEvidenceV1> {
-    let evidence = reconcile(dir, inventory, consensus)?;
-    let authorization = file_digest(&dir.join("authorization.norito"), ISSUE_LIMIT)?;
-    let release = file_digest(&dir.join("release.norito"), ISSUE_LIMIT)?;
-    directory(dir)?;
-    Ok(evidence.bind(authorization, release))
+//
+// The choices were signed before the run. The facts say what the run made. Both must belong
+// to this seat's own archive, conversion and snapshot before they become one evidence object.
+struct Local {
+    signed: SignedChoices,
+    facts: RunFacts,
+    evidence: TairaMigrationEvidenceV1,
+    allowed: AllowedTransactions,
 }
 
-// An unsigned reconciliation is never a migration evidence object. Separate
-// the reconciled bytes from the two independently approved file digests.
-#[cfg_attr(feature = "native-successor", derive(norito::Encode, norito::Decode))]
-struct Reconciliation {
-    source_snapshot: [u8; 32],
-    published_source: [u8; 32],
-    monetary_rows: [u8; 32],
-    external_index: [u8; 32],
-    external_receipts: [u8; 32],
-    all_index: [u8; 32],
-    all_receipts: [u8; 32],
-    obligations: [u8; 32],
-    target_snapshot: [u8; 32],
-    published_target: [u8; 32],
-}
-
-impl Reconciliation {
-    fn bind(self, authorization: [u8; 32], release: [u8; 32]) -> TairaMigrationEvidenceV1 {
-        TairaMigrationEvidenceV1 {
-            source_snapshot: self.source_snapshot,
-            published_source: self.published_source,
-            monetary_rows: self.monetary_rows,
-            external_index: self.external_index,
-            external_receipts: self.external_receipts,
-            all_index: self.all_index,
-            all_receipts: self.all_receipts,
-            obligations: self.obligations,
-            target_snapshot: self.target_snapshot,
-            published_target: self.published_target,
-            authorization,
-            release,
-        }
+// Operation 4 checks the offline money of the State at A against the signed choices. Only the
+// node engine reads that State. A build without it refuses, instead of skipping the check.
+fn operation_4(engine: bool) -> Result<()> {
+    if engine {
+        return Ok(());
     }
+    Err("operation 4 needs a build with native-successor, which checks the offline money".into())
 }
 
+const ENGINE: bool = cfg!(feature = "native-successor");
+
+fn local_evidence(dir: &Path, source: &Source) -> Result<Local> {
+    let (carried, ..) = reconcile(dir, &source.inventory, &source.consensus)?;
+    let cut = SourceCut::from_anchor(
+        &source.anchor,
+        source.inventory.commitments(),
+        carried.source_snapshot,
+        &source.consensus.projection_bytes()?,
+    )?;
+    let release = file_digest(&dir.join("release.norito"), ISSUE_LIMIT)?;
+    let mine = signed_evidence(dir, &cut, &carried, release)?;
+    // The four sign the digest of the State at A+1. So every command of operation 4 first opens
+    // that State and compares its contents, and none trusts equal digests alone.
+    #[cfg(feature = "native-successor")]
+    commission::verify_new_state(dir, &cut, &mine)?;
+    directory(dir)?;
+    Ok(mine)
+}
+
+fn signed_evidence(
+    dir: &Path,
+    cut: &SourceCut,
+    carried: &CarriedState,
+    release: [u8; 32],
+) -> Result<Local> {
+    operation_4(ENGINE)?;
+    let signed = read(&dir.join(CHOICES_FILE), ISSUE_LIMIT)
+        .map_err(|error| format!("operation 2 comes first, {CHOICES_FILE}: {error}"))?;
+    let signed = SignedChoices::open(&signed)?;
+    let choices = signed.choices();
+    if choices.source != *cut || choices.carried != *carried || choices.release_sha256 != release {
+        return Err("the signed choices differ from this seat's archive, State or release".into());
+    }
+    // Working choice, owner decision 21. Only the signed rows count here, never a file.
+    #[cfg(feature = "native-successor")]
+    offline_money::check_signed(
+        &read(&dir.join("source.snapshot"), OLD_SNAPSHOT_LIMIT)?,
+        &signed,
+    )?;
+    let facts = read(&dir.join(FACTS_FILE), 4096)
+        .map_err(|error| format!("the run has written no facts, {FACTS_FILE}: {error}"))?;
+    let facts = RunFacts::open(&facts)?;
+    if file_digest(&dir.join("target.snapshot"), OLD_SNAPSHOT_LIMIT)? != facts.target_snapshot
+        || root(dir, "target.world")? != facts.published_target
+    {
+        return Err("the facts of the run name another snapshot or State at A+1".into());
+    }
+    if file_digest(&dir.join("target.context"), OLD_SNAPSHOT_LIMIT)? != facts.target_context {
+        return Err("the facts of the run name another context record of A+1".into());
+    }
+    let evidence = signed.evidence(&facts)?;
+    let allowed = allowed(dir, signed.choices())?;
+    Ok(Local {
+        signed,
+        facts,
+        evidence,
+        allowed,
+    })
+}
+
+/// The transactions that may stand in A+1 and in A+2, from the signed choices and from every
+/// earlier link in the folder of this seat. The chain is checked here, link by link.
+fn allowed(dir: &Path, choices: &Choices) -> Result<AllowedTransactions> {
+    let descriptor = read(&dir.join("release.norito"), ISSUE_LIMIT)?;
+    let evidence = read(&dir.join(EVIDENCE_FILE), EVIDENCE_LIMIT)
+        .map_err(|error| format!("{EVIDENCE_FILE}: {error}"))?;
+    let programs = Programs {
+        descriptor: &descriptor,
+        evidence: &evidence,
+    };
+    let earlier = Earlier::read(&PrivateDirectory::open(dir)?)?;
+    Ok(AllowedTransactions::of(choices, programs, &earlier)?)
+}
+
+fn root(dir: &Path, name: &str) -> Result<[u8; 32]> {
+    read(&dir.join(name), 32)?
+        .try_into()
+        .map_err(|_| "expected a 32-byte published World root".into())
+}
+
+// Hash and result of A+1 and A+2, selected by the operator from this seat's own run.
+fn pins(args: &[String]) -> Result<[([u8; 32], [u8; 32]); 2]> {
+    let [first, first_result, second, second_result] = args else {
+        return Err(USAGE.into());
+    };
+    Ok([
+        (digest(first)?, digest(first_result)?),
+        (digest(second)?, digest(second_result)?),
+    ])
+}
+
+fn check_pins(facts: &RunFacts, pins: [([u8; 32], [u8; 32]); 2]) -> Result<()> {
+    if [facts.first, facts.second].map(|made| (made.block, made.result)) != pins {
+        return Err("the facts of the run differ from the independently selected pins".into());
+    }
+    Ok(())
+}
+
+/// Require that one certified new block is the reported one and carries what the four chose.
+/// Returns its transaction, and which choices named it.
+///
+/// The votes do not compare a block with the signed choices: any valid transaction makes an
+/// ordinary block. So a run that did not follow the choices is found here, before anyone signs.
+/// The block is final, so the transaction of an earlier link of the chain is right too.
+fn check_made(
+    block: &SignedBlock,
+    result: [u8; 32],
+    reported: RunBlock,
+    allowed: &AllowedTransactions,
+) -> Result<NamedTransaction> {
+    let made = RunBlock {
+        height: block.header().height().get(),
+        block: Hash::from(block.header().hash()).into(),
+        result,
+    };
+    if made != reported {
+        return Err("a certified new block differs from the facts of the run".into());
+    }
+    Ok(allowed.carried_by(block)?)
+}
+
+/// What both certified blocks prove.
+struct Certified {
+    plan: TairaMigrationPlanV1,
+    boundary: TairaEncodingBoundaryV1,
+    /// The transactions of A+1 and A+2.
+    carried: [NamedTransaction; 2],
+}
+
+/// The transaction of each new block in plain words. The signed values fix it only by digests
+/// that nobody can read: the hash of the block covers what the transaction says, and the
+/// certified result covers the complete block with every signature in it.
+fn carried_lines(carried: &[NamedTransaction; 2]) -> Vec<String> {
+    carried.iter().flat_map(NamedTransaction::lines).collect()
+}
+
+/// Read both certified blocks. Require that they are exactly the blocks in the facts, that each
+/// one carries a transaction that the four chose for it, no other one and no lane merge, and
+/// that the statement repeats the signed choices.
+fn certified(source: &Source, current: &Path, local: &Local) -> Result<Certified> {
+    directory(current)?;
+    let last = source.anchor.height();
+    let first = proof(current, last + 1)?;
+    let second = proof(current, last + 2)?;
+    source.consensus.verify_successors(&first, &second)?;
+    let mut history = source.before_last.clone();
+    history.advance_with_source_anchor(&source.tip)?;
+    let mut made = |proof: &SumeragiFinalityProof, reported: RunBlock| -> Result<_> {
+        let decision = history.advance_current(proof)?;
+        let result = decision.result().0;
+        check_made(decision.block(), result, reported, &local.allowed)
+    };
+    let carried = [
+        made(&first, local.facts.first)?,
+        made(&second, local.facts.second)?,
+    ];
+    // This checks the parents, the published roots and the hash and result of A+2 again.
+    let (plan, boundary) = TairaMigrationPlanV1::prepare_handoff(
+        &source.before_last,
+        &source.tip,
+        &first,
+        &second,
+        local.evidence,
+    )?;
+    // The seat signer repeats this comparison before it opens the key.
+    local.signed.check_statement(&plan)?;
+    directory(current)?;
+    Ok(Certified {
+        plan,
+        boundary,
+        carried,
+    })
+}
+
+/// Read both complete States at A from the private folder and compare them. Return what the
+/// conversion carries over, and the counts of the comparison in plain words.
+///
+/// Every command of operation 2 and of operation 4 goes through here. The two digests about
+/// money and obligations come from the comparison itself. No prepared file supplies a row, so
+/// none can be copied, forgotten or exchanged. The value names no block after A: the choices
+/// are signed before one exists.
 fn reconcile(
     dir: &Path,
     inventory: &RetainedHistory,
     consensus: &TransitionConsensus,
-) -> Result<Reconciliation> {
+) -> Result<(CarriedState, Vec<String>, ArchivedRows)> {
     directory(dir)?;
-    // Every path that uses a migration statement must reconstruct the local
-    // obligations, including the exact archive-derived NPoS projection.
-    if read(&dir.join("pre-execution-npos.norito"), HISTORY_LIMIT)?
-        != consensus.projection_bytes()?
-    {
+    // Two facts of the archive. The files let the operator review them, and a stale one is
+    // found here.
+    let npos = consensus.projection_bytes()?;
+    if read(&dir.join("pre-execution-npos.norito"), HISTORY_LIMIT)? != npos {
         return Err("pre-execution consensus records differ from archive".into());
     }
     inventory.verify_readback(&read(&dir.join("target-history.norito"), HISTORY_LIMIT)?)?;
-    let rows = read(&dir.join("source-issue.norito"), ISSUE_LIMIT)?;
-    let target = read(&dir.join("target-issue.norito"), ISSUE_LIMIT)?;
-    let issue: MigratedIssueV1 =
-        norito::decode_canonical_with_limits(&rows, norito::canonical_decode_limits(rows.len()))?;
-    let target_issue: MigratedIssueV1 = norito::decode_canonical_with_limits(
-        &target,
-        norito::canonical_decode_limits(target.len()),
+    let found = compared(
+        dir,
+        inventory.commitments(),
+        &consensus.obligations()?,
+        &npos,
     )?;
-    let monetary_rows = IssueMigration::from_projection(&issue)?.compare(&target_issue)?;
-    if norito::encode_canonical(&issue)? != rows || target != rows {
-        return Err("noncanonical issue inventory".into());
-    }
-    for (name, expected) in [
-        ("movements", issue.controls.movements),
-        ("authorities", issue.controls.authorities),
-        ("wallet-rows", issue.controls.wallet_rows),
-        ("wallet-actions", issue.controls.wallet_actions),
-    ] {
-        for side in ["source", "target"] {
-            if file_digest(&dir.join(format!("{side}-{name}.bin")), HISTORY_LIMIT)? != expected {
-                return Err("local retained control data differs".into());
-            }
-        }
-    }
-    let [external_index, external_receipts, all_index, all_receipts] = inventory.commitments();
-    let root = |name: &str| -> Result<[u8; 32]> {
-        read(&dir.join(name), 32)?
-            .try_into()
-            .map_err(|_| "expected a 32-byte published World root".into())
-    };
-    let evidence = Reconciliation {
-        source_snapshot: file_digest(&dir.join("source.snapshot"), 1 << 30)?,
-        target_snapshot: file_digest(&dir.join("target.snapshot"), 1 << 30)?,
-        published_source: root("source.world")?,
-        published_target: root("target.world")?,
-        monetary_rows,
-        external_index,
-        external_receipts,
-        all_index,
-        all_receipts,
-        obligations: obligations(dir, &issue, consensus)?,
-    };
     directory(dir)?;
-    Ok(evidence)
+    Ok(found)
 }
 
-// Reconstruct the liability start for each independently authenticated genesis
-// principal. The target export includes the actual current stake-share lots.
-fn obligations(
+/// The comparison of both States, with what only the archive knows as arguments. The lines are
+/// for a person. The rows are those that the converted State does not hold or keeps without a use.
+#[cfg(feature = "native-successor")]
+fn compared(
     dir: &Path,
-    issue: &MigratedIssueV1,
-    consensus: &TransitionConsensus,
-) -> Result<[u8; 32]> {
-    let registrations = read(&dir.join("source-principals.norito"), ISSUE_LIMIT)?;
-    let source: Vec<GenesisSelfStakeV1> = norito::decode_canonical_with_limits(
-        &registrations,
-        norito::canonical_decode_limits(registrations.len()),
+    history: [[u8; 32]; 4],
+    required: &SeatObligations,
+    npos: &[u8],
+) -> Result<(CarriedState, Vec<String>, ArchivedRows)> {
+    // Each file is read once, so its SHA-256 belongs to exactly the bytes that are compared.
+    // `verify_target` reads both files again and requires the same two values.
+    let state = |name: &str| {
+        read(&dir.join(name), OLD_SNAPSHOT_LIMIT)
+            .map_err(|error| format!("a State at A, {name}: {error}"))
+    };
+    let source = state("source.snapshot")?;
+    let target = state("converted.snapshot")?;
+    let rows = producer::native::inventory::compare(
+        std::str::from_utf8(&source)?,
+        std::str::from_utf8(&target)?,
+        required,
+        npos,
     )?;
-    let stakes = read(&dir.join("target-stakes.norito"), ISSUE_LIMIT)?;
-    let target: Vec<BondedPrincipalV1> = norito::decode_canonical_with_limits(
-        &stakes,
-        norito::canonical_decode_limits(stakes.len()),
-    )?;
-    reconcile_genesis_stakes(&source, &consensus.obligations()?, &target)?;
-    let grants = read(&dir.join("source-grants.norito"), ISSUE_LIMIT)?;
-    let permissions: Vec<(AccountId, Permission)> = norito::decode_canonical_with_limits(
-        &grants,
-        norito::canonical_decode_limits(grants.len()),
-    )?;
-    if permissions.is_empty()
-        || permissions.windows(2).any(|w| w[0] >= w[1])
-        || permissions
-            .iter()
-            .any(|(id, _)| !issue.accounts.iter().any(|a| &a.account == id))
-        || read(&dir.join("target-grants.norito"), ISSUE_LIMIT)? != grants
-        || norito::encode_canonical(&permissions)? != grants
-        || norito::encode_canonical(&source)? != registrations
-        || norito::encode_canonical(&target)? != stakes
-    {
-        return Err("invalid financial obligations or grant read-back".into());
-    }
-    Ok(Sha256::new()
-        .chain_update(b"iroha:taira:monetary-obligations:v1\0")
-        .chain_update(issue.controls.digest()?)
-        .chain_update(Sha256::digest(&grants))
-        .chain_update(Sha256::digest(&registrations))
-        .chain_update(Sha256::digest(&stakes))
-        .chain_update(Sha256::digest(consensus.projection_bytes()?))
-        .finalize()
-        .into())
+    let [external_index, external_receipts, all_index, all_receipts] = history;
+    Ok((
+        CarriedState {
+            source_snapshot: Sha256::digest(&source).into(),
+            converted_state: Sha256::digest(&target).into(),
+            published_source: root(dir, "source.world")?,
+            monetary_rows: rows.money,
+            external_index,
+            external_receipts,
+            all_index,
+            all_receipts,
+            obligations: rows.obligations,
+        },
+        rows.lines,
+        rows.archived,
+    ))
+}
+
+/// Only the full build can read both States. Without it no value exists that a seat could sign.
+#[cfg(not(feature = "native-successor"))]
+fn compared(
+    _dir: &Path,
+    _history: [[u8; 32]; 4],
+    _required: &SeatObligations,
+    _npos: &[u8],
+) -> Result<(CarriedState, Vec<String>, ArchivedRows)> {
+    Err("the comparison of both States needs a build with native-successor".into())
 }
 
 // Statements always follow the finalizing committee of A. Neither names nor
@@ -471,8 +630,7 @@ impl<'a> Action<'a> {
 // Every independent digest is required, including the separate BLS decisions.
 struct Handoff<'a> {
     current: &'a Path,
-    block: [[u8; 32]; 2],
-    result: [[u8; 32]; 2],
+    pins: [([u8; 32], [u8; 32]); 2],
     evidence: &'a Path,
     evidence_digest: [u8; 32],
     readback: &'a Path,
@@ -481,24 +639,16 @@ struct Handoff<'a> {
 
 impl<'a> Handoff<'a> {
     fn parse(action: &str, args: &'a [String]) -> Result<Self> {
-        let [
-            current,
-            first,
-            first_result,
-            next,
-            next_result,
-            evidence,
-            pin,
-            readback,
-            tail @ ..,
-        ] = args
-        else {
+        let [current, rest @ ..] = args else {
+            return Err(USAGE.into());
+        };
+        let (made, rest) = rest.split_at_checked(4).ok_or(USAGE)?;
+        let [evidence, pin, readback, tail @ ..] = rest else {
             return Err(USAGE.into());
         };
         Ok(Self {
             current: Path::new(current),
-            block: [digest(first)?, digest(next)?],
-            result: [digest(first_result)?, digest(next_result)?],
+            pins: pins(made)?,
             evidence: Path::new(evidence),
             evidence_digest: digest(pin)?,
             readback: Path::new(readback),
@@ -591,12 +741,18 @@ impl<'a> Handoff<'a> {
         let last = source.anchor.height();
         self.check_paths(archive, last)?;
         let supplied = self.local_evidence(source.inventory.commitments())?;
-        let local = local_evidence(self.export_dir()?, &source.inventory, &source.consensus)?;
+        let Local {
+            facts,
+            evidence: local,
+            allowed,
+            ..
+        } = local_evidence(self.export_dir()?, &source)?;
         if supplied != local {
             return Err(
                 "pinned migration evidence differs from the independent local export".into(),
             );
         }
+        check_pins(&facts, self.pins)?;
         let first = proof(self.current, last + 1)?;
         let second = proof(self.current, last + 2)?;
         source.consensus.verify_successors(&first, &second)?;
@@ -607,12 +763,15 @@ impl<'a> Handoff<'a> {
         let a1 = history.advance_current(&first)?;
         let a2 = history.advance_current(&second)?;
         a2.verify_immediate_global_successor_of(&a1, anchor.network_id(), TAIRA_CHAIN_ID_V1)?;
+        let reported = [facts.first, facts.second];
+        let mut carried = Vec::new();
         for (i, decision) in [&a1, &a2].into_iter().enumerate() {
-            if <[u8; 32]>::from(Hash::from(decision.header().hash())) != self.block[i]
-                || decision.result().0 != self.result[i]
-            {
+            let made: [u8; 32] = Hash::from(decision.header().hash()).into();
+            if (made, decision.result().0) != self.pins[i] {
                 return Err("current decision differs from independently selected pins".into());
             }
+            let named = check_made(decision.block(), decision.result().0, reported[i], &allowed)?;
+            carried.extend(named.lines());
             let outcome = &decision.commitment().schedule;
             if outcome.current.mode != ConsensusMode::Npos
                 || outcome
@@ -629,6 +788,8 @@ impl<'a> Handoff<'a> {
         {
             return Err("successor or published World differs from the migration cut".into());
         }
+        // Two seats could hold different valid blocks A+2. The statement names exactly one.
+        local.check_successor(a2.header().hash(), a2.result().0)?;
         let plan =
             TairaMigrationPlanV1::prepare(&anchor, a1.header().hash(), a1.result().0, local)?;
         self.check_paths(archive, last)?;
@@ -636,6 +797,7 @@ impl<'a> Handoff<'a> {
             Action::Prepare(output) => {
                 let bytes = plan.signing_bytes()?;
                 publish(output, &bytes)?;
+                println!("{}", carried.join("\n"));
                 println!(
                     "statement_sha256={} signed=false verified_handoff=false installed=false",
                     hex::encode(Sha256::digest(&bytes))
@@ -662,6 +824,7 @@ impl<'a> Handoff<'a> {
         if let Action::Assemble(_, output) = self.action {
             publish(output, &certificate)?;
         }
+        println!("{}", carried.join("\n"));
         println!(
             "verified_handoff=true last_archived={last} current_through={} boundary_sha256={} installed=false",
             last + 2,
@@ -678,20 +841,59 @@ fn signatures(dir: &Path) -> Result<[Signature; 4]> {
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
+    command(args, &OriginalAddresses::enter())
+}
+
+/// Every command reads, compares or prints account IDs of the original network, so none can be
+/// called without the form of that network.
+fn command(args: &[String], addresses: &OriginalAddresses) -> Result<()> {
     #[cfg(feature = "native-successor")]
-    if let [flag, donor, review] = args
+    if let [flag, donor, review, pin] = args
         && flag == "native-boundary-review"
     {
-        let report = commission::review_boundary(Path::new(donor), review)
+        let report = commission::review_boundary(Path::new(donor), review, pin)
             .map_err(|code| format!("boundary_refused={code}"))?;
         println!("{report}");
         return Ok(());
     }
     #[cfg(feature = "native-successor")]
     if let [flag, rest @ ..] = args
+        && commission::accepts_successor(flag, rest.len())
+    {
+        return commission::run_successor(flag, rest);
+    }
+    #[cfg(feature = "native-successor")]
+    if let [flag, rest @ ..] = args
         && matches!(flag.as_str(), "native-components" | "native-state")
     {
         return producer::native::run(rest, flag == "native-state");
+    }
+    #[cfg(feature = "native-successor")]
+    if let [flag, rest @ ..] = args
+        && flag == "address-table"
+    {
+        return producer::native::address_table::run(rest);
+    }
+    #[cfg(feature = "native-successor")]
+    if let [flag, rest @ ..] = args
+        && flag == "offline-money"
+    {
+        return offline_money::run(rest);
+    }
+    #[cfg(feature = "native-successor")]
+    if let [flag, rest @ ..] = args
+        && flag == "convert-state"
+    {
+        // Each seat compares this line with the row of this program in the build record, because
+        // the validators sign the values that follow.
+        let program = iroha_adoption_import::taira_cut::release::own_program()?;
+        println!("program_sha256={}", hex::encode(program));
+        return convert::run(rest);
+    }
+    if let [flag, rest @ ..] = args
+        && flag == "lane-table"
+    {
+        return producer::lane_table::run(rest);
     }
     let [root, height, hash, result, table, action, options @ ..] = args else {
         return Err(USAGE.into());
@@ -727,25 +929,34 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     ) {
         let pins = Handoff::parse(action, options)?;
         pins.preflight(archive, last)?;
+        operation_4(ENGINE)?;
         return pins.run(archive, load(false, None)?);
     }
     let (output, extras) = options.split_last().ok_or(USAGE)?;
     #[cfg(feature = "native-successor")]
     let commissioning = commission::accepts(action, extras.len());
     #[cfg(not(feature = "native-successor"))]
-    let commissioning = false;
+    let commissioning = {
+        // Only the commissioning passes the value on.
+        let _ = addresses;
+        false
+    };
     if !commissioning
         && !matches!(
             (action.as_str(), extras.len()),
             ("stage-history" | "stage-consensus", 0)
                 | ("produce-records" | "produce-escrow" | "produce-custody", 3)
-                | ("stage-stakes", 2)
-                | ("statement" | "evidence", 3)
-                | ("assemble", 4)
-                | ("boundary", 5)
+                | ("statement" | "evidence", 6)
+                | ("assemble" | "boundary", 7)
         )
     {
         return Err(USAGE.into());
+    }
+    if matches!(
+        action.as_str(),
+        "statement" | "evidence" | "assemble" | "boundary"
+    ) {
+        operation_4(ENGINE)?;
     }
     if last <= FOUNDATION_HEIGHT {
         return Err("selected height does not follow the original foundation".into());
@@ -792,7 +1003,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     }
     #[cfg(feature = "native-successor")]
     if commissioning {
-        return commission::run(&source, action, extras, path);
+        return commission::run(&source, archive, action, extras, path, addresses);
     }
     if action == "stage-history" {
         publish(path, &inventory.to_bytes()?)?;
@@ -806,76 +1017,40 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         );
         return Ok(());
     }
-    if action == "stage-stakes" {
-        let [registrations, pin] = extras else {
-            return Err(USAGE.into());
-        };
-        let raw = read(Path::new(registrations), ISSUE_LIMIT)?;
-        if <[u8; 32]>::from(Sha256::digest(&raw)) != digest(pin)? {
-            return Err(
-                "genesis principal export differs from the independently authenticated pin".into(),
-            );
-        }
-        let registered: Vec<GenesisSelfStakeV1> =
-            norito::decode_canonical_with_limits(&raw, norito::canonical_decode_limits(raw.len()))?;
-        if norito::encode_canonical(&registered)? != raw {
-            return Err("noncanonical registration export".into());
-        }
-        let image = stage_genesis_stakes(&registered, &obligations)?;
-        let staged = norito::encode_canonical(&image)?;
-        publish(path, &staged)?;
-        let check = read(path, ISSUE_LIMIT)?;
-        let decoded: Vec<BondedPrincipalV1> = norito::decode_canonical_with_limits(
-            &check,
-            norito::canonical_decode_limits(check.len()),
-        )?;
-        reconcile_genesis_stakes(&registered, &obligations, &decoded)?;
-        println!(
-            "stakes={} sha256={}",
-            image.len(),
-            hex::encode(Sha256::digest(&check))
-        );
-        return Ok(());
-    }
     if action == "stage-consensus" {
         let npos = consensus.projection_bytes()?;
         publish(path, &npos)?;
         println!("consensus_sha256={}", hex::encode(Sha256::digest(&npos)));
         return Ok(());
     }
-    let [local, block, execution, inputs @ ..] = extras else {
+    let [local, rest @ ..] = extras else {
+        return Err(USAGE.into());
+    };
+    let (made, rest) = rest.split_at_checked(4).ok_or(USAGE)?;
+    let [current, inputs @ ..] = rest else {
         return Err(USAGE.into());
     };
     let local = Path::new(local);
-    let evidence = local_evidence(local, inventory, consensus)?;
-    let hash = Hash::from_marked_bytes(digest(block)?).ok_or("invalid block hash marker")?;
-    let current = HashOf::from_untyped_unchecked(hash);
-    let result = digest(execution)?;
-    let plan = TairaMigrationPlanV1::prepare(&source.anchor, current, result, evidence)?;
+    let current = Path::new(current);
+    directory(current)?;
+    if current.canonicalize()? == archive.canonicalize()? {
+        return Err("expected a separate current proof source".into());
+    }
+    // Every one of these artifacts comes from both certified blocks, not only from the facts.
+    let mine = local_evidence(local, &source)?;
+    check_pins(&mine.facts, pins(made)?)?;
+    let Certified {
+        plan,
+        boundary,
+        carried,
+    } = certified(&source, current, &mine)?;
     let bytes = match (action.as_str(), inputs) {
-        ("evidence", []) => norito::encode_canonical(&evidence)?,
+        ("evidence", []) => norito::encode_canonical(&mine.evidence)?,
         ("statement", []) => plan.signing_bytes()?,
         ("assemble", [dir]) => plan.assemble(signatures(Path::new(dir))?)?.to_bytes()?,
-        ("boundary", [dir, cert]) => {
-            let here = Path::new(dir);
-            directory(here)?;
-            if here.canonicalize()? == archive.canonicalize()? {
-                return Err("expected a separate current proof source".into());
-            }
+        ("boundary", [cert]) => {
             let certificate = read(Path::new(cert), 8192)?;
             TairaMigrationCertificateV1::verify_bytes(&certificate, &plan)?;
-            let first = proof(here, last + 1)?;
-            let second = proof(here, last + 2)?;
-            consensus.verify_successors(&first, &second)?;
-            let boundary = TairaMigrationCertificateV1::verify_handoff(
-                &certificate,
-                &source.before_last,
-                &source.tip,
-                &first,
-                &second,
-                evidence,
-            )?;
-            directory(here)?;
             norito::encode_canonical(&boundary)?
         }
         _ => return Err(USAGE.into()),
@@ -883,6 +1058,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     directory(archive)?;
     directory(local)?;
     publish(path, &bytes)?;
+    println!("{}", carried_lines(&carried).join("\n"));
     println!(
         "height={last} artifact={action} sha256={}",
         hex::encode(Sha256::digest(bytes))
@@ -890,9 +1066,14 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, feature = "native-successor"))]
+#[path = "migration/compared_tests.rs"]
+mod compared_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroha_crypto::HashOf;
     use std::fs;
 
     fn args(root: &Path) -> Vec<String> {
@@ -1066,8 +1247,7 @@ mod tests {
         let mut valid = args(Path::new("."));
         assert!(Handoff::parse("verify-handoff", &valid[..8]).is_err());
         let p = Handoff::parse("verify-handoff", &valid).unwrap();
-        assert_eq!(p.block, [[1; 32], [3; 32]]);
-        assert_eq!(p.result, [[2; 32], [4; 32]]);
+        assert_eq!(p.pins, [([1; 32], [2; 32]), ([3; 32], [4; 32])]);
         valid[6].pop();
         assert!(Handoff::parse("verify-handoff", &valid).is_err());
         let mut base = ["a", "5528", "b", "r", "t", "verify-handoff"].map(String::from);
@@ -1101,6 +1281,85 @@ mod tests {
         );
         fs::write(check.current.join("INCOMPLETE"), []).unwrap();
         assert!(check.check_paths(&archive, FOUNDATION_HEIGHT + 1).is_err());
+    }
+
+    /// The lightweight build cannot check the offline money, so it refuses instead of leaving
+    /// the check out. The full build gets past this point and misses the archive.
+    #[test]
+    fn operation_4_needs_the_build_that_checks_the_offline_money() {
+        operation_4(true).unwrap();
+        let refusal = operation_4(false).unwrap_err().to_string();
+        assert!(refusal.contains("native-successor"));
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("archive");
+        fs::create_dir(&archive).unwrap();
+        let path = |name| tmp.path().join(name).to_str().unwrap().to_owned();
+        let command = |action: &str, inputs: &[String]| {
+            let mut command = vec![
+                path("archive"),
+                "5528".into(),
+                "01".repeat(32),
+                "02".repeat(32),
+                path("receipts.tsv"),
+                action.to_owned(),
+            ];
+            command.extend_from_slice(inputs);
+            run(&command).unwrap_err().to_string()
+        };
+        let mut inputs = vec![path("local")];
+        inputs.extend((3..7).map(|pin| format!("{pin:02}").repeat(32)));
+        inputs.extend([path("current"), path("new")]);
+        let mut longer = inputs.clone();
+        longer.insert(6, path("more"));
+        for (action, inputs) in [
+            ("evidence", &inputs),
+            ("statement", &inputs),
+            ("assemble", &longer),
+            ("boundary", &longer),
+        ] {
+            let said = command(action, inputs);
+            assert_eq!(said == refusal, !ENGINE, "{action}: {said}");
+            assert_ne!(said, USAGE);
+            // Without the folder of the certified blocks no command starts at all.
+            let mut short = inputs.clone();
+            short.remove(5);
+            assert_eq!(command(action, &short), USAGE);
+        }
+        assert!(!tmp.path().join("new").exists());
+
+        // The same for the three commands that end the operation, with inputs of the right form.
+        let mut options = args(tmp.path());
+        fs::create_dir(&options[0]).unwrap();
+        for height in [5529, 5530] {
+            fs::write(Path::new(&options[0]).join(format!("{height}.norito")), [1]).unwrap();
+        }
+        for name in [
+            "local.norito",
+            "target-history.norito",
+            "pre-execution-npos.norito",
+        ] {
+            fs::write(tmp.path().join(name), [1]).unwrap();
+        }
+        options[6] = hex::encode(Sha256::digest([1]));
+        let said = command("prepare-handoff", &options);
+        assert_eq!(said == refusal, !ENGINE, "{said}");
+        assert!(!Path::new(&options[8]).exists());
+    }
+
+    /// The lightweight build cannot read a State. It refuses instead of taking the two digests
+    /// from anywhere else. The full build looks for the first State.
+    #[test]
+    fn the_comparison_of_both_states_needs_the_full_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let said = compared(tmp.path(), [[1; 32]; 4], &SeatObligations::default(), &[1])
+            .unwrap_err()
+            .to_string();
+        let expected = if ENGINE {
+            "a State at A, source.snapshot: "
+        } else {
+            "the comparison of both States needs a build with native-successor"
+        };
+        assert!(said.starts_with(expected), "{said}");
     }
 
     #[test]
@@ -1187,6 +1446,11 @@ mod tests {
             release: [10; 32],
             target_snapshot: [11; 32],
             published_target: [12; 32],
+            target_context: [16; 32],
+            successor_block: HashOf::from_untyped_unchecked(Hash::prehashed([13; 32])),
+            successor_result: [14; 32],
+            reservations_count: 87,
+            reservations_sha256: [15; 32],
         };
         let mut bytes = norito::encode_canonical(&evidence).unwrap();
         let roots = [[4; 32], [5; 32], [6; 32], [7; 32]];

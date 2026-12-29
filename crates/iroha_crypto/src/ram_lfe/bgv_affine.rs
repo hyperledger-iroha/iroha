@@ -9,6 +9,8 @@
 //! The single-key opener accepts only the result of the policy-bound evaluator.
 //! It checks the generated key relation, bounded decryption phase and full
 //! plaintext locally before committing the 64 padded slots for derivation.
+//! The client prover can borrow fresh encryption coins inside the local
+//! encryption callback. Neither the evaluator nor the ciphertext retains them.
 //! Local policy binding checks the exact public key and evaluation key bytes.
 //! It cannot prove key or input well-formedness, prove normalization, sanitize noise,
 //! establish circuit privacy or complete bounded/refresh evaluation. In
@@ -638,6 +640,19 @@ impl RamLfeBgvAffinePlanV1 {
         Ok(commitment)
     }
 
+    fn prepare_input(
+        &self,
+        policy: &RamLfePolicyV1,
+        profile: &BgvProfile,
+        public: &PublicKey,
+        input: &RamLfeReferenceInputV1,
+    ) -> Result<(RamLfePolicyCommitmentV1, Plaintext), RamLfeBgvAffineFunctionErrorV1> {
+        let policy = self.bind_encryption_key(policy, profile, public)?;
+        let encoding = SlotEncoding::new(profile, self.input.plaintext_precision())
+            .map_err(RamLfeBgvInputErrorV1::from)?;
+        Ok((policy, pack_reference_input(profile, &encoding, input)?))
+    }
+
     /// Pack the admitted bytes, encrypt with fresh OS entropy and switch to
     /// this plan's source level. Requires only public material and local input.
     ///
@@ -651,10 +666,7 @@ impl RamLfeBgvAffinePlanV1 {
         public: &PublicKey,
         input: &RamLfeReferenceInputV1,
     ) -> Result<RamLfeBgvAffineInputV1, RamLfeBgvAffineFunctionErrorV1> {
-        let policy = self.bind_encryption_key(policy, profile, public)?;
-        let encoding = SlotEncoding::new(profile, self.input.plaintext_precision())
-            .map_err(RamLfeBgvInputErrorV1::from)?;
-        let plaintext = pack_reference_input(profile, &encoding, input)?;
+        let (policy, plaintext) = self.prepare_input(policy, profile, public, input)?;
         let encrypted = public
             .encrypt(profile, &plaintext)
             .map_err(RamLfeBgvInputErrorV1::from)?;
@@ -670,6 +682,48 @@ impl RamLfeBgvAffinePlanV1 {
             return Err(RamLfeBgvAffineErrorV1::InputShape.into());
         }
         Ok(RamLfeBgvAffineInputV1 { policy, ciphertext })
+    }
+
+    /// Encrypt a canonical input for [the affine proof schedule](Self::for_proof).
+    ///
+    /// The trusted client prover borrows the exact policy-bound ciphertext,
+    /// ternary mask and both error polynomials from this encryption. The
+    /// callback must keep the coins private and erase its own staging buffers.
+    /// The encrypted input retains no coins. A fallible prover returns its
+    /// own result as `T`, which the caller must check before submission.
+    ///
+    /// # Errors
+    /// Rejects a packed schedule, non-fresh input shape, foreign profile
+    /// or key, encoding error or encryption failure before invoking the prover.
+    pub fn encrypt_for_proof<T>(
+        &self,
+        policy: &RamLfePolicyV1,
+        profile: &BgvProfile,
+        public: &PublicKey,
+        input: &RamLfeReferenceInputV1,
+        prove: impl FnOnce(&RamLfeBgvAffineInputV1, &[i64], &[i64], &[i64]) -> T,
+    ) -> Result<(RamLfeBgvAffineInputV1, T), RamLfeBgvAffineFunctionErrorV1> {
+        if !matches!(self.schedule, AffineSchedule::Proof(_)) {
+            return Err(RamLfeBgvAffineErrorV1::ScheduleMismatch.into());
+        }
+        Self::require_review_parameters(profile)?;
+        let fresh = profile
+            .plan_fresh(profile.master_plaintext())
+            .map_err(RamLfeBgvInputErrorV1::from)?;
+        if self.input != fresh {
+            return Err(RamLfeBgvAffineErrorV1::InputShape.into());
+        }
+        let (policy, plaintext) = self.prepare_input(policy, profile, public, input)?;
+        public
+            .encrypt_for_proof(profile, &plaintext, |ciphertext, mask, error0, error1| {
+                if ciphertext.shape() != self.input {
+                    return Err(RamLfeBgvAffineErrorV1::InputShape.into());
+                }
+                let encrypted = RamLfeBgvAffineInputV1 { policy, ciphertext };
+                let result = prove(&encrypted, mask, error0, error1);
+                Ok((encrypted, result))
+            })
+            .map_err(RamLfeBgvInputErrorV1::from)?
     }
 }
 

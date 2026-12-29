@@ -125,7 +125,8 @@ def profile (s : State) (b : Bytes) : Profile :=
       s.runtime.selection.active.any (s.runtime.activates .lifecycle) then .lifecycle else .abiV1
 
 /-- The common header binds the selected host policy. Only a ZK trace declares a
-positive bound. Static admission also authenticates an upgrade's predecessor. -/
+positive bound. Upgrades authenticate both current-format artifacts. A retained
+predecessor with an exact retired stamp is recognized only for replacement. -/
 def State.admit (s : State) (p : Profile) (b : Bytes) : Option Verified := do
   guard (s.verify.advertisedHash b == some (s.runtime.abiHash p))
   let v ← s.verify.artifact p s.budget b

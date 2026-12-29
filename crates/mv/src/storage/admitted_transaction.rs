@@ -75,7 +75,9 @@ where
     /// original parent roots and preserves the parent's previous dirty state.
     /// Both checkpoints advance their prepaid generations here. Only the
     /// rollback cuts, touch set and cleanup guard wait for the first attempted edit.
-    #[inline]
+    // Construct into the wide caller's slots. Returning the pair through
+    // a separate call copies both full checkpoint records for every field.
+    #[inline(always)]
     pub fn try_transaction_admitted(
         &mut self,
     ) -> Result<Transaction<'_, K, V, Prepaid<P>>, AdmittedStorageError> {
@@ -368,14 +370,8 @@ where
             // edited children, keep the pair poisoned through count overflow.
             let failed = parent.take().expect("original admitted parent");
             *failed = true;
-            self.blocks
-                .take()
-                .expect("original current checkpoint")
-                .apply_reserved();
-            self.revert
-                .take()
-                .expect("original undo checkpoint")
-                .apply_reserved();
+            BptreeMapCheckpoint::apply_reserved_slot(&mut self.blocks);
+            BptreeMapCheckpoint::apply_reserved_slot(&mut self.revert);
             super::advance_unopened(failed, self.parent_applied_transactions);
             *failed = false;
 
@@ -399,7 +395,7 @@ where
     }
 
     #[inline(never)]
-    fn apply_edited_admitted(mut self) {
+    fn apply_edited_admitted(&mut self) {
         self.arm();
         drop(core::mem::replace(
             self.changes.admitted_mut(),
