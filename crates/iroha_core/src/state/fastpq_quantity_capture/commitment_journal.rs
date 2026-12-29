@@ -190,42 +190,51 @@ impl PreparedQuantityJournal {
         let parent = &state.block_fastpq_quantity_candidate.commitments;
         let pending = &state.pending_fastpq_quantity_candidate.commitments;
         let insert = parent.entries.prepare_insert(&pending.entries, &hash);
-        let baseline = insert.baseline.map(|row| row.commitment);
+        let baseline = insert.baseline.map(|row| &row.commitment);
         let current = insert.current;
-        let before = current.map(|row| row.commitment).or(baseline);
+        let before = current.map(|row| &row.commitment).or(baseline);
         if let Some(row) = current
-            && row.baseline != baseline
+            && row.baseline.as_ref() != baseline
         {
             return Err(QuantityCaptureIssue::InvalidFacts.into());
         }
-        let mut commitment =
-            before.unwrap_or_else(|| FastpqExecutionEffectCommitmentV1::new(context));
-        if commitment.context() != &context {
+        if before.is_some_and(|prior| prior.context() != &context) {
             return Err(QuantityCaptureIssue::InvalidFacts.into());
         }
+        // A predicted step already includes its complete new commitment. Only
+        // materialize a mutable copy of the old prefix for a scalar append.
+        // The prepared journal still owns both snapshots across the callback.
+        let initial = || {
+            before
+                .copied()
+                .unwrap_or_else(|| FastpqExecutionEffectCommitmentV1::new(context))
+        };
+        let mut commitment = None;
         let mut frame = None;
         for kind in kinds.clone() {
             let kind = kind?;
-            let ordinal = commitment.count();
             // The caller froze a singleton before validation. Reuse only a complete
             // match for the actual rollback-local prefix. Write and capacity permits
             // below are always computed from the validated live operation.
             if kinds.len() == 1
-                && ordinal == before.as_ref().map_or(0, |c| c.count())
-                && let Some((next, bytes)) = state.block_fastpq_quantity_candidate.prepared_step(
+                && commitment.is_none()
+                && let Some(&(next, bytes)) = state.block_fastpq_quantity_candidate.prepared_step(
                     state.current_entrypoint_index,
                     before,
-                    context,
-                    authority_digest,
-                    authorization_context,
-                    kind,
+                    &context,
+                    &authority_digest,
+                    &authorization_context,
+                    &kind,
                 )
             {
-                commitment = next;
+                let ordinal = before.map_or(0, FastpqExecutionEffectCommitmentV1::count);
+                commitment = Some(next);
                 frame = Some(MeasuredQuantityFrame { ordinal, bytes });
                 continue;
             }
-            let measured = commitment
+            let chain = commitment.get_or_insert_with(initial);
+            let ordinal = chain.count();
+            let measured = chain
                 .append_measured(FastpqExecutionEffectRefV1 {
                     ordinal,
                     authority_digest,
@@ -237,6 +246,7 @@ impl PreparedQuantityJournal {
                 frame = measured.map(|bytes| MeasuredQuantityFrame { ordinal, bytes });
             }
         }
+        let commitment = commitment.unwrap_or_else(initial);
         let budget: &AllocationBudget = state.pipeline_ivm_prepared_cache.execution_budget();
         let pending_capacity = insert
             .pending_capacity
@@ -270,11 +280,11 @@ impl PreparedQuantityJournal {
         }
         let journal = Self {
             hash,
-            before,
+            before: before.copied(),
             pending_len: pending.entries.len(),
             row: Entry {
                 commitment,
-                baseline,
+                baseline: baseline.copied(),
             },
             pending_backing,
             parent_backing,

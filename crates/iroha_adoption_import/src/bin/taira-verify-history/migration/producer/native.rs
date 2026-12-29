@@ -29,16 +29,35 @@ use iroha_data_model::{
 use norito::json::{self, JsonDeserialize, Value};
 use std::{collections::BTreeMap, io::BufReader, str};
 
+#[path = "native/address_table.rs"]
+pub(in crate::migration) mod address_table;
+#[path = "native/archive.rs"]
+mod archive;
 #[path = "native/asset_state.rs"]
 mod asset_state;
 #[path = "native/contracts.rs"]
-mod contracts;
+pub(in crate::migration) mod contracts;
+#[path = "native/convert.rs"]
+pub(crate) mod convert;
 #[path = "native/identities.rs"]
 mod identities;
+#[path = "native/inventory.rs"]
+pub(in crate::migration) mod inventory;
+#[path = "native/lane_custody.rs"]
+mod lane_custody;
+#[path = "native/ledger.rs"]
+mod ledger;
 #[path = "native/multisig_archive.rs"]
 mod multisig_archive;
 #[path = "native/multisig_registry.rs"]
 mod multisig_registry;
+#[cfg(feature = "cut-run")]
+#[path = "native/node_settings.rs"]
+pub(crate) mod node_settings;
+#[path = "native/offline_money.rs"]
+pub(crate) mod offline_money;
+#[path = "native/open_rows.rs"]
+mod open_rows;
 #[path = "native/owners.rs"]
 mod owners;
 #[path = "native/parliament.rs"]
@@ -53,6 +72,10 @@ mod runtime;
 mod runtime_plan;
 #[path = "native/sccp.rs"]
 mod sccp;
+#[path = "native/stakes.rs"]
+mod stakes;
+#[path = "native/state_rows.rs"]
+mod state_rows;
 #[path = "native/triggers.rs"]
 mod triggers;
 #[path = "native/wallet.rs"]
@@ -61,6 +84,87 @@ mod wallet;
 const LIMIT: usize = 8 << 20;
 const TAIRA_DISCRIMINANT: u16 = 369;
 const USAGE: &str = "native-components GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 [CUSTODY ALIASES [CURRENCY]] NEW_DIR";
+
+/// The one place where a check refuses the cut because of what the old network holds.
+///
+/// `world` is the World as the old release wrote it. The conversion calls this before it
+/// converts any table, so a refusal always describes the source. `accepted` names where the
+/// accepted offline remainders come from. After the four signatures that is the signed choices
+/// and nothing else. A check adds one line here and passes its own text on.
+///
+/// It returns what the ledger says about each offline scheme, for the operator.
+///
+/// # Errors
+///
+/// Returns the first refusal with its full text.
+fn refuse_cut(
+    world: &reconstruct::Parts<'_>,
+    accepted: offline_money::Accepted<'_>,
+) -> Result<offline_money::Money> {
+    // Working choice, owner decision 21: no cut while offline money is open, except for the
+    // amounts that the four validators sign.
+    let money = offline_money::check(offline_money::Tables::of(world)?, accepted)?;
+    refuse_deferred_consents(world)?;
+    refuse_evidence(world)?;
+    Ok(money)
+}
+
+/// Whether a table of the source has no row, neither after its last block nor before it.
+fn is_empty(table: &str) -> std::result::Result<bool, u32> {
+    let images = reconstruct::parts(table)?;
+    let empty = |image| images.get(image).is_some_and(|rows| rows.as_ref() == "{}");
+    Ok(images.len() == 2 && empty("blocks") && empty("revert"))
+}
+
+/// Refuse a source World that holds a deferred consent.
+///
+/// Such a row binds a trigger or an open multisig proposal to an old account and to the old
+/// digest of its program. No rule converts that consent, and dropping it would let the
+/// occurrence run without it or block it for ever. The captured States do not have the table,
+/// because the old network never selected the service.
+fn refuse_deferred_consents(world: &reconstruct::Parts<'_>) -> Result<()> {
+    let Some(table) = world.get("runtime_deferred_consents") else {
+        return Ok(());
+    };
+    let empty = is_empty(table)
+        .map_err(|code| format!("deferred_consents_refused={code}: the table does not decode"))?;
+    if !empty {
+        return Err(
+            "deferred_consents_refused=1751: a trigger or an open multisig proposal \
+            waits with a consent of the old release. It must run, execute or expire in the old \
+            network, which must then make one more block, before the cut"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a source World that holds evidence against a validator, open or closed.
+///
+/// The new release verifies such a row with the certified history around it, and at the end of
+/// the archive nothing can. The old release deletes a settled row only 7,200 blocks after the
+/// offence or at the later deadline of its lane, and a row about SCCP never
+/// (`sumeragi/evidence.rs` and `sumeragi/penalties.rs` there). At the measured rate of the old
+/// network that is about half a year, so waiting does not help. Opening the converted State
+/// refuses the row too, but only after the whole conversion. It also refuses a State without
+/// the table.
+fn refuse_evidence(world: &reconstruct::Parts<'_>) -> Result<()> {
+    let Some(table) = world.get("consensus_evidence") else {
+        return Ok(());
+    };
+    let empty = is_empty(table)
+        .map_err(|code| format!("consensus_evidence_refused={code}: the table does not decode"))?;
+    if !empty {
+        return Err(
+            "consensus_evidence_refused=1757: the old network holds evidence against a \
+            validator. No rule carries it. The old release keeps such a row for 7,200 blocks, \
+            about half a year, or for ever. Stop the cut and report it: this needs a decision, \
+            and waiting does not help"
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 fn object(v: &Value) -> Result<&json::native::Map> {
     let Value::Object(value) = v else {
@@ -95,7 +199,54 @@ fn registry_field(catalog: &Value, name: &str) -> Result<Vec<u8>> {
 }
 
 fn services(catalog: &Value, rows: &TransitionRecordsV1) -> Result<Services> {
-    let original = member(catalog, "public_consensus")?;
+    public_services(
+        member(catalog, "public_consensus")?,
+        [
+            registry_field(catalog, "consensus_keys")?,
+            registry_field(catalog, "consensus_keys_by_pk")?,
+        ],
+        rows,
+    )
+}
+
+/// The same records, read from the source World instead of a prepared catalog.
+fn source_services(world: &reconstruct::Parts<'_>, rows: &TransitionRecordsV1) -> Result<Services> {
+    let table = |name: &str| {
+        world
+            .get(name)
+            .ok_or_else(|| format!("the source World has no table {name}"))
+    };
+    let mut original = json::Map::new();
+    for name in [
+        "validator_committee_transitions",
+        "global_beacon_pulses",
+        "global_beacon_key_sessions",
+        "global_beacon_dkg",
+        "global_beacon_active_session",
+        "global_beacon_latest_pulse",
+    ] {
+        let images = reconstruct::parts(table(name)?)
+            .map_err(|code| format!("the source table {name} does not decode ({code})"))?;
+        let current = images.get("blocks").ok_or("a source table has no rows")?;
+        original.insert(
+            name.to_owned(),
+            json::from_str(current).map_err(|_| "invalid source JSON")?,
+        );
+    }
+    let text = |name| table(name).map(|text| text.as_bytes().to_vec());
+    public_services(
+        &Value::Object(original),
+        [text("consensus_keys")?, text("consensus_keys_by_pk")?],
+        rows,
+    )
+}
+
+/// `registry` holds the exact text of the key registry and of its index by public key.
+fn public_services(
+    original: &Value,
+    registry: [Vec<u8>; 2],
+    rows: &TransitionRecordsV1,
+) -> Result<Services> {
     let mut transitions = member(original, "validator_committee_transitions")?.clone();
     let Value::Object(ref mut table) = transitions else {
         return Err("invalid election store".into());
@@ -126,9 +277,10 @@ fn services(catalog: &Value, rows: &TransitionRecordsV1) -> Result<Services> {
     if pulses != rows.consensus.pulses {
         return Err("public pulse history differs".into());
     }
+    let [consensus_keys, consensus_keys_by_pk] = registry;
     Ok(Services {
-        consensus_keys: registry_field(catalog, "consensus_keys")?,
-        consensus_keys_by_pk: registry_field(catalog, "consensus_keys_by_pk")?,
+        consensus_keys,
+        consensus_keys_by_pk,
         global_beacon_key_sessions: field(original, "global_beacon_key_sessions")?,
         global_beacon_dkg: field(original, "global_beacon_dkg")?,
         global_beacon_active_session: field(original, "global_beacon_active_session")?,
@@ -898,7 +1050,6 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             .iter()
             .map(|seat| seat.validator.public_key().clone())
             .collect::<Vec<_>>();
-        let mut manifests = contracts::Review::default();
         // The whole-state form above has five fixed private inputs and a destination.
         let flags = &options[5..options.len() - 1];
         let (mode, flags) = match flags {
@@ -909,22 +1060,9 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             }
             _ => (reconstruct::Mode::Strict, flags),
         };
-        let prepare = match flags {
-            [] => false,
-            [flag] if flag == "--prepare-manifests" => true,
-            [flag, directory] if flag == "--manifest-approvals" => {
-                let dir = PrivateDirectory::open(Path::new(directory))?;
-                if dir.entries(2)?.len() != 1 {
-                    return Err("expected exactly one approvals file".into());
-                }
-                let raw = dir.read("manifest-approvals.json", 64 << 20)?;
-                manifests = contracts::Review::from_approvals(str::from_utf8(&raw)?)
-                    .map_err(|_| "invalid manifest approvals")?;
-                dir.revalidate()?;
-                false
-            }
-            _ => return Err(reconstruct::USAGE.into()),
-        };
+        if !flags.is_empty() {
+            return Err(reconstruct::USAGE.into());
+        }
         let review = reconstruct::check(
             &donor,
             donor_pin,
@@ -935,7 +1073,6 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             escrow_asset,
             &originals,
             &committee,
-            &mut manifests,
             mode,
         )
         .map_err(|code| {
@@ -943,11 +1080,7 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
             "offline state reconstruction refused"
         })?;
         donor.revalidate()?;
-        let requests = prepare
-            .then(|| manifests.requests())
-            .transpose()
-            .map_err(|_| "no complete manifest signing request set")?;
-        return reconstruct::publish(destination, g.height, &review, requests.as_deref());
+        return reconstruct::publish(destination, g.height, &review);
     }
     let manifest = Components {
         record_generation: pin,
@@ -1087,6 +1220,51 @@ mod tests {
         );
         assert!(read_aliases(&audit, b"[]", &addresses, 1).is_err());
         assert!(read_aliases(&audit, b"[{}]", &addresses, 0).is_err());
+    }
+
+    #[test]
+    fn a_deferred_consent_of_the_old_release_refuses_the_cut() {
+        use std::borrow::Cow;
+        let with = |table: &'static str| {
+            refuse_deferred_consents(&BTreeMap::from([(
+                "runtime_deferred_consents",
+                Cow::Borrowed(table),
+            )]))
+        };
+        refuse_deferred_consents(&BTreeMap::new()).unwrap();
+        with(r#"{"revert":{},"blocks":{}}"#).unwrap();
+        for table in [
+            r#"{"revert":{},"blocks":{"key":{}}}"#,
+            r#"{"revert":{"key":null},"blocks":{}}"#,
+            r#"{"blocks":{}}"#,
+        ] {
+            let text = with(table).unwrap_err().to_string();
+            assert!(text.contains("deferred_consents_refused=1751"), "{text}");
+        }
+        assert!(with("[]").is_err());
+    }
+
+    /// A closed row blocks like an open one, and so does a row that only the undo image holds.
+    #[test]
+    fn evidence_against_a_validator_refuses_the_cut_before_the_conversion() {
+        use std::borrow::Cow;
+        let with = |table: &'static str| {
+            refuse_evidence(&BTreeMap::from([(
+                "consensus_evidence",
+                Cow::Borrowed(table),
+            )]))
+        };
+        with(r#"{"revert":{},"blocks":{}}"#).unwrap();
+        for table in [
+            r#"{"revert":{},"blocks":{"key":{}}}"#,
+            r#"{"revert":{"key":null},"blocks":{}}"#,
+            r#"{"revert":{"key":{"value":{}}},"blocks":{}}"#,
+            r#"{"blocks":{}}"#,
+        ] {
+            let text = with(table).unwrap_err().to_string();
+            assert!(text.contains("consensus_evidence_refused=1757"), "{text}");
+        }
+        assert!(with("[]").is_err());
     }
 
     #[test]

@@ -131,10 +131,16 @@ fn signing_key(custody: &PrivateDirectory) -> io::Result<KeyPair> {
 fn enroll(cwd: &Path, local: Enrollment) -> io::Result<()> {
     validate_local(&local)?;
     let encoded = encode(&local, 8192)?;
-    initialize(cwd, &local, LOCAL, &encoded)
+    initialize(cwd, &local, LOCAL, &encoded, &[])
 }
 
-fn initialize(cwd: &Path, local: &Enrollment, name: &str, encoded: &[u8]) -> io::Result<()> {
+fn initialize(
+    cwd: &Path,
+    local: &Enrollment,
+    name: &str,
+    encoded: &[u8],
+    keys: &[(&str, &[u8])],
+) -> io::Result<()> {
     let Enrollment {
         network_id: network,
         validator,
@@ -146,9 +152,15 @@ fn initialize(cwd: &Path, local: &Enrollment, name: &str, encoded: &[u8]) -> io:
         .try_fill_bytes(seed.as_mut())
         .map_err(|_| refused("entropy unavailable"))?;
     let parent = OwnerDirectory::open(cwd)?;
-    let root = parent.create_private_child(ROOT)?;
-    let custody =
-        root.publish_private_child("custody", &[(SEED, seed.as_ref()), (name, encoded)])?;
+    let root = if name == LOCAL {
+        parent.create_private_child(ROOT)?
+    } else {
+        seat::unenrolled_root(&parent)?
+    };
+    let mut files = vec![(SEED, seed.as_slice()), (name, encoded)];
+    files.extend_from_slice(keys);
+    let custody = root.publish_private_child("custody", &files)?;
+    drop(files);
     drop(seed);
     let intent = custody.create_child("intent")?;
     let key = signing_key(&custody)?;
@@ -430,6 +442,9 @@ fn offline<C: Parser>(operation: impl FnOnce(C) -> io::Result<()>) -> ExitCode {
     }
 }
 
+/// Seats of the original Taira network: offline commands and startup selection.
+pub(crate) use taira::{seat, signing_records};
+
 /// Dispatch explicit offline commissioning or the native validator CLI.
 pub fn main_entry(build: CompiledBuildMetadata) -> ExitCode {
     let Ok(cwd) = std::env::current_dir() else {
@@ -441,13 +456,7 @@ pub fn main_entry(build: CompiledBuildMetadata) -> ExitCode {
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
     {
-        Some("enroll-taira") => {
-            return offline(|request: Enrollment| {
-                taira::enroll(&cwd, request)?;
-                println!("Created Taira pq-finality/export/enrollment.norito");
-                Ok(())
-            });
-        }
+        Some("enroll-taira") => return seat::enroll_command(&cwd),
         Some("enroll") => {
             return offline(|request: Enrollment| {
                 enroll(&cwd, request)?;

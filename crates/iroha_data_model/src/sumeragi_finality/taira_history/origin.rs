@@ -52,6 +52,35 @@ impl TairaOriginV1 {
         .map_err(malformed)?)
     }
 
+    /// Original signed lane policy, which created every lane of the genesis block.
+    ///
+    /// A retired lane loses its record in the State. Its fixed fields are still needed to
+    /// verify the lane's certificates, and this policy is where they were signed.
+    ///
+    /// # Errors
+    /// Rejects any other signed parameter than the pinned original.
+    pub fn lane_policy(
+        &self,
+    ) -> Result<crate::sumeragi_lanes::SumeragiLanePolicy, FinalityReadError> {
+        const ORIGINAL: [u8; 32] = [
+            0x47, 0x77, 0x8c, 0x98, 0xcd, 0xf6, 0xbf, 0x48, 0x0e, 0xb3, 0xd1, 0xcd, 0x52, 0x8c,
+            0xb7, 0x6a, 0x3f, 0x6a, 0xc6, 0xd7, 0xda, 0x33, 0xb3, 0x87, 0x5c, 0x5f, 0x25, 0x3a,
+            0x83, 0x1e, 0x8c, 0x42,
+        ];
+        let bytes = self
+            .proposal
+            .get(5152..13399)
+            .ok_or_else(|| malformed("missing Taira lane policy"))?;
+        need(
+            <[u8; 32]>::from(Sha256::digest(bytes)) == ORIGINAL,
+            "Taira genesis lane policy differs",
+        )?;
+        Ok(
+            norito::json::from_str(std::str::from_utf8(bytes).map_err(malformed)?)
+                .map_err(malformed)?,
+        )
+    }
+
     /// Original root fee schedule for peer admission, with the same single
     /// controller represented by its adoption commitment. The isolated importer
     /// authenticated both the fee sink and custody literal against network 369.

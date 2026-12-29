@@ -11,6 +11,8 @@ mod configuration;
 #[cfg(test)]
 mod portable_resume_tests;
 mod replay;
+#[cfg(test)]
+pub(crate) mod taira_cut_refusal_tests;
 pub use configuration::consensus_configuration_fingerprint;
 /// Offline replay check of a copied store with this build (`iroha3d --check-replay`).
 pub use replay::check as replay_check;
@@ -18,6 +20,21 @@ pub use replay::check as replay_check;
 pub(crate) use replay::original_source_fixture_for_test as isolated_replay_source_fixture_for_test;
 pub(crate) use replay::{IsolatedNativeReplay, IsolatedReplayError, ReplayedNativeTransport};
 pub use replay::{NativeReplaySeed, NativeReplaySeedError};
+// One-time source for the cut of the original Taira network. No node package enables it.
+#[cfg(feature = "taira-cut")]
+mod taira_cut;
+#[cfg(feature = "taira-cut")]
+pub use taira_cut::{
+    PreparedTairaCut, RunningTairaCut, TairaCutInputs, TairaCutTrial, prepare_at_taira_cut,
+};
+/// Whether this build carries the one-time source at A of the original Taira network.
+///
+/// True only with the Cargo feature `taira-cut`. A node package asserts at compile time that it
+/// is false: a build that selects a node together with the program of the cut would otherwise
+/// give the node that source, because Cargo unifies the features of one build.
+///
+/// TODO: delete this constant with the feature after the adoption.
+pub const TAIRA_CUT_SOURCE: bool = cfg!(feature = "taira-cut");
 
 use std::{
     path::PathBuf,
@@ -54,6 +71,7 @@ use super::{
         traits::{BlockStore, Net, Observer, SystemClock},
     },
     executor::{ExecutorContext, StateExecutor},
+    lanes::{active::ActiveLane, merge::LaneBlockSource},
     net::{FrameCaps, P2pNet, SumeragiIngress, spawn_ingress},
     records::{FileRecordStore, FreshKeyAssertion, install},
     schedule,
@@ -1353,6 +1371,31 @@ fn assemble_prepared(
 }
 
 impl Prepared {
+    /// Open the block store of every lane a proposal of the next global height reads, and
+    /// report its tip beside the State's merge cursor. An unreadable store would stop this
+    /// node's proposals for good, so the caller must not start the node after an error.
+    ///
+    /// # Errors
+    /// A store that does not open or authenticate, or stays unavailable for two minutes.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
+    )]
+    pub fn active_lanes(&self) -> Result<Vec<ActiveLane>, NodeError> {
+        let view = self.state.view();
+        let height = u64::try_from(view.height()).unwrap_or(u64::MAX);
+        let lanes = view.world().sumeragi_lanes().clone();
+        // Opening a store walks the archive under its own State view.
+        drop(view);
+        super::lanes::active::active_lanes(
+            &lanes,
+            height.saturating_add(1),
+            super::lanes::active::START_WAIT,
+            |record| self.lane_stores.tip(record.lane, &record.incarnation),
+        )
+        .map_err(NodeError::Input)
+    }
+
     /// Lend only the replayed owners to the driver restart fixture before any network I/O.
     #[cfg(feature = "iroha-core-tests")]
     pub fn replayed_sources_for_test(&self) -> (&State, &KuraBlockStore) {

@@ -70,6 +70,14 @@ missing definitions. Follow the [governed upgrade procedure](runtime_upgrades.md
 proposal, approval, notice, validator support and activation. Verify the active instruction
 binding before submitting a wallet registration. A fee quote does not verify that binding.
 
+When a governed Time and Ironwood upgrade follows both additions, the compact trigger
+witness identifies three active implementations. The lifecycle bundle produces the
+trigger records, Parliament owns its four interfaces, and a separate implementation
+owns `iroha.account.signing_key.set.v1`. Core checks the selected signing-key interface
+and implementation against the release catalog. The Python SDK checks the services,
+lifecycle implementation and hash of the complete ordered bindings against the
+catalog-generated entry. A different signing-key interface or owner fails verification.
+
 ## The off-chain envelope
 
 Each signature made with a registered signing key covers (`iroha_data_model::account::signing_key`):

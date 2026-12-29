@@ -327,6 +327,75 @@ mod tests {
     }
 
     #[test]
+    fn axt_preserves_governed_restricted_reads_in_every_amx_order() {
+        let catalog = release_catalog().unwrap();
+        let amx = additions::NATIVE_AMX_CAPTURE.module;
+        let axt = receipts::MODULE;
+        let reads = additions::RESTRICTED_DATASPACE_READ.module;
+        for (mut root, mut published) in [
+            catalog
+                .build_foundation(&[additions::RUNTIME_LIFECYCLE.module])
+                .unwrap(),
+            catalog.child_foundation().unwrap(),
+        ] {
+            for height in [10, 20] {
+                let change = crate::runtime::keyed_state::next_change_set(
+                    network(),
+                    &root,
+                    &published,
+                    height,
+                    [0x55; 32],
+                )
+                .unwrap();
+                let applied = change.apply(&root, &published).unwrap();
+                published.extend(applied.published);
+                root = applied.selection;
+            }
+            let select = |order: [&str; 3]| {
+                let mut current = root.clone();
+                let mut known = published.clone();
+                let mut delegated = false;
+                for (height, module) in (30_u64..).zip(order) {
+                    let change = catalog
+                        .activation(module, &current, &known, network(), height, [0x56; 32])
+                        .unwrap();
+                    let applied = change.apply(&current, &known).unwrap();
+                    known.extend(applied.published);
+                    current = applied.selection;
+                    delegated |= module == reads;
+                    for wire in additions::RESTRICTED_DATASPACE_READ.rebinds {
+                        let binding = current
+                            .bindings
+                            .iter()
+                            .find(|b| b.wire_id == *wire)
+                            .unwrap();
+                        assert_eq!(
+                            catalog.native_module(&binding.implementation) == Some(reads),
+                            delegated,
+                            "{wire} after {module} in {order:?}"
+                        );
+                    }
+                }
+                current.check_closure(&known).unwrap();
+                assert_eq!(catalog.unsupported(&current), None);
+                assert!(receipts::selected(&current, &known).unwrap());
+                assert!(crate::runtime::native_amx_capture::enabled(&current).unwrap());
+                current
+            };
+            let expected = select([reads, amx, axt]);
+            for order in [
+                [reads, axt, amx],
+                [amx, reads, axt],
+                [amx, axt, reads],
+                [axt, reads, amx],
+                [axt, amx, reads],
+            ] {
+                assert_eq!(select(order), expected, "{order:?}");
+            }
+        }
+    }
+
+    #[test]
     fn axt_source_receipts_preserve_native_amx_and_existing_service_bindings() {
         let catalog = release_catalog().unwrap();
         let known = &catalog.definitions;

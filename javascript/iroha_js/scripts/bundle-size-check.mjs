@@ -206,10 +206,9 @@ function staticOutputClosure(outputs, rootOutput, label) {
 }
 
 function outputBytes(outputs, names) {
-  return Array.from(names, (name) => outputs[name].bytes).reduce(
-    (total, bytes) => total + bytes,
-    0,
-  );
+  let total = 0;
+  for (const name of names) total += outputs[name].bytes;
+  return total;
 }
 
 function auditLiteralLazyEdges(inputs, target) {
@@ -271,19 +270,17 @@ export function analyzeSplitBundle(result, target) {
   if (!rootOutput) {
     throw new Error(`${target.label} split graph is missing its eager entry output`);
   }
-  const lazyOutputs = new Map();
-  for (const lazy of lazyChunks) {
+  const lazyOutputs = lazyChunks.map((lazy) => {
     const outputName = findEntryOutput(outputs, lazy.entryPoint);
     if (!outputName) {
       throw new Error(`${target.label} did not emit lazy chunk ${lazy.specifier}`);
     }
-    lazyOutputs.set(lazy, outputName);
-  }
+    return { lazy, outputName };
+  });
 
-  const allowedLazyOutputs = new Set(lazyOutputs.values());
-  const seenLazyOutputEdges = new Map(
-    lazyChunks.map((lazy) => [lazy, 0]),
-  );
+  // Literal import counts were checked above. Bundling can coalesce those
+  // imports, so the emitted graph only needs to retain each lazy boundary.
+  const reached = new Set();
   for (const [outputName, output] of Object.entries(outputs)) {
     for (const imported of output.imports ?? []) {
       if (imported.external === true) continue;
@@ -291,29 +288,24 @@ export function analyzeSplitBundle(result, target) {
       if (!importedOutput) {
         throw new Error(`${target.label} references missing split output ${imported.path}`);
       }
-      const configured = Array.from(lazyOutputs).find(
-        ([, lazyOutput]) => lazyOutput === importedOutput,
-      )?.[0];
+      const configured = lazyOutputs.find((entry) => entry.outputName === importedOutput)?.lazy;
       if (configured && imported.kind !== "dynamic-import") {
         throw new Error(
           `${target.label} reclassified ${configured.specifier} output as ${imported.kind ?? "unknown"}`,
         );
       }
       if (imported.kind === "dynamic-import") {
-        if (!allowedLazyOutputs.has(importedOutput)) {
+        if (!configured) {
           throw new Error(
             `${target.label} emitted unapproved lazy output ${imported.path}`,
           );
         }
-        seenLazyOutputEdges.set(
-          configured,
-          seenLazyOutputEdges.get(configured) + 1,
-        );
+        reached.add(configured);
       }
     }
   }
   for (const lazy of lazyChunks) {
-    if (seenLazyOutputEdges.get(lazy) === 0) {
+    if (!reached.has(lazy)) {
       throw new Error(`${target.label} cannot reach lazy chunk ${lazy.specifier}`);
     }
   }
@@ -321,29 +313,21 @@ export function analyzeSplitBundle(result, target) {
   const eagerOutputs = staticOutputClosure(outputs, rootOutput, target.label);
   const accountedOutputs = new Set(eagerOutputs);
   const lazyMetrics = [];
-  for (const lazy of lazyChunks) {
-    const closure = staticOutputClosure(
-      outputs,
-      lazyOutputs.get(lazy),
-      `${target.label} ${lazy.specifier}`,
-    );
-    const incrementalOutputs = new Set(
-      Array.from(closure).filter((outputName) => !eagerOutputs.has(outputName)),
-    );
-    const overlap = Array.from(incrementalOutputs).filter((outputName) =>
-      accountedOutputs.has(outputName),
-    );
+  for (const { lazy, outputName } of lazyOutputs) {
+    const closure = staticOutputClosure(outputs, outputName, `${target.label} ${lazy.specifier}`);
+    const incrementalOutputs = [...closure].filter((name) => !eagerOutputs.has(name));
+    const overlap = incrementalOutputs.filter((name) => accountedOutputs.has(name));
     if (overlap.length > 0) {
       throw new Error(
         `${target.label} lazy closures overlap outside the eager graph: ${overlap.join(", ")}`,
       );
     }
-    for (const outputName of incrementalOutputs) accountedOutputs.add(outputName);
+    for (const name of incrementalOutputs) accountedOutputs.add(name);
     lazyMetrics.push(
       Object.freeze({
         specifier: lazy.specifier,
         bytes: outputBytes(outputs, incrementalOutputs),
-        outputs: Object.freeze(Array.from(incrementalOutputs)),
+        outputs: Object.freeze(incrementalOutputs),
       }),
     );
   }
@@ -365,29 +349,15 @@ export function analyzeSplitBundle(result, target) {
   });
 }
 
-function formatBundleSize(bytes) {
-  return (bytes / 1024).toFixed(1);
+function fileBytes(output) {
+  return output.contents?.byteLength ?? Buffer.byteLength(output.text ?? "", "utf8");
 }
 
-async function checkSplitBundle(esbuild, target, log) {
-  const result = await esbuild.build({
-    absWorkingDir: ROOT,
-    entryPoints: [target.entryPoint],
-    bundle: true,
-    splitting: true,
-    write: false,
-    outdir: join(ROOT, ".bundle-audit"),
-    entryNames: "entry",
-    chunkNames: "[hash]",
-    platform: target.platform,
-    target: target.target,
-    format: "esm",
-    treeShaking: true,
-    sourcemap: false,
-    minify: true,
-    metafile: true,
-    charset: "utf8",
-  });
+function formatBundleSize(bytes, unit = "bytes") {
+  return `${(bytes / 1024).toFixed(1)} KiB (${bytes} ${unit})`;
+}
+
+function checkSplitOutputs(result, target, log) {
   const metrics = analyzeSplitBundle(result, target);
   if ((result.outputFiles?.length ?? 0) !== metrics.outputs.length) {
     throw new Error(`${target.label} split outputs do not match the metafile inventory`);
@@ -396,48 +366,19 @@ async function checkSplitBundle(esbuild, target, log) {
     const output = result.outputFiles.find(
       (candidate) => resolve(candidate.path) === resolve(ROOT, outputName),
     );
-    const expectedBytes = result.metafile.outputs[outputName].bytes;
-    const actualBytes = output?.contents?.byteLength ??
-      Buffer.byteLength(output?.text ?? "", "utf8");
-    if (!output || actualBytes !== expectedBytes) {
+    if (!output || fileBytes(output) !== result.metafile.outputs[outputName].bytes) {
       throw new Error(`${target.label} split output ${outputName} byte count is incomplete`);
     }
   }
-  log(
-    `Bundled ${target.label} eager: ${formatBundleSize(metrics.eagerBytes)} KiB (${metrics.eagerBytes} bytes)`,
-  );
+  log(`Bundled ${target.label} eager: ${formatBundleSize(metrics.eagerBytes)}`);
   for (const lazy of metrics.lazyChunks) {
-    log(
-      `Bundled ${target.label} lazy ${lazy.specifier}: ${formatBundleSize(lazy.bytes)} KiB (${lazy.bytes} bytes)`,
-    );
+    log(`Bundled ${target.label} lazy ${lazy.specifier}: ${formatBundleSize(lazy.bytes)}`);
   }
-  log(
-    `Bundled ${target.label} combined: ${formatBundleSize(metrics.combinedBytes)} KiB (${metrics.combinedBytes} unique bytes)`,
-  );
-
-  if (target.forbidNodeInputs === true) {
-    const forbidden = findForbiddenBrowserInputs(
-      Object.keys(result.metafile?.inputs ?? {}),
-    );
-    if (forbidden.length > 0) {
-      throw new Error(
-        `${target.label} includes forbidden Node-only inputs: ${forbidden.join(", ")}`,
-      );
-    }
-  }
-  if (target.forbidGlobalBuffer === true) {
-    for (const output of result.outputFiles ?? []) {
-      const outputText =
-        output.text ?? Buffer.from(output.contents ?? []).toString("utf8");
-      if (hasForbiddenGlobalBufferMutation(outputText)) {
-        throw new Error(`${target.label} installs a forbidden global Buffer shim`);
-      }
-    }
-  }
-  return metrics;
+  log(`Bundled ${target.label} combined: ${formatBundleSize(metrics.combinedBytes, "unique bytes")}`);
 }
 
 async function checkBundle(esbuild, target, log) {
+  const split = (target.lazyChunks?.length ?? 0) > 0;
   const result = await esbuild.build({
     entryPoints: [target.entryPoint],
     bundle: true,
@@ -448,15 +389,25 @@ async function checkBundle(esbuild, target, log) {
     treeShaking: true,
     sourcemap: false,
     minify: true,
-    metafile: target.forbidNodeInputs === true,
+    metafile: split || target.forbidNodeInputs === true,
+    ...(split && {
+      absWorkingDir: ROOT,
+      splitting: true,
+      outdir: join(ROOT, ".bundle-audit"),
+      entryNames: "entry",
+      chunkNames: "[hash]",
+      charset: "utf8",
+    }),
   });
-  const output = result.outputFiles?.[0];
-  if (!output) {
-    throw new Error(`esbuild did not produce a bundle for ${target.label}`);
+  if (split) {
+    checkSplitOutputs(result, target, log);
+  } else {
+    const output = result.outputFiles?.[0];
+    if (!output) {
+      throw new Error(`esbuild did not produce a bundle for ${target.label}`);
+    }
+    log(`Audited ${target.label}: ${formatBundleSize(fileBytes(output))}`);
   }
-  const bytes = output.contents?.byteLength ?? Buffer.byteLength(output.text ?? "", "utf8");
-  const kb = (bytes / 1024).toFixed(1);
-  log(`Audited ${target.label}: ${kb} KiB (${bytes} bytes)`);
   if (target.forbidNodeInputs === true) {
     const forbidden = findForbiddenBrowserInputs(
       Object.keys(result.metafile?.inputs ?? {}),
@@ -467,12 +418,16 @@ async function checkBundle(esbuild, target, log) {
       );
     }
   }
-  const outputText = output.text ?? Buffer.from(output.contents ?? []).toString("utf8");
-  if (target.forbidGlobalBuffer === true && hasForbiddenGlobalBufferMutation(outputText)) {
-    throw new Error(`${target.label} installs a forbidden global Buffer shim`);
-  }
-  if (target.runtimeNoGlobalBuffer === true) {
-    await assertNoRuntimeGlobalBufferInstall(outputText, target.label);
+  if (!target.forbidGlobalBuffer && !target.runtimeNoGlobalBuffer) return;
+  const files = split ? result.outputFiles : [result.outputFiles[0]];
+  for (const output of files) {
+    const text = output.text ?? Buffer.from(output.contents ?? []).toString("utf8");
+    if (target.forbidGlobalBuffer === true && hasForbiddenGlobalBufferMutation(text)) {
+      throw new Error(`${target.label} installs a forbidden global Buffer shim`);
+    }
+    if (target.runtimeNoGlobalBuffer === true) {
+      await assertNoRuntimeGlobalBufferInstall(text, target.label);
+    }
   }
 }
 
@@ -482,7 +437,7 @@ export function listExplicitBrowserExports(pkg) {
     if (
       configured === null ||
       typeof configured !== "object" ||
-      !Object.prototype.hasOwnProperty.call(configured, "browser")
+      !Object.hasOwn(configured, "browser")
     ) {
       continue;
     }
@@ -499,7 +454,7 @@ export function listExplicitBrowserExports(pkg) {
   return Array.from(grouped, ([target, subpaths]) =>
     Object.freeze({
       target,
-      subpaths: Object.freeze(subpaths.slice()),
+      subpaths: Object.freeze(subpaths),
     }),
   );
 }
@@ -550,11 +505,7 @@ export async function runBundleSizeCheck({
 } = {}) {
   const esbuild = await loadRequiredEsbuild(loadEsbuild);
   for (const target of BUNDLE_TARGETS) {
-    if ((target.lazyChunks?.length ?? 0) > 0) {
-      await checkSplitBundle(esbuild, target, log);
-    } else {
-      await checkBundle(esbuild, target, log);
-    }
+    await checkBundle(esbuild, target, log);
   }
 
   const pkg = JSON.parse(await readFile(join(ROOT, "package.json"), "utf8"));

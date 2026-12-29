@@ -10,7 +10,7 @@ import {
   inspectStockEntryPayloadV1, STOCK_APPLICATION_ID_V1, STOCK_REPLAY_PROFILE_ID_V1,
 } from "../src/stockSettlement.js";
 import { browserTransactionPayloadHashHex, validateBrowserInstructionTransactionSignable } from "../src/transactionCodec.js";
-import { fixture, identity, sessionId, publicKey } from "./helpers/stockWallet.js";
+import { fixture, identity, sessionId, publicKey, sponsorProgram } from "./helpers/stockWallet.js";
 
 const { networkId, networkPrefix } = identity;
 const manifest = {
@@ -79,6 +79,38 @@ test("paid Stock entry selects one exact native operation and fee cap", () => {
   }
 });
 
+test("a Stock step binds the exact sponsor that the wallet selected", () => {
+  const f = fixture();
+  const { xorAssetDefinition: asset, maxFee } = f.pins;
+  const operation = "StartGameSessionV1";
+  const instructions = [buildGameInstructionV1(operation, { session_id: sessionId })];
+  const chargeLimits = [{ kind: "nexus", assetDefinitionId: asset, maxAmount: maxFee }];
+  const { sponsorIdentity, programId } = sponsorProgram;
+  const sponsor = { programId, programRevision: "3" };
+  const signable = (feePayment) => {
+    const payloadBytes = f.payload({ instructions, feePayment, sponsorIdentity });
+    return validateBrowserInstructionTransactionSignable({
+      ...identity, sponsorIdentity, signingPublicKey: publicKey, payloadBytes,
+      payloadHashHex: browserTransactionPayloadHashHex(payloadBytes, networkPrefix),
+    });
+  };
+  const paid = signable({ payer: "sponsor", ...sponsor, chargeLimits });
+  const own = signable({ payer: "authority", chargeLimits });
+  assert.equal(inspectStockEntryPayloadV1(paid, asset, maxFee, operation, sponsor).ttlMs, 120000n);
+  assert.equal(inspectStockEntryPayloadV1(own, asset, maxFee, operation).ttlMs, 120000n);
+  for (const [tx, selected] of [
+    [paid, undefined], [own, sponsor],
+    [paid, { ...sponsor, programRevision: "4" }], [paid, { ...sponsor, programId: programId + "2" }],
+    [paid, { ...sponsor, programRevision: "0" }], [paid, { ...sponsor, payer: "authority" }],
+    [paid, { ...sponsor, gasLimit: "1" }], [paid, {}], [paid, null],
+  ]) {
+    assert.throws(() => inspectStockEntryPayloadV1(tx, asset, maxFee, operation, selected));
+  }
+  assert.throws(() => inspectStockEntryPayloadV1(paid, asset, "1", operation, sponsor));
+  const extra = signable({ payer: "sponsor", ...sponsor, chargeLimits, gasLimit: "5" });
+  assert.throws(() => inspectStockEntryPayloadV1(extra, asset, maxFee, operation, sponsor));
+});
+
 test("Stock lobby projection checks manifest binding and ordered checkpoint results", () => {
   const f = fixture();
   const lobby = {
@@ -87,11 +119,10 @@ test("Stock lobby projection checks manifest binding and ordered checkpoint resu
     asset_definition_id: f.pins.xorAssetDefinition, stake: "3", revision: "1",
     deadline_height: "200", phase: "lobby", entrants: [],
   };
-  const result = { terminal_tick: 8100, winner_slots: [0] };
+  const recovery = { lobby, epoch: "0", next_tick: 0, missing_slots: [], certificate: null };
   const sdk = createStockNativeBridgeV1(createNativeRuntime({
     inspectStockLobbyV1: () => JSON.stringify(lobby),
-    inspectStockRecoveryV1: () => JSON.stringify({lobby, epoch: "0", next_tick: 0, missing_slots: []}),
-    verifyStockCheckpointV1: () => JSON.stringify(result),
+    inspectStockRecoveryV1: () => JSON.stringify(recovery),
   }));
   assert.equal(sdk.inspectNativeStockLobbyV1(f.record, networkPrefix).manifestHash, manifestHash);
   const recover = (op, height = "200") => sdk.inspectNativeStockRecoveryV1(f.record, op,
@@ -100,10 +131,35 @@ test("Stock lobby projection checks manifest binding and ordered checkpoint resu
   assert.throws(() => recover("AdvanceGameDeadlineV1"));
   assert.throws(() => recover("ExpireGameSessionV1", "0"));
   assert.throws(() => recover("JoinGameSessionV1"));
-  lobby.manifest_hash = sessionId;
+  assert.equal(recover("ExpireGameSessionV1").certificate, null);
+
+  const publish = (change = {}) => {
+    Object.assign(lobby, { phase: "playing", entrants: [0, 1].map((car) => ({
+      account: `driver-${car}`, input_key_hex: "00".repeat(1952), car })) });
+    recovery.certificate = { tick: 60, terminal: false, winner_slots: [], ...change };
+    return sdk.inspectNativeStockRecoveryV1(f.record, "CommitStockCheckpointV1", Buffer.alloc(9000),
+      "200", networkPrefix).certificate;
+  };
+  assert.deepEqual(publish(), { tick: 60, terminal: false, winnerSlots: [] });
+  assert.deepEqual(publish({ tick: 5413, terminal: true, winner_slots: [0, 1] }),
+    { tick: 5413, terminal: true, winnerSlots: [0, 1] });
+  for (const change of [{ tick: 0 }, { tick: 61 }, { tick: 8101, terminal: true }, { terminal: 1 },
+    { winner_slots: [0] }, { terminal: true, winner_slots: [1, 1] },
+    { terminal: true, winner_slots: [2] }, { extra: 1 }]) {
+    assert.throws(() => publish(change), JSON.stringify(change));
+  }
+  recovery.certificate = null;
+  assert.throws(() => sdk.inspectNativeStockRecoveryV1(f.record, "CommitStockCheckpointV1",
+    Buffer.of(1), "200", networkPrefix));
+  recovery.certificate = { tick: 60, terminal: false, winner_slots: [] };
+  assert.throws(() => recover("AdvanceGameDeadlineV1"));
+
+  // A finish inside a batch stays reviewable until its challenge window closes.
+  Object.assign(recovery, { next_tick: 5413, certificate: null });
+  assert.throws(() => recover("AdvanceGameDeadlineV1"));
+  lobby.phase = "selecting_checkpoint";
+  assert.equal(recover("AdvanceGameDeadlineV1").nextTick, 5413);
+
+  Object.assign(lobby, { phase: "lobby", entrants: [], manifest_hash: sessionId });
   assert.throws(() => sdk.inspectNativeStockLobbyV1(f.record, networkPrefix));
-  assert.deepEqual(sdk.verifyNativeStockCheckpointV1(f.record, Buffer.of(1), networkPrefix),
-    {terminalTick: 8100, winnerSlots: [0]});
-  result.winner_slots = [1, 1];
-  assert.throws(() => sdk.verifyNativeStockCheckpointV1(f.record, Buffer.of(1), networkPrefix));
 });

@@ -904,6 +904,54 @@ fn sccp_uid_preflight_preserves_ordered_holdings_and_calendar_checks_without_wri
 }
 
 #[test]
+fn checked_transfer_uid_preflight_matches_live_holding_and_calendar_recheck() {
+    use crate::state::asset_uid::{Movement, MovementActivity};
+
+    let (f, state) = fixture(40, 10);
+    let mut block = state.block(header(2, 1_000));
+    let mut tx = block.transaction();
+    f.configure(&mut tx, 1, 55, 8);
+    for (from, to, amount, accepted) in [
+        (&f.owner, &f.first, 5_u32, true),
+        (&f.owner, &f.second, 6, false),
+        (&f.first, &f.second, 8, true),
+        (&f.second, &f.first, 8, true),
+        (&f.first, &f.first, 8, true),
+        (&f.first, &f.first, 9, false),
+        (&f.first, &f.payee, 9, false),
+        (&f.owner, &f.payee, 999, true),
+    ] {
+        let source = f.asset(from);
+        let destination = f.asset(to);
+        let amount = Quantity::from(amount);
+        let delta = tx
+            .world
+            .precheck_numeric_asset_transfer_delta_exact(&source, &destination, &amount)
+            .unwrap();
+        let checked = asset_uid::precheck_transfer(
+            &tx,
+            &source,
+            &destination,
+            MovementActivity::Payment,
+            &delta,
+        );
+        let live = asset_uid::prepare_movements(
+            tx.world(),
+            &[Movement {
+                source: &source,
+                destination: &destination,
+                amount: &amount,
+                activity: MovementActivity::Payment,
+            }],
+            tx.block_unix_timestamp_ms(),
+        );
+        assert_eq!(checked.is_ok(), accepted, "{from} -> {to} {amount:?}");
+        assert_eq!(checked, live.map(drop));
+        assert!(!tx.is_execution_deferred());
+    }
+}
+
+#[test]
 fn sccp_uid_preflight_keeps_original_decode_refusal_out_of_pending_credit_results() {
     use crate::state::asset_uid::{Movement, MovementActivity};
     for prepare_write in [false, true] {

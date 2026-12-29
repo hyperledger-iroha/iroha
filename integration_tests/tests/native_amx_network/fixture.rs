@@ -11,6 +11,7 @@ use iroha_data_model::{
     sumeragi_finality::authenticated_genesis,
 };
 use iroha_genesis::GenesisBuilder;
+use iroha_test_network::PeerLifecycleEvent;
 use std::{borrow::Cow, io::Write as _, path::Path, sync::LazyLock};
 use toml::{Table, Value};
 
@@ -904,12 +905,30 @@ impl Root {
         // once, with an empty layer if the relay must remain paused.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         let validators = self.network.validators();
+        // Subscribe while the original processes are stopped. Only events
+        // from the new run can appear in this diagnostic.
+        let events = validators
+            .iter()
+            .take(4)
+            .map(|peer| peer.events())
+            .collect::<Vec<_>>();
         restart_until(
             self.index,
             height,
             deadline,
             validators.len(),
             self.network.restart_with_first_validator_layer(layer),
+            || {
+                events
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, events)| {
+                        let running = validators[index].is_running();
+                        format!("{index} running={running} {}", startup_observation(events))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
             |index| validators[index].status(),
         )
         .await
@@ -952,6 +971,33 @@ async fn restart_service_until(
     }
 }
 
+// Never issue a new request, wait for an event, or infer applied State from
+// process liveness. Bound the snapshot even if the sender is still publishing.
+fn startup_observation(mut events: tokio::sync::broadcast::Receiver<PeerLifecycleEvent>) -> String {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let mut last = None;
+    let mut http_seen = false;
+    let mut lost = 0_u64;
+    let mut closed = false;
+    // One lag notification plus at most the peer channel's 32 retained events.
+    for _ in 0..=32 {
+        match events.try_recv() {
+            Ok(event) => {
+                http_seen |= matches!(event, PeerLifecycleEvent::ServerStarted);
+                last = Some(event);
+            }
+            Err(TryRecvError::Lagged(n)) => lost = lost.saturating_add(n),
+            Err(TryRecvError::Closed) => {
+                closed = true;
+                break;
+            }
+            Err(TryRecvError::Empty) => break,
+        }
+    }
+    format!("http_seen={http_seen} last={last:?} lost={lost} closed={closed}")
+}
+
 // Kura can expose the original tip before replay publishes the applied State.
 // Status only schedules proof reads. The independent verifier remains authority.
 async fn restart_until<T, F>(
@@ -960,6 +1006,7 @@ async fn restart_until<T, F>(
     deadline: tokio::time::Instant,
     validators: usize,
     startup: impl std::future::Future<Output = Result<T>> + Send,
+    observation: impl FnOnce() -> String + Send,
     read: impl Fn(usize) -> F + Send + Sync,
 ) -> Result<()>
 where
@@ -972,11 +1019,23 @@ where
         validators == 4,
         "root {root} requires four original validators"
     );
-    tokio::time::timeout_at(deadline, startup)
-        .await
-        .wrap_err_with(|| {
-            format!("root {root} restart deadline during validator startup before checking State height {height}")
-        })??;
+    let startup_error = || {
+        format!(
+            "root {root} restart deadline during validator startup before checking State height {height}, validators [{}]",
+            observation()
+        )
+    };
+    // timeout_at polls even an already-expired inner future. Do not start
+    // validators after expiry or attribute a late success to State replay.
+    if Instant::now() >= deadline {
+        return Err(eyre!("{}", startup_error()));
+    }
+    match tokio::time::timeout_at(deadline, startup).await {
+        Ok(Ok(_)) if Instant::now() >= deadline => return Err(eyre!("{}", startup_error())),
+        result => {
+            result.wrap_err_with(startup_error)??;
+        }
+    }
     // Each read owns its typed refusal and the same absolute deadline. An
     // enclosing timeout here could replace a retained StateBusy with Elapsed.
     let mut heights = Vec::new();
@@ -1017,6 +1076,55 @@ mod restart_tests {
     use tokio::time::{Instant, sleep};
 
     use super::*;
+
+    #[test]
+    fn validator_startup_observations_are_fresh_and_distinguish_loss_from_http() {
+        let (tx, _) = tokio::sync::broadcast::channel(2);
+        let previous = tx.subscribe();
+        tx.send(PeerLifecycleEvent::ServerStarted).unwrap();
+        let fresh = tx.subscribe();
+        assert!(startup_observation(previous).contains("http_seen=true"));
+        assert!(startup_observation(fresh).contains("http_seen=false last=None"));
+        let delayed = tx.subscribe();
+        tx.send(PeerLifecycleEvent::Spawned).unwrap();
+        tx.send(PeerLifecycleEvent::ServerStarted).unwrap();
+        tx.send(PeerLifecycleEvent::Killed).unwrap();
+        drop(tx);
+        assert_eq!(
+            startup_observation(delayed),
+            "http_seen=true last=Some(Killed) lost=1 closed=true"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_validator_startup_never_spawns_or_enters_state_polling() {
+        for expired in [true, false] {
+            let deadline = Instant::now()
+                + if expired {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(1)
+                };
+            let error = restart_until(
+                0,
+                6,
+                deadline,
+                4,
+                async {
+                    assert!(!expired, "cannot start when already expired");
+                    tokio::time::sleep_until(deadline).await;
+                    Ok(())
+                },
+                || "2 running=true http_seen=false".into(),
+                |_| async { panic!("late startup cannot poll State") },
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("during validator startup"));
+            assert!(error.to_string().contains("2 running=true http_seen=false"));
+            assert_eq!(Instant::now(), deadline);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn service_restart_reports_the_expired_phase_without_resetting_its_deadline() {
@@ -1105,6 +1213,7 @@ mod restart_tests {
             start + Duration::from_secs(2),
             4,
             future::ready(Ok(())),
+            || panic!("successful startup needs no diagnostic"),
             |index| {
                 let barrier = &barrier;
                 let call = &calls[index];
@@ -1133,12 +1242,14 @@ mod restart_tests {
             deadline,
             4,
             future::pending::<Result<()>>(),
+            || "3 running=true http_seen=false".into(),
             |_| async { panic!("cannot poll State before startup") },
         ))
         .await
         .expect("restart task must complete without panicking")
         .unwrap_err();
         assert!(error.to_string().contains("during validator startup"));
+        assert!(error.to_string().contains("3 running=true http_seen=false"));
         assert!(error.is::<tokio::time::error::Elapsed>());
         assert_eq!(Instant::now(), deadline);
 
@@ -1152,6 +1263,7 @@ mod restart_tests {
                 sleep(Duration::from_millis(900)).await;
                 Ok(())
             },
+            || panic!("successful startup needs no diagnostic"),
             |index| {
                 future::ready(Ok(Status {
                     blocks: if index == 2 { 4 } else { 5 },
@@ -1182,6 +1294,7 @@ mod restart_tests {
                 sleep(Duration::from_secs(1)).await;
                 Ok(())
             },
+            || panic!("successful startup needs no diagnostic"),
             |index| async move {
                 if index == 1 {
                     return Err(iroha::Error::StatusUnavailable {

@@ -100,26 +100,27 @@ fn trigger_decl_supports_data_filter() {
         EventFilterBox::Data(DataEventFilter::Any)
     ));
 }
+fn trigger_data_source(filter: &str) -> String {
+    format!(
+        "seiyaku C {{ permission RunTrigger;
+            kotoage fn run() authorize(RunTrigger) {{}}
+            trigger wake -> run {{ on data {filter} }}
+        }}"
+    )
+}
+
 #[test]
 fn trigger_decl_supports_structured_asset_data_filter() {
     let asset_definition = AssetDefinitionId::derive_from_components(
         DomainId::try_new("wonderland", "universal").expect("domain"),
         "rose".parse().expect("name"),
     );
-    let asset_definition_literal = asset_definition.to_string();
-    let program = parse(&format!(
-        r#"
-        seiyaku C {{ permission RunTrigger;
-            kotoage fn run() authorize(RunTrigger) {{}}
-            trigger wake -> run {{
-                on data asset added {{
-                    asset_definition "{asset_definition_literal}";
-                }}
-            }}
-        }}
-        "#,
-    ))
-    .expect("parse trigger decl");
+    let contract = trigger_data_source(&format!(
+        r#"asset added {{
+            asset_definition "{asset_definition}";
+        }}"#
+    ));
+    let program = parse(&contract).expect("parse trigger decl");
     let typed = analyze(&program).expect("analyze trigger decl");
     let trigger = &typed.triggers[0];
     assert_eq!(
@@ -145,21 +146,14 @@ fn trigger_decl_supports_transfer_specific_asset_filter() {
         DomainId::try_new("wonderland", "universal").expect("domain"),
         "rose".parse().expect("name"),
     );
-    let program = parse(&format!(
-        r#"
-        seiyaku C {{ permission RunTrigger;
-            kotoage fn run() authorize(RunTrigger) {{}}
-            trigger wake -> run {{
-                on data asset transferred {{
-                    asset_definition "{asset_definition}";
-                    source_account "{source_literal}";
-                    destination_account "{destination_literal}";
-                }}
-            }}
-        }}
-        "#
-    ))
-    .expect("parse transfer trigger");
+    let contract = trigger_data_source(&format!(
+        r#"asset transferred {{
+            asset_definition "{asset_definition}";
+            source_account "{source_literal}";
+            destination_account "{destination_literal}";
+        }}"#
+    ));
+    let program = parse(&contract).expect("parse transfer trigger");
     let typed = analyze(&program).expect("analyze transfer trigger");
     assert_eq!(
         typed.triggers[0].filter,
@@ -174,28 +168,6 @@ fn trigger_decl_supports_transfer_specific_asset_filter() {
 }
 #[test]
 fn trigger_decl_supports_structured_data_filters_for_core_families() {
-    use iroha_data_model::{
-        account::AccountId,
-        events::{
-            EventFilterBox,
-            data::{
-                DataEventFilter,
-                prelude::{
-                    AccountEventFilter, AccountEventSet, AssetDefinitionEventFilter,
-                    AssetDefinitionEventSet, AssetEventFilter, AssetEventSet,
-                    ConfigurationEventFilter, ConfigurationEventSet, DomainEventFilter,
-                    DomainEventSet, ExecutorEventFilter, ExecutorEventSet, NftEventFilter,
-                    NftEventSet, PeerEventFilter, PeerEventSet, RoleEventFilter, RoleEventSet,
-                    TriggerEventFilter, TriggerEventSet,
-                },
-            },
-        },
-        nft::NftId,
-        role::RoleId,
-        rwa::RwaId,
-        trigger::TriggerId,
-    };
-    use iroha_model_base::peer::PeerId;
     let account_literal = sample_account_literal();
     let account = AccountId::parse_encoded(account_literal.as_str()).expect("account");
     let peer_literal = "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D";
@@ -216,20 +188,9 @@ fn trigger_decl_supports_structured_data_filters_for_core_families() {
     .expect("rwa");
     let trigger_id: TriggerId = "wake".parse().expect("trigger");
     let role_id: RoleId = "auditor".parse().expect("role");
-    let cases = vec![
+    let cases = [
         (
-            format!(
-                r#"
-                seiyaku C {{ permission RunTrigger;
-            kotoage fn run() authorize(RunTrigger) {{}}
-                    trigger wake -> run {{
-                        on data peer added {{
-                            peer "{peer_literal}";
-                        }}
-                    }}
-                }}
-                "#
-            ),
+            trigger_data_source(&format!(r#"peer added {{ peer "{peer_literal}"; }}"#)),
             EventFilterBox::Data(DataEventFilter::Peer(
                 PeerEventFilter::new()
                     .for_events(PeerEventSet::Added)
@@ -237,96 +198,53 @@ fn trigger_decl_supports_structured_data_filters_for_core_families() {
             )),
         ),
         (
-            format!(
-                r#"
-                seiyaku C {{ permission RunTrigger;
-                    kotoage fn run() authorize(RunTrigger) {{}}
-                    trigger wake -> run {{
-                        on data domain created {{
-                            domain "{domain}";
-                        }}
-                    }}
-                }}
-                "#
-            ),
+            trigger_data_source(&format!(r#"domain created {{ domain "{domain}"; }}"#)),
             EventFilterBox::Data(DataEventFilter::Domain(
                 DomainEventFilter::new()
                     .for_events(DomainEventSet::Created)
-                    .for_domain(domain.clone()),
+                    .for_domain(domain),
             )),
         ),
         (
-            format!(
-                r#"
-                seiyaku C {{ permission RunTrigger;
-                    kotoage fn run() authorize(RunTrigger) {{}}
-                    trigger wake -> run {{
-                        on data account created {{
-                            account "{account_literal}";
-                        }}
-                    }}
-                }}
-                "#
-            ),
+            trigger_data_source(&format!(
+                r#"account created {{
+                    account "{account_literal}";
+                }}"#
+            )),
             EventFilterBox::Data(DataEventFilter::Account(
                 AccountEventFilter::new()
                     .for_events(AccountEventSet::Created)
-                    .for_account(account.clone()),
+                    .for_account(account),
             )),
         ),
         (
-            format!(
-                r#"
-                seiyaku C {{ permission RunTrigger;
-                    kotoage fn run() authorize(RunTrigger) {{}}
-                    trigger wake -> run {{
-                        on data asset added {{
-                            asset "{asset_literal}";
-                            asset_definition "{asset_definition}";
-                        }}
-                    }}
-                }}
-                "#
-            ),
+            trigger_data_source(&format!(
+                r#"asset added {{
+                    asset "{asset_literal}";
+                    asset_definition "{asset_definition}";
+                }}"#
+            )),
             EventFilterBox::Data(DataEventFilter::Asset(
                 AssetEventFilter::new()
                     .for_events(AssetEventSet::Added)
-                    .for_asset(asset.clone())
+                    .for_asset(asset)
                     .for_asset_definition(asset_definition.clone()),
             )),
         ),
         (
-            format!(
-                r#"
-                seiyaku C {{ permission RunTrigger;
-                    kotoage fn run() authorize(RunTrigger) {{}}
-                    trigger wake -> run {{
-                        on data asset_definition created {{
-                            asset_definition "{asset_definition}";
-                        }}
-                    }}
-                }}
-                "#
-            ),
+            trigger_data_source(&format!(
+                r#"asset_definition created {{
+                    asset_definition "{asset_definition}";
+                }}"#
+            )),
             EventFilterBox::Data(DataEventFilter::AssetDefinition(
                 AssetDefinitionEventFilter::new()
                     .for_events(AssetDefinitionEventSet::Created)
-                    .for_asset_definition(asset_definition.clone()),
+                    .for_asset_definition(asset_definition),
             )),
         ),
         (
-            format!(
-                r#"
-                seiyaku C {{ permission RunTrigger;
-                    kotoage fn run() authorize(RunTrigger) {{}}
-                    trigger wake -> run {{
-                        on data nft created {{
-                            nft "{nft}";
-                        }}
-                    }}
-                }}
-                "#
-            ),
+            trigger_data_source(&format!(r#"nft created {{ nft "{nft}"; }}"#)),
             EventFilterBox::Data(DataEventFilter::Nft(
                 NftEventFilter::new()
                     .for_events(NftEventSet::Created)
@@ -334,18 +252,7 @@ fn trigger_decl_supports_structured_data_filters_for_core_families() {
             )),
         ),
         (
-            format!(
-                r#"
-                seiyaku C {{ permission RunTrigger;
-                    kotoage fn run() authorize(RunTrigger) {{}}
-                    trigger wake -> run {{
-                        on data rwa created {{
-                            rwa "{rwa}";
-                        }}
-                    }}
-                }}
-                "#
-            ),
+            trigger_data_source(&format!(r#"rwa created {{ rwa "{rwa}"; }}"#)),
             EventFilterBox::Data(DataEventFilter::Rwa(
                 RwaEventFilter::new()
                     .for_events(RwaEventSet::Created)
@@ -353,18 +260,7 @@ fn trigger_decl_supports_structured_data_filters_for_core_families() {
             )),
         ),
         (
-            format!(
-                r#"
-                seiyaku C {{ permission RunTrigger;
-                    kotoage fn run() authorize(RunTrigger) {{}}
-                    trigger wake -> run {{
-                        on data trigger created {{
-                            trigger "{trigger_id}";
-                        }}
-                    }}
-                }}
-                "#
-            ),
+            trigger_data_source(&format!(r#"trigger created {{ trigger "{trigger_id}"; }}"#)),
             EventFilterBox::Data(DataEventFilter::Trigger(
                 TriggerEventFilter::new()
                     .for_events(TriggerEventSet::Created)
@@ -372,18 +268,7 @@ fn trigger_decl_supports_structured_data_filters_for_core_families() {
             )),
         ),
         (
-            format!(
-                r#"
-                seiyaku C {{ permission RunTrigger;
-                    kotoage fn run() authorize(RunTrigger) {{}}
-                    trigger wake -> run {{
-                        on data role created {{
-                            role "{role_id}";
-                        }}
-                    }}
-                }}
-                "#
-            ),
+            trigger_data_source(&format!(r#"role created {{ role "{role_id}"; }}"#)),
             EventFilterBox::Data(DataEventFilter::Role(
                 RoleEventFilter::new()
                     .for_events(RoleEventSet::Created)
@@ -445,6 +330,77 @@ fn trigger_decl_supports_pipeline_transaction_approved_filter() {
     );
 }
 #[test]
+fn trigger_data_filters_report_the_first_invalid_part() {
+    for (filter, code, detail) in [
+        (
+            r#"role unknown { other "x"; }"#,
+            "E_TRIGGER_FILTER_UNSUPPORTED_EVENT",
+            "unknown",
+        ),
+        (
+            r#"role any { other "x"; role "bad role"; }"#,
+            "E_TRIGGER_FILTER_UNSUPPORTED_MATCHER",
+            "other",
+        ),
+        (
+            r#"domain any { domain "bad domain"; domain "wonderland.universal"; }"#,
+            "E_TRIGGER_FILTER_INVALID_LITERAL",
+            "bad domain",
+        ),
+        (
+            r#"role any { role "auditor"; role "bad role"; }"#,
+            "E_TRIGGER_FILTER_DUPLICATE_MATCHER",
+            "role",
+        ),
+        (
+            r#"configuration changed { role "auditor"; }"#,
+            "E_TRIGGER_FILTER_UNSUPPORTED_MATCHER",
+            "role",
+        ),
+        (
+            r#"executor upgraded { peer "bad peer"; }"#,
+            "E_TRIGGER_FILTER_UNSUPPORTED_MATCHER",
+            "peer",
+        ),
+    ] {
+        let err = analyze_error(&trigger_data_source(filter));
+        assert_eq!(err.code(), code, "{filter}");
+        assert!(err.message().contains(detail), "{filter}: {err}");
+    }
+}
+
+#[test]
+fn trigger_transfer_matchers_distinguish_account_roles() {
+    let account = sample_account_literal();
+    for key in ["source_account", "destination_account"] {
+        let duplicate = format!(r#"asset transferred {{ {key} "{account}"; {key} "bad"; }}"#);
+        let err = analyze_error(&trigger_data_source(&duplicate));
+        assert_eq!(err.code(), "E_TRIGGER_FILTER_DUPLICATE_MATCHER");
+        assert!(err.message().contains(key), "{err}");
+
+        let invalid = format!(r#"asset any {{ {key} "bad"; }}"#);
+        let err = analyze_error(&trigger_data_source(&invalid));
+        assert_eq!(err.code(), "E_TRIGGER_FILTER_INVALID_LITERAL");
+        assert!(
+            err.message().contains("invalid `account` matcher literal"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn trigger_any_event_preserves_the_selected_family() {
+    let program = parse(&trigger_data_source("domain any {}")).expect("parse trigger");
+    let typed = analyze(&program).expect("analyze trigger");
+    assert_eq!(
+        typed.triggers[0].filter,
+        EventFilterBox::Data(DataEventFilter::Domain(
+            DomainEventFilter::new().for_events(DomainEventSet::all())
+        )),
+    );
+}
+
+#[test]
 fn trigger_decl_rejects_invalid_data_matcher_literal() {
     let program = parse(include_str!(
         "../test_sources/trigger_decl_rejects_invalid_data_matcher_literal_1.ko"
@@ -458,25 +414,17 @@ fn trigger_decl_rejects_invalid_data_matcher_literal() {
 }
 #[test]
 fn trigger_decl_rejects_duplicate_data_matchers() {
-    let asset_definition_literal = AssetDefinitionId::derive_from_components(
+    let asset_definition = AssetDefinitionId::derive_from_components(
         DomainId::try_new("wonderland", "universal").expect("domain"),
         "rose".parse().expect("name"),
-    )
-    .to_string();
-    let program = parse(&format!(
-        r#"
-        seiyaku C {{ permission RunTrigger;
-            kotoage fn run() authorize(RunTrigger) {{}}
-            trigger wake -> run {{
-                on data asset added {{
-                    asset_definition "{asset_definition_literal}";
-                    asset_definition "{asset_definition_literal}";
-                }}
-            }}
-        }}
-        "#,
-    ))
-    .expect("parse trigger decl");
+    );
+    let contract = trigger_data_source(&format!(
+        r#"asset added {{
+            asset_definition "{asset_definition}";
+            asset_definition "{asset_definition}";
+        }}"#
+    ));
+    let program = parse(&contract).expect("parse trigger decl");
     let err = analyze(&program).expect_err("duplicate matcher should error");
     assert!(err.message.contains("duplicate `asset_definition` matcher"));
 }

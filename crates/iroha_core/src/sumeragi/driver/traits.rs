@@ -235,6 +235,13 @@ pub trait BlockStore: BodyReader {
     ) -> Result<Option<Vec<iroha_sumeragi::message::BlockHeader>>, Attempt<io::Error>> {
         Ok(None)
     }
+    /// The last merged block of a lane store in the original Taira encoding, from its
+    /// authenticated schedule. At the change of the encoding a lane store has to end at its merge
+    /// cursor, so this is also its last original block. Without one, every payload is current.
+    ///
+    /// Every store that is not a lane store answers `None`. The global store of an adopted seat
+    /// holds original blocks too: that archive has its own boundary.
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip>;
     /// Resolve the exact authenticated historical schedule independently of stored bytes.
     ///
     /// # Errors

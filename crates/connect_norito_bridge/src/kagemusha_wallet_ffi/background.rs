@@ -47,7 +47,9 @@ impl Inner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     fn notify(&self) {
-        let mut state = self.lock();
+        self.notify_locked(&mut self.lock());
+    }
+    fn notify_locked(&self, state: &mut Control) {
         if !state.stopped {
             state.wake = true;
             self.ready.notify_all();
@@ -58,10 +60,7 @@ impl Inner {
         if state.error.is_some_and(|(_, observed)| observed) {
             state.error = None;
         }
-        if !state.stopped {
-            state.wake = true;
-            self.ready.notify_all();
-        }
+        self.notify_locked(&mut state);
     }
 }
 impl state::FoldObserverV1 for Inner {
@@ -320,8 +319,12 @@ impl Drop for Payment<'_> {
     fn drop(&mut self) {
         // Release core payment priority before notifying the parked runner.
         drop(self.priority.take());
-        self.background.inner.lock().payments -= 1;
-        self.background.inner.notify();
+        // A pending retry and the release belong to one wake. The worker must
+        // not consume the retry between observing zero payments and this wake.
+        let inner = &self.background.inner;
+        let mut state = inner.lock();
+        state.payments -= 1;
+        inner.notify_locked(&mut state);
     }
 }
 impl Drop for Background {

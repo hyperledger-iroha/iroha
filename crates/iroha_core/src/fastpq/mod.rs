@@ -34,10 +34,10 @@ pub(crate) use transfer_digest_plan::PreparedTransferDigests;
 mod digest_backend_tests;
 #[cfg(test)]
 mod source_statement_tests;
-pub use crate::receiver_snapshot::FastpqSourceOpeningBuildLimits;
 #[cfg(test)]
+pub use crate::receiver_snapshot::fastpq_ordinary_source_statement_archive_v1;
 pub use crate::receiver_snapshot::{
-    fastpq_ordinary_source_statement_archive_v1, fastpq_ordinary_source_statement_opening_v1,
+    FastpqSourceOpeningBuildLimits, fastpq_ordinary_source_statement_opening_v1,
 };
 use fastpq_prover::{
     Bn254PoseidonBatchSlice, OperationKind, PendingBn254PoseidonWordBatch, PublicInputs,

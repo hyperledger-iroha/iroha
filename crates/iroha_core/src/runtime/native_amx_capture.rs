@@ -13,9 +13,7 @@ use iroha_data_model::{
         },
         obligation::{CompletionCaptureV1, ObligationId},
     },
-    sumeragi_amx::{
-        AmxGlobalEntryV1, AmxRecordV1, AmxTransactionV1, AmxVoteV1, NativeAmxParticipantStateV1,
-    },
+    sumeragi_amx::{AmxGlobalEntryV1, AmxRecordV1, AmxVoteV1, NativeAmxParticipantStateV1},
 };
 use mv::storage::StorageReadOnly as _;
 
@@ -100,32 +98,80 @@ fn digest(value: &impl norito::NoritoSerialize) -> Result<[u8; 32], Error> {
     hash_canonical(b"iroha:runtime:native-amx-opening:v1\0", value)
 }
 
+// The original opening is the canonical five-field tuple below. Its bounded
+// participant projections fit on the stack, and the Begin payload is borrowed.
+type OpeningParticipant = (
+    iroha_model_base::topology::DataSpaceId,
+    [u8; 32],
+    iroha_data_model::NetworkId,
+    iroha_data_model::sumeragi_finality::CertifiedResultScope,
+);
+type OpeningFields = (
+    iroha_data_model::sumeragi_amx::AmxBeginV1,
+    u64,
+    u64,
+    u64,
+    Vec<OpeningParticipant>,
+);
+struct Participants(
+    arrayvec::ArrayVec<
+        OpeningParticipant,
+        { iroha_data_model::sumeragi_amx::MAX_AMX_PARTICIPANTS },
+    >,
+);
+impl norito::core::SerializePayload for Participants {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        norito::core::write_element_slice(writer, &self.0)
+    }
+    fn encoded_len_hint(&self) -> Option<usize> {
+        norito::core::sequence_encoded_len_hint(self.0.iter())
+    }
+    fn encoded_len_exact(&self) -> Option<usize> {
+        norito::core::sequence_encoded_len_exact(self.0.iter())
+    }
+}
+
+struct Opening<'a>(&'a AmxGlobalEntryV1, Participants);
+impl norito::NoritoSchema for Opening<'_> {
+    fn nominal_name() -> String {
+        <OpeningFields as norito::NoritoSchema>::nominal_name()
+    }
+    fn frame_name() -> String {
+        <OpeningFields as norito::NoritoSchema>::frame_name()
+    }
+}
+impl norito::core::SerializePayload for Opening<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        (
+            norito::core::PayloadRef(&self.0.begin),
+            self.0.begun_at,
+            self.0.begun_time_ms,
+            self.0.original_cadence_ms,
+            norito::core::PayloadRef(&self.1),
+        )
+            .serialize(writer)
+    }
+}
+
 fn global_opening(world: &impl WorldReadOnly, entry: &AmxGlobalEntryV1) -> Result<[u8; 32], Error> {
-    let participants = entry
-        .begin
-        .participants
-        .iter()
-        .map(|id| {
-            let tracker = &world
-                .sumeragi_amx()
-                .dataspace(*id)
-                .ok_or_else(|| refused("original participant tracker is absent"))?
-                .tracker;
-            Ok((
+    let mut participants = Participants(arrayvec::ArrayVec::new());
+    for id in &entry.begin.participants {
+        let tracker = &world
+            .sumeragi_amx()
+            .dataspace(*id)
+            .ok_or_else(|| refused("original participant tracker is absent"))?
+            .tracker;
+        participants
+            .0
+            .try_push((
                 *id,
                 tracker.instance,
                 tracker.current.network_id,
                 tracker.result_scope,
             ))
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    digest(&(
-        entry.begin.clone(),
-        entry.begun_at,
-        entry.begun_time_ms,
-        entry.original_cadence_ms,
-        participants,
-    ))
+            .map_err(|_| refused("too many AMX opening participants"))?;
+    }
+    digest(&Opening(entry, participants))
 }
 
 fn participant_opening(
@@ -219,6 +265,49 @@ mod capture_tests {
     use iroha_data_model::runtime::definition::{
         HostProfileDescriptorV1, RestrictionEntryV1, RestrictionV1,
     };
+
+    #[test]
+    fn native_amx_borrowed_opening_matches_the_full_canonical_tuple() {
+        use iroha_model_base::topology::DataSpaceId;
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"AMX opening")),
+        );
+        let mut rows = Participants(arrayvec::ArrayVec::new());
+        for index in 0..iroha_data_model::sumeragi_amx::MAX_AMX_PARTICIPANTS {
+            rows.0.push((
+                DataSpaceId::new(u64::try_from(index).unwrap() + 1),
+                [u8::try_from(index).unwrap(); 32],
+                network,
+                iroha_data_model::sumeragi_finality::CertifiedResultScope::NonGlobal,
+            ));
+        }
+        let entry = AmxGlobalEntryV1 {
+            begin: iroha_data_model::sumeragi_amx::AmxBeginV1 {
+                tx: [45; 32],
+                participants: rows.0.iter().map(|row| row.0).collect(),
+                deadline: 50,
+                expires_at_ms: 104_000,
+            },
+            begun_at: 2,
+            begun_time_ms: 1_000,
+            original_cadence_ms: 2_000,
+            yes: Vec::new(),
+            decided: None,
+        };
+        let owned: OpeningFields = (
+            entry.begin.clone(),
+            entry.begun_at,
+            entry.begun_time_ms,
+            entry.original_cadence_ms,
+            rows.0.to_vec(),
+        );
+        let borrowed = Opening(&entry, rows);
+        assert_eq!(
+            norito::encode_canonical(&borrowed).unwrap(),
+            norito::encode_canonical(&owned).unwrap()
+        );
+        assert_eq!(digest(&borrowed).unwrap(), digest(&owned).unwrap());
+    }
 
     #[test]
     fn native_amx_capture_excludes_host_roots_and_preserves_native_closure_and_restrictions() {
@@ -363,27 +452,27 @@ fn authoritative(world: &impl WorldReadOnly, kind: Kind, tx: [u8; 32]) -> Result
     Ok(record)
 }
 
-fn participant_live(world: &impl WorldReadOnly) -> Vec<(Kind, [u8; 32])> {
+fn participant_live(world: &impl WorldReadOnly) -> impl Iterator<Item = (Kind, [u8; 32])> + '_ {
     world
         .sumeragi_amx_participant()
         .canonical()
-        .map_or_else(Vec::new, |source| {
+        .into_iter()
+        .flat_map(|source| {
             source
                 .participant
                 .prepared
                 .iter()
                 .filter(|entry| entry.settled.is_none() && matches!(entry.vote, AmxVoteV1::Yes(_)))
-                .map(|entry| {
+                .map(move |entry| {
                     (
                         Kind::ParticipantSettlement(source.participant.dataspace),
                         entry.tx,
                     )
                 })
-                .collect()
         })
 }
 
-fn live(world: &impl WorldReadOnly) -> Vec<(Kind, [u8; 32])> {
+fn live(world: &impl WorldReadOnly) -> impl Iterator<Item = (Kind, [u8; 32])> + '_ {
     world
         .sumeragi_amx()
         .transactions
@@ -391,7 +480,6 @@ fn live(world: &impl WorldReadOnly) -> Vec<(Kind, [u8; 32])> {
         .filter(|entry| entry.decided.is_none())
         .map(|entry| (Kind::GlobalDecision, entry.begin.tx))
         .chain(participant_live(world))
-        .collect()
 }
 
 /// Opaque opening prepared before any certificate witness or monetary mutation.
@@ -465,44 +553,31 @@ fn check_prepare_admission_checked(tx: &StateTransaction<'_, '_>) -> Result<(), 
 /// Capture canonical global decision authority before the Begin write and witness.
 fn prepare_begin_checked(
     tx: &StateTransaction<'_, '_>,
-    transaction: &AmxTransactionV1,
-    height: u64,
-    time_ms: u64,
-    cadence_ms: u64,
+    entry: &AmxGlobalEntryV1,
 ) -> Result<PreparedCapture, Error> {
     if !enabled(tx.world.runtime_selection.canonical()).map_err(refused)? {
         return Ok(PreparedCapture(None));
     }
-    let begin = transaction.begin().map_err(Error::Amx)?;
+    let begin = &entry.begin;
     if tx.world.sumeragi_amx().transaction(&begin.tx).is_some() {
         return Err(refused("Begin already exists"));
     }
-    let cohort: Vec<_> = tx
+    // Traverse the original immutable cohort directly, without an id vector per Begin.
+    let cohort = tx
         .world
         .sumeragi_amx()
         .transactions
         .iter()
-        .filter(|entry| {
-            entry.decided.is_none()
-                && entry
+        .filter(|other| {
+            other.decided.is_none()
+                && other
                     .begin
                     .participants
                     .iter()
                     .any(|participant| begin.has_participant(*participant))
         })
-        .map(|entry| (Kind::GlobalDecision, entry.begin.tx))
-        .collect();
-    let opening = global_opening(
-        &*tx.world,
-        &AmxGlobalEntryV1 {
-            begin: begin.clone(),
-            begun_at: height,
-            begun_time_ms: time_ms,
-            original_cadence_ms: cadence_ms,
-            yes: Vec::new(),
-            decided: None,
-        },
-    )?;
+        .map(|other| (Kind::GlobalDecision, other.begin.tx));
+    let opening = global_opening(&*tx.world, entry)?;
     new_capture(tx, Kind::GlobalDecision, begin.tx, opening, cohort)
 }
 
@@ -556,69 +631,51 @@ fn prepare_completion_checked(
     Ok(PreparedCompletion(Some(identity(kind, transaction)?)))
 }
 
-fn operation_members(
+/// Check the current operation directly against its borrowed cohort. Even a handoff
+/// covering every outstanding obligation needs no second list of transaction ids.
+fn visit_operation_members(
     world: &impl WorldReadOnly,
     instruction: &InstructionBox,
-) -> Option<Vec<(Kind, [u8; 32])>> {
+    mut visit: impl FnMut(Kind, [u8; 32]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let raw = instruction.as_any();
-    if let Some(relay) = raw.downcast_ref::<RelayAmxPreparedV1>() {
-        let AmxRecordV1::Prepared(prepared) = &relay.proof.record else {
-            return None;
-        };
-        return Some(
-            world
-                .sumeragi_amx()
-                .transaction(&prepared.tx)
-                .filter(|entry| entry.decided.is_none())
-                .map(|_| vec![(Kind::GlobalDecision, prepared.tx)])
-                .unwrap_or_default(),
-        );
+    let decision = if let Some(relay) = raw.downcast_ref::<RelayAmxPreparedV1>()
+        && let AmxRecordV1::Prepared(prepared) = &relay.proof.record
+    {
+        Some(prepared.tx)
+    } else {
+        raw.downcast_ref::<ExpireAmxV1>().map(|expire| expire.tx)
+    };
+    if let Some(tx) = decision {
+        if world
+            .sumeragi_amx()
+            .transaction(&tx)
+            .is_some_and(|entry| entry.decided.is_none())
+        {
+            visit(Kind::GlobalDecision, tx)?;
+        }
+    } else if let Some(handoff) = raw.downcast_ref::<RelayAmxHandoffV1>() {
+        for entry in &world.sumeragi_amx().transactions {
+            if entry.decided.is_none() && entry.begin.has_participant(handoff.dataspace) {
+                visit(Kind::GlobalDecision, entry.begin.tx)?;
+            }
+        }
+    } else if let Some(settle) = raw.downcast_ref::<SettleAmxV1>()
+        && let AmxRecordV1::Decision(decision) = &settle.decision.record
+    {
+        for (kind, tx) in participant_live(world) {
+            if kind == Kind::ParticipantSettlement(settle.dataspace) && tx == decision.tx {
+                visit(kind, tx)?;
+            }
+        }
+    } else if let Some(handoff) = raw.downcast_ref::<RelayGlobalAmxHandoffV1>() {
+        for (kind, tx) in participant_live(world) {
+            if kind == Kind::ParticipantSettlement(handoff.dataspace) {
+                visit(kind, tx)?;
+            }
+        }
     }
-    if let Some(expire) = raw.downcast_ref::<ExpireAmxV1>() {
-        return Some(
-            world
-                .sumeragi_amx()
-                .transaction(&expire.tx)
-                .filter(|entry| entry.decided.is_none())
-                .map(|_| vec![(Kind::GlobalDecision, expire.tx)])
-                .unwrap_or_default(),
-        );
-    }
-    if let Some(handoff) = raw.downcast_ref::<RelayAmxHandoffV1>() {
-        return Some(
-            world
-                .sumeragi_amx()
-                .transactions
-                .iter()
-                .filter(|entry| {
-                    entry.decided.is_none() && entry.begin.has_participant(handoff.dataspace)
-                })
-                .map(|entry| (Kind::GlobalDecision, entry.begin.tx))
-                .collect(),
-        );
-    }
-    if let Some(settle) = raw.downcast_ref::<SettleAmxV1>() {
-        let AmxRecordV1::Decision(decision) = &settle.decision.record else {
-            return None;
-        };
-        return Some(
-            participant_live(world)
-                .into_iter()
-                .filter(|(kind, tx)| {
-                    *kind == Kind::ParticipantSettlement(settle.dataspace) && *tx == decision.tx
-                })
-                .collect(),
-        );
-    }
-    if let Some(handoff) = raw.downcast_ref::<RelayGlobalAmxHandoffV1>() {
-        return Some(
-            participant_live(world)
-                .into_iter()
-                .filter(|(kind, _)| *kind == Kind::ParticipantSettlement(handoff.dataspace))
-                .collect(),
-        );
-    }
-    None
+    Ok(())
 }
 
 /// Whether the instruction changes native AMX coordinator or participant State.
@@ -661,18 +718,8 @@ fn prepare_execution_checked(
     if !enabled(tx.world.runtime_selection.canonical()).map_err(refused)? {
         return Ok(None);
     }
-    let Some(members) = operation_members(&*tx.world, instruction) else {
-        if is_amx_instruction(instruction) {
-            ordinary_instruction(tx, instruction)?;
-        }
-        return Ok(None);
-    };
-    if members.is_empty() {
-        ordinary_instruction(tx, instruction)?;
-        return Ok(None);
-    }
     let mut agreed = None;
-    for (kind, transaction) in members {
+    visit_operation_members(&*tx.world, instruction, |kind, transaction| {
         let record = authoritative(&*tx.world, kind, transaction)?;
         let selected = context(
             &*tx.world,
@@ -688,6 +735,10 @@ fn prepare_execution_checked(
         } else {
             agreed = Some((selected, record.capture.clone()));
         }
+        Ok(())
+    })?;
+    if agreed.is_none() && is_amx_instruction(instruction) {
+        ordinary_instruction(tx, instruction)?;
     }
     Ok(agreed.map(|(_, capture)| NativeExecution {
         capture,
@@ -727,12 +778,14 @@ fn guard_global_handoff_checked(
 }
 
 /// Checked due identities retained across the service-owned automatic expiry step.
-pub(crate) struct PreparedDeadline(Vec<ObligationId>);
+pub(crate) struct PreparedDeadline(Option<iroha_allocation::ChargedBuffer<ObligationId>>);
 impl PreparedDeadline {
     /// Remove due captures only after every original decision witness was accepted.
     pub(crate) fn publish(self, block: &mut StateBlock<'_>) {
-        for id in self.0 {
-            block.world.runtime_amx_captures.remove(id);
+        if let Some(mut due) = self.0 {
+            for id in due.drain_all() {
+                block.world.runtime_amx_captures.remove(id);
+            }
         }
     }
 }
@@ -742,18 +795,22 @@ pub(crate) fn prepare_deadline(
     block: &StateBlock<'_>,
     height: u64,
     time_ms: u64,
-) -> Result<PreparedDeadline, Error> {
+) -> Result<PreparedDeadline, crate::sumeragi::amx::AmxWriteError> {
     let world = block.world();
     if !enabled(world.runtime_selection()).map_err(refused)? {
-        return Ok(PreparedDeadline(Vec::new()));
+        return Ok(PreparedDeadline(None));
     }
-    let mut due = Vec::new();
-    for entry in world
+    let entries = world
         .sumeragi_amx()
         .transactions
         .iter()
-        .filter(|entry| entry.decided.is_none() && entry.begin.is_due(height, time_ms))
-    {
+        .filter(|entry| entry.decided.is_none() && entry.begin.is_due(height, time_ms));
+    let mut due = iroha_allocation::ChargedBuffer::new(
+        entries.clone().count(),
+        block.pipeline_ivm_prepared_cache.execution_budget(),
+    )
+    .map_err(crate::sumeragi::amx::NativeAmxAdmissionError::from)?;
+    for entry in entries {
         let capture = authoritative(world, Kind::GlobalDecision, entry.begin.tx)?;
         // No arbitrary member lends its scope to the batch: disabled/unretained definitions
         // refuse before the first witness, while the pinned service owns the fixed finalizer.
@@ -762,13 +819,13 @@ pub(crate) fn prepare_deadline(
             matches!(entry.restriction,
             iroha_data_model::runtime::definition::RestrictionV1::Disabled(from) if from <= height)
         }) {
-            return Err(refused(
-                "automatic AMX expiry depends on a disabled original definition",
-            ));
+            return Err(
+                refused("automatic AMX expiry depends on a disabled original definition").into(),
+            );
         }
-        due.push(identity(Kind::GlobalDecision, entry.begin.tx)?);
+        due.push_reserved(identity(Kind::GlobalDecision, entry.begin.tx)?);
     }
-    Ok(PreparedDeadline(due))
+    Ok(PreparedDeadline(Some(due)))
 }
 
 /// No selected AMX owner may be restored without exactly its original live capture.
@@ -776,13 +833,49 @@ pub(crate) fn validate_persistence(world: &impl WorldReadOnly) -> Result<(), Err
     if !enabled(world.runtime_selection()).map_err(refused)? {
         return Ok(());
     }
-    let owners = live(world);
-    if owners.len() != world.runtime_amx_captures().iter().count() {
+    if live(world).count() != world.runtime_amx_captures().iter().count() {
         return Err(refused("AMX capture count differs from live owners"));
     }
-    for (kind, tx) in &owners {
-        let capture = authoritative(world, *kind, *tx)?;
-        context(world, world.runtime_selection(), &capture.capture)?;
+    // The validated registry is sorted and capped. Index the one context per
+    // shared tracker on the stack, without duplicating all owners or allocating
+    // a second selection for every participant. The local root has one tracker.
+    let mut global_cohorts = [None; iroha_data_model::sumeragi_amx::MAX_AMX_DATASPACES];
+    let mut participant_cohort = None;
+    for (kind, tx) in live(world) {
+        let record = authoritative(world, kind, tx)?;
+        let context_id = context(world, world.runtime_selection(), &record.capture)?
+            .id()
+            .map_err(refused)?;
+        match kind {
+            Kind::GlobalDecision => {
+                let global = world.sumeragi_amx();
+                let begin = &global.transaction(&tx).expect("checked Begin").begin;
+                for participant in &begin.participants {
+                    let index = global
+                        .dataspaces
+                        .binary_search_by_key(participant, |row| row.dataspace)
+                        .map_err(|_| refused("restored AMX participant is absent"))?;
+                    let slot = global_cohorts
+                        .get_mut(index)
+                        .ok_or_else(|| refused("restored AMX tracker exceeds registry bound"))?;
+                    if slot
+                        .replace(context_id)
+                        .is_some_and(|prior| prior != context_id)
+                    {
+                        return Err(refused("restored global AMX cohort contexts disagree"));
+                    }
+                }
+            }
+            Kind::ParticipantSettlement(dataspace) => {
+                let current = (dataspace, context_id);
+                if participant_cohort
+                    .replace(current)
+                    .is_some_and(|prior| prior != current)
+                {
+                    return Err(refused("restored participant AMX cohort contexts disagree"));
+                }
+            }
+        }
     }
     // Every unresolved native escrow must still have its corresponding Yes owner.
     if let Some(participant) = world.sumeragi_amx_participant().canonical() {
@@ -799,46 +892,22 @@ pub(crate) fn validate_persistence(world: &impl WorldReadOnly) -> Result<(), Err
         }
     }
     for (id, record) in world.runtime_amx_captures().iter() {
-        if *id != identity(record.kind, record.tx)? || !owners.contains(&(record.kind, record.tx)) {
-            return Err(refused("orphaned AMX capture"));
-        }
-    }
-    // One immutable context identity per shared tracker avoids a quadratic pairwise
-    // scan or retaining a full selection for every participant of every Begin.
-    let mut global_cohorts = std::collections::BTreeMap::new();
-    let mut participant_cohorts = std::collections::BTreeMap::new();
-    for (kind, tx) in owners {
-        let record = authoritative(world, kind, tx)?;
-        let context_id = context(world, world.runtime_selection(), &record.capture)?
-            .id()
-            .map_err(refused)?;
-        let cohort = match kind {
-            Kind::GlobalDecision => {
-                let begin = &world
-                    .sumeragi_amx()
-                    .transaction(&tx)
-                    .expect("checked Begin")
-                    .begin;
-                for participant in &begin.participants {
-                    if global_cohorts
-                        .insert(*participant, context_id)
-                        .is_some_and(|prior| prior != context_id)
-                    {
-                        return Err(refused("restored global AMX cohort contexts disagree"));
-                    }
-                }
-                continue;
-            }
-            Kind::ParticipantSettlement(dataspace) => participant_cohorts.entry(dataspace),
+        let live_owner = match record.kind {
+            Kind::GlobalDecision => world
+                .sumeragi_amx()
+                .transaction(&record.tx)
+                .is_some_and(|entry| entry.decided.is_none()),
+            Kind::ParticipantSettlement(dataspace) => world
+                .sumeragi_amx_participant()
+                .canonical()
+                .filter(|source| source.participant.dataspace == dataspace)
+                .and_then(|source| source.participant.entry(&record.tx))
+                .is_some_and(|entry| {
+                    entry.settled.is_none() && matches!(entry.vote, AmxVoteV1::Yes(_))
+                }),
         };
-        match cohort {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(context_id);
-            }
-            std::collections::btree_map::Entry::Occupied(slot) if *slot.get() != context_id => {
-                return Err(refused("restored participant AMX cohort contexts disagree"));
-            }
-            _ => {}
+        if *id != identity(record.kind, record.tx)? || !live_owner {
+            return Err(refused("orphaned AMX capture"));
         }
     }
     Ok(())
@@ -869,7 +938,7 @@ pub(crate) fn check_transition(
         return Err("native AMX service has no compiled capture table".into());
     }
     if was != next
-        && (!live(world).is_empty()
+        && (live(world).next().is_some()
             || world.runtime_amx_captures().iter().next().is_some()
             || world
                 .sumeragi_amx_participant()
@@ -892,10 +961,13 @@ pub(crate) fn live_captures(world: &WorldTransaction<'_, '_>) -> Vec<(Completion
     let mut captures = std::collections::BTreeMap::new();
     for (kind, tx) in live(world) {
         if let Ok(record) = authoritative(world, kind, tx) {
-            *captures.entry(record.capture.clone()).or_default() += 1;
+            *captures.entry(&record.capture).or_default() += 1;
         }
     }
-    captures.into_iter().collect()
+    captures
+        .into_iter()
+        .map(|(capture, count)| (capture.clone(), count))
+        .collect()
 }
 
 /// Retain each original AMX graph while ordinary instruction bindings may move.
@@ -921,13 +993,9 @@ pub(crate) fn closure_gap(
 /// Prepare original canonical Begin custody before mutation or witness output.
 pub(crate) fn prepare_begin(
     tx: &mut StateTransaction<'_, '_>,
-    transaction: &AmxTransactionV1,
-    height: u64,
-    time_ms: u64,
-    cadence_ms: u64,
+    entry: &AmxGlobalEntryV1,
 ) -> Result<PreparedCapture, InstructionError> {
-    prepare_begin_checked(tx, transaction, height, time_ms, cadence_ms)
-        .map_err(|error| error.into_instruction(tx))
+    prepare_begin_checked(tx, entry).map_err(|error| error.into_instruction(tx))
 }
 /// Refuse newly admitted participant work before shared tracker or monetary effects.
 pub(crate) fn check_prepare_admission(

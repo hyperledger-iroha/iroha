@@ -109,6 +109,21 @@ pub fn verified_account_identity(
     network: &NetworkId,
     authority: &AccountId,
 ) -> Result<DispatchIdentity, StepFailure> {
+    verified_account_transaction(bytes, network, authority).map(|(_, identity)| identity)
+}
+
+/// Authenticate the canonical wire once and return that transaction and its
+/// exact identifiers. A caller inspecting signed terms must also check its
+/// expected operation and its authority to perform any new dispatch.
+///
+/// # Errors
+/// Returns the original reader, binding, signature or identity failure.
+/// Exhaustion of local work does not classify the persisted bytes as corrupt.
+pub fn verified_account_transaction(
+    bytes: &[u8],
+    network: &NetworkId,
+    authority: &AccountId,
+) -> Result<(SignedTransaction, DispatchIdentity), StepFailure> {
     let transaction = decode_signed(bytes)?;
     if transaction.network_id() != Some(network) || transaction.authority() != authority {
         return Err(StepFailure::new(
@@ -117,7 +132,8 @@ pub fn verified_account_identity(
         ));
     }
     verify_authorization(&transaction)?;
-    try_dispatch_identity(&transaction)
+    let identity = try_dispatch_identity(&transaction)?;
+    Ok((transaction, identity))
 }
 
 /// Authenticate a workflow carrier and match both digests before a transport probe.
@@ -144,15 +160,22 @@ pub fn verified_dispatch_identity(
 }
 
 fn verify_authorization(transaction: &SignedTransaction) -> Result<(), StepFailure> {
-    transaction.verify_signature().map_err(|error| {
-        let code = match error {
-            TransactionSignatureError::MessageUnencoded(refusal) if refusal.is_local() => {
-                WorkflowErrorCode::LocalResourceUnavailable
-            }
-            _ => WorkflowErrorCode::BindingMismatch,
-        };
-        StepFailure::new(code, "transaction authorization could not be verified")
-    })
+    transaction
+        .verify_signature()
+        .map_err(authorization_failure)
+}
+
+fn authorization_failure(error: TransactionSignatureError) -> StepFailure {
+    let code = match error {
+        TransactionSignatureError::UnsupportedImplementation(_) => {
+            WorkflowErrorCode::LocalResourceUnavailable
+        }
+        TransactionSignatureError::MessageUnencoded(refusal) if refusal.is_local() => {
+            WorkflowErrorCode::LocalResourceUnavailable
+        }
+        _ => WorkflowErrorCode::BindingMismatch,
+    };
+    StepFailure::new(code, "transaction authorization could not be verified")
 }
 
 /// Recover the signed hash for dispatch and global lookup.
@@ -271,6 +294,25 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn unavailable_verification_is_distinct_from_an_invalid_authority() {
+        use iroha_crypto::{Algorithm, CryptoOperation, UnsupportedImplementation};
+
+        let missing =
+            TransactionSignatureError::UnsupportedImplementation(UnsupportedImplementation {
+                algorithm: Algorithm::MlDsa,
+                operation: CryptoOperation::VerifySignature,
+            });
+        assert_eq!(
+            authorization_failure(missing).code,
+            WorkflowErrorCode::LocalResourceUnavailable
+        );
+        assert_eq!(
+            authorization_failure(TransactionSignatureError::AuthorityWitnessMismatch).code,
+            WorkflowErrorCode::BindingMismatch
+        );
+    }
+
     fn transaction() -> SignedTransaction {
         let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
             b"workflow-identity",
@@ -329,6 +371,17 @@ mod tests {
         };
         assert_local_refusal(bound);
         assert_eq!(TransactionIdentityV1::from(bound().unwrap()), identity);
+        let inspect = || {
+            verified_account_transaction(
+                &signed.signed_transaction,
+                tx.network_id().unwrap(),
+                &ALICE_ID,
+            )
+        };
+        assert_local_refusal(inspect);
+        let (verified, actual) = inspect().unwrap();
+        assert_eq!(verified, tx);
+        assert_eq!(TransactionIdentityV1::from(actual), identity);
         // A warm intent hash must never bypass signature verification.
         assert_local_refusal(|| verified_identity_of(&tx));
     }

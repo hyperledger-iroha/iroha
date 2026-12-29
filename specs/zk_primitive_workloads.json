@@ -3473,11 +3473,11 @@
    }
   },
   "ram-lfe": {
-   "description": "RAM-LFE canonical records, policy secrets, owner PRF, experimental affine execution, decryption and identifier derivation.",
+   "description": "RAM-LFE canonical records, policy secrets, owner PRF, experimental client encryption, affine execution, decryption and identifier derivation.",
    "uses": {
     "blake2b": {
      "class": "ledger-identity",
-     "note": "Ledger identity hashes and test-only constrained framing references.",
+     "note": "Ledger identity hashes and the independent descriptor digest in the initialization tests.",
      "roles": ["ledger.identity-hash"]
     },
     "blake3": {
@@ -3506,11 +3506,7 @@
     },
     "keccak": {
      "class": "in-circuit",
-     "note": "The affine circuits use the shared two-round Keccak gadget for every SHA3-384 sponge block, including the tape, packed columns, partial sums, decryption witnesses, output commitments and both HMAC pads."
-    },
-    "poseidon": {
-     "class": "test-or-tooling",
-     "note": "Test-only Pasta Poseidon circuit candidate."
+     "note": "The affine circuits use the shared two-round Keccak gadget for every SHA3-384 sponge block, including the input frame, encryption coins, tape, packed columns, partial sums, decryption witnesses, output commitments and both HMAC pads."
     },
     "sha3": {
      "class": "role",
@@ -3519,7 +3515,7 @@
     },
     "shake": {
      "class": "proof-internal",
-     "note": "The VOLE backend computes H2Mu with SHAKE256 over the relation dimensions and length-bound statement in separate projection, product, decryption and derivation domains."
+     "note": "The VOLE backend computes H2Mu with SHAKE256 over the relation dimensions and length-bound statement in separate input, projection, product, decryption and derivation domains."
     }
    }
   },
@@ -5028,6 +5024,7 @@
    "crates/iroha_core/src/privacy_release_evidence/verange_and_rng.rs": ["digest384", "poseidon", "sha2-256"],
    "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs": ["sha2-256"],
    "crates/iroha_core/src/query/native_context_archive/fastpq_source.rs": ["iroha-hash"],
+   "crates/iroha_core/src/query/native_context_archive/fastpq_source/read/axt.rs": ["iroha-hash"],
    "crates/iroha_core/src/query/native_context_archive/fastpq_source/read/decode.rs": ["iroha-hash"],
    "crates/iroha_core/src/query/native_context_archive/fastpq_source/tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/queue/privacy_governance_compliance_tests.rs": ["iroha-hash"],
@@ -5611,21 +5608,17 @@
    "crates/iroha_core_zk/src/kaigi_client_v1/statement_tests.rs": ["iroha-hash"],
    "crates/iroha_core_zk/src/lib.rs": ["blake2b", "digest384", "iroha-hash", "poseidon", "poseidon2", "sha2-256", "sha2-512"],
    "crates/iroha_core_zk/src/native_pipa_r_tests.rs": ["iroha-hash"],
-   "crates/iroha_core_zk/src/ram_lfe_poseidon.rs": ["poseidon"],
-   "crates/iroha_core_zk/src/ram_lfe_poseidon_tests.rs": ["poseidon"],
    "crates/iroha_core_zk/src/ram_lfe_proof.rs": ["hmac", "sha3", "shake"],
    "crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs": ["iroha-hash"],
    "crates/iroha_core_zk/src/ram_lfe_proof/backend.rs": ["sha3", "shake"],
    "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs": ["sha3", "shake"],
    "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs": ["hmac", "keccak", "sha3"],
-   "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["sha3"],
-   "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs": ["sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs": ["blake3", "keccak", "sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs": ["keccak", "sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution/initialize.rs": ["blake3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs": ["sha3"],
-   "crates/iroha_core_zk/src/ram_lfe_word.rs": ["blake2b", "blake3"],
-   "crates/iroha_core_zk/src/ram_lfe_word_tests.rs": ["blake3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/input.rs": ["sha3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs": ["sha3"],
    "crates/iroha_core_zk/src/stark.rs": ["digest384", "poseidon"],
    "crates/iroha_core_zk/src/stark/bfv_full_bootstrap_tests.rs": ["digest384", "iroha-hash", "poseidon"],
    "crates/iroha_core_zk/src/stark/frame_identity_tests.rs": ["digest384", "poseidon"],
@@ -6878,7 +6871,7 @@
    "kagemusha": ["blake2b", "blake3", "hmac", "iroha-hash", "pedersen", "poseidon", "poseidon2", "sha1", "sha2-256", "sha2-512", "shake"],
    "kotlin#other": ["argon2", "blake2b", "blake2s", "blake3", "hkdf", "hmac", "iroha-hash", "sha1", "sha2-256", "sha2-512", "sha3", "sm3"],
    "mochi#other": ["iroha-hash", "md5", "sha2-256"],
-   "pytests#other": ["blake2b", "blake3", "iroha-hash", "keccak", "poseidon", "scrypt", "sha1", "sha2-256", "sha2-512", "sha3", "sm3"],
+   "pytests#other": ["blake2b", "blake3", "iroha-hash", "keccak", "poseidon", "scrypt", "sha1", "sha2-256", "sha2-512", "sha3", "shake", "sm3"],
    "python#other": ["blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "lthash", "scrypt", "sha2-256", "sha2-512", "sha3", "sm3"],
    "scripts#other": ["anemoi", "argon2", "blake2b", "blake2s", "blake3", "digest384", "hkdf", "hmac", "iroha-hash", "keccak", "md5", "monolith", "poseidon", "poseidon2", "rescue", "sha1", "sha2-256", "sha2-512", "sha3", "shake", "sm3", "streebog", "tip5"],
    "sdk#other": ["blake3"],

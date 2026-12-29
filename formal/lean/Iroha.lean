@@ -731,6 +731,7 @@ import Iroha.Isi.Runtime.ContainmentFacts
 import Iroha.Isi.Runtime.ContainmentOverlap
 import Iroha.Isi.Runtime.ContainmentReach
 import Iroha.Isi.Runtime.Coverage
+import Iroha.Isi.Runtime.EngineRule
 import Iroha.Isi.Runtime.Foundation
 import Iroha.Isi.Runtime.Keepalive
 import Iroha.Isi.Runtime.MultisigCurrent

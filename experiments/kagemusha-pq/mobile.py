@@ -232,11 +232,11 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
           fold_study=False, mask_study=False, packed_study=False, cycle_study=False,
           padded_study=False, functional_study=False, sealed_study=False, affine_study=False,
           setup_study=False, rank_two_study=False, line_study=False, power_study=False,
-          power_sizing=False):
+          power_sizing=False, monetary_study=False, monetary_sizing=False):
     if sum((path_study, opening_study, direct_study, tensor_study,
             hiding_study, joint_study, fold_study, mask_study, packed_study, cycle_study,
             padded_study, functional_study, sealed_study, affine_study, setup_study,
-            rank_two_study, line_study, power_study, power_sizing)) > 1:
+            rank_two_study, line_study, power_study, power_sizing, monetary_study, monetary_sizing)) > 1:
         raise ValueError("Select only one isolated study")
     manifest, lock = wallet_cargo()
     power_study = power_study or power_sizing
@@ -412,6 +412,23 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
                 write_new(folder / "endpoint.rs", source(setup / "endpoint.rs"))
                 (folder / "endpoint").mkdir()
                 write_new(folder / "endpoint/symbolic.rs", source(setup / "symbolic.rs"))
+        if monetary_study or monetary_sizing:
+            study = overlay / "monetary"
+            if study.is_symlink() or not study.is_dir():
+                raise ValueError("Expected a regular monetary overlay directory")
+            apply_study_patch(wallet, study / "wallet.patch", env)
+            relation = wallet / "src/relation"
+            (relation / "direct").mkdir(parents=True)
+            write_new(relation / "direct.rs", source(study / "direct.rs"))
+            for name in ("kernel.rs", "graph.rs", "reduce.rs", "direct_lattice.rs", "tests.rs"):
+                write_new(relation / "direct" / name, source(study / name))
+            (wallet / "src/recursive").mkdir(exist_ok=True)
+            write_new(wallet / "src/recursive/whole.rs", source(study / "whole.rs"))
+            if monetary_sizing:
+                apply_study_patch(wallet, study / "sizing.patch", env)
+                folder = wallet / "src/recursive/whole"
+                folder.mkdir()
+                write_new(folder / "measure.rs", source(study / "measure.rs"))
         if functional_study:
             functional = overlay / "functional"
             if functional.is_symlink() or not functional.is_dir():
@@ -460,6 +477,10 @@ def main(argv=None):
                        help="Commit privately to both parents' ten checked targets in each child")
     study.add_argument("--affine-study", action="store_true",
                        help="Verify transposed PLONK and tensor openings in both parent slots")
+    study.add_argument("--monetary-sizing", action="store_true",
+                       help="Measure two weighted query targets from actual parent transcripts in the wallet test")
+    study.add_argument("--monetary-study", action="store_true",
+                       help="Run routed monetary constraints and private reductions alongside both FRI parents")
     study.add_argument("--power-study", action="store_true",
                        help="Check the private power trace and matrix product alongside FRI")
     study.add_argument("--power-sizing", action="store_true",
@@ -483,7 +504,8 @@ def main(argv=None):
                        functional_study=args.functional_study, sealed_study=args.sealed_study,
                        affine_study=args.affine_study, setup_study=args.setup_study,
                        rank_two_study=args.rank_two_study, line_study=args.line_study,
-                       power_study=args.power_study, power_sizing=args.power_sizing)
+                       power_study=args.power_study, power_sizing=args.power_sizing,
+                       monetary_study=args.monetary_study, monetary_sizing=args.monetary_sizing)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")

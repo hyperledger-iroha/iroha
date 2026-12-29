@@ -12,13 +12,30 @@ final class ConnectRetryPolicyTests: XCTestCase {
         XCTAssertEqual(policy.capMillis(forAttempt: 12), 60_000)
     }
 
+    func testCapAtWordBoundaryAndExtremeAttempts() {
+        let policy = ConnectRetryPolicy(baseDelayMillis: 3, maxDelayMillis: .max)
+        XCTAssertEqual(policy.capMillis(forAttempt: 62), UInt64(3) << 62)
+        XCTAssertEqual(policy.capMillis(forAttempt: 63), .max)
+        XCTAssertEqual(policy.capMillis(forAttempt: .max), .max)
+        XCTAssertEqual(ConnectRetryPolicy(baseDelayMillis: 0).capMillis(forAttempt: .max), 0)
+        XCTAssertEqual(ConnectRetryPolicy(maxDelayMillis: 10).capMillis(forAttempt: 0), 10)
+    }
+
     func testDelayHandlesMaxCap() {
         let policy = ConnectRetryPolicy(baseDelayMillis: 1, maxDelayMillis: UInt64.max)
         let cap = policy.capMillis(forAttempt: 64)
         XCTAssertEqual(cap, UInt64.max)
 
         let delay = policy.delayMillis(forAttempt: 64, seed: Data(repeating: 0, count: 32))
-        XCTAssertLessThanOrEqual(delay, cap)
+        XCTAssertEqual(delay, 9_224_310_675_059_994_218)
+    }
+
+    func testEmptySeedAndPartialWordInDataSlice() {
+        let policy = ConnectRetryPolicy()
+        let seed = Data((0..<48).map(UInt8.init))[5..<16]
+        XCTAssertEqual(policy.delayMillis(forAttempt: 0, seed: Data()), 4_659)
+        XCTAssertEqual(policy.delayMillis(forAttempt: 0, seed: seed), 3_575)
+        XCTAssertEqual(policy.delay(forAttempt: 3, seed: seed), 32.601)
     }
 
     func testDeterministicSeriesZeroSeed() {

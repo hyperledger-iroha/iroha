@@ -158,11 +158,27 @@ mod tests {
     impl Drop for HeldDrop {
         fn drop(&mut self) {
             let _ = self.entered.take().unwrap().send(());
-            self.release.recv().unwrap();
+            // A failing assertion drops the sender. Release the worker in
+            // that case too, since a panic in a TLS destructor aborts the suite.
+            let _ = self.release.recv();
         }
     }
     thread_local! {
         static HELD_TLS: RefCell<Option<HeldDrop>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn disconnected_command_releases_drop_guard_without_a_second_panic() {
+        let (entered, mut entered_rx) = oneshot::channel();
+        let (release, release_rx) = mpsc::channel();
+        drop(release);
+        drop(HeldDrop {
+            entered: Some(entered),
+            release: release_rx,
+        });
+        entered_rx
+            .try_recv()
+            .expect("cleanup must still signal entry");
     }
 
     #[tokio::test(flavor = "current_thread")]

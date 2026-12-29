@@ -388,7 +388,35 @@ fn replay_session_migration_preserves_admission_and_dispute_without_losing_evide
     let absent = ReplayGameSessionV1::from(row.clone());
     assert!(absent.checkpoint.is_none());
     assert!(absent.matches_predecessor(&row));
-    assert_eq!(GameSessionRecordV1::try_from(absent).unwrap(), row);
+    assert_eq!(absent.deadline_ms, 0);
+    assert_eq!(GameSessionRecordV1::try_from(absent.clone()).unwrap(), row);
+    // A row without a minimum time ends by height alone.
+    assert!(!absent.deadline_passed(30, u64::MAX));
+    assert!(absent.deadline_passed(31, 0));
+    // A timed row needs both limits and never becomes an original row.
+    let mut timed = absent.clone();
+    timed.deadline_ms = 90_000;
+    assert!(!timed.deadline_passed(30, 90_001));
+    assert!(!timed.deadline_passed(10_000, 90_000));
+    assert!(timed.deadline_passed(31, 90_001));
+    assert!(!timed.matches_predecessor(&row));
+    assert!(GameSessionRecordV1::try_from(timed.clone()).is_err());
+    let bytes = norito::to_bytes(&timed).unwrap();
+    assert_eq!(
+        norito::decode_from_bytes::<ReplayGameSessionV1>(&bytes).unwrap(),
+        timed
+    );
+    // The ledger's own race state exists only in replay storage.
+    let mut driven = absent;
+    assert!(driven.simulation_state.is_empty());
+    driven.simulation_state = vec![1, 2, 3];
+    assert!(!driven.matches_predecessor(&row));
+    assert!(GameSessionRecordV1::try_from(driven.clone()).is_err());
+    let bytes = norito::to_bytes(&driven).unwrap();
+    assert_eq!(
+        norito::decode_from_bytes::<ReplayGameSessionV1>(&bytes).unwrap(),
+        driven
+    );
     row.checkpoint = Some(SignedGameCheckpointV1 {
         checkpoint: GameCheckpointV1 {
             session_id,

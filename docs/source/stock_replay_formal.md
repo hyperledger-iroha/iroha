@@ -16,6 +16,22 @@ items, including the paid Stock entry guards. The full repository catalog
 was outside this check. These numbers predate the separate Stock instructions
 and do not qualify the governed release.
 
+The dispute rules changed again after that check. A later joint certificate is
+now accepted in both forced phases, clears unresolved controls and may replace a
+pending frontier. Repeated commitments and reveals are refused. The Lean
+definitions and proofs were edited to match, but they have not been compiled.
+The pinned Rust digests were left unchanged, so the catalog check reports drift
+until a build with Lean 4.30.0 passes and a reviewer runs `--refresh`.
+
+Settlement changed after that as well. The ledger now keeps the race state that it
+computed for each accepted certificate and batch, and `settle_stock_v1` reads that
+state. The model still treats the relation as the abstract `verifyStockReplay` over
+the complete session. It does not contain `simulation_state`, so it does not prove
+that the stored state equals a full replay. The Rust tests check that equality, and
+every restart and wallet read recomputes it. The model also still lets a Stock race
+settle from the two forced phases. The Rust code requires `AwaitingProof`, which is
+stricter.
+
 The following 22 [previously pinned Rust items](../../formal/lean/anchors.json)
 changed during the Stock implementation. Each instruction name stands for its
 `impl Execute for` item.
@@ -51,8 +67,8 @@ changed during the Stock implementation. Each instruction name stands for its
 * [Play](../../formal/lean/Iroha/Isi/Game/Play.lean) requires every original
   participant to approve the checkpoint. `commitGameCheckpoint_authority`
   excludes Stock. `commitStockCheckpoint_selected` requires the Stock profile,
-  a selected release, a bounded nonempty replay, an accepted prefix and no
-  outstanding frontier. The [witnesses](../../formal/lean/Iroha/Isi/Witness/GamePlay.lean)
+  a selected release, a bounded nonempty replay, an accepted prefix and a tick
+  beyond any outstanding frontier. The [witnesses](../../formal/lean/Iroha/Isi/Witness/GamePlay.lean)
   exercise a six-tick prefix relayed by a nonparticipant, rejection while
   dormant and completion through an admission restriction. A 64-byte signature
   or ineligible relayer fails even when the abstract verifier returns true.

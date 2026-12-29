@@ -7,6 +7,9 @@
 //! count, so an approval made inside another proposal's execution or by a contract is not seen and
 //! stays untimed. The index changes nothing the chain executes: it ships with an in-place node
 //! update and covers the existing history.
+//!
+//! On the original Taira network that history starts at the first block after the governed cut.
+//! Approvals of a proposal from before it stay untimed (working choice of owner decision 20).
 
 use std::{
     collections::BTreeMap,
@@ -48,6 +51,9 @@ pub struct Landing {
 pub struct MultisigApprovalLandings {
     height: usize,
     tip: Option<HashOf<BlockHeader>>,
+    /// Time of the first block that the index could read; 0 where it reads from genesis. An
+    /// approval of an older proposal can repeat one from before it, so it stays untimed.
+    starts_at_ms: u64,
     first: BTreeMap<(MultisigProposalId, AccountId), Landing>,
 }
 
@@ -97,7 +103,9 @@ impl MultisigApprovalLandings {
             .get(&(proposal.proposal_id, approver.clone()))
             .copied()
             .filter(|landing| {
-                proposal.proposed_at_ms <= landing.at_ms && landing.at_ms < proposal.expires_at_ms
+                self.starts_at_ms <= proposal.proposed_at_ms
+                    && proposal.proposed_at_ms <= landing.at_ms
+                    && landing.at_ms < proposal.expires_at_ms
             })
     }
 
@@ -231,10 +239,11 @@ fn extends_committed_chain(
 /// Fold committed blocks into the shared index from its folded height. A read folds at most
 /// `REQUEST_TAIL_BLOCKS` blocks and gives up at once while another pass runs, the history pool is
 /// busy or the chain no longer holds the folded tip. The background pass folds to the tip (from
-/// genesis again on a replaced chain), publishes its progress as it goes and retries a busy
-/// history pool. A block too large for the fetch budget is skipped, so its approvals stay untimed;
-/// any other refusal stops the pass until a later read. A pass that panicked leaves `FOLDING`
-/// poisoned and the index as it last published it, so the next fold goes on from there.
+/// the first readable block again on a replaced chain), publishes its progress as it goes and
+/// retries a busy history pool. A block too large for the fetch budget is skipped, so its
+/// approvals stay untimed; any other refusal stops the pass until a later read. A pass that
+/// panicked leaves `FOLDING` poisoned and the index as it last published it, so the next fold goes
+/// on from there.
 fn fold_to_tip(
     app: &crate::SharedAppState,
     background: bool,
@@ -255,12 +264,22 @@ fn fold_to_tip(
     let folded = snapshot();
     let tip = app.state.committed_height();
     let mut landings = match (extends_committed_chain(app, &folded), background) {
-        // A replaced chain (another block at the folded height) is folded again from genesis.
+        // A replaced chain (another block at the folded height) is folded again from its start.
         (false, true) => MultisigApprovalLandings::default(),
         (false, false) => return folded,
         (true, _) if folded.height >= tip => return folded,
         (true, _) => (*folded).clone(),
     };
+    // Start after the blocks that only the predecessor release can read; 0 on other networks.
+    let archived = app.state.kura().first_readable_height().get() - 1;
+    if landings.height < archived {
+        landings.height = archived;
+        // The first block read below sets the time.
+        landings.starts_at_ms = u64::MAX;
+        landings.tip = app
+            .state
+            .committed_block_hash_at_height(u64::try_from(archived).unwrap_or(u64::MAX));
+    }
     let stop = if background {
         tip
     } else {
@@ -281,6 +300,7 @@ fn fold_to_tip(
         match read(app, &network, height, hash) {
             Ok((at_ms, approvals)) => {
                 busy_retries = 0;
+                landings.starts_at_ms = landings.starts_at_ms.min(at_ms);
                 landings.fold(height.get(), hash, at_ms, approvals);
                 if background && landings.height % 64 == 0 {
                     publish(landings.clone());
@@ -624,6 +644,66 @@ mod tests {
             !landings.first.contains_key(&(id, ids[2].clone())),
             "an unrelated transaction is not an approval"
         );
+    }
+
+    /// On the original Taira network after its cut the fold starts behind the archived blocks 1 to
+    /// 3, reaches the tip and times the proposer's approval in block 6. An approval that the
+    /// ledger holds from before the cut stays untimed.
+    #[test]
+    fn the_fold_reaches_the_tip_of_an_adopted_network() {
+        let (store, history) =
+            iroha_core::sumeragi::certified_chain::AdoptedTairaStore::with_history();
+        let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let unique = Arc::get_mut(&mut app).expect("unique fixture app");
+        unique.state = store.state().clone();
+        unique.kura = store.kura().clone();
+        let landings = with_empty_index(|| fold_to_tip(&app, true, read_block_approvals));
+        assert_eq!(landings.height, 6);
+        assert_eq!(landings.tip, Some(store.hash(6)));
+
+        let (multisig, nonce) = &history.proposal;
+        let network_id = *store.state().network_id_ref();
+        let proposal_id = MultisigProposalId::derive(&network_id, multisig, nonce);
+        let at_ms = u64::try_from(store.block(6).header().creation_time().as_millis()).unwrap();
+        assert_eq!(
+            landings.first.get(&(proposal_id, history.sender.clone())),
+            Some(&Landing { at_ms, height: 6 })
+        );
+        let before_the_cut = account(2);
+        let approvals = landings.approvals(&MultisigProposalValue {
+            network_id,
+            proposal_id,
+            ..proposal(
+                multisig,
+                *nonce,
+                at_ms,
+                [history.sender.clone(), before_the_cut.clone()],
+            )
+        });
+        let times: Vec<_> = approvals
+            .into_iter()
+            .map(|approval| (approval.approver, approval.approved_at_ms))
+            .collect();
+        assert_eq!(
+            times,
+            [
+                (history.sender.clone(), Some(at_ms)),
+                (before_the_cut, None)
+            ]
+        );
+
+        // A signer can approve twice. Block 6 cannot tell whether an approval of a proposal from
+        // before the cut is the first one, so it gives no time.
+        let start = u64::try_from(store.block(4).header().creation_time().as_millis()).unwrap();
+        assert_eq!(landings.starts_at_ms, start);
+        for (proposed_at_ms, time) in [(start - 1, None), (start, Some(at_ms))] {
+            let approvals = landings.approvals(&MultisigProposalValue {
+                network_id,
+                proposal_id,
+                ..proposal(multisig, *nonce, proposed_at_ms, [history.sender.clone()])
+            });
+            assert_eq!(approvals[0].approved_at_ms, time);
+        }
     }
 
     /// A read folds at most a short tail itself; the next read goes on from there.

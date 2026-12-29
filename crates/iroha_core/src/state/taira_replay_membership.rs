@@ -9,7 +9,7 @@ use super::{
 
 // Match the isolated adoption importer's retained_history::MAX_ENTRIES. Keep
 // its predecessor codecs and their dependencies out of the node.
-const MAX_ENTRIES: usize = 262_144;
+const MAX_ENTRIES: usize = 1 << 24;
 
 impl State {
     /// Export the current external replay index through the commissioned Taira

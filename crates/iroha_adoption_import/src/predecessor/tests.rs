@@ -7,7 +7,7 @@ use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::account::{AccountController, MultisigMember, MultisigPolicy};
 
 use super::*;
-use crate::tests::{bytes, list, nested, text, vectors};
+use crate::tests::{bytes, list, nested, retired_multisig, text, vectors};
 
 const SORA: u16 = 0x02F1;
 const TEST: u16 = 0x0171;
@@ -265,11 +265,48 @@ fn literal_refusals_keep_the_predecessor_codes() {
     // An overlong payload is a resource refusal before any symbol is read.
     let overlong = format!(
         "sora{}",
-        "0".repeat(PREDECESSOR_MAX_I105_PAYLOAD_SYMBOLS + 1)
+        "0".repeat(PREDECESSOR_MAX_DECODED_I105_SYMBOLS + 1)
     );
     let refused = predecessor_decode_i105(&overlong, Some(SORA)).expect_err("too long");
     assert_eq!(refused, PredecessorAddressError::DecodeResourceLimit);
     assert!(refused.is_resource_limit());
+}
+
+/// The predecessor registers an account with any policy of up to 65,535 members. The literals of
+/// the largest policies that this release holds are longer than the bound of a claim.
+#[test]
+fn the_literal_of_every_policy_that_this_release_holds_decodes() {
+    for (algorithm, members, encoded) in [
+        // One more ML-DSA-87 member is above the limit of a policy.
+        (Algorithm::MlDsa87, 50, 260_066),
+        (Algorithm::Ed25519, 200, 15_815),
+    ] {
+        let mut keys: Vec<_> = (1..=members)
+            .map(|seed| {
+                let pair = KeyPair::from_seed(vec![seed; 32], algorithm);
+                pair.public_key().to_bytes().1.to_vec()
+            })
+            .collect();
+        keys.sort_unstable();
+        let curve = CurveId::from_algorithm(algorithm).as_u8();
+        let keys: Vec<_> = keys.iter().map(|key| (curve, 1, key.as_slice())).collect();
+        let id = retired_multisig(1, 1, &keys);
+        let literal = predecessor_i105(&id, TEST);
+        let symbols = literal.strip_prefix("test").expect("test").chars().count();
+        assert_eq!(
+            predecessor_decode_i105(&literal, Some(TEST)),
+            Ok((TEST, id.clone()))
+        );
+        let controller = predecessor_controller(&id).expect("a policy of this release");
+        let policy = controller.multisig_policy().expect("a multisig account");
+        assert_eq!(policy.canonical_encoded_len(), encoded);
+        // The rule behind the bound: less than 0.62 symbols for each encoded byte.
+        assert!(symbols * 100 < encoded * 62, "{algorithm:?}: {symbols}");
+        assert_eq!(
+            symbols > PREDECESSOR_MAX_I105_PAYLOAD_SYMBOLS,
+            algorithm == Algorithm::MlDsa87
+        );
+    }
 }
 
 #[test]

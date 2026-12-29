@@ -264,6 +264,12 @@ fn remove_released_frames(
     {
         return Err(invalid("foreign lane instance directory"));
     }
+    // SPEC: §13.4 HC1105 — archived lane frames are kept for the life of the network.
+    if authority.schedule.lane_cut_tip().is_some()
+        && !cfg!(all(test, sumeragi_core_mutation = "HC1105"))
+    {
+        return Ok(());
+    }
     // Never establish missing paths or locks on a deletion path. A delayed body reader
     // holds a duplicate of the actual writer lock even after its registry Arc is gone.
     let owner = directory.open_existing_lock(LOCK_NAME)?;

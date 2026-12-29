@@ -17,17 +17,17 @@ def challengeGuards (ctx : Ctx A) (s : Session) (epoch slot : Nat) (g : Sig) : G
       .verification),
     (ctx.mayRelay s, .policy) ]
 
-def challenged (s : Session) (d : Nat) : Session := { s with phase := .selecting, deadline := d }
+def challenged (s : Session) (d : Deadline) : Session := { s with phase := .selecting, deadline := d }
 
 def challenge (ctx : Ctx A) (id epoch slot : Nat) (g : Sig) : Prog (State A) Unit := do
   let s ← load id
   checkAll (challengeGuards ctx s epoch slot g)
-  let d ← expect (ctx.deadline 30) .arithmetic
+  let d ← expect (ctx.checkpointWindow) .arithmetic
   save ctx (challenged s d)
 
 /-- The shape shared by the handlers that check, pick a deadline and save. -/
-theorem simple_ok {ctx : Ctx A} {id : Nat} {gs : Session → Guards} {dl : Session → Option Nat}
-    {next : Session → Nat → Session} {e : Err} {w w' : World (State A)} {u : Unit} :
+theorem simple_ok {ctx : Ctx A} {id : Nat} {gs : Session → Guards} {dl : Session → Option Deadline}
+    {next : Session → Deadline → Session} {e : Err} {w w' : World (State A)} {u : Unit} :
     (do let s ← load id
         checkAll (gs s)
         let d ← expect (dl s) e
@@ -42,8 +42,8 @@ theorem simple_ok {ctx : Ctx A} {id : Nat} {gs : Session → Guards} {dl : Sessi
   · rintro ⟨s, d, hs, hg, hd, hv, rfl⟩
     exact ⟨s, w, ⟨hs, rfl⟩, (), w, ⟨hg, rfl⟩, d, w, ⟨hd, rfl⟩, hv, rfl⟩
 
-theorem simple_within {ctx : Ctx A} {id : Nat} {gs : Session → Guards} {dl : Session → Option Nat}
-    {next : Session → Nat → Session} {e : Err} :
+theorem simple_within {ctx : Ctx A} {id : Nat} {gs : Session → Guards} {dl : Session → Option Deadline}
+    {next : Session → Deadline → Session} {e : Err} :
     (do let s ← load id
         checkAll (gs s)
         let d ← expect (dl s) e
@@ -55,13 +55,13 @@ theorem challenge_ok {ctx : Ctx A} {id epoch slot : Nat} {g : Sig} {w w' : World
     {u : Unit} :
     (challenge ctx id epoch slot g).run w = .ok (u, w') ↔
       ∃ s d, w.fam.sessions id = some s ∧ Passed (challengeGuards ctx s epoch slot g) ∧
-        ctx.deadline 30 = some d ∧ Savable ctx w.fam (challenged s d) ∧
+        ctx.checkpointWindow = some d ∧ Savable ctx w.fam (challenged s d) ∧
         w' = { w with fam := stored w.fam (sealed ctx (challenged s d)) } :=
-  simple_ok (dl := fun _ => ctx.deadline 30)
+  simple_ok (dl := fun _ => ctx.checkpointWindow)
 
 theorem challenge_within (ctx : Ctx A) (id epoch slot : Nat) (g : Sig) :
     (challenge ctx id epoch slot g).Within Effects.tables :=
-  simple_within (dl := fun _ => ctx.deadline 30)
+  simple_within (dl := fun _ => ctx.checkpointWindow)
 
 /-- Only a participant that still holds gameplay authority can challenge, in the current epoch. -/
 theorem challenge_authority {ctx : Ctx A} {id epoch slot : Nat} {g : Sig} {w w' : World (State A)}
@@ -95,14 +95,14 @@ structure InputCommit where
   deriving DecidableEq
 
 def commitGuards (ctx : Ctx A) (s : Session) (a : InputCommit) : Guards :=
-  [ (s.phase == .commit && decide (ctx.height ≤ s.deadline) && a.epoch == s.epoch &&
+  [ (s.phase == .commit && !ctx.passed s.deadline && a.epoch == s.epoch &&
       a.start == s.nextTick, .policy),
     ((s.players[a.slot]?).isSome, .notFound),
     ((s.players[a.slot]?).any (fun p => p.dnf.isNone), .policy),
     ((s.players[a.slot]?).any (fun p => ctx.crypto.signed s.profile p.key a.sig
       (ctx.crypto.inputHash s.network a.session a.epoch a.start a.slot a.commitment)),
       .verification),
-    (((s.commitments[a.slot]?).getD none).all (· == a.commitment), .policy),
+    (((s.commitments[a.slot]?).getD none).isNone, .policy),
     (ctx.mayRelay s, .policy) ]
 
 def withCommitment (s : Session) (a : InputCommit) : Session :=
@@ -114,12 +114,12 @@ def allActive (s : Session) (q : Nat → Bool) : Bool := s.active.all q
 def allCommitted (s : Session) : Bool :=
   allActive s fun i => ((s.commitments[i]?).getD none).isSome
 
-def committed (s : Session) (a : InputCommit) (d : Nat) : Session :=
+def committed (s : Session) (a : InputCommit) (d : Deadline) : Session :=
   let t := withCommitment s a
   if allCommitted t then { t with phase := .reveal, deadline := d } else t
 
-def commitDeadline (ctx : Ctx A) (s : Session) (a : InputCommit) : Option Nat :=
-  if allCommitted (withCommitment s a) then ctx.deadline 15 else some s.deadline
+def commitDeadline (ctx : Ctx A) (s : Session) (a : InputCommit) : Option Deadline :=
+  if allCommitted (withCommitment s a) then ctx.inputWindow else some s.deadline
 
 def commitInputs (ctx : Ctx A) (a : InputCommit) : Prog (State A) Unit := do
   let s ← load a.session
@@ -144,25 +144,24 @@ theorem commitInputs_within (ctx : Ctx A) (a : InputCommit) :
 theorem commitInputs_authority {ctx : Ctx A} {a : InputCommit} {w w' : World (State A)}
     (h : (commitInputs ctx a).run w = .ok ((), w')) :
     ∃ s p, w.fam.sessions a.session = some s ∧ s.players[a.slot]? = some p ∧ p.dnf = none ∧
-      s.phase = .commit ∧ ctx.height ≤ s.deadline ∧ a.epoch = s.epoch ∧ a.start = s.nextTick ∧
+      s.phase = .commit ∧ ctx.passed s.deadline = false ∧ a.epoch = s.epoch ∧ a.start = s.nextTick ∧
       ctx.crypto.signed s.profile p.key a.sig
         (ctx.crypto.inputHash s.network a.session a.epoch a.start a.slot a.commitment) = true := by
   obtain ⟨s, d, hs, hg, _⟩ := commitInputs_ok.1 h
-  simp only [commitGuards, passed_cons, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hg
+  simp only [commitGuards, passed_cons, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hg
   obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5, h6, h7, _⟩ := hg
   obtain ⟨p, hp⟩ := Option.isSome_iff_exists.1 h5
   simp only [hp, Option.any_some, Option.isNone_iff_eq_none] at h6 h7
   exact ⟨s, p, hs, hp, h6, h1, h2, h3, h4, h7⟩
 
-/-- A retained commitment cannot be replaced. -/
+/-- A retained commitment can be neither replaced nor repeated. -/
 theorem commitInputs_binding {ctx : Ctx A} {a : InputCommit} {w w' : World (State A)}
     (h : (commitInputs ctx a).run w = .ok ((), w')) :
     ∃ s, w.fam.sessions a.session = some s ∧
-      ∀ c, s.commitments[a.slot]? = some (some c) → a.commitment = c := by
+      (s.commitments[a.slot]?).getD none = none := by
   obtain ⟨s, d, hs, hg, _⟩ := commitInputs_ok.1 h
-  refine ⟨s, hs, fun c hc => ?_⟩
-  simp only [commitGuards, passed_cons, hc, Option.getD_some, Option.all_some, beq_iff_eq] at hg
-  exact hg.2.2.2.2.1.symm
+  simp only [commitGuards, passed_cons] at hg
+  exact ⟨s, hs, Option.isNone_iff_eq_none.1 hg.2.2.2.2.1⟩
 
 isi "iroha.instruction.v1::game::CommitGameInputsV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for CommitGameInputsV1"]

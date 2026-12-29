@@ -20,11 +20,16 @@ def original_g3():
     ("STORAGE", '"storage/deferred_transaction.rs"', '"storage/other.rs"', "wrong G3 module owner"),
     ("STATE", "pub(crate) mod parliament_anonymous_tables;",
      '#[path = "different.rs"] pub(crate) mod parliament_anonymous_tables;', "must be unconditional"),
+    ("STATE", "$($owner.$field.$method();)+", "", "expected one declaration"),
+    ("STATE", "@finish $owner.$field, $method", "@finish $owner.$field, apply", "expected one declaration"),
     ("STATE", "DeferredTransaction as WorldMap", "ValueTransaction as WorldMap", "expected one declaration"),
     ("STATE", "WorldMap<'block, 'world, GovernanceAttemptId, RuntimeEnactmentReceiptV1>",
      "OtherMap<'block, 'world, GovernanceAttemptId, RuntimeEnactmentReceiptV1>", "unexpected G3 WorldMap"),
-    ("DEFERRED", "#[inline(never)]\n    #[expect(", "#[cfg(test)]\n    #[inline(never)]\n    #[expect(",
+    ("DEFERRED", "#[cold]\n    #[inline(never)]\n    #[expect(",
+     "#[cfg(test)]\n    #[cold]\n    #[inline(never)]\n    #[expect(",
      "must be unconditional"),
+    ("PURPOSE", "0x19, 0x05, 0x16, 0x8a", "0x19, 0x05, 0x16, 0x8b", "expected one declaration"),
+    ("PURPOSE", "0x4b, 0x51, 0x7b, 0x5d", "0x4b, 0x51, 0x7b, 0x5e", "expected one declaration"),
 ])
 def test_g3_requires_the_original_deferred_storage_owner(monkeypatch, path, before, after, error):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
@@ -135,6 +140,8 @@ def test_prepared_requires_exact_block_counter_projection(original_g3, before, a
     ("recognized", "TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1",
      "TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1"),
     ("recognized", "self.plan != [0; 32]", "true"),
+    ("recognized", "self.authorization_digest == TAIRA_2536_COMMITTED_AUTHORIZATION", "true"),
+    ("recognized", "self.plan == TAIRA_2536_COMMITTED_PLAN", "self.plan != [0; 32]"),
     ("prepare", "!= Some(*bootstrap)", ".map(|b| b.plan) != Some(bootstrap.plan)"),
     ("prepare", "tx.network_id,", "other_network,"),
 ])

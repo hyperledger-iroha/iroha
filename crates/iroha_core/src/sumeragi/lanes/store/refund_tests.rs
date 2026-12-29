@@ -360,6 +360,9 @@ impl AvailabilitySchedule for HeldReadAuthority {
     fn instance(&self) -> Hash32 {
         self.source.instance()
     }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        None
+    }
     fn height_config(
         &self,
         _: u64,

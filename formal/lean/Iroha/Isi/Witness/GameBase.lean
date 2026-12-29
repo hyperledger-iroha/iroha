@@ -39,8 +39,12 @@ def crypto : Crypto where
   stockWallet a := a == alice || a == bob || a == host
   inputAccount k := ⟨100 + k.id⟩
   stockCheckpointHash _ _ _ _ _ := 22
-  validStockPrefix _ _ _ := false
-  verifyStockReplay _ _ _ := false
+  initialStockState _ _ := none
+  acceptStockCheckpoint _ _ _ := none
+  advanceStockState _ := none
+  stockEnvelopeBytes p := 384 + p.payload.length
+  stockFromState _ := none
+  stockFromReplay _ := none
   frontierHash _ _ _ _ _ _ := 13
   challengeHash _ _ _ _ := 14
   inputHash _ _ _ _ _ _ := 15
@@ -68,7 +72,7 @@ def kernel : Kernel Unit := ⟨fun _ _ _ => ([], ()), fun _ _ _ _ => true, fun _
 def deferring : Kernel Unit :=
   ⟨fun _ _ _ => ([], ()), fun p _ _ _ => p != .settlement, fun _ _ _ => (), fun _ _ _ => true⟩
 
-def ctx : Ctx Unit := ⟨10, 0, crypto, kernel, host, ⟨none, .dormant⟩⟩
+def ctx : Ctx Unit := ⟨10, 0, 0, crypto, kernel, host, ⟨none, .dormant⟩⟩
 def at_ (h : Nat) : Ctx Unit := { ctx with height := h }
 
 def manifest : Manifest := ⟨1, 0, 0, [], 2, 2, 1, 2, 1, 1, .anyone, .equalWinnersOrRefund⟩

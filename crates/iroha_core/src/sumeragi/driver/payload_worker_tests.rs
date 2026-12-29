@@ -79,6 +79,9 @@ impl BlockStore for Blocks {
     ) -> Option<std::sync::Arc<dyn crate::sumeragi::driver::traits::RetiredPublication>> {
         None
     }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        None
+    }
     fn committed_body(
         &self,
         height: u64,

@@ -118,7 +118,7 @@ OPERATORS = {
     "reqOp": ("authored", r"_27 = (Ne|Eq)\(copy _2, copy _25\)", EQ),
     "templateHeight": ("authored", r"_45 = (Ne|Eq)\(move _46, move _47\)", EQ),
     "originView": ("authored", r"_48 = (Ne|Eq)\(move _49, move _50\)", EQ),
-    "heldOp": ("send", r"_139 = @Option::<Held>::(is_none|is_some)\(move _140\)", ("is_none", "is_some")),
+    "heldOp": ("send", r"_139 = @Option::<machine::Held>::(is_none|is_some)\(move _140\)", ("is_none", "is_some")),
     "resendView": ("resendMatch", r"_3 = (Eq|Ne)\(move _4, move _5\)", EQ),
     "resendHash": ("resendMatch", r"_0 = <Hash32 as PartialEq>::(eq|ne)\(move _6, copy _8\)", ("eq", "ne")),
 }
@@ -676,7 +676,7 @@ bb61: _121 = WireMessage::Proposal(move _122); _151 = const false; _118 = Core::
 bb62: _151 = const false; _130 = &mut Core.out; _152 = const false; _132 = move _116; _156 = const false; _133 = move _3; _131 = Action::DisseminatePayload { peers: move _132, body: move _133 }; _129 = @Vec::<Action>::push(move _130, move _131) => bb63;
 bb63: _136 = &_106; _135 = <message::Proposal as Clone>::clone(move _136) => bb64;
 bb64: _134 = @Option::<message::Proposal>::Some(move _135); drop((Core.mine.0: @Option<message::Proposal>)) => bb65;
-bb65: (Core.mine.0: @Option<message::Proposal>) = move _134; _138 = copy Core.now; _137 = @Option::<u64>::Some(move _138); Core.proposal_sent_at = move _137; _140 = &Core.proposal; _139 = @Option::<Held>::@heldOp(move _140) => bb67;
+bb65: (Core.mine.0: @Option<message::Proposal>) = move _134; _138 = copy Core.now; _137 = @Option::<u64>::Some(move _138); Core.proposal_sent_at = move _137; _140 = &Core.proposal; _139 = @Option::<machine::Held>::@heldOp(move _140) => bb67;
 bb67: switchInt(move _139) -> [0: bb69, otherwise: bb68];
 bb68: _142 = @Option::<&types::PublicKey>::None; _150 = const false; _143 = move _106; _141 = proposal::<impl Core>::accept_proposal(copy _1, move _142, move _143, copy _8, copy _11) => bb105;
 bb69: _152 = const false; switchInt(copy _150) -> [0: bb70, otherwise: bb83];
@@ -853,7 +853,11 @@ propose.rs::request_authoring | FreshBuild.authoring = move _;
 propose.rs::on_payload_authored | _ = &mut FreshBuild.authoring;
 propose.rs::propose_block | drop(SafetyRecord.proposal);
 propose.rs::propose_block | SafetyRecord.proposal = move _;
-propose.rs::propose_block | SafetyRecord.proposal = move _;""",
+propose.rs::propose_block | SafetyRecord.proposal = move _;
+give_back | drop(SafetyRecord.proposal);
+give_back | drop(SafetyRecord.proposal) -> [return: bb87, unwind terminate(cleanup)];
+give_back | drop(SafetyRecord.proposal);
+give_back | drop(SafetyRecord.proposal) -> [return: bb108, unwind terminate(cleanup)];""",
     'frame': """broadcast
 certified_results
 certified_results::{closure#0}
@@ -1245,8 +1249,9 @@ def highTcWriters : List String := {highTcWriters}
 `propose`. -/
 def callSites : List String := {callSites}
 
-/-- Every write or mutable loan of `Core.fresh_build`, `Core.build`, `Core.safety`,
-`FreshBuild.authoring` and `SafetyRecord.proposal`. -/
+/-- Every write, drop or mutable loan of `Core.fresh_build`, `Core.build`, `Core.safety`,
+`FreshBuild.authoring` and `SafetyRecord.proposal`. The offline `give_back` drops
+fields of its decoded local record and has no access to the running `Core`. -/
 def stateWriters : List String := {stateWriters}
 
 /-- The `Core` methods and closures run between a decision and `accept_proposal`; none

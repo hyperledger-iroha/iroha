@@ -239,6 +239,35 @@ fn signed_candidate(
     }
 }
 
+/// Commit the key list of a network founded before ML-DSA-65 voting. No instruction can add to it.
+fn commit_bls_only_key_list(stx: &mut StateTransaction<'_, '_>) {
+    let mut consensus = stx.world.parameters.sumeragi().clone();
+    consensus.key_allowed_algorithms = vec![Algorithm::BlsNormal];
+    stx.world
+        .set_sumeragi_for_testing(consensus)
+        .expect("valid BLS-only consensus family");
+}
+
+/// The consensus key check of a bonded candidate, without staking admission in front of it.
+fn candidate_key_check(
+    stx: &StateTransaction<'_, '_>,
+    key: &KeyPair,
+    role: ConsensusKeyRole,
+) -> Result<(), String> {
+    crate::smartcontracts::isi::world::isi::prepare_staking_peer_identity_with_pop(
+        PeerId::new(key.public_key().clone()),
+        // An unsupported suite is refused before its proof is read.
+        iroha_crypto::consensus_pop_prove(key.private_key()).unwrap_or_default(),
+        None,
+        None,
+        role,
+        "candidate key check",
+        stx,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("{error:?}"))
+}
+
 #[test]
 fn voting_upgrade_admits_bonded_candidates_without_changing_current_voters() {
     use iroha_data_model::{isi::SetParameter, sumeragi::epoch::ValidatorVotingUpgradeV1};
@@ -250,6 +279,7 @@ fn voting_upgrade_admits_bonded_candidates_without_changing_current_voters() {
     let mut block = state.block(original_staking_header(&state));
     let mut stx = block.transaction_for_callback_testing();
     let (validator, _, escrow, asset) = prepare_accounts(&mut stx);
+    commit_bls_only_key_list(&mut stx);
     let voters = stx.commit_topology.get().clone();
     let order = ValidatorVotingUpgradeV1 {
         network_id: *stx.network_id(),
@@ -288,6 +318,131 @@ fn voting_upgrade_admits_bonded_candidates_without_changing_current_voters() {
     assert_eq!(
         crate::state::validator_committee::voting_upgrade(&*fresh.world).unwrap(),
         None
+    );
+}
+
+#[test]
+fn a_key_outside_the_committed_list_follows_staking_admission() {
+    use iroha_data_model::{
+        consensus::ConsensusKeyId,
+        isi::{Grant, consensus_keys},
+        sumeragi::epoch::ValidatorVotingUpgradeV1,
+    };
+    const REFUSAL: &str = "consensus key algorithm ml-dsa is not allowed; allowed: [bls_normal]";
+    let keys = (1..=4)
+        .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal).unwrap())
+        .collect();
+    let state =
+        original_npos_staking_state_with_validators(staking_fixture_npos_policy(6), Some(keys));
+    let mut block = state.block(original_staking_header(&state));
+    let mut stx = block.transaction_for_callback_testing();
+    let (validator, ..) = prepare_accounts(&mut stx);
+    commit_bls_only_key_list(&mut stx);
+    let bls = checked_keypair_with_algorithm(Algorithm::BlsNormal);
+    let ml_dsa = checked_keypair_with_algorithm(Algorithm::MlDsa);
+    let global = ConsensusKeyRole::Validator;
+
+    // Without an order, and under the order of another network, the list alone decides.
+    let order = ValidatorVotingUpgradeV1 {
+        network_id: *stx.network_id(),
+        selection_epoch: 4,
+        source: Algorithm::BlsNormal,
+        target: Algorithm::MlDsa,
+    };
+    let foreign = ValidatorVotingUpgradeV1 {
+        network_id: iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+                b"another network",
+            )),
+        ),
+        ..order
+    };
+    for published in [None, Some(foreign)] {
+        if let Some(order) = published {
+            let parameter = Parameter::Custom(order.into_custom_parameter().unwrap());
+            stx.world.set_parameter_for_testing(parameter).unwrap();
+        }
+        candidate_key_check(&stx, &bls, global).expect("the list names BLS-normal");
+        let error = candidate_key_check(&stx, &ml_dsa, global)
+            .expect_err("the key check must refuse what staking admission refuses");
+        assert!(error.contains(REFUSAL), "{error}");
+        let candidate = signed_candidate(&stx, &validator, &ml_dsa, 1000, LaneId::SINGLE);
+        let error = candidate.execute(&validator, &mut stx).unwrap_err();
+        assert!(error.to_string().contains("incumbent signing suite"));
+    }
+
+    // A live order admits its target and nothing else.
+    let parameter = Parameter::Custom(order.into_custom_parameter().unwrap());
+    stx.world.set_parameter_for_testing(parameter).unwrap();
+    candidate_key_check(&stx, &ml_dsa, global).expect("the live order admits its target");
+    candidate_key_check(&stx, &bls, global).expect("BLS-normal registration is unchanged");
+    for third in [Algorithm::BlsSmall, Algorithm::Ed25519] {
+        let key = checked_keypair_with_algorithm(third);
+        let error = candidate_key_check(&stx, &key, global).unwrap_err();
+        assert!(
+            error.contains("must use ML-DSA-65 or BLS-Normal"),
+            "{error}"
+        );
+    }
+
+    // The order concerns global votes. Participant lanes and every registration without a bond
+    // keep the list: a lane candidate, RegisterPeerWithPop, RegisterConsensusKey and
+    // RotateConsensusKey.
+    let error = candidate_key_check(&stx, &ml_dsa, ConsensusKeyRole::Committee).unwrap_err();
+    assert!(error.contains(REFUSAL), "{error}");
+    let error = crate::smartcontracts::isi::world::isi::register_peer_identity_with_pop(
+        PeerId::new(ml_dsa.public_key().clone()),
+        iroha_crypto::consensus_pop_prove(ml_dsa.private_key()).unwrap(),
+        None,
+        None,
+        global,
+        "unbonded registration",
+        &mut stx,
+    )
+    .unwrap_err();
+    assert!(format!("{error:?}").contains(REFUSAL), "{error:?}");
+    Grant::account_permission(
+        iroha_executor_data_model::permission::governance::CanManageConsensusKeys,
+        validator.clone(),
+    )
+    .execute(&ALICE_ID, &mut stx)
+    .unwrap();
+    let activation_height =
+        stx.block_height() + stx.world.parameters.sumeragi().key_activation_lead_blocks;
+    let record = |label: &str, key: &KeyPair, replaces: Option<ConsensusKeyId>| {
+        let id = ConsensusKeyId::new(global, label);
+        ConsensusKeyRecord {
+            id,
+            public_key: key.public_key().clone(),
+            pop: Some(iroha_crypto::consensus_pop_prove(key.private_key()).unwrap()),
+            activation_height,
+            expiry_height: None,
+            replaces,
+            status: ConsensusKeyStatus::Pending,
+        }
+    };
+    let first = record("first", &bls, None);
+    let registration = |record: &ConsensusKeyRecord| consensus_keys::RegisterConsensusKey {
+        id: record.id.clone(),
+        record: record.clone(),
+    };
+    let unlisted = record("unlisted", &ml_dsa, None);
+    let error = registration(&unlisted)
+        .execute(&validator, &mut stx)
+        .unwrap_err();
+    assert!(format!("{error:?}").contains(REFUSAL), "{error:?}");
+    registration(&first).execute(&validator, &mut stx).unwrap();
+    let rotated = record("rotated", &ml_dsa, Some(first.id));
+    let error = consensus_keys::RotateConsensusKey {
+        id: rotated.id.clone(),
+        record: rotated,
+    }
+    .execute(&validator, &mut stx)
+    .unwrap_err();
+    assert!(format!("{error:?}").contains(REFUSAL), "{error:?}");
+    assert_eq!(
+        stx.world.parameters.sumeragi().key_allowed_algorithms,
+        [Algorithm::BlsNormal]
     );
 }
 

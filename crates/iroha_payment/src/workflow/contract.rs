@@ -261,7 +261,7 @@ contract_enum! {
         ReconciledApplied => "reconciled_applied",
         /// Authoritative state-resolved `Rejected`.
         ReconciledRejected => "reconciled_rejected",
-        /// Authoritative state-resolved `Expired`.
+        /// Authoritative expiry, including a native AMX certified negative walk.
         ReconciledExpired => "reconciled_expired",
         /// Cancellation of an operation that cannot have been admitted.
         Cancel => "cancel",
@@ -281,6 +281,8 @@ contract_enum! {
         NoPossibleAdmission => "no_possible_admission",
         /// An earlier dispatch of this identity may have been admitted.
         PossibleAdmission => "possible_admission",
+        /// A signed AMX carrier has zero counted dispatches and no possible admission.
+        UndispatchedAmx => "undispatched_amx",
     }
 }
 
@@ -601,6 +603,12 @@ pub const TRANSACTION_TRANSITIONS_V1: &[TransactionTransitionV1] = {
         ),
         tx(S::Pending, E::ReconciledExpired, G::Always, S::Rejected),
         tx(
+            S::Signed,
+            E::ReconciledExpired,
+            G::UndispatchedAmx,
+            S::Rejected,
+        ),
+        tx(
             S::Planned,
             E::Cancel,
             G::Always,
@@ -648,6 +656,8 @@ pub struct TransactionGuardFactsV1 {
     pub retransmission_authorized: bool,
     /// An earlier dispatch of the current identity may have been admitted.
     pub possible_admission: bool,
+    /// This AMX relay retains the signed bytes and identity with a zero dispatch ordinal.
+    pub undispatched_amx: bool,
 }
 
 impl TransactionGuardV1 {
@@ -662,6 +672,7 @@ impl TransactionGuardV1 {
             }
             Self::NoPossibleAdmission => !facts.possible_admission,
             Self::PossibleAdmission => facts.possible_admission,
+            Self::UndispatchedAmx => facts.undispatched_amx && !facts.possible_admission,
         }
     }
 }
@@ -1072,6 +1083,7 @@ mod tests {
         dispatches_remaining: false,
         retransmission_authorized: false,
         possible_admission: false,
+        undispatched_amx: false,
     };
 
     #[test]
@@ -1277,14 +1289,30 @@ mod tests {
     }
 
     fn all_facts() -> Vec<TransactionGuardFactsV1> {
-        (0_u8..16)
+        (0_u8..32)
             .map(|bits| TransactionGuardFactsV1 {
                 identities_remaining: bits & 1 != 0,
                 dispatches_remaining: bits & 2 != 0,
                 retransmission_authorized: bits & 4 != 0,
                 possible_admission: bits & 8 != 0,
+                undispatched_amx: bits & 16 != 0,
             })
             .collect()
+    }
+
+    #[test]
+    fn signed_expiry_closes_only_undispatched_amx() {
+        for facts in all_facts() {
+            assert_eq!(
+                transaction_transition(
+                    TransactionStateV1::Signed,
+                    TransactionEventV1::ReconciledExpired,
+                    facts,
+                ),
+                (facts.undispatched_amx && !facts.possible_admission)
+                    .then_some(TransactionStateV1::Rejected),
+            );
+        }
     }
 
     #[test]
@@ -1499,6 +1527,7 @@ mod tests {
             dispatches_remaining: true,
             retransmission_authorized: true,
             possible_admission: true,
+            undispatched_amx: true,
         };
         assert!(TransactionGuardV1::Always.holds(NO_FACTS));
         assert!(TransactionGuardV1::IdentitiesRemaining.holds(all));

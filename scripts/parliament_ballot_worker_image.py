@@ -347,24 +347,46 @@ class Image:
         `objects` holds only addresses that certainly start an object, because a wrong
         one would cut a jump table short. A missing one merely lengthens the reading.
         """
-        found, certain = set(), set(self.pointers)
+        self._uses: dict[int, list[tuple[Function, int]]] = defaultdict(list)
+        certain = set(self.pointers)
         for function in self.functions.values():
-            pages: dict[str, int] = {}
+            # Blocks depend on the jump tables we are about to locate. Gather
+            # candidate pages first, including those on a backward edge. At a
+            # join the preceding instruction need not be the predecessor.
+            pages = defaultdict(set)
+            heads = set(function.pads)
+            computed = False
             for address in range(function.start, function.end, 4):
                 op, operands = self.code[address]
+                if op == "adrp":
+                    register, page = split(operands)
+                    pages[register].add(int(page, 16) & ~0xFFF)
+                elif op in ("b", "bl") or op in CONDITIONAL:
+                    heads.add(int(split(operands)[-1], 16))
+                elif op == "br":
+                    computed = True
+            local = {}
+            for address in range(function.start, function.end, 4):
+                if computed or address in heads:
+                    local.clear()
+                op, operands = self.code[address]
+                if op not in ("adr", "adrp", "add"):
+                    continue
                 parts = split(operands)
                 if op == "adr":
-                    found.add(int(parts[1], 16))
+                    self._uses[int(parts[1], 16)].append((function, address))
                 elif op == "adrp":
-                    pages[parts[0]] = int(parts[1], 16) & ~0xFFF
+                    local[parts[0]] = int(parts[1], 16) & ~0xFFF
                 elif op == "add" and len(parts) == 3 and parts[1] in pages and parts[2].startswith("#"):
-                    # A page stays valid across blocks here. More candidates are harmless.
-                    found.add(pages[parts[1]] + number(parts[2]))
+                    source, offset = parts[1], number(parts[2])
+                    candidates = (local[source],) if source in local else pages[source]
+                    for page in candidates:
+                        self._uses[page + offset].append((function, address))
                     before = self.code[address - 4] if address > function.start else ("", "")
                     if parts[0] == parts[1] and before[0] == "adrp" and split(before[1])[0] == parts[0]:
-                        certain.add(pages[parts[1]] + number(parts[2]))
+                        certain.add((int(split(before[1])[1], 16) & ~0xFFF) + offset)
         self.objects = sorted(certain)
-        return found
+        return set(self._uses)
 
     def _check_calls(self) -> None:
         """Refuse a direct call or tail call that leaves the analyzed code."""
@@ -390,19 +412,7 @@ class Image:
 
     def materialized(self, target: int) -> list[tuple[Function, int]]:
         """Return every instruction that completes this address in a register."""
-        found = []
-        for function in self.functions.values():
-            pages: dict[str, int] = {}
-            for address in range(function.start, function.end, 4):
-                op, operands = self.code[address]
-                parts = split(operands)
-                if op == "adrp":
-                    pages[parts[0]] = int(parts[1], 16) & ~0xFFF
-                elif op == "adr" and int(parts[1], 16) == target or (
-                        op == "add" and len(parts) == 3 and parts[1] in pages and parts[2].startswith("#")
-                        and pages[parts[1]] + number(parts[2]) == target):
-                    found.append((function, address))
-        return found
+        return list(self._uses.get(target, ()))
 
     def block_of(self, address: int) -> tuple[Function, int]:
         """Return the function and block head that contain an instruction."""

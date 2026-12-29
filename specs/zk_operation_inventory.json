@@ -162,7 +162,7 @@
    "title": "RaceV1 proofs and Stock replay",
    "requirements": ["REQ-016", "REQ-068"],
    "owner_tasks": ["B.3"],
-   "summary": "RaceV1 supports standalone and history-bound verification. Stock settlement replays retained public history. The classed RaceV1 adapter remains unregistered."
+   "summary": "RaceV1 supports standalone and history-bound verification. Stock settlement checks retained consensus State. External readers replay the authenticated history. The classed RaceV1 adapter remains unregistered."
   },
   {
    "id": "exact12_admission",
@@ -491,7 +491,7 @@
    "id": "race.stock_replay_v1",
    "family": "deterministic public replay",
    "status": "implemented",
-   "guarantee": "Recompute the exact settlement statement and outcome from authenticated session history. The 52-byte SCP1 commitment identifies that source. It provides no standalone proof or privacy guarantee. Funded entry requires open Stock admission on the selected root and exact, globally scoped fee-asset terms.",
+   "guarantee": "External readers replay authenticated session history to recompute the exact settlement statement and outcome. The 52-byte SCP1 commitment identifies that source. It provides no standalone proof or privacy guarantee. Funded entry requires open Stock admission on the selected root and exact, globally scoped fee-asset terms.",
    "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
    "tests": [
     {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "forced_genesis_needs_no_cooperator_or_private_evidence"},
@@ -933,7 +933,7 @@
    "game": {
     "scope": "partial",
     "pattern": "ExecutionProof|^Settle(?:Game|Stock)SessionV1$",
-    "reason": "RaceV1 execution proofs and Stock settlement by public replay. Other game instructions manage sessions, inputs and payouts."
+    "reason": "RaceV1 execution proofs and Stock settlement against retained consensus State. Other game instructions manage sessions, inputs and payouts."
    },
    "game_partition": {
     "scope": "out",
@@ -1398,7 +1398,7 @@
    },
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"},
    "relations": ["race.stock_replay_v1"],
-   "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
+   "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn settle_stock_v1("},
    "authority": [
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
@@ -1451,7 +1451,7 @@
     "missing": "Governed activation on the target root, four-validator completion, restart and replay evidence for that selection, and delivery across the SDK families."
    },
    "owner_tasks": ["B.3"],
-   "note": "Stock requires the selected replay table and its own metered settlement instruction. Restriction of new admission preserves settlement of existing sessions.",
+   "note": "The metered Stock instruction requires the selected replay table and checks the declared outcome and statement against the race state retained by consensus at each checkpoint and forced batch. Restriction of new admission preserves settlement of existing sessions.",
    "native_bridges": [
     {"path": "crates/iroha_js_codec/src/game_instructions.rs", "via": ["type_name"]}
    ],
@@ -11620,7 +11620,7 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "fn settle_session("},
-    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn settle_stock_v1("},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game_arena.rs", "symbol": "impl VerifiedArenaAwardsV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "impl Execute for RecordKaigiUsage"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "fn process_join("},
@@ -12040,9 +12040,15 @@
     },
     {
      "id": "stock_settlement",
+     "needle": "settle_stock_v1",
+     "pattern": "\\bsettle_stock_v1\\s*\\(",
+     "what": "Check Stock settlement against the race state retained by consensus."
+    },
+    {
+     "id": "stock_settlement_replay",
      "needle": "verify_stock_settlement_v1",
      "pattern": "\\bverify_stock_settlement_v1\\s*\\(",
-     "what": "Replay retained Stock history for the selected game settlement."
+     "what": "Replay the complete authenticated Stock history for readers outside consensus."
     },
     {
      "id": "axt_fastpq",
@@ -12671,6 +12677,7 @@
      "route": "direct_protocol_instructions"
     },
     {"token": "stock_settlement", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
+    {"token": "stock_settlement_replay", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "count": 3, "route": "verifying_key_registration"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "count": 1, "route": "ivm_syscalls"},
     {"token": "strict_key", "path": "crates/iroha_core_zk/src/lib.rs", "count": 1, "route": "verifying_key_registration"},
@@ -13409,7 +13416,7 @@
      "crates/iroha_core_zk/src/ram_lfe_proof.rs",
      "crates/iroha_core_zk/src/ram_lfe_proof"
     ],
-    "census": {"blake2b": 1, "blake3": 3, "hkdf": 4, "iroha_hash": 1, "sha3_384": 19, "sha3_512": 3},
+    "census": {"blake2b": 1, "blake3": 3, "hkdf": 4, "iroha_hash": 1, "sha3_384": 21, "sha3_512": 3},
     "native": [
      {
       "role": "receipt associated data and output hashes",
@@ -13468,10 +13475,10 @@
       "symbol": "fn packed_hash<C: ConstraintSystem<Field = Gf256>>("
      },
      {
-      "role": "record, packed plaintext and running sum commitments across decryption blocks",
+      "role": "record, message and running sum commitments across client encryption and decryption blocks",
       "algorithm": "SHA3-384",
-      "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs",
-      "symbol": "hash(PACKED_DOMAIN, None, &packed),"
+      "path": "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs",
+      "symbol": "hash(W::MESSAGE_DOMAIN, None, &packed),"
      },
      {
       "role": "identifier from the function identity and ordered outputs",

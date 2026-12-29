@@ -108,6 +108,28 @@ test("connect queue root resolves config before env and gates env usage", () => 
   }
 });
 
+test("queue diagnostics and journal agree on byte views and canonical session ID spellings", () => {
+  const bytes = Uint8Array.of(0xfb, 0xff);
+  const view = new DataView(Uint8Array.of(1, ...bytes, 2).buffer, 1, 2);
+  const rootDir = os.tmpdir();
+  const expected = new ConnectQueueJournal(bytes).sessionKey;
+  for (const sid of [view, bytes.buffer, { 0: 251, 1: 255, length: 2 }, "-_8", " -_8= ", "+/8", "+/8="]) {
+    assert.equal(new ConnectQueueJournal(sid).sessionKey, expected);
+    assert.equal(deriveConnectSessionDirectory({ sid, rootDir }), path.join(rootDir, expected));
+  }
+});
+
+test("only diagnostics interpret malformed or noncanonical base64 session IDs as text", () => {
+  const rootDir = os.tmpdir();
+  for (const sid of ["A", "AQ=", "AQ===", "A=ID", "AB==", "-_9"]) {
+    assert.throws(() => new ConnectQueueJournal(sid), {
+      name: "ConnectJournalError", message: "sessionId must be a valid base64url string",
+    });
+    const rawKey = new ConnectQueueJournal(Buffer.from(sid, "utf8")).sessionKey;
+    assert.equal(deriveConnectSessionDirectory({ sid, rootDir }), path.join(rootDir, rawKey));
+  }
+});
+
 test("connect queue diagnostics encodes non-base64 session ids as utf8", () => {
   const rootDir = path.join(os.tmpdir(), "iroha-js-connect-session");
   const sid = "session*id";

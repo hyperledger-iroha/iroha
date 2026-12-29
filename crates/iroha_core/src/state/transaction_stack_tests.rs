@@ -398,3 +398,43 @@ fn transaction_configuration_borrows_until_write_and_respects_publication_rules(
     block.transaction().apply();
     assert_eq!(block.zk.max_verify_batch, limit ^ 2);
 }
+
+#[test]
+fn world_field_apply_keeps_later_rollbacks_armed_until_the_last_success() {
+    struct Gate(bool);
+    impl Gate {
+        fn apply(self) {
+            assert!(self.0, "injected failure between map applications");
+        }
+    }
+    struct Fields<'a, 'b> {
+        first: WorldMap<'a, 'b, u64, u64>,
+        gate: Gate,
+        last: WorldMap<'a, 'b, u64, u64>,
+    }
+
+    for succeed in [false, true] {
+        let left = Storage::from_iter([(1_u64, 10_u64)]);
+        let right = Storage::from_iter([(1_u64, 20_u64)]);
+        let (mut first, mut last) = (left.block(), right.block());
+        let mut fields = Box::new(Fields {
+            first: first.deferred_transaction(),
+            gate: Gate(succeed),
+            last: last.deferred_transaction(),
+        });
+        fields.first.insert(1, 11);
+        fields.last.insert(1, 21);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            apply_world_fields! {
+                fields.first.apply_in_place();
+                fields.gate.apply();
+                fields.last.apply_in_place();
+            }
+        }));
+        assert_eq!(result.is_ok(), succeed);
+        assert_eq!(first.write_observation(), (false, 1));
+        assert_eq!(first.get(&1), Some(&11));
+        assert_eq!(last.write_observation(), (false, u64::from(succeed)));
+        assert_eq!(last.get(&1), Some(if succeed { &21 } else { &20 }));
+    }
+}

@@ -10,9 +10,11 @@ use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedBufferError};
 use iroha_sumeragi::{
     availability::{
         AvailabilityFrame, AvailabilitySource, AvailableBody, BodyRestoration, PayloadBytes,
+        content_digest,
     },
     crypto::Crypto,
     message::{BlockHeader, ByteAdmissionError, Qc, VoteKind},
+    preimage::payload_hash,
 };
 
 use crate::sumeragi::durable_record_codec::{BytesRef, FieldRef, FixedWriter};
@@ -21,6 +23,8 @@ use crate::sumeragi::durable_record_codec::{BytesRef, FieldRef, FixedWriter};
 mod decode;
 use crate::sumeragi::durable_qc_codec::QcRef;
 pub(in crate::sumeragi) use decode::LaneRecordDecode;
+#[cfg(test)]
+pub(in crate::sumeragi) use decode::original::original_frame;
 
 /// The only lane record, in fixed order: header, original availability, payload, `CommitQC`.
 /// Both bulk domains are funded in the reader's original pool; this remains untrusted.
@@ -58,6 +62,29 @@ impl LaneRecord {
         crypto: &dyn Crypto,
     ) -> Result<(), LaneRecordError> {
         check_context(&self.header, &self.commit_qc, source, crypto)
+    }
+
+    /// Require the payload and the ordered row table that the header commits to. This is a
+    /// comparison of digests; the row signatures belong to complete restoration.
+    pub(in crate::sumeragi) fn check_content(
+        &self,
+        crypto: &dyn Crypto,
+    ) -> Result<(), LaneRecordError> {
+        let table = self.availability.as_slice();
+        let content = table
+            .first_chunk::<4>()
+            .and_then(|count| usize::try_from(u32::from_be_bytes(*count)).ok())
+            .and_then(|rows| rows.checked_mul(32)?.checked_add(4))
+            .and_then(|end| table.get(..end))
+            .ok_or(LaneRecordError::Context)?;
+        let payload = self.payload.as_slice();
+        if payload.len() != self.header.payload_len as usize
+            || payload_hash(crypto, payload) != self.header.payload_hash
+            || content_digest(crypto, content) != self.header.availability_digest
+        {
+            return Err(LaneRecordError::Context);
+        }
+        Ok(())
     }
 
     /// Move exact owners into untrusted restoration input and the independently verified QC path.

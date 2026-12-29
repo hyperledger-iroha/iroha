@@ -18,8 +18,9 @@ mod bundle_staging;
 /// One original captured canonical witness with inseparable new allocation custody.
 ///
 /// The retained ledger covers the exact new write-vector backing, D7 key/value
-/// allocations, and the optional selected-service lifecycle anchor. Existing moved read/transcript/nested ordinary-write allocations
-/// retain their original ownership; this does not claim they were newly admitted.
+/// allocations, the original AMX key and value buffers transferred from the
+/// recorder, and the optional selected-service lifecycle anchor. Other moved
+/// read, transcript and ordinary write allocations keep their existing ownership.
 /// No raw extraction, Clone or mutable original-wire projection exists.
 pub struct CapturedExecWitness {
     wire: RetainedPayload<ExecWitness>,
@@ -383,7 +384,7 @@ impl StateBlock<'_> {
                 owner("ordinary capture requires the completed original quantity source")
             })?;
         source.verify_current(self)?;
-        let witness = witness
+        let (witness, amx) = witness
             .into()
             .finish(&source.inventory)
             .map_err(ExecutionAttemptError::Rejected)?;
@@ -416,11 +417,20 @@ impl StateBlock<'_> {
             ));
         }
         let lifecycle_count = usize::from(lifecycle.is_some());
-        let charge_count = 3 + 2 * lifecycle_count;
+        let amx_count = amx.count_for(&source.pool).ok_or_else(|| {
+            ExecutionAttemptError::Deferred(
+                ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+            )
+        })?;
+        let charge_count = amx_count
+            .checked_mul(2)
+            .and_then(|count| count.checked_add(3 + 2 * lifecycle_count))
+            .ok_or_else(overflow)?;
         let write_capacity = witness
             .writes
             .len()
             .checked_add(1 + lifecycle_count)
+            .and_then(|count| count.checked_add(amx_count))
             .ok_or_else(overflow)?;
         let key_capacity = KEY.len();
         let value_capacity = source.manifest_bytes.as_slice().len();
@@ -497,6 +507,19 @@ impl StateBlock<'_> {
         }
         if let Some(write) = lifecycle_write.take() {
             writes.push_reserved(write);
+        }
+        // No second encoding, clone or temporary Vec. The final write capacity and
+        // both original allocation charges per record were accounted for above.
+        amx.transfer(&mut |key, value| {
+            // SAFETY: each immutable AMX buffer moves unchanged into the write
+            // vector. Its charge follows it into the same private Assembly.
+            let (key, key_charge) = unsafe { key.into_allocation_parts() };
+            let (value, value_charge) = unsafe { value.into_allocation_parts() };
+            assembly.charges.push_reserved(key_charge);
+            assembly.charges.push_reserved(value_charge);
+            writes.push_reserved(ExecKv { key, value });
+        });
+        if lifecycle_count != 0 || amx_count != 0 {
             writes
                 .as_mut_slice()
                 .sort_unstable_by(|left, right| left.key.cmp(&right.key));

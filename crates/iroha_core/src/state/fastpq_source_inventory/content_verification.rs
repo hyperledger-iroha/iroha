@@ -29,28 +29,32 @@ pub(in crate::state) struct DrainedWitness<'a> {
     inventory: Option<&'a FastpqSourceInventoryV1>,
     bundles: Vec<TransferTranscriptBundle>,
     pub(in crate::state) ordinary: ExecWitness,
+    // Retain the original charged keys and values through synthetic write assembly.
+    amx: crate::exec_witness::AmxWrites,
 }
 
 impl<'a> DrainedWitness<'a> {
     pub(in crate::state) fn drain(inventory: &'a FastpqSourceInventoryV1) -> Result<Self, String> {
         // The recorder holds its lock through validation and moves each
         // (key, Vec) in BTreeMap order, preserving even the private paths.
-        let mut ordinary = crate::exec_witness::drain_exec_witness_checked(|recorded| {
-            // Keep the complete ordered preflight under the recorder lock. Only
-            // the original, unchanged copy already has the exact public hash.
-            if let Some((original, limit)) = &recorded.original
-                && std::ptr::eq(original.as_ref(), inventory)
-                && RecorderTranscripts::unmetered_limit() == Some(*limit)
-            {
-                inventory.preflight_final_transcript_map(recorded)?;
-                if RecorderTranscripts::unmetered_limit() == Some(*limit) {
-                    return Ok(());
+        let (mut ordinary, amx) =
+            crate::exec_witness::drain_exec_witness_for_capture(|recorded| {
+                // Keep the complete ordered preflight under the recorder lock. Only
+                // the original, unchanged copy already has the exact public hash.
+                if let Some((original, limit)) = &recorded.original
+                    && std::ptr::eq(original.as_ref(), inventory)
+                    && RecorderTranscripts::unmetered_limit() == Some(*limit)
+                {
+                    inventory.preflight_final_transcript_map(recorded)?;
+                    if RecorderTranscripts::unmetered_limit() == Some(*limit) {
+                        return Ok(());
+                    }
                 }
-            }
-            inventory.verify_finalized_transcript_map(recorded)
-        })?;
+                inventory.verify_finalized_transcript_map(recorded)
+            })?;
         Ok(Self {
             inventory: Some(inventory),
+            amx,
             bundles: std::mem::take(&mut ordinary.fastpq_transcripts),
             ordinary,
         })
@@ -61,7 +65,7 @@ impl<'a> DrainedWitness<'a> {
     pub(in crate::state) fn finish(
         mut self,
         inventory: &FastpqSourceInventoryV1,
-    ) -> Result<ExecWitness, String> {
+    ) -> Result<(ExecWitness, crate::exec_witness::AmxWrites), String> {
         if !self.ordinary.fastpq_transcripts.is_empty() {
             return Err("synthetic witness writes supplied FASTPQ transcript bundles".into());
         }
@@ -73,7 +77,7 @@ impl<'a> DrainedWitness<'a> {
             inventory.verify_ordinary_witness_bundles(&self.bundles)?;
         }
         self.ordinary.fastpq_transcripts = self.bundles;
-        Ok(self.ordinary)
+        Ok((self.ordinary, self.amx))
     }
 }
 
@@ -83,6 +87,7 @@ impl From<ExecWitness> for DrainedWitness<'_> {
     fn from(mut ordinary: ExecWitness) -> Self {
         Self {
             inventory: None,
+            amx: Default::default(),
             bundles: std::mem::take(&mut ordinary.fastpq_transcripts),
             ordinary,
         }

@@ -9,6 +9,10 @@ use iroha_data_model::sumeragi_finality::{
     taira_history::{TairaHistoryV1, TairaOriginV1},
 };
 
+#[cfg(feature = "taira-cut")]
+#[path = "../../../../state/taira_successor/source_sccp.rs"]
+mod source;
+
 impl Input {
     fn archived(
         origin: &TairaOriginV1,

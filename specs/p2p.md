@@ -26,7 +26,7 @@ and the Connected handoff share the original authentication deadline. Geometry
 uses canonical `GeometryOfferV1` records.
 Each offer binds six semantic class ordinals, counts, byte partitions, native
 frame maxima, Norito writer flags, the eight-record credit window, the
-public transaction zstd size range, the 16 KiB per-record limit for a
+public transaction zstd size range, the 512 KiB per-record limit for a
 gossip run and the maximum run length of four records.
 The pool identity commits to the receiver's per-class unspent grant limits
 and per-source advance ceiling. The window and the gossip bounds must
@@ -87,10 +87,14 @@ consumer work, including retained gossip and supervised proxy work.
 
 Each direction admits up to eight outstanding Requests per semantic class.
 Sequence numbers start at one, increase without gaps and stop before `u64::MAX`.
-At peer admission the sender counts the canonical payload once. It computes
-the post queue charge including the outer envelope and keeps the inner frame
-length with the post. The stream checks that length against the negotiated
-and topic limits, then checks the actual encoded length before sealing.
+At peer admission the sender counts the canonical payload once. For ordinary
+relay posts and retries it counts the application field and computes the
+envelope size from the validated key lengths, target variant and actual
+signature length after hop signing. Nested or metered encoding counts every
+field through Norito. The post queue charge includes the outer envelope.
+The sender keeps the inner frame length with the post. The stream checks
+that length against the negotiated and topic limits, then checks the actual
+encoded length before sealing.
 The sender may send the following Requests while waiting for the first
 Grant. The window includes the Data record being
 flushed. Only the head can occupy the class's encoded writer partition. The
@@ -99,8 +103,8 @@ directly behind the Data header and nonce slot in the final record buffer.
 An exact authenticated Grant permits in-place sealing. Successful flush
 acknowledges that post. An already queued successor in the same class with
 the same canonical length can then reuse the cleared allocation and writer
-charge. An isolated public gossip run can also reuse one raw allocation
-while it holds an authenticated successor grant, as described below.
+charge. An isolated public gossip run of frames up to 16 KiB can also
+reuse one raw allocation while it holds an authenticated successor grant.
 Each post gets its own header, nonce and tag. Otherwise the writer releases
 both storage and charge before another encoding.
 
@@ -147,18 +151,13 @@ to the interval. It guides compression and idle tail markers on this stream.
 | Consecutive Low grant waits on this stream | Minimum frame | zstd level |
 |---|---:|---|
 | Two of at least 20 ms | 4 KiB | −7 from 128 KiB, otherwise 1 |
-| Two of at most 4 ms | 16 KiB | −7 from 64 KiB, otherwise 1 |
-| All other cases | 16 KiB | −7 from 128 KiB, −7 for queued successors from 64 KiB, −3 for immediate posts from 64 KiB, otherwise 1 |
+| All other cases | 16 KiB | −7 from 64 KiB, otherwise 1 |
 
-A single observation outside the active range restores the default.
-At negative levels the sender uses a 1,024-entry match table to limit setup
-work for each independent frame. Below 128 KiB it sets the zstd minimum
-match parameter to six bytes at these levels. A queued successor waits
-behind a previous post of the same class. Its synchronous preparation at
-flush delays the next read or write on that connection. For 64 to <128 KiB
-and variable waits, it uses the faster setting at the expense of potentially
-more wire bytes. An immediate post keeps level −3 under these conditions.
-Consistently delayed grants keep the denser level 1 encoding in this range.
+A single grant wait below 20 ms restores the default. At negative levels
+the sender uses a 1,024-entry match table to limit setup work for each
+independent frame. Below 128 KiB it sets the zstd minimum match parameter
+to six bytes at these levels. Immediate and queued posts use the same
+setting. Faster compression on medium frames can increase wire bytes.
 The hint does not estimate available bandwidth. No extra probe is sent.
 The receiver checks the entire negotiated range independently.
 
@@ -182,21 +181,28 @@ The raw and decoded Topic must both be public `TxGossip`. Inner Norito frames
 and signatures are unchanged.
 
 The sender keeps the raw record intact while compressing into the body slot
-of a second record. The second allocation, including its header, nonce and
+of a second record. The writer reserves prefix space first and encodes
+the fixed header once, after selecting the raw or compressed body.
+The second allocation, including its header, nonce and
 tag, fits in `L` bytes within the existing two-body charge. On success that
 allocation becomes the record for sealing. The writer keeps the cleared
 canonical buffer under the same charge when the next Low post has equal
 length. From 64 KiB it also keeps the buffer through this flush if the
 next post has yet to arrive. Only a successful flush with a matching
 successor transfers both allocations. With no successor the writer releases
-them at flush. The native codec uses transient
-workspace during a synchronous one-shot call on the executing worker. No
-codec state survives a call.
+them at flush.
+
+Each worker thread can reuse native workspace for one encoder of up to
+640 KiB and one decoder of up to 128 KiB. Each call runs synchronously and
+encodes or decodes an independent frame. Only a successful call followed by
+a full session and parameter reset returns a context to the thread. Larger
+contexts and failed calls release their workspace. No message buffer, grant
+or dictionary travels with a cached context.
 
 ### Credit for a run of isolated messages
 
 After two isolated ordinary requests for public `TxGossip` of the same
-canonical length `L ≤ 16 KiB`, the sender may request credit for the next
+canonical length `L ≤ 512 KiB`, the sender may request credit for the next
 matching post and up to three successors. This rule keeps renewal points
 independent of grant timing. A run request and its advances do not add
 to the count. A Low backlog, a change of length, an ineligible Low post
@@ -214,14 +220,21 @@ below `u64::MAX`. Only a matching RequestRun permits multiple grants.
 Every granted Data record must decode as public `TxGossip`, even after
 an ordinary Grant in response to RequestRun.
 
-The receiver funds `s` first. Only a sole Low request can grow into a pair
-and then a group of four. For a grant of `k` records, every record needs
-independent count, byte, scratch and dispatch reservations. The entire
-grant must fit the existing window. The combined optional charge satisfies
+The receiver funds `s` first. Only a sole Low request can grow into a group
+of four or a pair. For a full run the receiver acquires all three optional
+Low source permits together and splits them into independently releasable
+permits. It reserves the three equal charges together in each count,
+class, frame, scratch and dispatch budget. It splits those charges into
+independently releasable leases before publishing the grant. If the group
+cannot be funded, it returns all partial charges before trying a single
+successor. The original head stays funded throughout. The entire grant
+must fit the existing window. For `k` records the optional charge satisfies
 `(k − 1)(L + E) ≤ floor((B − (M + E)) / N)`. This keeps one maximum frame
-of Low byte capacity outside the advances across all sources. If the
-fourth reservation fails, the third is released immediately. The receiver
-never waits for optional capacity.
+of Low byte capacity outside the advances across all sources. The receiver
+never waits for optional capacity. For example, with 52 MiB of Low capacity,
+a 17 MiB maximum and 97 sources, the per-source allowance for advances
+is about 369 KiB. This can cover three 64 KiB successors or one 256 KiB
+successor. A 384 KiB request can receive only a single grant.
 
 An isolated, matching successor may send Data directly. An actual Low
 request for an advanced sequence relinquishes all advances starting there,
@@ -232,18 +245,21 @@ to FIFO delivery. A later request or Return cannot move the boundary back.
 Credit never expires by time. Closing the stream releases unspent grants
 and leaves delivered owners intact.
 
-After flushing an isolated raw record, the sender may keep its cleared
-buffer under the existing Low writer charge while the next grant remains
-available. Only an exact public gossip successor can reuse it. A mismatched
-Low post releases the buffer and charge before preparing its record.
+After flushing an isolated raw record of at most 16 KiB, the sender may
+keep its cleared buffer under the existing Low writer charge while the
+next grant remains available. Only an exact public gossip successor can
+reuse it. A mismatched Low post releases the buffer and charge before
+preparing its record.
 Returning the advance, spending the last grant or closing the stream ends
-this reuse. The sender keeps no extra compressed allocation for an idle run.
+this reuse. An idle run retains no compressed allocation. Above 16 KiB
+the writer releases both allocations and its charge at an isolated flush,
+even if the receiver has reserved capacity for another record.
 
 ### Idle tail marker
 
 On a delayed stream, after flushing a GrantPair or GrantRun Data record
-of at least 4 KiB, a sender with no backlog may send one empty authenticated
-Tail after 20 ms of write inactivity. A new post or another scheduled write
+of 4 to 16 KiB inclusive, a sender with no backlog may send one empty
+authenticated Tail after 20 ms of write inactivity. A new post or scheduled write
 cancels a pending marker. Data delivery and flush acknowledgement never
 wait for the timer. This gives TCP a later segment that can expose a
 missing final segment on a quiet connection. It also costs an extra record
@@ -329,18 +345,26 @@ class queue has space. On the first full queue it starts a FIFO worker for
 that class and directs its later messages through the same worker for the rest
 of the connection. Other classes can continue independently. Teardown joins
 the workers before closing the connection's delivery producer fence.
+The producer's closed bit and outstanding delivery count share one atomic
+state. Completion wakes waiters only when the producer has closed and
+all deliveries have been released, in either order.
 
-The actor can process up to eight consecutive ready Low messages between
+The actor can process up to 32 consecutive ready Low messages between
 explicit yields, capped by the peer post queue capacity. It still checks
 shutdown, drains priority queues and runs the fair selection for each
 message. A broadcast or higher-priority drain ends the run. Parking in the
 select also starts a fresh count, so a prior burst cannot force a yield in
 the middle of a later one. Control and shutdown waits stay registered
-across unrelated turns.
+across unrelated turns. The actor reaps completed outbound task handles
+on the 50 ms retry tick and before the handle vector would grow. Service
+messages still process connection termination immediately.
 
 The actor reuses the authenticated source encoding and process-local reply
 source key for deliveries on the same connection. Each delivery still binds
 its semantic target, exact connection and unique ordinal independently.
+When the authenticated endpoint already has the origin's identity and
+current address, it remains the delivery peer and the reply route takes
+ownership of the decoded origin key.
 Direct routes compute the delivery digest on first use from the immutable
 values captured at delivery. Relayed targets use their own encoding and
 are hashed at delivery. Reconnecting creates a fresh cache.
@@ -972,6 +996,11 @@ admission API.
 
 - TLS-over-TCP is compiled unconditionally; there is no feature or supported build profile that removes it.
 - `[network].address` is the TLS 1.3 listener and outbound TCP dials always upgrade to TLS 1.3 with the exact `iroha-p2p/1` ALPN. There is no plaintext listener, retry, or runtime downgrade knob.
+- Both endpoints limit outgoing peer TLS fragments to 16,320 plaintext bytes.
+  A full encrypted record fits within 16 KiB including the header, inner content
+  type and authentication tag. The local writer accepts up to four such fragments
+  per empty buffer. This leaves inbound record limits, message credit accounting
+  and the outer HTTPS proxy connection unchanged.
 - The TLS provider offers hybrid X25519 + ML-KEM-768 (`X25519MLKEM768`) first. Nodes using the defaults negotiate this group.
 - Identity remains authenticated by the canonical V5 application handshake, which binds the certificate fingerprint and configured `NetworkId`; rustls separately verifies possession of the self-signed certificate key.
 - Requesting QUIC currently aborts startup because of the locked dependency;

@@ -112,9 +112,11 @@ def decode {β : Type} (chk : Checks) (frame : β → Except RecordError SafetyR
   | .ok r => (match checkConsistency chk r with | .ok () => (if (prepareSigOk r) then (if (proposalSigOk r) then .ok r else .error .inconsistent) else .error .inconsistent) | .error e1 => .error e1)
 
 /-- Every call of the functions a restored record passes through, as `(callee, caller)`
-(the whole reducer MIR; any other call or mention fails the translator). -/
+(the whole reducer MIR; any other call or mention fails the translator).
+The offline `predecessor::decode` and `give_back` calls do not install a record
+in a `LocalKey.restore` slot. -/
 def recordCalls : List (String × String) :=
-  [("SafetyRecord::decode", "read_record"), ("SafetyRecord::check_consistency", "decode"), ("read_record", "restore"), ("recommit_candidate", "restore"), ("check_recommit", "restore"), ("round::<impl Core>::take_restore", "enter_height"), ("restart::<impl Core>::restore_round", "enter_height")]
+  [("SafetyRecord::decode", "read_record"), ("SafetyRecord::check_consistency", "predecessor::decode"), ("SafetyRecord::check_consistency", "decode"), ("read_record", "restore"), ("read_record", "give_back"), ("recommit_candidate", "restore"), ("check_recommit", "restore"), ("round::<impl Core>::take_restore", "enter_height"), ("restart::<impl Core>::restore_round", "enter_height")]
 
 /-- Every function that writes, drops or mutably borrows `LocalKey.restore`, mutably borrows
 or replaces `Core.keys`, or builds a `LocalKey` or `Core` aggregate. The values are pinned:

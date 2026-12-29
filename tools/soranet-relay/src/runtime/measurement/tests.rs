@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    incentive_log::IncentiveLogConfig,
+    incentive_log::{IncentiveLogConfig, test_spool_entries},
     privacy::PrivacyConfig,
     runtime::{
         shutdown::Circuits,
@@ -153,10 +153,9 @@ impl Relay {
 
     /// The counters and the content of every snapshot file.
     async fn counted(&self) -> (Vec<EpochSummary>, Vec<(PathBuf, Vec<u8>)>) {
-        let mut files: Vec<_> = fs::read_dir(&self.snapshots)
-            .expect("snapshot directory")
-            .map(|entry| {
-                let path = entry.expect("snapshot file").path();
+        let mut files: Vec<_> = test_spool_entries(&self.snapshots)
+            .into_iter()
+            .map(|path| {
                 let content = fs::read(&path).expect("read snapshot");
                 (path, content)
             })

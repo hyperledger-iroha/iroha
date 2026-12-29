@@ -38,7 +38,9 @@ MODELS = {
         "machine/mod": ("pub fn keeps_body(", "pub fn restored_body_signing_ceiling("),
         "machine/restart": ("pub fn new(",),
         "machine/prepare_replay": ("pub(super) fn recover_prepare(", "fn stored_prepare("),
-        "crates/iroha_core/src/sumeragi/records.rs": ("fn load(&self, instance:",),
+        "crates/iroha_core/src/sumeragi/records.rs": (
+            "fn load(&self, instance:", "fn is_fenced(", "fn successor(",
+        ),
     },
     "Sumeragi.PrepareReplay": {
         "crates/iroha_core/src/sumeragi/driver/mod.rs": (
@@ -516,7 +518,7 @@ MODELS = {
             "fn propose<", "fn block_capacity(", "impl MergeBudget {", "fn load(",
         ),
         "crates/iroha_core/src/sumeragi/lanes/global.rs": (
-            "fn merge_rotation_width(", "fn proposal_ceiling(", "fn proposal_tip(",
+            "fn merge_rotation_width(", "fn proposal_ceiling(", "fn proposal_tip(", "fn first_anchor(",
         ),
         "crates/iroha_core/src/sumeragi/lanes/runner.rs": ("fn reconcile(self: &Arc<Self>)",),
         "crates/iroha_core/src/sumeragi/lanes/executor.rs": ("fn build(",),

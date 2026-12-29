@@ -18,6 +18,142 @@ fn isolated_readback_cannot_clear_execution_refusals() {
     assert_eq!(require_blockers(&report), Err(1280));
 }
 
+/// Anybody could register an account with a policy that this release cannot hold. The refusal
+/// must name it, and no other account.
+#[test]
+fn an_account_with_a_policy_above_the_limit_is_named() {
+    use iroha_adoption_import::predecessor::{
+        PREDECESSOR_MAX_DECODED_I105_SYMBOLS, PREDECESSOR_MULTISIG_HEADER, predecessor_i105,
+    };
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::account::curve::CurveId;
+    // Fifty ML-DSA-87 members have 260,066 encoded bytes, and each one takes 5,201.
+    let policy = |count: u8| {
+        let algorithm = Algorithm::MlDsa87;
+        let mut keys: Vec<_> = (1..=count)
+            .map(|seed| {
+                let pair = KeyPair::from_seed(vec![seed; 32], algorithm);
+                pair.public_key().to_bytes().1.to_vec()
+            })
+            .collect();
+        keys.sort_unstable();
+        let mut id = vec![PREDECESSOR_MULTISIG_HEADER, 1, 1, 0, 1, 0, count];
+        for key in keys {
+            id.extend([CurveId::from_algorithm(algorithm).as_u8(), 0, 1]);
+            id.extend(u16::try_from(key.len()).unwrap().to_be_bytes());
+            id.extend(key);
+        }
+        predecessor_i105(&id, super::super::TAIRA_DISCRIMINANT)
+    };
+    let (fits, large) = (policy(50), policy(51));
+    let long = format!(
+        "test{}",
+        "0".repeat(PREDECESSOR_MAX_DECODED_I105_SYMBOLS + 1)
+    );
+    let world = |now: &str, before: &str| {
+        let table = format!(r#"{{"revert":{{{before}}},"blocks":{{{now}}}}}"#);
+        Parts::from([("accounts", Cow::Owned(table))])
+    };
+    assert_eq!(too_large(&world(&format!(r#""{fits}":{{}}"#), "")), [""; 0]);
+    let both = format!(r#""{fits}":{{}},"{large}":{{}},"{long}":{{}}"#);
+    let lines = too_large(&world(&both, &format!(r#""{large}":null"#)));
+    let [first, second] = &lines[..] else {
+        panic!("{lines:?}");
+    };
+    let digest = hex::encode(hash(long.as_bytes()));
+    assert!(first.starts_with("the account test0000") && first.contains(&digest));
+    assert!(first.ends_with("account address decode resource limit exceeded"));
+    let digest = hex::encode(hash(large.as_bytes()));
+    assert!(second.contains(&digest), "{second}");
+    assert!(second.ends_with("encodes to 265267 bytes, over the 262144-byte bound"));
+}
+
+/// A review mode may report a refused field. A State for the cut may not have one.
+#[test]
+fn a_state_for_the_cut_has_no_refused_field() {
+    let mut status = Status::from([("state.world".to_owned(), "verified")]);
+    let mut diagnostic = Refusals::default();
+    assert_eq!(require_complete(&status, &diagnostic), Ok(()));
+    let without_world = Status::new();
+    let text = require_complete(&without_world, &diagnostic).unwrap_err();
+    assert!(text.contains("1754"), "{text}");
+    diagnostic.reject(&mut status, "world.contract_code".into(), 1198);
+    let text = require_complete(&status, &diagnostic).unwrap_err();
+    assert!(text.contains("1198"), "{text}");
+    assert!(text.contains("world.contract_code"), "{text}");
+    assert!(text.ends_with(" rows: none"), "{text}");
+    // The operators read here what must end on the original network.
+    diagnostic.rows = ["1780 in game_sessions", "1782 in vpn_leases"]
+        .map(str::to_owned)
+        .into();
+    let text = require_complete(&status, &diagnostic).unwrap_err();
+    let rows = " rows: 1780 in game_sessions; 1782 in vpn_leases";
+    assert!(text.ends_with(rows), "{text}");
+    // A field without a number is refused too.
+    let text = require_complete(&status, &Refusals::default()).unwrap_err();
+    assert!(text.contains("1754"), "{text}");
+}
+
+/// The multisig rule compares deadlines with the creation time of block A, in milliseconds.
+#[test]
+fn the_time_of_the_cut_is_the_creation_time_of_the_newest_source_block() {
+    let time = |raw: &str| source_time(&parts(raw).unwrap());
+    let tip = |previous: &str, newest: &str| {
+        format!(
+            r#"{{"native_execution_tip":{{"revert":{{"value":{previous}}},"blocks":{newest}}}}}"#
+        )
+    };
+    let [previous, newest] = [16, 17].map(|time| format!(r#"{{"creation_time_ms":{time}}}"#));
+    assert_eq!(time(&tip(&previous, &newest)), Ok(17));
+    assert_eq!(time(&tip(&previous, "{}")), Err(1290));
+    assert_eq!(time("{}"), Err(1290));
+}
+
+/// Only the mode for the cut installs signed objects, and it never runs without them.
+#[test]
+fn signed_objects_and_the_mode_for_the_cut_belong_together() {
+    use iroha_data_model::asset::AssetDefinitionId;
+    let mut uuid = [7; 16];
+    uuid[6] = 0x47;
+    uuid[8] = 0x87;
+    let outcomes = Outcomes::new();
+    let at = At {
+        height: 9,
+        block: [1; 32],
+        source_snapshot: [2; 32],
+    };
+    let escrow = super::super::AssetId::new(
+        AssetDefinitionId::from_uuid_bytes(uuid).unwrap(),
+        AccountId::protocol(
+            iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY,
+            &[b"test"],
+        ),
+    );
+    let signed = Installed {
+        receipt: b"receipt",
+        outcomes: &outcomes,
+    };
+    for (installed, mode) in [
+        (None, Mode::Complete),
+        (Some(signed), Mode::Strict),
+        (Some(signed), Mode::Custody),
+        (Some(signed), Mode::Runtime),
+        (Some(signed), Mode::Archive),
+    ] {
+        let made = materialize(
+            "{}",
+            at,
+            &Files::new(),
+            &escrow,
+            &Wallet::new(),
+            &[],
+            installed,
+            mode,
+        );
+        assert_eq!(made.err(), Some(1750));
+    }
+}
+
 #[test]
 fn split_read_requires_a_keyed_projection_and_only_the_four_custody_refusals() {
     let mut report = Refusals::default();
@@ -193,6 +329,42 @@ fn projected_owners_must_survive_the_complete_import() {
     assert_eq!(value(&encode(&current).unwrap()).unwrap(), current);
 }
 
+/// A former ID keeps its controller but is no account. So the count of accounts without a
+/// controller stays the count of protocol accounts, however many accounts were recovered.
+#[test]
+fn former_ids_do_not_count_as_controlled_accounts() {
+    let count = |controllers: &[&str]| {
+        let rows = |names: &[&str]| {
+            let rows: Vec<_> = names.iter().map(|name| format!(r#""{name}":1"#)).collect();
+            value(&format!(
+                r#"{{"revert":{{}},"blocks":{{{}}}}}"#,
+                rows.join(",")
+            ))
+            .unwrap()
+        };
+        let tables = json::Map::from([
+            ("accounts".to_owned(), rows(&["a", "b", "protocol"])),
+            ("account_controllers".to_owned(), rows(controllers)),
+            ("account_aliases".to_owned(), rows(&["alias"])),
+            ("assets".to_owned(), rows(&["one", "two"])),
+        ]);
+        count(&tables)
+    };
+    assert_eq!(count(&["a", "b"]), Ok([3, 2, 1, 2]));
+    assert_eq!(count(&["a", "b", "old1", "old2", "old3"]), Ok([3, 2, 1, 2]));
+    assert_eq!(count(&["a", "b", "protocol"]), Err(21));
+}
+
+#[test]
+fn each_registered_multisig_account_counts_once() {
+    let storage = concat!(
+        r#"{"revert":{},"blocks":{"multisig/account/aa":[1],"multisig/account/bb":[2],"#,
+        r#""multisig/reservation/cc":[3],"multisig/signatory/dd":[4],"other":[5]}}"#
+    );
+    assert_eq!(registered_accounts(storage), 2);
+    assert_eq!(registered_accounts(r#"{"revert":{},"blocks":{}}"#), 0);
+}
+
 #[test]
 fn whole_state_requires_all_authenticated_inputs_and_never_overwrites() {
     let tmp = tempfile::tempdir().unwrap();
@@ -202,15 +374,9 @@ fn whole_state_requires_all_authenticated_inputs_and_never_overwrites() {
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let out = tmp.path().canonicalize().unwrap().join("review");
-    publish(&out, 1, b"{}", None).unwrap();
-    assert!(publish(&out, 1, b"changed", None).is_err());
+    publish(&out, 1, b"{}").unwrap();
+    assert!(publish(&out, 1, b"changed").is_err());
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
-    let requests = tmp.path().canonicalize().unwrap().join("requests");
-    publish(&requests, 1, b"{}", Some("request")).unwrap();
-    assert_eq!(
-        std::fs::read(requests.join("manifest-requests.json")).unwrap(),
-        b"request"
-    );
     assert_eq!(std::fs::read(out.join("state-review.json")).unwrap(), b"{}");
     assert!(super::super::run(&[], true).is_err());
 }
@@ -220,18 +386,17 @@ fn retained_decisions_and_both_definition_images_are_bound_to_the_source() {
     let plan = Projection {
         root: "2".to_owned(),
         definitions: r#"{"inactive":4,"new":6}"#.to_owned(),
-        additions: BTreeSet::from(["new".to_owned()]),
     };
     let original = r#"{"revert":{},"blocks":{"closed":1}}"#;
-    let root = r#"{"revert":{"value":1},"blocks":2}"#;
-    let defs = r#"{"revert":{"new":null},"blocks":{"new":6,"inactive":4}}"#;
+    let root = r#"{"revert":null,"blocks":2}"#;
+    let defs = r#"{"revert":{},"blocks":{"new":6,"inactive":4}}"#;
     let check = |history: &str, selection: &str, publications: &str| {
         let target = Parts::from([
             ("runtime_change_sets", Cow::Borrowed(history)),
             ("runtime_selection", Cow::Borrowed(selection)),
             ("runtime_definitions", Cow::Borrowed(publications)),
         ]);
-        check_runtime_images(&target, original, "1", &plan)
+        check_runtime_images(&target, original, &plan)
     };
     assert_eq!(check(original, root, defs), Ok(()));
     for changed in [
@@ -243,15 +408,26 @@ fn retained_decisions_and_both_definition_images_are_bound_to_the_source() {
         assert_eq!(check(&changed, root, defs), Err(1281));
     }
     assert_eq!(check(original, &root.replace('2', "3"), defs), Err(1282));
-    assert_eq!(check(original, &root.replace('1', "3"), defs), Err(1283));
+    // These are the undo images that a block would leave. No block made this State, and the
+    // old selection in an undo image cannot be opened by the current release.
+    for undo in [r#"{"value":1}"#, r#"{"value":2}"#, r#"{"value":3}"#, "{}"] {
+        assert_eq!(
+            check(original, &root.replace("null", undo), defs),
+            Err(1283)
+        );
+    }
+    assert_eq!(check(original, r#"{"blocks":2,"x":2}"#, defs), Err(1283));
     assert_eq!(check(original, root, &defs.replace('4', "3")), Err(1284));
-    for changed in [
-        defs.replace("null", r#"{"value":6}"#),
-        defs.replace(r#""new":null"#, ""),
-        defs.replace("null", r#"null,"inactive":null"#),
-        defs.replacen("new", "inactive", 1),
+    for undo in [
+        r#"{"new":null}"#,
+        r#"{"new":{"value":6}}"#,
+        r#"{"inactive":null}"#,
+        r#"{"new":null,"inactive":null}"#,
     ] {
-        assert_eq!(check(original, root, &changed), Err(1285));
+        assert_eq!(
+            check(original, root, &defs.replacen("{}", undo, 1)),
+            Err(1285)
+        );
     }
 }
 
@@ -269,4 +445,42 @@ fn complete_publication_map_is_bounded_separately_from_world_fields() {
         bounded_parts(&format!(r#"{{{pairs},{pairs}}}"#), 4096),
         Err(6)
     );
+}
+
+#[test]
+fn a_transaction_table_that_differs_from_the_archive_is_refused() {
+    let budget = AllocationBudget::new(16 << 20);
+    let id = |seed: u8| <[u8; 32]>::from(iroha_crypto::Hash::new([seed]));
+    let table = |before: &[(u8, u64)], last: u8| {
+        let before: BTreeMap<_, _> = before
+            .iter()
+            .map(|(seed, height)| (id(*seed), *height))
+            .collect();
+        let bytes = super::super::native_membership(&budget, 4, &before, &[id(last)]).unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let archived = table(&[(1, 1), (2, 2), (3, 3)], 4);
+    assert_eq!(same_transactions(Some(&archived), &archived), Ok(()));
+    for (stored, difference) in [
+        (table(&[(1, 1), (2, 2)], 4), "one old payment is missing"),
+        (
+            table(&[(1, 1), (2, 2), (3, 2)], 4),
+            "one has another height",
+        ),
+        (
+            table(&[(1, 1), (2, 2), (3, 3), (5, 3)], 4),
+            "the archive does not hold one",
+        ),
+        (
+            table(&[(1, 1), (2, 2), (3, 3)], 5),
+            "the block at A holds another",
+        ),
+    ] {
+        assert_eq!(
+            same_transactions(Some(&stored), &archived),
+            Err(54),
+            "{difference}"
+        );
+    }
+    assert_eq!(same_transactions(None, &archived), Err(53));
 }

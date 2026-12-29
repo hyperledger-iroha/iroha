@@ -839,13 +839,13 @@ def decode_program(lib):
 # Inventory of record producers
 
 CALLEES = {
-    "SafetyRecord::decode": "read_record",
-    "SafetyRecord::check_consistency": "decode",
-    "read_record": "restore",
-    "recommit_candidate": "restore",
-    "check_recommit": "restore",
-    "round::<impl Core>::take_restore": "enter_height",
-    "restart::<impl Core>::restore_round": "enter_height",
+    "SafetyRecord::decode": ["read_record"],
+    "SafetyRecord::check_consistency": ["predecessor::decode", "decode"],
+    "read_record": ["restore", "give_back"],
+    "recommit_candidate": ["restore"],
+    "check_recommit": ["restore"],
+    "round::<impl Core>::take_restore": ["enter_height"],
+    "restart::<impl Core>::restore_round": ["enter_height"],
 }
 WRITERS = {
     "local_keys": ["construct LocalKey"],
@@ -874,11 +874,13 @@ def mention(token):
 
 
 def callers(mir):
-    """Every instruction that names a record-path function must be a call of it from its one
-    reviewed caller (function values, fn pointers and other uses fail)."""
+    """Pin each reviewed call exactly once, including the offline handover.
+
+    Function values, fn pointers, missing sites and other uses fail.
+    """
     found = {}
     bodies = list(functions(mir))
-    for callee, owner in CALLEES.items():
+    for callee, owners in CALLEES.items():
         token = callee if callee.startswith("SafetyRecord::") else callee.split("::")[-1]
         pattern = mention(token)
         call = re.compile(r"^_\d+ = " + re.escape(callee) + r"\((?:copy |move )[^()]*\) -> \[return: bb\d+, unwind(?:: bb\d+| continue)\];$")
@@ -890,7 +892,7 @@ def callers(mir):
                     sites.append(short(full))
         total = sum(1 for line in mir.splitlines() if line.startswith("        ") and pattern.search(line))
         require(total == len(sites), f"mentions of {callee} outside functions: {total} vs {len(sites)}")
-        require(sites == [owner], f"callers of {callee}: {sites}")
+        require(sites == owners, f"callers of {callee}: {sites}")
         found[callee] = sites
     return found
 
@@ -1080,7 +1082,9 @@ def lean_inventory(found_callers, found_writers):
     wrows = ", ".join(f'("{k}", [{", ".join(chr(34) + e + chr(34) for e in v)}])' for k, v in sorted(found_writers.items()))
     return (
         "/-- Every call of the functions a restored record passes through, as `(callee, caller)`\n"
-        "(the whole reducer MIR; any other call or mention fails the translator). -/\n"
+        "(the whole reducer MIR; any other call or mention fails the translator).\n"
+        "The offline `predecessor::decode` and `give_back` calls do not install a record\n"
+        "in a `LocalKey.restore` slot. -/\n"
         f"def recordCalls : List (String × String) :=\n  [{rows}]\n\n"
         "/-- Every function that writes, drops or mutably borrows `LocalKey.restore`, mutably borrows\n"
         "or replaces `Core.keys`, or builds a `LocalKey` or `Core` aggregate. The values are pinned:\n"

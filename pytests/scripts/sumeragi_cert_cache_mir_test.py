@@ -22,6 +22,19 @@ def reducer_mir(request):
     return request.getfixturevalue("sumeragi_reducer_mir")
 
 
+def test_proposal_projection_is_bound_to_machine_held(gate):
+    """Identical short names must not give the predecessor a proposal layout."""
+    mir = (
+        "        _1 = machine::Held { p: move _2, bh: copy _3 };\n"
+        "        _4 = predecessor::Held { height: copy _5, view: copy _6 };\n"
+    )
+    place = "((*_1).1: types::Hash32)"
+    assert gate.rename_fields(place, {"_1": "&machine::Held"}, mir, gate.STRUCTS) == "Held.bh"
+    for other in ("&Held", "&predecessor::Held"):
+        with pytest.raises(gate.Unsupported, match="unexpected Held owner"):
+            gate.rename_fields(place, {"_1": other}, mir, gate.STRUCTS)
+
+
 def replace_in_item(mir, header, old, new):
     """Require one mutation at one instruction in the named function or constant."""
     items = [line for line in mir.splitlines()

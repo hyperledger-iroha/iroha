@@ -136,7 +136,11 @@ Gas enforcement (CoreHost)
   allocation can still fail with a bounded counting sink: an original local refusal defers the
   whole attempt and survives nested rollback, while a malformed encoder result prevents artifact
   export. A serialization failure establishes a byte-limit violation only when the sink observed
-  overflow; no partial measurement is published as an effect or a finalized receipt.
+  overflow. No partial measurement is published as an effect or a finalized receipt.
+- Subscription billing and usage recording publish their instructions together after
+  the complete gas and output checks. A refusal restores the prior queue, asset definition
+  lookup boundary and output counters. An interrupted action or unfinished child prevents
+  the host from exporting the root's execution artifacts.
 - FASTPQ transfer batch scope syscalls charge the fixed gas. Gas: `G_fastpq_batch`; batch
   entries are charged separately with the transfer gas family when applied.
 - Contract administration bridge syscalls charge `G_contract_admin + bytes`.

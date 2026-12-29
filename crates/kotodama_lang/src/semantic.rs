@@ -9510,6 +9510,19 @@ fn analyze_surface_builtin_call(
             let arg_ty = resolve_struct_type(&arg_typed[0].ty);
             let ty = pointer_constructor_type(constructor);
             if arg_ty != Type::String {
+                if constructor == PointerConstructor::AxtAnchoredSpendV1 {
+                    // The issuer signs the deployed code hash. A live spend therefore
+                    // arrives after deployment as a complete pointer-ABI TLV in bytes.
+                    if arg_ty == Type::Bytes {
+                        return Ok(typed_builtin_call(builtin, arg_typed, ty));
+                    }
+                    return Err(sem_err(
+                        "K2003",
+                        format!(
+                            "{name} expects a string literal or bytes containing an AxtAnchoredSpendV1 TLV"
+                        ),
+                    ));
+                }
                 return Err(sem_err("K2003", format!("{name} expects string")));
             }
             if constructor != PointerConstructor::Json

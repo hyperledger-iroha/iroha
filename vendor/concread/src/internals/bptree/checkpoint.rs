@@ -248,7 +248,7 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
     // generation advance at construction. Disarm its rollback in place,
     // without constructing two empty tracking-buffer retirements.
     #[inline]
-    pub(crate) fn apply_reserved(mut self) {
+    pub(crate) fn disarm_reserved(&mut self) {
         self.cursor.assert_operable();
         assert!(self.saved.is_none(), "checkpoint already opened");
         assert!(matches!(
@@ -256,16 +256,14 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
             Some(Parent::Generation(_))
         ));
 
-        // Drop would recheck these empty slots and return immediately. Avoid
-        // moving an entire rollback journal into that out-of-line cleanup for
-        // every untouched cursor. Keep the checks above armed on unwind.
+        // The caller consumes the slot immediately. Only borrows and
+        // scalars can remain after removing the original generation.
         let Self {
             cursor: _,
             parent: _,
             saved: _,
-        } = &self;
+        } = self;
         const { assert!(!mem::needs_drop::<M::ParentSlot<Parent<'a, K, V, M>>>()) }
-        mem::forget(self);
     }
 
     pub(crate) fn apply(mut self) {

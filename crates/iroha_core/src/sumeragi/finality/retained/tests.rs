@@ -25,10 +25,18 @@ fn installed_signer() -> KeyPair {
 
 fn status_at(chain: &CertifiedTestChain, height: u64) -> SumeragiStatus {
     SumeragiStatus {
+        instance: chain.instance().0,
+        ..status_of(height)
+    }
+}
+
+/// Coherent running status at `height`. The caller supplies the consensus instance.
+fn status_of(height: u64) -> SumeragiStatus {
+    SumeragiStatus {
         protocol_version: iroha_data_model::sumeragi::PROTOCOL_VERSION,
         config_fingerprint: Hash::new(b"exact attestation proof reader configuration"),
         beacon_horizon: None,
-        instance: chain.instance().0,
+        instance: [0; 32],
         height: height + 1,
         view: 0,
         stage: 0,
@@ -538,5 +546,57 @@ fn release_follows_the_admitted_authority() {
     assert!(
         !retained_attestation_releasable(chain.state(), &walked),
         "poison refuses every release"
+    );
+}
+
+#[test]
+fn an_adopted_store_mints_scrubs_and_serves_from_the_archived_decision() {
+    // A complete scrub pass reaches A+1 and joins it to the archived decision. Before the floor
+    // it read the archive as current frames, and the refusal poisoned every later attestation.
+    let store = crate::sumeragi::certified_chain::AdoptedTairaStore::new(4, 4);
+    let tip = store.last_archived() + 4;
+    let attest_adopted = |challenge| {
+        let view = store.state().view();
+        let status = SumeragiStatus {
+            instance: crate::sumeragi::certified_chain::CertifiedChain::new(&view)
+                .unwrap()
+                .instance()
+                .0,
+            ..status_of(tip)
+        };
+        attest(&view, status, tip, challenge)
+    };
+    let before = attest_adopted([91; 32]).unwrap();
+    let mut producer = RetainedAttestationProducer::attach(Arc::clone(store.state())).unwrap();
+    producer.step();
+    let holder = store.kura().retained_attestation();
+    let minted = holder
+        .current()
+        .expect("one complete walk mints the authority");
+    assert_eq!(minted.tip.height(), tip);
+    producer.next_scrub = Instant::now();
+    for _ in 0..4 {
+        producer.next_scrub_chunk = Instant::now();
+        producer.step();
+    }
+    assert!(producer.scrub.is_none(), "the scrub pass completed");
+    assert!(producer.fault.is_none());
+    assert!(!holder.poisoned.load(Ordering::Acquire));
+    let after = attest_adopted([91; 32]).unwrap();
+    same_body_except_fresh_clock(&after, &before);
+}
+
+#[test]
+fn a_first_current_tip_keeps_its_complete_proof() {
+    let store = crate::sumeragi::certified_chain::AdoptedTairaStore::new(2, 1);
+    let mut producer = RetainedAttestationProducer::attach(Arc::clone(store.state())).unwrap();
+    assert!(!producer.step());
+    assert!(store.kura().retained_attestation().current().is_none());
+    assert!(
+        !store
+            .kura()
+            .retained_attestation()
+            .poisoned
+            .load(Ordering::Acquire)
     );
 }

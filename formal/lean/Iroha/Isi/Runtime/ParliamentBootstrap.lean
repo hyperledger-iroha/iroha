@@ -4,7 +4,10 @@ import Iroha.Isi.Runtime.TairaActivation
 the deployment, four plan signatures, ordered roster, registered proposer and exact release
 addition. The deployment projection includes both Taira chain/ledger pairs for this instruction.
 For ledger 2536, `Crypto.certified` requires the release-pinned chain, authorization digest,
-predecessor, notice and proposer digest. It does not authorize other activation kinds on 2536.
+predecessor, notice and proposer digest. The sole historical exception requires the original
+canonical plan and its exact committed height, parent, block, intent and instruction. The queue
+rejects that receipt. These checks refine the signed boundary assumption, and grant no authority
+for a fresh proposal or another activation kind on 2536.
 The handler consumes the matching kind/plan marker and stores the complete frame. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets
@@ -112,9 +115,20 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn is_deployment(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn is_taira_2536_parliament_deployment(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::fn matches_2536_decision(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn is_committed_2536(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::fn matches_committed_2536(",
+    "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn queue_admits(",
+    "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::fn matches_history(",
+    "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::pub(super) fn check(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn validate(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
     "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
+    "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule {",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn due_records(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_at_projection<S>(",
     "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
     "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
   model := scheduleBootstrap

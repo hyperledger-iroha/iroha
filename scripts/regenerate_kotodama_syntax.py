@@ -1414,114 +1414,54 @@ def _javascript_validator_policy(policy: Policy, grammar: LexicalGrammar) -> str
     )
 
 
-def _python_validator_policy(policy: Policy, grammar: LexicalGrammar) -> str:
-    def frozen(name: str, values: Sequence[str]) -> str:
-        return "\n".join(
-            [f"{name} = frozenset(", "    {", _quoted_rows(values, "        "), "    }", ")"]
-        )
-
+def _manifest_validator_policies(policy: Policy, grammar: LexicalGrammar) -> dict[Path, str]:
+    """Render the same ordered validator rows in each manifest SDK's syntax."""
     keywords = tuple(spelling for spelling, _ in grammar.keywords)
-    reserved_identifiers = (*keywords, *policy.forbidden_source_identifiers)
-    dynamic_access = policy.dynamic_access_hints
-    return "\n\n".join(
-        [
-            frozen("_KOTODAMA_RESERVED_IDENTIFIERS", reserved_identifiers),
-            frozen(
-                "_KOTODAMA_RESERVED_DECLARATION_IDENTIFIERS",
-                _declaration_names(policy),
-            ),
-            frozen(
-                "_KOTODAMA_RETIRED_NUMERIC_TYPE_NAMES",
-                policy.retired_numeric_type_spellings,
-            ),
-            "\n".join(
-                [
-                    "_KOTODAMA_V1_STATE_MAP_KEY_TYPES = (",
-                    _quoted_rows(dynamic_access.state_map_key_types, "    "),
-                    ")",
-                ]
-            ),
-            "\n".join(
-                [
-                    "_KOTODAMA_V1_DYNAMIC_ACCESS_BOUND_KINDS = (",
-                    _quoted_rows(dynamic_access.bound_kinds, "    "),
-                    ")",
-                ]
-            ),
-            "_KOTODAMA_V1_DYNAMIC_ACCESS_MAX_KEYS = "
-            f"{dynamic_access.max_keys}",
-        ]
-    )
+    reserved = _quoted_rows((*keywords, *policy.forbidden_source_identifiers), "        ")
+    declarations = _quoted_rows(_declaration_names(policy), "        ")
+    retired = _quoted_rows(policy.retired_numeric_type_spellings, "        ")
+    access = policy.dynamic_access_hints
 
+    # Python exposes the two dynamic-access lists as ordered tuples.
+    python = []
+    for name, rows in (
+        ("_KOTODAMA_RESERVED_IDENTIFIERS", reserved),
+        ("_KOTODAMA_RESERVED_DECLARATION_IDENTIFIERS", declarations),
+        ("_KOTODAMA_RETIRED_NUMERIC_TYPE_NAMES", retired),
+    ):
+        python.extend([f"{name} = frozenset(", "    {", rows, "    }", ")", ""])
+    for name, values in (
+        ("_KOTODAMA_V1_STATE_MAP_KEY_TYPES", access.state_map_key_types),
+        ("_KOTODAMA_V1_DYNAMIC_ACCESS_BOUND_KINDS", access.bound_kinds),
+    ):
+        python.extend([f"{name} = (", _quoted_rows(values, "    "), ")", ""])
+    python.append(f"_KOTODAMA_V1_DYNAMIC_ACCESS_MAX_KEYS = {access.max_keys}")
 
-def _kotlin_validator_policy(policy: Policy, grammar: LexicalGrammar) -> str:
-    def kotlin_set(name: str, values: Sequence[str]) -> str:
-        return "\n".join(
-            [f"    private val {name} = setOf(", _quoted_rows(values, "        "), "    )"]
-        )
-
-    keywords = tuple(spelling for spelling, _ in grammar.keywords)
-    reserved_identifiers = (*keywords, *policy.forbidden_source_identifiers)
-    dynamic_access = policy.dynamic_access_hints
-    return "\n".join(
-        [
-            kotlin_set("reservedIdentifiers", reserved_identifiers),
-            kotlin_set("reservedDeclarationNames", _declaration_names(policy)),
-            kotlin_set("retiredNumericTypeNames", policy.retired_numeric_type_spellings),
-            kotlin_set("stateMapKeyTypeNames", dynamic_access.state_map_key_types),
-            kotlin_set("dynamicAccessBoundKinds", dynamic_access.bound_kinds),
-            "    private val maxDynamicAccessKeys = "
-            f"BigInteger.valueOf({dynamic_access.max_keys})",
-        ]
-    )
-
-
-def _swift_validator_policy(policy: Policy, grammar: LexicalGrammar) -> str:
-    def swift_set(name: str, values: Sequence[str]) -> str:
-        return "\n".join(
-            [f"    private static let {name}: Set<String> = [", _quoted_rows(values, "        "), "    ]"]
-        )
-
-    keywords = tuple(spelling for spelling, _ in grammar.keywords)
-    reserved_identifiers = (*keywords, *policy.forbidden_source_identifiers)
-    dynamic_access = policy.dynamic_access_hints
-    return "\n".join(
-        [
-            swift_set("reservedIdentifiers", reserved_identifiers),
-            swift_set("reservedDeclarationIdentifiers", _declaration_names(policy)),
-            swift_set("retiredNumericTypeNames", policy.retired_numeric_type_spellings),
-            swift_set("stateMapKeyTypeNames", dynamic_access.state_map_key_types),
-            swift_set("dynamicAccessBoundKinds", dynamic_access.bound_kinds),
-            "    private static let maximumDynamicAccessKeys: UInt32 = "
-            f"{dynamic_access.max_keys}",
-        ]
-    )
-
-
-def _csharp_validator_policy(policy: Policy, grammar: LexicalGrammar) -> str:
-    def csharp_set(name: str, values: Sequence[str]) -> str:
-        return "\n".join(
-            [
-                f"    private static readonly HashSet<string> {name} = new(StringComparer.Ordinal)",
-                "    {",
-                _quoted_rows(values, "        "),
-                "    };",
-            ]
-        )
-
-    keywords = tuple(spelling for spelling, _ in grammar.keywords)
-    reserved_identifiers = (*keywords, *policy.forbidden_source_identifiers)
-    dynamic_access = policy.dynamic_access_hints
-    return "\n".join(
-        [
-            csharp_set("Keywords", reserved_identifiers),
-            csharp_set("ReservedDeclarationNames", _declaration_names(policy)),
-            csharp_set("RetiredNumericTypeNames", policy.retired_numeric_type_spellings),
-            csharp_set("StateMapKeyTypeNames", dynamic_access.state_map_key_types),
-            csharp_set("DynamicAccessBoundKinds", dynamic_access.bound_kinds),
-            f"    private const uint MaxDynamicAccessKeys = {dynamic_access.max_keys};",
-        ]
-    )
+    kotlin, swift, csharp = [], [], []
+    key_types = _quoted_rows(access.state_map_key_types, "        ")
+    bound_kinds = _quoted_rows(access.bound_kinds, "        ")
+    for rows, kotlin_name, swift_name, csharp_name in (
+        (reserved, "reservedIdentifiers", "reservedIdentifiers", "Keywords"),
+        (declarations, "reservedDeclarationNames", "reservedDeclarationIdentifiers", "ReservedDeclarationNames"),
+        (retired, "retiredNumericTypeNames", "retiredNumericTypeNames", "RetiredNumericTypeNames"),
+        (key_types, "stateMapKeyTypeNames", "stateMapKeyTypeNames", "StateMapKeyTypeNames"),
+        (bound_kinds, "dynamicAccessBoundKinds", "dynamicAccessBoundKinds", "DynamicAccessBoundKinds"),
+    ):
+        kotlin.extend([f"    private val {kotlin_name} = setOf(", rows, "    )"])
+        swift.extend([f"    private static let {swift_name}: Set<String> = [", rows, "    ]"])
+        csharp.extend([
+            f"    private static readonly HashSet<string> {csharp_name} = new(StringComparer.Ordinal)",
+            "    {", rows, "    };",
+        ])
+    kotlin.append(f"    private val maxDynamicAccessKeys = BigInteger.valueOf({access.max_keys})")
+    swift.append(f"    private static let maximumDynamicAccessKeys: UInt32 = {access.max_keys}")
+    csharp.append(f"    private const uint MaxDynamicAccessKeys = {access.max_keys};")
+    return {
+        PYTHON_MANIFEST_PATH: "\n".join(python),
+        KOTLIN_MANIFEST_PATH: "\n".join(kotlin),
+        SWIFT_MANIFEST_PATH: "\n".join(swift),
+        CSHARP_MANIFEST_PATH: "\n".join(csharp),
+    }
 
 
 def _validate_rust_abi_sources(root: Path, policy: Policy) -> None:
@@ -1615,16 +1555,12 @@ def render_outputs(root: Path, policy: Policy) -> dict[Path, str]:
                 path, DYNAMIC_ACCESS_MARKER_NAME, _typescript_dynamic_access_policy(policy)
             )
 
-    for path, prefix, render_validator in (
-        (JAVASCRIPT_IDENTIFIER_PATH, "//", _javascript_validator_policy),
-        (PYTHON_MANIFEST_PATH, "#", _python_validator_policy),
-        (KOTLIN_MANIFEST_PATH, "    //", _kotlin_validator_policy),
-        (SWIFT_MANIFEST_PATH, "    //", _swift_validator_policy),
-        (CSHARP_MANIFEST_PATH, "    //", _csharp_validator_policy),
-    ):
-        replace_region(
-            path, VALIDATOR_MARKER_NAME, render_validator(policy, grammar), prefix=prefix
-        )
+    replace_region(
+        JAVASCRIPT_IDENTIFIER_PATH, VALIDATOR_MARKER_NAME, _javascript_validator_policy(policy, grammar)
+    )
+    for path, body in _manifest_validator_policies(policy, grammar).items():
+        prefix = "#" if path == PYTHON_MANIFEST_PATH else "    //"
+        replace_region(path, VALIDATOR_MARKER_NAME, body, prefix=prefix)
 
     if tuple(outputs) != GENERATED_TARGETS:
         raise GenerationError("internal generated target inventory drift")

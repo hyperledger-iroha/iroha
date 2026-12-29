@@ -1857,7 +1857,19 @@ mod handle_update_tests {
     }
     #[test]
     fn low_actor_turns_are_bounded_by_fairness_and_post_capacity() {
-        for (capacity, turns) in [(1, 1), (2, 2), (4, 4), (7, 7), (8, 8), (128, 8)] {
+        for (capacity, turns) in [
+            (1, 1),
+            (2, 2),
+            (4, 4),
+            (7, 7),
+            (8, 8),
+            (9, 9),
+            (16, 16),
+            (31, 31),
+            (32, 32),
+            (33, 32),
+            (128, 32),
+        ] {
             let mut streak = 0;
             for i in 1..=turns * 3 {
                 assert_eq!(
@@ -1869,12 +1881,13 @@ mod handle_update_tests {
         }
 
         let mut streak = 0;
-        assert!(!should_yield_actor(&mut streak, true, 4));
-        assert!(!should_yield_actor(&mut streak, true, 4));
-        // A broadcast or higher-priority work ends the run.
-        assert!(should_yield_actor(&mut streak, false, 4));
+        for _ in 0..24 {
+            assert!(!should_yield_actor(&mut streak, true, 128));
+        }
+        // A broadcast or higher-priority work ends even a long run.
+        assert!(should_yield_actor(&mut streak, false, 128));
         assert_eq!(streak, 0);
-        assert!(!should_yield_actor(&mut streak, true, 4));
+        assert!(!should_yield_actor(&mut streak, true, 128));
         assert_eq!(streak, 1);
     }
     #[test]

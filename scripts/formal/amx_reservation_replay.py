@@ -84,6 +84,7 @@ pub(super) fn replay(input: &str) -> String {
                 2 => Progress::Carrier { identity: 1, target_height: 3 },
                 3 => Progress::Handoff { inspected_height: 2, captured_tip: 3 },
                 4 => Progress::LiveApproval,
+                5 => Progress::ExpiredCarrier { identity: 1, expires_at_ms: 2 },
                 _ => panic!("invalid progress"),
             };
             if raw[0].can_defer_unsigned_prepare(&observed) {
@@ -124,7 +125,7 @@ def cases():
             if sum(key < 3 for key in snapshot) > cap:
                 continue
             for target in snapshot:
-                for progress in range(5):
+                for progress in range(6):
                     for candidate in range(3):
                         yield (2, cap, len(snapshot), *snapshot, target, progress, candidate)
 

@@ -7,6 +7,8 @@
 //! anchor block's hash and creation time, and the lane record's immutable fields), so every
 //! honest member computes the same `R` whenever it executes.
 
+/// The start-up check of the lane stores a proposer reads.
+pub mod active;
 pub(crate) mod custody;
 
 /// Authentication of original lane certificates and reproduced admission evidence.
@@ -14,9 +16,14 @@ pub mod evidence;
 pub mod executor;
 pub mod global;
 pub mod merge;
+/// Lane history in the encoding of the original Taira release.
+pub mod original;
 mod proposal_reads;
 pub use proposal_reads::ProposalReadScope;
 
+/// Private checks over one original Taira seat's lane frames.
+#[cfg(test)]
+mod real_archive_tests;
 /// Canonical durable lane certificate and original payload records.
 pub(crate) mod record;
 /// The node's lane block stores.
@@ -331,6 +338,11 @@ impl LaneResult {
 pub trait AnchorView {
     /// Hash of the global block at `height`, if this node has applied it.
     fn applied_hash(&self, height: u64) -> Option<HashOf<iroha_data_model::block::BlockHeader>>;
+    /// The first global height a new lane block may be anchored at. It is zero except on a
+    /// network whose earlier global blocks are an archive in another encoding.
+    fn first_anchor(&self) -> u64 {
+        0
+    }
     /// Creation time (ms since the Unix epoch) of the applied global block at `height`.
     ///
     /// # Errors
@@ -419,6 +431,14 @@ pub enum AdmissionError {
         height: u64,
         /// Completed read failure.
         reason: String,
+    },
+    /// The anchor is a global block of the archived original encoding.
+    #[error("anchor {height} is archived history: new lane blocks anchor at {first} or later")]
+    AnchorArchived {
+        /// Anchor height.
+        height: u64,
+        /// First admissible anchor height of the network.
+        first: u64,
     },
     /// The anchor height regressed below the previous lane block's.
     #[error("anchor {height} is below the previous anchor {previous}")]
@@ -517,6 +537,15 @@ fn admit_decoded(
     if applied != batch.anchor_hash {
         return Err(AdmissionError::AnchorMismatch {
             height: batch.anchor_height,
+        }
+        .into());
+    }
+    let first = anchors.first_anchor();
+    // SPEC: §13.4 HC1107 — no lane block is anchored in the archived original encoding.
+    if batch.anchor_height < first && !cfg!(all(test, sumeragi_core_mutation = "HC1107")) {
+        return Err(AdmissionError::AnchorArchived {
+            height: batch.anchor_height,
+            first,
         }
         .into());
     }
@@ -722,7 +751,7 @@ mod tests {
         }
     }
 
-    fn record(closing: Option<u64>) -> SumeragiLaneRecord {
+    pub(super) fn record(closing: Option<u64>) -> SumeragiLaneRecord {
         SumeragiLaneRecord {
             da_layout: iroha_sumeragi::availability::recommended_data_availability_layout(),
             lane: LaneId::new(2),

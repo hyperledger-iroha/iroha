@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 43 changed files and three additions
+[The delta](source-delta.json) binds 46 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -11,6 +11,12 @@ closure with the shared derive syntax crate, and the current 211-package
 closure. The last change includes the resolved JSON and URL dependencies
 and a Windows dependency edge bringing in the 0.52 target family. Package
 membership alone cannot establish which providers reached a binary.
+The workspace now uses a local Apple Blocks dependency for Metal.
+That patch and the lockfile edits to the CLI, Core and adoption importer leave the
+211-package proof dependency closure unchanged. The separate update to
+`zeroize` 1.9.2 changes the closure digest. Its bulk erasure writes into the
+existing slice without allocating. This source review makes no claim about
+compiled erasure or timing.
 
 The primitives and two Norito derive manifests change package metadata
 and formatting. Their dependency declarations and feature lists are
@@ -22,6 +28,25 @@ restores the prior flags and payload on success, refusal and unwind.
 These paths add no heap owner. See the
 [slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
 
+The signed transaction and its payload each borrow one record decoder.
+The decoder retains the layout and reads the current budget layers for
+every prefix, including after an instruction decoder returns. A valid
+prefix charges the field before a truncated body is rejected. Each child
+must consume its entire field. The payload still binds the attachment
+descriptor after the final extent check. These changes preserve the four
+envelope fields, nine payload fields and their order. A shared thread-local
+lookup supplies no evidence about the size of native thread storage.
+Lifetime elision on `read_aos_field` keeps the returned slice tied to the
+mutable receiver.
+
+The instruction pair reads the outer name field, the UTF-8 name and
+the framed payload field in order. Its byte vector still charges a
+separate sequence count. In a canonical direct registration these
+lengths charge 51, 50, 160,477 and 160,469 logical allocation bytes.
+The borrowed slices do not require four heap copies. The instruction
+list must consume its complete field and the signed transaction must
+consume its complete executable.
+
 For a preallocated framed byte sink, the compact encoder can reserve
 three bytes for up to 16 prefixes. Each reservation requires at least
 16,387 spare bytes. A body shorter than 16,384 bytes fits with that
@@ -31,6 +56,14 @@ checksumming. Fixed lengths still occupy eight bytes. The reservation
 uses the existing buffer and adds no separate heap owner. The
 [encoder tests](../../../crates/norito/src/core/encoder_tests.rs)
 cover prefix widths, nesting and reuse of preallocated storage.
+
+Norito now borrows the compressed input when expanding a complete
+Zstandard frame. The general stream reader still owns its output buffer.
+Neither path supplies ballot verification. The ballot header check and
+canonical admission decoder reject compression before expansion. The
+tolerant instruction decoder makes the same check before decoding a
+signed registration. The reader change adds no ballot allocation or
+copy. A new worker build must still bind the changed Norito sources.
 
 The framing review covers canonical compact lengths, nested ballot and stamp
 records, fixed proof sizes, bounded decoding, diagnostic owners and refusal
@@ -78,10 +111,11 @@ The separate context and diagnostic inventories include Norito's
 Prepaid validation still returns a fixed `InvalidValue` without calling
 that closure. The diagnostic allocation bounds are unchanged.
 
-The ballot module also re-exports a deployment-specific bootstrap
-authorization constant. It changes neither the compact envelope nor
-the signed registration fields. Bootstrap authority still requires
-the matching deployment and activated plan. Equal-scale quantities now
+The ballot module re-exports the authorization and plan identities for
+the Taira 2536 receipt committed at height 2,282. That decision requires
+the exact historical plan and signed transaction in its original block.
+The compact envelope and signed registration fields are unchanged.
+Equal-scale quantities now
 compare borrowed mantissas directly. The other scales use the existing
 inline product comparison. Neither branch adds a diagnostic owner.
 
@@ -113,9 +147,28 @@ admission still checks the target's data space at the current height
 before resolving authority over that lane. This path borrows the alias
 and avoids a temporary lane set. These node admission costs are outside
 the verifier's workspace. The registration wire and debit are unchanged.
+Core shares native prices with the IVM. Its batch meter visits borrowed
+instructions in order and stops at the first refusal. The Parliament
+registration rates and proof debit stay independent of those shared prices.
+The game meter branches on concrete game instructions. It returns no
+charge for a Parliament credential, which still reaches the registration
+meter. Declaring the installed sponsor module alongside the other installed
+instructions leaves the registration fields and their encoding unchanged.
 
 The [worker ledger](../../../scripts/parliament_ballot_worker_obligations.py)
-reconstructs commands and raw observations. The canonical shape sweep ends
+reconstructs commands and raw observations. Ordinary cold reports and
+instrumented journals must give the native allowance as an integer equal
+to 64 MiB minus the reservation. Both must report that native storage is
+unenforced. This changes no worker allocation or timing boundary.
+
+The ARM64 reader considers alternative page addresses at control-flow
+joins and backward branches. Those candidates alone cannot delimit jump
+tables. The cleanup check includes the launch block and its callers even
+when the final call goes through a native stub. Direct stack accounting
+keeps finite paths when a sibling path recurses. Recursion still prevents
+a complete stack bound.
+
+The canonical shape sweep ends
 at stamp refusal. It cannot establish the full proof path for every
 shape. The schedule's updated scope note distinguishes the signed
 registration preflight from typed verification. Its numerical bounds are

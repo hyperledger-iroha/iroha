@@ -22,8 +22,9 @@ mod stark;
 mod stock;
 
 pub use stock::{
-    derive_stock_checkpoint_v1, derive_stock_settlement_v1, validate_retained_stock_history_v1,
-    validate_stock_checkpoint_v1, verify_stock_settlement_v1,
+    accept_stock_checkpoint_v1, advance_stock_state_v1, derive_stock_checkpoint_v1,
+    derive_stock_settlement_v1, initial_stock_state_v1, settle_stock_v1,
+    validate_retained_stock_history_v1, validate_stock_checkpoint_v1, verify_stock_settlement_v1,
 };
 
 pub use error::ExecutionProofErrorV1;

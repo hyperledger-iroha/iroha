@@ -21,6 +21,20 @@ def registrationFields (x : Registration) :=
     if p.network.isSome then 1 else 0,p.network.getD 0,p.expiry] ++
     Iroha.Isi.Asset.Numeric.tokenKey p.src ++ Iroha.Isi.Asset.Numeric.tokenKey p.dst ++ [p.amount] ++ p.pre.fields
 
+/-- Only a global validator candidate may use an unlisted suite. The authenticated
+epoch admits the incumbent suite or the target of an open voting order. This is a
+local check for this registration and does not change the committed list. -/
+def candidateSuiteAllowed (s : State) (lane : Lane) (peer : Nat) (suite : VotingUpgrade.Suite) : Bool :=
+  s.allowedSuites.contains suite ||
+    (roleFor lane == 0 && (authenticatedEpoch s (some peer)).isOk)
+
+theorem unlisted_candidate_requires_epoch (s : State) (lane : Lane) (peer : Nat) (suite : VotingUpgrade.Suite)
+    (unlisted : s.allowedSuites.contains suite = false) :
+    candidateSuiteAllowed s lane peer suite = true ↔
+      lane = 0 ∧ (authenticatedEpoch s (some peer)).isOk = true := by
+  rw [candidateSuiteAllowed, unlisted]
+  by_cases h : lane = 0 <;> simp [roleFor, h]
+
 def preparePeer (s : State) (x : Candidate) (atHeight : Nat) : Except Err ConsensusKey := do
   let peer := x.registration.peer
   let suite ← get (s.schedule.suite peer) .malformed
@@ -33,7 +47,8 @@ def preparePeer (s : State) (x : Candidate) (atHeight : Nat) : Except Err Consen
   check ((s.indexByPk peer).all (· == id))
   check ((s.consensusKeys id).all (·.publicKey == peer))
   check (atHeight >= sat64 (s.height+s.keyLead) || (s.genesis && atHeight == s.height))
-  check (s.allowedSuites.contains suite && s.schedule.possession peer x.pop) .verification
+  check (candidateSuiteAllowed s x.registration.key.1 peer suite &&
+    s.schedule.possession peer x.pop) .verification
   return ⟨id,peer,none,atHeight,false,some x.pop,atHeight > s.height,none⟩
 
 def candidateAdmission (s : State) (x : Candidate) : Except Err CandidateAdmission := do
@@ -113,7 +128,10 @@ isi "iroha.staking.register_public_lane_candidate" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn register_public_lane_validator(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn prepare_peer_identity_with_pop(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn prepare_staking_peer_identity_with_pop(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn staking_admitted_algorithm(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(super) fn staking_admits_peer(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn prepare_peer_identity(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_consensus_key_record(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn commit_peer_identity_with_pop(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn upsert_consensus_key(",

@@ -22,6 +22,8 @@ mod operator;
 mod pricing;
 #[path = "stock/selection.rs"]
 mod selection;
+#[path = "stock/sponsor.rs"]
+mod sponsor;
 use pricing::Pricing;
 #[path = "stock/quote.rs"]
 mod quote;

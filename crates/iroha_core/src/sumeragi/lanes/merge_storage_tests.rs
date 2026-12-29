@@ -514,3 +514,79 @@ fn held_lane_cannot_extend_its_frontier_after_retirement() {
     let selected = propose(&state.view(), &source, due + 1, &mut replacement).unwrap();
     assert_eq!(selected.merges, [earlier]);
 }
+
+/// `propose` keeps the lane selection in its own text, which a reviewed model pins. The start-up
+/// check of the node asks `mergeable`: both must name the same stores at each edge of the window.
+#[test]
+fn a_proposal_asks_exactly_the_stores_that_the_start_check_covers() {
+    let (_, mut lanes, policy) = inputs();
+    let record = &mut lanes.lanes[0];
+    record.created_at = 1;
+    record.active_from = 3;
+    record.merged_at = 3;
+    record.closing = Some(5);
+    record.anchor_freshness = 4;
+    let due = record.retirement_height().unwrap();
+    let mut world = crate::state::World::new();
+    world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            policy.into_custom_parameter(),
+        ))
+        .unwrap();
+    let state = State::new_for_testing(
+        world,
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    // Any store that is asked refuses, so a refused proposal is one that asked.
+    let unreadable = Source {
+        tip: 1,
+        wait_error: true,
+        read_error: true,
+        available: true,
+        block: true,
+        kind: io::ErrorKind::Other,
+    };
+    let commit = |lanes: &SumeragiLaneState, height: u64| {
+        let mut next = state.world.block();
+        *next.sumeragi_lanes.get_mut() = lanes.clone();
+        *next.consensus_schedule.get_mut() = schedule_after(height - 1);
+        next.commit();
+    };
+    for (height, asked) in [(3, false), (4, true), (due, true), (due + 1, false)] {
+        commit(&lanes, height);
+        let view = state.view();
+        assert!(MergeBudget::at(view.world(), height).is_some());
+        let proposed = propose(&view, &unreadable, height, &mut ProposalReadScope::new());
+        assert_eq!(proposed.is_err(), asked, "height {height}");
+        assert_eq!(mergeable(&lanes, height).count(), usize::from(asked));
+    }
+
+    // Beside a lane that stays open. Every store has a block now, so a proposal names each lane
+    // that it asks.
+    let mut open = lanes.lanes[0].clone();
+    open.lane = LaneId::new(1);
+    open.incarnation = [11; 32];
+    open.closing = None;
+    let both = vec![open.lane, lanes.lanes[0].lane];
+    lanes.lanes.insert(0, open);
+    let readable = Source {
+        wait_error: false,
+        read_error: false,
+        ..unreadable
+    };
+    for (height, expected) in [
+        (3, Vec::new()),
+        (4, both.clone()),
+        (due, both.clone()),
+        (due + 1, both[..1].to_vec()),
+    ] {
+        commit(&lanes, height);
+        let mut request = ProposalReadScope::new();
+        let proposed = propose(&state.view(), &readable, height, &mut request).unwrap();
+        let merged = proposed.merges.iter().map(|merge| merge.lane);
+        assert_eq!(merged.collect::<Vec<_>>(), expected, "height {height}");
+        let covered = mergeable(&lanes, height).map(|record| record.lane);
+        assert_eq!(covered.collect::<Vec<_>>(), expected, "height {height}");
+    }
+}

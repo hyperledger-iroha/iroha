@@ -35,6 +35,65 @@ def elf(machine=62):
     return bytes(header) + b"disposable binary fixture"
 
 
+def programs(command):
+    """The programs that one Cargo command builds."""
+    return [command[index + 1] for index, flag in enumerate(command) if flag == "--bin"]
+
+
+def cargo_record(command, *, features=None, leave_out=(), executables=None):
+    """Return what Cargo itself writes to the log of one successful run of `command`.
+
+    Identities, keys and their order are those of real records of this workspace. Like
+    Cargo, write no record that the command does not ask for. `features` replaces the
+    feature list of a package, `leave_out` drops packages and `executables` replaces the
+    path of a program.
+    """
+    if "--message-format=json-render-diagnostics" not in command:
+        return b""
+    def option(flag):
+        return command[command.index(flag) + 1]
+    crates = Path(option("--manifest-path")).parent / "crates"
+    output = Path(option("--target-dir")) / option("--target") / option("--profile")
+    owners = dict((*release.BINARIES, *(binary for row in release.IN_PLACE_RUNS for binary in row[1])))
+    libraries = {"iroha_core": ["default", "node", "telemetry"], "iroha_data_model": []}
+    if programs(command)[0] == release.CUT_RUN[0]:
+        libraries["iroha_core"].append("taira-cut")  # Only this run contains the one-time source of the cut.
+    elif programs(command)[0] in (release.SEAT_SIGNER[0], release.CHECKPOINT_CHECK[0]):
+        del libraries["iroha_core"]  # These two do not link the core.
+    compiled = {**libraries, **{owners[name]: [] for name in programs(command)}}
+    for selected in option("--features").split(","):
+        package, _, feature = selected.partition("/")
+        compiled[package] = sorted([*compiled[package], feature])
+    compiled.update(features or {})
+    records = [{"reason": "compiler-artifact",
+                "package_id": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+                "manifest_path": "/registry/proc-macro2-1.0.107/Cargo.toml",
+                "target": {"kind": ["custom-build"], "crate_types": ["bin"], "name": "build-script-build"},
+                "profile": {"opt_level": "0", "test": False}, "features": ["default", "proc-macro"],
+                "filenames": [str(output.parent.parent / "release/build/proc-macro2-f7ff0d3af853ab7b/build-script-build")],
+                "executable": None, "fresh": True},
+               {"reason": "build-script-executed",
+                "package_id": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+                "linked_libs": [], "linked_paths": [], "cfgs": [], "env": [], "out_dir": "/registry/out"}]
+    for package, name in [*((name, None) for name in libraries),
+                          *((owners[name], name) for name in programs(command))]:
+        if package in leave_out:
+            continue
+        directory = crates / {"irohad": "irohad/bins", "iroha_cli": "iroha_cli/bins"}.get(package, package)
+        version = "2.0.0-rc.2.0" if directory.name == package else package + "@2.0.0-rc.2.0"
+        path = None if name is None else str((executables or {}).get(name, output / name))
+        records.append({"reason": "compiler-artifact", "package_id": f"path+{directory.as_uri()}#{version}",
+                        "manifest_path": str(directory / "Cargo.toml"),
+                        "target": {"kind": ["bin" if name else "lib"], "crate_types": ["bin" if name else "lib"],
+                                   "name": name or package},
+                        "profile": {"opt_level": "3", "test": False}, "features": compiled[package],
+                        "filenames": [path or str(output / f"deps/lib{package}-be968fb37fe70316.rlib")],
+                        "executable": path, "fresh": name is None})
+    records.append({"reason": "build-finished", "success": True})
+    return (b"".join(json.dumps(record, separators=(",", ":")).encode() + b"\n" for record in records)
+            + b"    Finished `release` profile [optimized] target(s) in 1m 02s\n")
+
+
 class TairaPrepareTests(unittest.TestCase):
     def setUp(self):
         # Cargo custody walks every ancestor. Linux /tmp is world-writable.
@@ -73,22 +132,26 @@ class TairaPrepareTests(unittest.TestCase):
                 path.chmod(0o700 if path.is_dir() else 0o600)
         self.directory.cleanup()
 
-    def binaries(self, machine=None):
+    def binaries(self, machine=None, names=tuple(name for name, _ in release.BINARIES)):
         if machine is None:
             machine = {"aarch64-unknown-linux-gnu": 183, "x86_64-unknown-linux-gnu": 62}[self.args.target]
         output = self.target / self.args.target / "release"
         output.parent.mkdir(mode=0o700, exist_ok=True)
         output.mkdir(mode=0o700, exist_ok=True)
-        for name, _ in release.BINARIES:
+        for name in names:
             path = output / name
             path.write_bytes(elf(machine))
             path.chmod(0o755)
 
+    def cargo(self, command, log, output=b"fixture compiler output\n", **record):
+        """Leave in `log` what one successful Cargo run of `command` leaves there."""
+        log.write_bytes(output + cargo_record(command, **record))
+
     def prepare(self, *, check=None, build=None, snapshot=None, cache_admission=None, source_lane_fd=88,
                 isolate=None, native_paths=None, package_names=None):
-        def default_build(_root, _command, _env, log):
-            self.binaries()
-            log.write_bytes(b"fixture compiler output\n")
+        def default_build(_root, command, _env, log):
+            self.binaries(names=programs(command))
+            self.cargo(command, log)
         def wrapped_build(*args, **kwargs):
             return (build or default_build)(*args)
         with patch.object(release, "source_lane", side_effect=lambda *_: contextlib.nullcontext((self.source, source_lane_fd))), \
@@ -137,9 +200,9 @@ class TairaPrepareTests(unittest.TestCase):
 
     def test_x86_target_refuses_arm_image_and_retains_failed_attempt(self):
         self.args.target = "x86_64-unknown-linux-gnu"
-        def wrong(_root, _command, _env, log):
+        def wrong(_root, command, _env, log):
             self.binaries(183)
-            log.write_bytes(b"fixture wrong-architecture build\n")
+            self.cargo(command, log, b"fixture wrong-architecture build\n")
         with self.assertRaisesRegex(release.PrepareError, "ELF differs from requested target x86_64"):
             self.prepare(build=wrong)
         self.assertFalse((self.out / "result.json").exists())
@@ -189,7 +252,7 @@ class TairaPrepareTests(unittest.TestCase):
             self.assertEqual(environment["IROHA_GIT_COMMIT_HASH"], self.args.expected_commit)
             self.assertEqual(command, release.build_command(self.source, self.target, "/fixed/cargo", self.args.target))
             self.binaries()
-            log.write_bytes(b"fixture build\n")
+            self.cargo(command, log, b"fixture build\n")
         result, gate, compile = self.prepare(check=check, build=build)
         self.assertEqual(events, ["build"])
         gate.assert_not_called()
@@ -230,9 +293,9 @@ class TairaPrepareTests(unittest.TestCase):
         self.assertFalse((self.out / "result.json").exists())
 
     def test_wrong_architecture_cannot_publish_result(self):
-        def build(_root, _command, _env, log):
+        def build(_root, command, _env, log):
             self.binaries(machine=183)
-            log.write_bytes(b"fixture wrong architecture\n")
+            self.cargo(command, log, b"fixture wrong architecture\n")
         with self.assertRaisesRegex(release.PrepareError, "ELF differs from requested target x86_64-unknown-linux-gnu"):
             self.prepare(build=build)
         self.assertFalse((self.out / "result.json").exists())
@@ -345,10 +408,10 @@ class TairaPrepareTests(unittest.TestCase):
             with self.assertRaisesRegex(release.PrepareError, "process interruption"):
                 self.prepare(build=interrupted, isolate=isolate)
         request_before = (self.out / "request.json").read_bytes()
-        def resumed(_root, _command, environment, log):
+        def resumed(_root, command, environment, log):
             built.append(dict(environment))
             self.binaries()
-            log.write_text("fixture resumed build")
+            self.cargo(command, log, b"fixture resumed build\n")
         with patch.dict(os.environ, {"PATH": "/fixture/session-two:/bin", "TMPDIR": str(second_tmpdir)}):
             result, gate, build = self.prepare(build=resumed, isolate=isolate)
         self.assertEqual(selected[0], selected[1])
@@ -659,7 +722,7 @@ class TairaPrepareTests(unittest.TestCase):
                     self.assertNotIn("CARGO_PROFILE_TEST_SPLIT_DEBUGINFO", environment)
                     self.assertEqual(command[command.index("--profile") + 1], "release")
                     self.binaries()
-                    log.write_bytes(b"fixture compiler output\n")
+                    self.cargo(command, log)
                 with patch.dict(os.environ, {"CARGO_INCREMENTAL": preference}):
                     _, gate, build = self.prepare(check=check, build=build)
                 gate.assert_not_called()
@@ -669,10 +732,14 @@ class TairaPrepareTests(unittest.TestCase):
                 self.assertEqual(request["native_incremental"], preference == "1")
                 self.assertEqual(result["native_incremental"], preference == "1")
                 # The public transfer consumer reconstructs the immutable result
-                # identity from every request field except these three wrappers.
+                # identity from every request field except these three wrappers,
+                # and requires the digest of the kept feature list.
                 transfer_base = {key: value for key, value in request.items()
                                  if key not in ("schema", "repo_root", "target_dir")}
-                self.assertEqual(set(result), set(transfer_base) | {"artifacts", "timings_seconds", "attempt"})
+                self.assertEqual(set(result), set(transfer_base) | {"artifacts", "timings_seconds", "attempt",
+                                                                    "resolved_features_sha256"})
+                kept = self.out / result["attempt"] / "resolved-features.txt"
+                self.assertEqual(result["resolved_features_sha256"], hashlib.sha256(kept.read_bytes()).hexdigest())
                 self.assertTrue(all(result[key] == value for key, value in transfer_base.items()))
                 self.assertEqual(release.read_record(self.out / result["attempt"] / "capture.json"), result)
                 with patch.dict(os.environ, {"CARGO_INCREMENTAL": "1" if preference == "0" else "0"}):
@@ -978,9 +1045,9 @@ class TairaPrepareTests(unittest.TestCase):
             yield
 
     def prepare_controller_fixture(self, commit, *, check=None, native_gate_from_capture=False, through_cli=False):
-        def build(_root, _command, _env, log, **_kwargs):
+        def build(_root, command, _env, log, **_kwargs):
             self.binaries()
-            log.write_bytes(b"fixture compiler output\n")
+            self.cargo(command, log)
         with self.fixture_signature(commit), \
              patch.object(release, "__file__", str(self.root / "scripts/taira_release.py")), \
              patch.object(release, "verify_controller_module_origins"), \
@@ -2141,11 +2208,11 @@ class TairaPrepareTests(unittest.TestCase):
             self.assertEqual(environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
                 f"-Clinker={self.native_tools[0][2]}", f"-Clink-arg=-fuse-ld={self.native_tools[1][1]}"])
             self.assertNotIn("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", environment)
-        def build(_root, _command, environment, log):
+        def build(_root, command, environment, log):
             self.assertFalse(any(name in environment for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
                 "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "NATIVE_LINKER")))
             self.binaries()
-            log.write_bytes(b"fixture compiler output\n")
+            self.cargo(command, log)
         with patch.object(release, "development_linker_environment", side_effect=AssertionError("prepare reached mutable workflow")), \
              patch.dict(os.environ, {"NATIVE_LINKER": "llvm", "RUSTFLAGS": "bad", "CARGO_ENCODED_RUSTFLAGS": "bad",
                                     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER": "bad"}):
@@ -2199,9 +2266,9 @@ class TairaPrepareTests(unittest.TestCase):
                 old = path.read_bytes()
                 def check(_root, **_kwargs):
                     if stage == "gate": path.write_bytes(old + b" changed")
-                def build(_root, _command, _env, log):
+                def build(_root, command, _env, log):
                     self.binaries()
-                    log.write_bytes(b"fixture compiler output\n")
+                    self.cargo(command, log)
                     path.write_bytes(old + b" changed")
                 with self.assertRaisesRegex(release.PrepareError, "native linker choice or tool identity changed"):
                     self.prepare(check=check, build=build, cache_admission=(
@@ -2813,7 +2880,7 @@ class TairaPrepareTests(unittest.TestCase):
                 with release.cargo_lane(root, self.target, "release"):
                     self.fail("canonical build lost the release lane lock")
             self.binaries()
-            log.write_bytes(b"canonical fixture compiler output\n")
+            self.cargo(command, log, b"canonical fixture compiler output\n")
         tracked = [{"path": "Cargo.toml", "kind": "regular"},
                    {"path": "source-link", "kind": "symlink"}]
         def admit(source, target, triple, names, **options):
@@ -2838,9 +2905,9 @@ class TairaPrepareTests(unittest.TestCase):
     def test_canonical_mode_drift_after_build_cannot_publish_result(self):
         self.args.source_mode = "canonical-checkout"
         current = []
-        def build(_source, _command, _environment, log):
+        def build(_source, command, _environment, log):
             self.binaries()
-            log.write_bytes(b"completed fixture build\n")
+            self.cargo(command, log, b"completed fixture build\n")
             current.append({"path": "Cargo.toml", "sha256": "f" * 64})
         with patch.object(release, "canonical_source_snapshot", side_effect=lambda *_: list(current)), \
              patch.object(release, "local_package_roots", return_value={}):
@@ -2941,6 +3008,230 @@ class TairaPrepareTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     release.parser().parse_args(
                         [command, "--source-mode", "unchecked", *arguments])
+
+    def refuse_record(self, name, message, *, edit=None, run=0, **record):
+        """Change the Cargo record of one run. The preparation must stop there, before any capture."""
+        self.out = self.args.output_dir = self.root / ("refused-" + name)
+        commands = []
+        def build(_root, command, _env, log):
+            self.binaries(names=programs(command))
+            self.cargo(command, log, **(record if len(commands) == run else {}))
+            if edit is not None and len(commands) == run:
+                log.write_bytes(edit(log.read_bytes()))
+            commands.append(command)
+        with self.subTest(record=name):
+            with patch.object(release, "capture_artifacts") as capture:
+                with self.assertRaisesRegex(release.PrepareError, message):
+                    self.prepare(build=build)
+            capture.assert_not_called()
+            self.assertEqual(len(commands), run + 1)
+            logs = ("cargo.log", "cargo-seat-signer.log", "cargo-cut-run.log", "cargo-checkpoint-check.log")
+            self.assertEqual({path.name for path in (self.out / "attempts/000001").iterdir()}, set(logs[:run + 1]))
+            self.assertFalse((self.out / "result.json").exists())
+
+    def test_a_log_without_the_record_of_one_successful_build_is_refused(self):
+        finished = b'{"reason":"build-finished","success":true}\n'
+        def replace(old, new):
+            def edit(raw):
+                self.assertEqual(raw.count(old), 1)
+                return raw.replace(old, new)
+            return edit
+        for name, edit in (("missing", lambda _raw: b"fixture compiler output\n"), ("empty", lambda _raw: b""),
+                           ("failed", replace(finished, finished.replace(b"true", b"false"))),
+                           ("unfinished", replace(finished, b"")), ("two-runs", lambda raw: raw + raw)):
+            self.refuse_record(name, "does not describe one successful build of iroha3d_taira", edit=edit)
+        self.refuse_record("cut", "record of this build is damaged", edit=replace(b',"executable":null,"fresh":true}\n'
+                           + b'{"reason":"compiler-artifact","package_id":"path+' + self.source.as_uri().encode()
+                           + b'/crates/iroha_data_model#', b"\n"))
+
+    def test_a_record_of_another_executable_is_refused(self):
+        name = "iroha3d_taira"
+        profile = self.target / self.args.target / "release"
+        for case, path in (("other-lane", self.root / "other" / self.args.target / "release" / name),
+                           ("other-target", self.target / "aarch64-unknown-linux-gnu/release" / name),
+                           ("other-profile", self.target / self.args.target / "debug" / name),
+                           ("other-program", profile / "iroha3d")):
+            self.refuse_record(case, "does not describe one successful build of " + name, executables={name: path})
+        self.refuse_record("named-twice", "does not describe one successful build of " + name,
+                           executables={"iroha": profile / name})
+
+    def test_a_release_with_a_test_only_feature_is_refused(self):
+        self.assertEqual(release.TEST_ONLY_FEATURES,
+                         (("iroha_core", "iroha-core-tests"), ("iroha_data_model", "test-fixtures")))
+        for owner, feature in release.TEST_ONLY_FEATURES:
+            self.refuse_record(owner, f"compiled with the test-only feature {owner}/{feature}$",
+                               features={owner: ["default", feature, "zk-ipa-native"]})
+
+    def test_an_incomplete_feature_list_is_refused(self):
+        for owner, _ in release.TEST_ONLY_FEATURES:
+            self.refuse_record(owner, f"the compiled feature list is incomplete: no {owner}$", leave_out=(owner,))
+
+    def feature_list(self, result, name, program, *rows, others=()):
+        """Check one kept list line by line and return its path. `others` are more programs of the same run."""
+        path = self.out / result["attempt"] / name
+        digests = [next(row["sha256"] for row in result["artifacts"] if row["name"] == item) for item in (program, *others)]
+        self.assertEqual(path.read_text().splitlines(), [
+            "commit " + self.args.expected_commit, "target " + self.args.target,
+            *("executable " + digest for digest in digests), *rows])
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o400)
+        return path
+
+    RELEASE_ROWS = (
+        "iroha_cli 2.0.0-rc.2.0 -", "iroha_core 2.0.0-rc.2.0 default,node,telemetry",
+        "iroha_data_model 2.0.0-rc.2.0 -", "iroha_kagami 2.0.0-rc.2.0 -",
+        "iroha_torii 2.0.0-rc.2.0 taira-connect-bin,zk-proof-tags",
+        "irohad 2.0.0-rc.2.0 external-software-signer-bin,profiling-endpoint,telegram-alerts",
+        "proc-macro2 1.0.107 default,proc-macro", "sorafs_node 2.0.0-rc.2.0 -")
+
+    def test_a_release_keeps_the_exact_feature_list_of_its_validator(self):
+        result, _, _ = self.prepare()
+        path = self.feature_list(result, "resolved-features.txt", "iroha3d_taira", *self.RELEASE_ROWS)
+        self.assertEqual(result["resolved_features_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual({entry.name for entry in path.parent.iterdir()},
+                         {"bin", "cargo.log", "capture.json", "resolved-features.txt"})
+        self.assertFalse([key for key in result if key.startswith("seat_signer")])
+
+    def refuse_changed_list(self, path):
+        """Refuse a completed preparation whose kept list `path` changed, from both of its checkpoints."""
+        original = path.read_bytes()
+        result = (self.out / "result.json").read_bytes()
+        def must_not_build(*_args):
+            self.fail("a changed feature list started a build")
+        def write(value, mode=0o400):
+            path.unlink(missing_ok=True)
+            path.write_bytes(value)
+            path.chmod(mode)
+        rows = original.splitlines(keepends=True)
+        changed = "the compiled feature list differs from this build: " + path.name
+        for checkpoint in ("result.json", "capture.json"):
+            for name, value, mode, error in (
+                    ("row-removed", b"".join(rows[:-1]), 0o400, changed),
+                    ("feature-added", original[:-1] + b",test-fixtures\n", 0o400, changed),
+                    ("other-executable", original.replace(rows[2], b"executable " + b"0" * 64 + b"\n"), 0o400, changed),
+                    ("writable", original, 0o600, changed), ("missing", None, None, path.name)):
+                with self.subTest(checkpoint=checkpoint, list=path.name, change=name):
+                    self.out.chmod(0o700)
+                    path.parent.chmod(0o700)
+                    if checkpoint == "capture.json":
+                        (self.out / "result.json").unlink(missing_ok=True)
+                    if value is None:
+                        path.unlink()
+                    else:
+                        write(value, mode)
+                    with self.assertRaisesRegex((release.PrepareError, release.ReleaseArtifactError), error):
+                        self.prepare(build=must_not_build)
+                    self.assertEqual((self.out / "result.json").exists(), checkpoint == "result.json")
+                    write(original)
+        # The unchanged list is accepted again and restores the final record.
+        self.prepare(build=must_not_build)
+        self.assertEqual((self.out / "result.json").read_bytes(), result)
+
+    def test_resume_refuses_a_changed_or_missing_feature_list(self):
+        result, _, _ = self.prepare()
+        self.refuse_changed_list(self.out / result["attempt"] / "resolved-features.txt")
+
+    def test_resume_refuses_a_record_without_the_digest_of_its_list(self):
+        result, _, _ = self.prepare()
+        self.out.chmod(0o700)
+        for name, record in (("absent", {key: value for key, value in result.items()
+                                         if key != "resolved_features_sha256"}),
+                             ("further field", dict(result, seat_signer_features_sha256="0" * 64))):
+            with self.subTest(field=name):
+                (self.out / "result.json").unlink()
+                release.write_record(self.out / "result.json", record)
+                with self.assertRaisesRegex(release.PrepareError, "completed preparation identity differs"):
+                    self.prepare(build=lambda *_: self.fail("an incomplete record started a build"))
+
+    def test_the_seat_signer_has_its_own_run_and_its_own_feature_list(self):
+        self.args.with_seat_signer = True
+        result, _, compiled = self.prepare()
+        ordinary, signer, cut, check = (call.args[1] for call in compiled.call_args_list)
+        self.assertEqual([programs(cut), programs(check)],
+                         [["taira-cut-run", "taira-verify-history", "taira-cut-transactions"], ["taira-checkpoint-check"]])
+        self.assertEqual(ordinary, release.build_command(self.source, self.target, "/fixed/cargo", self.args.target))
+        self.assertEqual(programs(signer), ["taira-seat-sign"])
+        self.assertEqual([signer[index + 1] for index, flag in enumerate(signer) if flag in ("-p", "--features")],
+                         ["iroha_adoption_import", "iroha_adoption_import/seat-sign"])
+        self.assertEqual(signer[:ordinary.index("-p")], ordinary[:ordinary.index("-p")])
+        self.assertEqual(result["seat_signer_command"], signer)
+        self.assertEqual([(row["name"], row["package"]) for row in result["artifacts"]],
+                         [*release.BINARIES, *((name, "iroha_adoption_import") for name in (
+                             "taira-seat-sign", "taira-cut-run", "taira-verify-history", "taira-cut-transactions",
+                             "taira-checkpoint-check"))])
+        # The first list is that of a release without the signer. The second has no core.
+        first = self.feature_list(result, "resolved-features.txt", "iroha3d_taira", *self.RELEASE_ROWS)
+        second = self.feature_list(result, "resolved-features-taira-seat-sign.txt", "taira-seat-sign",
+                                   "iroha_adoption_import 2.0.0-rc.2.0 seat-sign", "iroha_data_model 2.0.0-rc.2.0 -",
+                                   "proc-macro2 1.0.107 default,proc-macro")
+        self.assertEqual([result["resolved_features_sha256"], result["seat_signer_features_sha256"]],
+                         [hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)])
+        self.assertEqual(stat.S_IMODE((second.parent / "cargo-seat-signer.log").stat().st_mode), 0o400)
+        self.refuse_changed_list(second)
+        self.args.with_seat_signer = False
+        with self.assertRaisesRegex(release.PrepareError, "checkpoint belongs to different inputs"):
+            self.prepare(build=lambda *_: self.fail("a release without the signer reused this preparation"))
+
+    def test_the_cut_run_and_the_checkpoint_check_have_their_own_run_and_their_own_feature_list(self):
+        self.args.with_seat_signer = True
+        result, _, compiled = self.prepare()
+        ordinary, _, *others = (call.args[1] for call in compiled.call_args_list)
+        for command, name, more, feature, field, rows in zip(
+                others, ("taira-cut-run", "taira-checkpoint-check"), (["taira-verify-history", "taira-cut-transactions"], []),
+                ("cut-run", "adoption-tools"), ("cut_run", "checkpoint_check"),
+                (["iroha_core 2.0.0-rc.2.0 default,node,taira-cut,telemetry"], []), strict=True):
+            with self.subTest(program=name):
+                self.assertEqual(programs(command), [name, *more])
+                self.assertEqual([command[index + 1] for index, flag in enumerate(command) if flag in ("-p", "--features")],
+                                 ["iroha_adoption_import", "iroha_adoption_import/" + feature])
+                self.assertEqual(command[:ordinary.index("-p")], ordinary[:ordinary.index("-p")])
+                self.assertEqual(result[field + "_command"], command)
+                path = self.feature_list(result, f"resolved-features-{name}.txt", name,
+                                         "iroha_adoption_import 2.0.0-rc.2.0 " + feature, *rows,
+                                         "iroha_data_model 2.0.0-rc.2.0 -", "proc-macro2 1.0.107 default,proc-macro",
+                                         others=more)
+                self.assertEqual(result[field + "_features_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+                log = path.parent / f"cargo-{field.replace('_', '-')}.log"
+                self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o400)
+                self.refuse_changed_list(path)
+
+    def test_the_records_of_the_cut_run_and_of_the_checkpoint_check_are_checked_like_the_first(self):
+        self.args.with_seat_signer = True
+        for run, name in ((2, "taira-cut-run"), (3, "taira-checkpoint-check")):
+            message = "does not describe one successful build of " + name
+            self.refuse_record(name + "-missing", message, run=run, edit=lambda _raw: b"fixture compiler output\n")
+            self.refuse_record(name + "-failed", message, run=run,
+                               edit=lambda raw: raw.replace(b'"success":true', b'"success":false'))
+            self.refuse_record(name + "-names-validator", message, run=run, executables={
+                name: self.target / self.args.target / "release/iroha3d_taira"})
+            self.refuse_record(name + "-fixtures", "test-only feature iroha_data_model/test-fixtures", run=run,
+                               features={"iroha_data_model": ["test-fixtures"]})
+            self.refuse_record(name + "-incomplete", "list is incomplete: no iroha_data_model", run=run,
+                               leave_out=("iroha_data_model",))
+        # The run of the cut makes three programs. Each must stand in Cargo's record.
+        for name in ("taira-verify-history", "taira-cut-transactions"):
+            self.refuse_record(name + "-names-validator", "one successful build of taira-cut-run and taira-verify-history "
+                               "and taira-cut-transactions", run=2, executables={
+                                   name: self.target / self.args.target / "release/iroha3d_taira"})
+        # The one-time source of the cut belongs into exactly one of the four runs.
+        self.refuse_record("run-without-source", "taira-cut-run was compiled without iroha_core/taira-cut", run=2,
+                           features={"iroha_core": ["node"]})
+        self.refuse_record("validator-with-source", "iroha3d_taira was compiled with iroha_core/taira-cut",
+                           features={"iroha_core": ["node", "taira-cut"]})
+
+    def test_the_record_of_the_seat_signer_is_checked_like_the_first(self):
+        self.args.with_seat_signer = True
+        name = "does not describe one successful build of taira-seat-sign"
+        self.refuse_record("signer-missing", name, run=1, edit=lambda _raw: b"fixture compiler output\n")
+        self.refuse_record("signer-failed", name, run=1, edit=lambda raw: raw.replace(b'"success":true', b'"success":false'))
+        self.refuse_record("signer-names-validator", name, run=1, executables={
+            "taira-seat-sign": self.target / self.args.target / "release/iroha3d_taira"})
+        self.refuse_record("signer-fixtures", "test-only feature iroha_data_model/test-fixtures", run=1,
+                           features={"iroha_data_model": ["test-fixtures"]})
+        self.refuse_record("signer-incomplete", "list is incomplete: no iroha_data_model", run=1,
+                           leave_out=("iroha_data_model",))
+        # A refused validator stops the preparation before the signer is built.
+        self.refuse_record("validator-first", "test-only feature iroha_core/iroha-core-tests",
+                           features={"iroha_core": ["iroha-core-tests"]})
 
 
 if __name__ == "__main__":

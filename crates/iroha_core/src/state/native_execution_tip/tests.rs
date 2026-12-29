@@ -2,6 +2,8 @@
 use super::*;
 use crate::sumeragi::test_chain::{CertifiedTestChain, Signers, TestChainConfig};
 
+mod taira_epoch_change;
+
 fn chain() -> CertifiedTestChain {
     CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap()
 }

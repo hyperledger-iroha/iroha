@@ -59,6 +59,19 @@ theorem upgrade_rejects_unverified_predecessor :
       | .error .verification => true
       | _ => false) = true := by decide +kernel
 
+/-- Only an existing predecessor with an exact retired stamp is exempt from
+the interface comparison. A missing predecessor or invalid successor still fails. -/
+theorem retired_predecessor_requires_verified_replacement :
+    let accepts := fun (stored valid : Bool) =>
+      let verify := {instArtifacts.verify with
+        advertisedHash := fun b => if b == [7] && valid then some 1 else some 99}
+      let bytes := if stored then some retiredProgram else none
+      let artifacts := {instArtifacts with verify, code := Code.put instArtifacts.code ⟨5, 6⟩ bytes}
+      let core := {instCore with artifacts}
+      (Activation.upgrade {instContext with core} 100 6 7).isOk
+    accepts true true = true ∧ accepts true false = false ∧ accepts false true = false := by
+  decide +kernel
+
 def activated (v : World Activation.Context) : Bool :=
   let s := v.fam
   s.core.binding.instances 100 == some 7 &&

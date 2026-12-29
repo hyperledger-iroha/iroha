@@ -37,6 +37,15 @@ pub trait AvailabilitySchedule: Send + Sync {
     ) -> Result<Option<Vec<iroha_sumeragi::message::BlockHeader>>, Attempt<io::Error>> {
         Ok(None)
     }
+
+    /// The last merged block of this lane incarnation in the original Taira encoding, from the
+    /// authenticated archive walk. It is also the last original block, on the condition that the
+    /// lane store ended at its merge cursor. An original block above the cursor would be read as
+    /// a current one and refused. Every other instance and network has none.
+    ///
+    /// There is no default: for `None` a lane store creates a missing folder, so a schedule
+    /// that forgot its cut tip would start a new lane in place of an archived one.
+    fn lane_cut_tip(&self) -> Option<super::lanes::original::LaneCutTip>;
 }
 
 /// Bind caller-selected identity to the independent historical schedule before any disk read.
@@ -92,6 +101,9 @@ mod tests {
                 .into());
             }
             Ok(self.config.clone().map(Into::into))
+        }
+        fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+            None
         }
     }
     #[test]

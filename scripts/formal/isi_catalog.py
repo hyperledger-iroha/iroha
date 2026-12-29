@@ -32,6 +32,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__:
+    from .rust_text import mask_rust_comments
+else:
+    from rust_text import mask_rust_comments
+
 ROOT = Path(__file__).resolve().parents[2]
 LEAN = ROOT / "formal" / "lean"
 ANCHORS = LEAN / "anchors.json"
@@ -194,7 +199,9 @@ def strip_comments(text: str) -> str:
 
 def lean_modules() -> list[Path]:
     """Return every instruction module."""
-    return sorted((LEAN / "Iroha" / "Isi").rglob("*.lean"))
+    # Match the checked-in module order even when the host compares paths
+    # case-insensitively. A directory sorts before its same-stem .lean file.
+    return sorted((LEAN / "Iroha" / "Isi").rglob("*.lean"), key=lambda path: path.parts)
 
 
 def check_sources() -> list[str]:
@@ -255,6 +262,23 @@ def rust_item(anchor: str) -> tuple[str, int, str]:
     if len(hits) != 1:
         raise CatalogError(f"anchor matches {len(hits)} lines: {anchor}")
     start = hits[0]
+    if re.match(r"\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?\w+\s*:", lines[start]):
+        # An array may contain several braced records, and its type and
+        # initializer can each contain semicolons. Only the outer one ends
+        # the item. Use the mask for boundaries and hash the original bytes.
+        pairs = {"(": ")", "[": "]", "{": "}"}
+        pending = []
+        masked = mask_rust_comments(source).splitlines(keepends=True)
+        for end in range(start, len(masked)):
+            for token in masked[end]:
+                if token in pairs:
+                    pending.append(pairs[token])
+                elif token in ")]}":
+                    if not pending or pending.pop() != token:
+                        raise CatalogError(f"unbalanced Rust constant: {anchor}")
+                elif token == ";" and not pending:
+                    return path_text, start + 1, "".join(lines[start : end + 1])
+        raise CatalogError(f"unterminated Rust constant: {anchor}")
     depth = 0
     opened = False
     end = start
@@ -315,7 +339,7 @@ def write_sites() -> list[dict]:
         for kind, pattern in WRITE_PATTERNS.items():
             count = len(pattern.findall(text))
             if count:
-                found[(str(path.relative_to(ROOT)), kind)] = count
+                found[(path.relative_to(ROOT).as_posix(), kind)] = count
     return [
         {"file": file, "kind": kind, "count": count} for (file, kind), count in sorted(found.items())
     ]

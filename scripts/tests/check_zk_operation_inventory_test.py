@@ -1818,7 +1818,7 @@ class EntryPoints(Base):
         self.assertNotIn("game::SettleStockSessionV1", profiles["race.source_hash_profile"])
         for name, relation, verifier, evidence in (
             ("SettleGameSessionV1", "race.race_v1", "verify_game_proof_for_history_v1", "none"),
-            ("SettleStockSessionV1", "race.stock_replay_v1", "verify_stock_settlement_v1", "default"),
+            ("SettleStockSessionV1", "race.stock_replay_v1", "settle_stock_v1", "default"),
         ):
             with self.subTest(name=name):
                 settlement = operation(INVENTORY, f"game::{name}")
@@ -1833,10 +1833,21 @@ class EntryPoints(Base):
                 sdk = settlement["sdk"]["rust"]
                 self.assertEqual(any(row["path"] == "crates/iroha_wallet/src/stock.rs" for row in sdk),
                                  name == "SettleStockSessionV1")
-        rows = INVENTORY["admission_routes"]["entry_point_census"]["occurrences"]
+        stock_path = "crates/iroha_core_privacy/src/execution_proofs/stock.rs"
+        replay = next(row for row in INVENTORY["relations"] if row["id"] == "race.stock_replay_v1")
+        self.assertEqual(replay["verifier"], {"path": stock_path, "symbol": "pub fn verify_stock_settlement_v1("})
+        sites = INVENTORY["admission_routes"]["direct_protocol_instructions"]["sites"]
+        self.assertIn({"path": stock_path, "symbol": "pub fn settle_stock_v1("}, sites)
+        self.assertNotIn(replay["verifier"], sites)
+        census = INVENTORY["admission_routes"]["entry_point_census"]
+        needles = {token["id"]: token.get("needle") for token in census["tokens"]}
+        self.assertEqual(needles["stock_settlement"], "settle_stock_v1")
+        self.assertEqual(needles["stock_settlement_replay"], "verify_stock_settlement_v1")
+        rows = census["occurrences"]
         for token, path, route in (
             ("stock_settlement", "crates/iroha_core/src/smartcontracts/isi/game.rs", "direct_protocol_instructions"),
-            ("stock_settlement", "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "definition"),
+            ("stock_settlement", stock_path, "definition"),
+            ("stock_settlement_replay", stock_path, "definition"),
             ("validate_restored_game_history", "crates/iroha_core/src/state.rs", "restore"),
         ):
             with self.subTest(token=token, path=path):

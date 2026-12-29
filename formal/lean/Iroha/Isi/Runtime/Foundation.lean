@@ -60,9 +60,10 @@ Symbol 5 represents the candidate registration binding for nomination-weighted e
 Symbol 6 represents the validator registration binding for commission-only terms.
 Symbols 7 and 8 are the lifecycle and native AMX implementations after projection onto
 the AXT source receipt service. The service has no instruction of its own.
-Symbol 9 is the shared Ironwood implementation selected by
-`BootstrapPrivacyIronwoodPoolV1`. Only that binding witnesses ownership of the disposable local
-recipe. Genesis checks the chain ID separately, outside this ownership model. -/
+Symbol 9 represents the shared Ironwood implementation identified by
+`BootstrapPrivacyIronwoodPoolV1`, the sole owner of the local Time and Ironwood marker.
+The trigger lifecycle selection publishes neither projected AXT owner.
+Genesis checks the chain ID separately, outside this ownership model. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,
@@ -207,21 +208,6 @@ theorem election_ownership :
       recipes.filter (owns recipes 0 later) = [] ∧
       recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
 
-/-- The local marker belongs only to the original global publication. An unrelated
-later change preserves it. Publishing the binding later or on a child does not confer it. -/
-theorem local_time_ironwood_ownership :
-    let signed : Root := ⟨false, fun i => [9].contains i, []⟩
-    let retained := adopt signed ⟨9, 10, [5]⟩
-    let baseline := adopt ⟨false, fun _ => false, []⟩ ⟨0, 9, [9]⟩
-    let later := adopt ⟨false, fun _ => false, []⟩ ⟨10, 11, [9]⟩
-    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
-        ["runtime_local_time_ironwood_foundation_v1"] ∧
-      (recipes.filter (owns recipes 0 retained)).map Recipe.name =
-        ["runtime_local_time_ironwood_foundation_v1"] ∧
-      recipes.filter (owns recipes 0 baseline) = [] ∧
-      recipes.filter (owns recipes 0 later) = [] ∧
-      recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
-
 /-- A signed keyed receipt foundation needs both projected implementations from genesis.
 Publishing even one by a later change disqualifies the marker independently of the change's
 endpoints. A child with the same implementations owns no global marker. -/
@@ -232,6 +218,25 @@ theorem receipt_ownership :
     (recipes.filter (owns recipes 0 signed)).map Recipe.name =
         ["runtime_axt_source_receipts_foundation_v1"] ∧
       recipes.filter (owns recipes 0 partialRoot) = [] ∧
+      recipes.filter (owns recipes 0 later) = [] ∧
+      recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
+
+/-- A disposable root that signed Ironwood at genesis owns only its own marker,
+even after acquiring an election binding or both AXT receipt owners. Publication
+from the baseline, publication later and child publication grant no ownership. -/
+theorem local_time_ironwood_ownership :
+    let signed : Root := ⟨false, fun i => [9].contains i, []⟩
+    let retained := adopt signed ⟨9, 10, [5]⟩
+    let withReceipts := adopt signed ⟨10, 11, [7, 8]⟩
+    let baseline := adopt ⟨false, fun _ => false, []⟩ ⟨0, 9, [9]⟩
+    let later := adopt ⟨false, fun _ => false, []⟩ ⟨10, 11, [9]⟩
+    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
+        ["runtime_local_time_ironwood_foundation_v1"] ∧
+      (recipes.filter (owns recipes 0 retained)).map Recipe.name =
+        ["runtime_local_time_ironwood_foundation_v1"] ∧
+      (recipes.filter (owns recipes 0 withReceipts)).map Recipe.name =
+        ["runtime_local_time_ironwood_foundation_v1"] ∧
+      recipes.filter (owns recipes 0 baseline) = [] ∧
       recipes.filter (owns recipes 0 later) = [] ∧
       recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
 

@@ -4,7 +4,6 @@
 //! and replaced. All errors are safe for the isolated operator's report.
 
 use super::TAIRA_DISCRIMINANT;
-use iroha_adoption_import::{decode_retired_literal, rekey_controller_id};
 use iroha_core::state::{CitizenshipRecord, GovernanceProposalRecord};
 use iroha_data_model::{
     Domain, Identifiable, Role, RoleId,
@@ -31,7 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Checked<T> = Result<T, u32>;
 type Addresses = BTreeMap<String, String>;
-const MAX_BYTES: usize = 64 << 20;
+/// Any account can add rows to some of these tables for the fee alone, so only the limit of the
+/// complete State stands here.
+const MAX_BYTES: usize = iroha_adoption_import::OLD_SNAPSHOT_LIMIT;
 
 /// These stores have a known predecessor layout at the authenticated stop.
 pub(super) const FIELDS: &[&str] = &[
@@ -78,6 +79,32 @@ fn replace(ids: &Addresses, v: &mut Value) -> Checked<()> {
     *v = Value::String(owner(ids, string(v)?)?.to_owned());
     Ok(())
 }
+
+/// The new ID of an old account that a row only names. The account may not exist.
+///
+/// In the old release an account can remove itself, or get another ID through a change of its
+/// signers, while such a row still names it. Some rows can name an account before anybody
+/// registers it. In both releases the same controller gives the same ID, whether or not the
+/// account exists. So the published rule gives the ID that the row must hold, and an ordinary
+/// transaction of one account cannot stop the cut.
+///
+/// Such an ID never enters the accounts, the controllers or the permissions of an account. Use
+/// [`replace`] where the old release keeps the account alive or moves the row, and where money
+/// depends on it. An unknown ID there needs a decision, so it refuses the cut (505), and
+/// [`missing`] names the row and the account.
+fn named(ids: &Addresses, old: &str) -> Checked<String> {
+    if let Some(id) = ids.get(old) {
+        // Registered protocol subjects must retain their derived identity.
+        return Ok(id.clone());
+    }
+    // An account of the network keeps its kind also if nobody registered it.
+    let id = super::identities::unlisted(old).map_err(|_| 543u32)?;
+    Ok(id.to_string())
+}
+fn rename(ids: &Addresses, v: &mut Value) -> Checked<()> {
+    *v = Value::String(named(ids, string(v)?)?);
+    Ok(())
+}
 fn typed<T: JsonDeserialize + JsonSerialize>(v: Value) -> Checked<T> {
     let result: T = json::from_value(v.clone()).map_err(|_| 506u32)?;
     if json::to_value(&result).map_err(|_| 507u32)? != v {
@@ -91,7 +118,7 @@ fn key<K: JsonKeyCodec>(s: &str) -> Checked<K> {
 fn amount_id(ids: &Addresses, v: &mut Value) -> Checked<()> {
     let (def, rest) = string(v)?.split_once('#').ok_or(510u32)?;
     let account = rest.split('#').next().ok_or(510u32)?;
-    let new = format!("{def}#{}{}", owner(ids, account)?, &rest[account.len()..]);
+    let new = format!("{def}#{}{}", named(ids, account)?, &rest[account.len()..]);
     if new
         .parse::<AssetId>()
         .map_err(|_| 511u32)?
@@ -106,6 +133,8 @@ fn amount_id(ids: &Addresses, v: &mut Value) -> Checked<()> {
 
 // A payload is an application's JSON, so interpret only the predecessor's
 // exact permission names and their declared AccountId / AssetId fields.
+// The owner of an asset definition can grant a permission that names an
+// account nobody has registered. The holder of a permission is an account.
 fn grants(ids: &Addresses, rows: &mut Value) -> Checked<()> {
     let rows = list(rows)?;
     for grant in rows.iter_mut() {
@@ -118,24 +147,33 @@ fn grants(ids: &Addresses, rows: &mut Value) -> Checked<()> {
             | "CanReadAccountData"
             | "CanMintAssetToAccount"
             | "CanSetAssetTransferAvailability"
-            | "CanSetAssetHoldingLimit" => replace(ids, field(payload, "account")?)?,
+            | "CanSetAssetHoldingLimit" => rename(ids, field(payload, "account")?)?,
             "CanRegisterGlobalDataTrigger" | "CanRegisterTrigger" => {
-                replace(ids, field(payload, "authority")?)?
+                rename(ids, field(payload, "authority")?)?
             }
             "CanReadStateScope" => {
                 let scope = field(payload, "scope")?;
                 if string(get(scope, "kind")?)? == "MultisigRecords" {
-                    replace(ids, field(scope, "value")?)?;
+                    rename(ids, field(scope, "value")?)?;
                 }
             }
-            "CanManageFeeSponsorProgram" => replace(ids, field(payload, "sponsor")?)?,
+            "CanManageFeeSponsorProgram" => rename(ids, field(payload, "sponsor")?)?,
             "CanEnrollFeeSponsorProgram" => {
-                replace(ids, field(field(payload, "program_id")?, "sponsor")?)?
+                rename(ids, field(field(payload, "program_id")?, "sponsor")?)?
             }
             "CanBurnAsset" | "CanTransferAsset" | "CanModifyAssetMetadata" => {
                 amount_id(ids, field(payload, "asset")?)?
             }
-            "CanExecuteSettlement" => amount_id(ids, field(payload, "debited_asset")?)?,
+            // Both consents also hold a digest of the complete order, with the old IDs in it.
+            // That digest stays. So an old consent matches no new order, and the payer has to
+            // give it again.
+            "CanExecuteSettlement" => {
+                amount_id(ids, field(payload, "debited_asset")?)?;
+                rename(ids, field(field(payload, "settlement_id")?, "owner")?)?;
+            }
+            "CanPrepareAmx" => {
+                amount_id(ids, field(field(payload, "approval")?, "debited_asset")?)?
+            }
             _ => {}
         }
     }
@@ -157,28 +195,17 @@ fn sponsor(ids: &Addresses, v: &mut Value) -> Checked<()> {
 
 // EnrollFeeSponsorBeneficiary can fund an identity's first registration.
 // An enrollment therefore binds a beneficiary even if the account does not
-// exist yet. Only this eligibility reference can use an unregistered
-// controller. Never add it to the account, authority or controller census.
-fn beneficiary(ids: &Addresses, v: &mut Value) -> Checked<()> {
-    let old = string(v)?;
-    if ids.contains_key(old) {
-        // Registered protocol subjects must retain their derived identity.
-        return replace(ids, v);
-    }
-    let bytes = decode_retired_literal(old, TAIRA_DISCRIMINANT).map_err(|_| 543u32)?;
-    let id = AccountId::from_id_bytes(rekey_controller_id(&bytes).map_err(|_| 544u32)?);
-    *v = Value::String(id.to_string());
-    Ok(())
-}
-
+// exist yet. A budget counter keeps its beneficiary for good, also after the
+// account removed itself. The sponsor holds the money of the program, so it
+// must be a known account.
 fn compound(ids: &Addresses, table: &str, v: &mut Value) -> Checked<()> {
     sponsor(ids, v)?;
     if table == "fee_sponsor_enrollments" {
-        beneficiary(ids, field(v, "beneficiary")?)?;
+        rename(ids, field(v, "beneficiary")?)?;
     } else if table == "fee_sponsor_budget_counters" {
         let window = field(v, "window")?;
         if string(get(window, "kind")?)? == "beneficiary_epoch" {
-            replace(ids, field(field(window, "value")?, "beneficiary")?)?;
+            rename(ids, field(field(window, "value")?, "beneficiary")?)?;
         }
     }
     Ok(())
@@ -220,7 +247,8 @@ fn revision(
                 let accounts = field(field(selector, "value")?, "account_ids")?;
                 let mut sorted = BTreeSet::new();
                 for account in list(accounts)? {
-                    replace(ids, account)?;
+                    // The rule lists who is eligible. It does not need the account.
+                    rename(ids, account)?;
                     if !sorted.insert(typed::<AccountId>(account.clone())?) {
                         return Err(519);
                     }
@@ -237,9 +265,20 @@ fn revision(
     Ok(r)
 }
 
+/// The authority that is in force. Its owner must be the owner of the provider, which the old
+/// release keeps alive. Its signer may have removed itself, or changed its own signers.
 fn completion(ids: &Addresses, row: &mut Value) -> Checked<()> {
     replace(ids, field(row, "provider_owner")?)?;
-    replace(ids, field(row, "completion_signer")?)
+    rename(ids, field(row, "completion_signer")?)
+}
+
+/// The record of a finished order. It keeps the authority of its time, so both accounts may be
+/// gone.
+fn completed(ids: &Addresses, row: &mut Value) -> Checked<()> {
+    rename(ids, field(row, "completed_by")?)?;
+    let authority = field(row, "completion_authority")?;
+    rename(ids, field(authority, "provider_owner")?)?;
+    rename(ids, field(authority, "completion_signer")?)
 }
 
 fn append(out: &mut String, text: &str) -> Checked<()> {
@@ -392,7 +431,15 @@ pub(super) fn convert(name: &str, raw: &str, ids: &Addresses) -> Checked<String>
             },
             |k, mut v| {
                 replace(ids, field(field(&mut v, "id")?, "sponsor")?)?;
-                replace(ids, field(&mut v, "payout_account")?)?;
+                // The old release keeps the payout account until the program is closed. A closed
+                // program pays nobody any more.
+                let closed = string(get(get(&v, "lifecycle")?, "state")?)? == "closed";
+                let payout = field(&mut v, "payout_account")?;
+                if closed {
+                    rename(ids, payout)?;
+                } else {
+                    replace(ids, payout)?;
+                }
                 let p: FeeSponsorProgram = typed(v)?;
                 if &p.id != k {
                     return Err(537);
@@ -427,13 +474,15 @@ pub(super) fn convert(name: &str, raw: &str, ids: &Addresses) -> Checked<String>
                 typed::<ProviderIngestCompletionAuthorityV1>(v)
             })
         }
+        // The old release does not move these two tables with an account that changes its ID.
+        // They record who submitted, ordered, paid or finished something.
         "pin_manifests" => storage(&root, key::<ManifestDigest>, |k, mut v| {
-            replace(ids, field(&mut v, "submitted_by")?)?;
+            rename(ids, field(&mut v, "submitted_by")?)?;
             if let Value::Object(m) = &mut v
                 && let Some(payment) = m.get_mut("pin_fee_payment")
             {
-                replace(ids, field(payment, "paid_by")?)?;
-                replace(ids, field(payment, "treasury_account_id")?)?;
+                rename(ids, field(payment, "paid_by")?)?;
+                rename(ids, field(payment, "treasury_account_id")?)?;
             }
             let manifest: PinManifestRecord = typed(v)?;
             if &manifest.digest != k {
@@ -442,10 +491,9 @@ pub(super) fn convert(name: &str, raw: &str, ids: &Addresses) -> Checked<String>
             Ok(manifest)
         }),
         "replication_orders" => storage(&root, key::<ReplicationOrderId>, |k, mut v| {
-            replace(ids, field(&mut v, "issued_by")?)?;
+            rename(ids, field(&mut v, "issued_by")?)?;
             for item in list(field(&mut v, "provider_completions")?)? {
-                replace(ids, field(item, "completed_by")?)?;
-                completion(ids, field(item, "completion_authority")?)?;
+                completed(ids, item)?;
             }
             let order: ReplicationOrderRecord = typed(v)?;
             if &order.order_id != k {
@@ -455,6 +503,164 @@ pub(super) fn convert(name: &str, raw: &str, ids: &Addresses) -> Checked<String>
         }),
         _ => Err(540),
     }
+}
+
+/// The permissions on one trigger. The old release takes them from every account and from every
+/// role when somebody unregisters the trigger.
+const OF_A_TRIGGER: [&str; 4] = [
+    "CanExecuteTrigger",
+    "CanModifyTrigger",
+    "CanModifyTriggerMetadata",
+    "CanUnregisterTrigger",
+];
+
+/// The permissions that ended with a trigger, by the ID of the trigger: the name of each one and
+/// who had it, in words.
+pub(super) type Ended = BTreeMap<String, BTreeSet<String>>;
+
+/// `account_permissions` or `roles` without the permissions on the triggers in `gone`, in both
+/// images. It is still the table of the old State.
+///
+/// These triggers stay in the archive, so nobody has a trigger of that name after the cut.
+/// Without this step, the first one to register such a name again would get a trigger that the
+/// former friends of another account may run, change and remove.
+///
+/// As in the old release, an account whose last permission ends has no row any more, and a role
+/// stays without it.
+///
+/// # Errors
+///
+/// 500 to 504, 525, 529, 530 and 540, as in [`convert`].
+pub(super) fn without_triggers(
+    name: &str,
+    raw: &str,
+    gone: &BTreeSet<String>,
+) -> Checked<(String, Ended)> {
+    let of_accounts = match name {
+        "account_permissions" => true,
+        "roles" => false,
+        _ => return Err(540),
+    };
+    let mut root: Value = json::from_str(raw).map_err(|_| 529u32)?;
+    let mut ended = Ended::new();
+    // Whether the row has nothing left.
+    let mut take = |holder: &str, former: bool, row: &mut Value| -> Checked<bool> {
+        let row = if of_accounts {
+            row
+        } else {
+            field(row, "permissions")?
+        };
+        let Value::Array(permissions) = row else {
+            return Err(503);
+        };
+        let all = permissions.len();
+        let mut left = Vec::new();
+        for permission in std::mem::take(permissions) {
+            let own = string(get(&permission, "name")?)?;
+            let trigger = get(&permission, "payload")?.get("trigger");
+            match trigger.and_then(Value::as_str) {
+                Some(trigger) if OF_A_TRIGGER.contains(&own) && gone.contains(trigger) => {
+                    let who = if of_accounts { "" } else { "role " };
+                    let when = if former { " before the last block" } else { "" };
+                    let words = format!("{own} of {who}{holder}{when}");
+                    ended.entry(trigger.to_owned()).or_default().insert(words);
+                }
+                _ => left.push(permission),
+            }
+        }
+        *permissions = left;
+        Ok(of_accounts && permissions.is_empty() && all > 0)
+    };
+    let Value::Object(rows) = field(&mut root, "blocks")? else {
+        return Err(530);
+    };
+    let mut over = BTreeSet::new();
+    for (holder, row) in rows.iter_mut() {
+        if take(holder, false, row)? {
+            over.insert(holder.clone());
+        }
+    }
+    rows.retain(|holder, _| !over.contains(holder));
+    let present: BTreeSet<String> = rows.keys().cloned().collect();
+    let Value::Object(rows) = field(&mut root, "revert")? else {
+        return Err(530);
+    };
+    for (holder, row) in rows.iter_mut() {
+        if *row != Value::Null && take(holder, true, field(row, "value").map_err(|_| 525u32)?)? {
+            *row = Value::Null;
+        }
+    }
+    // Neither there before the last block nor there now: no change.
+    rows.retain(|holder, row| *row != Value::Null || present.contains(holder));
+    let table = json::to_json_bounded(&root, MAX_BYTES).map_err(|_| 527u32)?;
+    Ok((table, ended))
+}
+
+/// Whether the table is refused with 505.
+fn needs_account(name: &str, raw: &str, ids: &Addresses) -> bool {
+    convert(name, raw, ids).err() == Some(505)
+}
+
+/// The reason for each 505 of a table, in words for the operators: the account that does not
+/// exist, the first row that needs it, and the number of such rows.
+///
+/// A row can name more accounts that do not exist. Only those without which the row is refused
+/// are in the list.
+pub(super) fn missing(name: &str, raw: &str, ids: &Addresses) -> Vec<String> {
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let Ok(Value::Object(images)) = json::from_str(raw) else {
+        return Vec::new();
+    };
+    let mut known = ids.clone();
+    let mut found: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    for image in ["blocks", "revert"] {
+        let Some(Value::Object(rows)) = images.get(image) else {
+            continue;
+        };
+        for (key, row) in rows {
+            let rows = Value::Object(Map::from([(key.clone(), row.clone())]));
+            let table = ["blocks", "revert"].map(|name| {
+                let rows = if name == image {
+                    rows.clone()
+                } else {
+                    Value::Object(Map::new())
+                };
+                (name.to_owned(), rows)
+            });
+            let Ok(table) = json::to_json(&Value::Object(Map::from(table))) else {
+                continue;
+            };
+            if !needs_account(name, &table, &known) {
+                continue;
+            }
+            let strangers: BTreeMap<_, _> = table
+                .split(|symbol: char| !symbol.is_alphanumeric())
+                .filter(|word| !ids.contains_key(*word))
+                .filter_map(|word| {
+                    let id = super::identities::unlisted(word).ok()?;
+                    Some((word.to_owned(), id.to_string()))
+                })
+                .collect();
+            known.extend(strangers.clone());
+            for (old, new) in strangers.clone() {
+                known.remove(&old);
+                if needs_account(name, &table, &known) {
+                    found.entry(old.clone()).or_insert((key.clone(), 0)).1 += 1;
+                }
+                known.insert(old, new);
+            }
+            known.retain(|old, _| !strangers.contains_key(old));
+        }
+    }
+    found
+        .into_iter()
+        .map(|(account, (key, rows))| {
+            format!(
+                "505 in {name}, row {key} ({rows} such rows): the account {account} does not \
+                 exist; anybody can register this address again"
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -19,6 +19,10 @@
 //! until it reaches the tip reads answer `503 asset_movements_indexing`, so a page is never
 //! silently incomplete. At most `MAX_ROWS` rows are kept; past it the oldest blocks are dropped
 //! and a read that needs them fails with `asset_movements_not_retained`.
+//!
+//! On the original Taira network the index starts at the first block after the governed cut:
+//! this release has no decoder for the blocks before it. A page that reaches that height ends
+//! normally, and the collection response names it (`HISTORY_START_HEADER`).
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -80,6 +84,8 @@ use super::{
 };
 use crate::collections::{self, CollectionError, RowPage};
 
+#[cfg(test)]
+mod adopted_history_tests;
 #[cfg(test)]
 mod tests;
 
@@ -1061,6 +1067,12 @@ fn folded_tip(state: &CoreState) -> usize {
     state.committed_height().min(state.view().height())
 }
 
+/// The last height that only the predecessor release can read; 0 on every other network. The
+/// index treats these heights as folded: they have no rows here.
+fn archived_height(state: &CoreState) -> usize {
+    state.kura().first_readable_height().get() - 1
+}
+
 /// The node's movement index and its folding owners.
 struct MovementFeed {
     index: RwLock<AssetMovementIndex>,
@@ -1116,10 +1128,14 @@ impl MovementFeed {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The folded height and whether the committed chain still holds its tip.
+    /// The folded height, at least the archived one, and whether the committed chain still
+    /// holds the index's tip.
     fn position(&self, state: &CoreState) -> (usize, bool) {
         let index = self.read();
-        (index.height, index.extends_committed_chain(state))
+        (
+            index.height.max(archived_height(state)),
+            index.extends_committed_chain(state),
+        )
     }
 
     fn publish(&self, blocks: Vec<FoldedBlock>) {
@@ -1160,10 +1176,10 @@ impl MovementFeed {
 
     /// Fold committed blocks into the index from its folded height. A read folds at most
     /// `REQUEST_TAIL_BLOCKS` blocks and gives up while the history pool is busy or the chain no
-    /// longer holds the folded tip. The background pass folds to the tip (from genesis again on
-    /// a replaced chain), publishes its progress as it goes and retries a busy history pool. A
-    /// block this node can never project stops everything at or below it being retained; any
-    /// other refusal stops the pass until a later read.
+    /// longer holds the folded tip. The background pass folds to the tip (from the first readable
+    /// block again on a replaced chain), publishes its progress as it goes and retries a busy
+    /// history pool. A block this node can never project stops everything at or below it being
+    /// retained; any other refusal stops the pass until a later read.
     fn fold_to_tip(&self, app: &crate::SharedAppState, background: bool) {
         let _folding = if background {
             match self.folding.lock() {
@@ -1187,10 +1203,10 @@ impl MovementFeed {
             }
             iroha_logger::warn!(
                 height,
-                "asset movement index folds again from genesis: the committed chain no longer holds its folded tip"
+                "asset movement index folds again from its first block: the committed chain no longer holds its folded tip"
             );
             *self.write() = AssetMovementIndex::new(self.capacity);
-            height = 0;
+            height = archived_height(&app.state);
         }
         let stop = if background {
             tip
@@ -1318,14 +1334,13 @@ impl MovementFeed {
     ) -> Result<RowPage, crate::Error> {
         let index = self.read();
         let tip = folded_tip(state);
-        if !index.extends_committed_chain(state)
-            || index.height.saturating_add(REQUEST_TAIL_BLOCKS) < tip
+        let height = index.height.max(archived_height(state));
+        if !index.extends_committed_chain(state) || height.saturating_add(REQUEST_TAIL_BLOCKS) < tip
         {
             return Err(crate::Error::AppServiceUnavailable {
                 code: INDEXING_CODE,
                 message: format!(
-                    "this node has indexed asset movements through block {} of {tip}",
-                    index.height
+                    "this node has indexed asset movements through block {height} of {tip}"
                 ),
             });
         }

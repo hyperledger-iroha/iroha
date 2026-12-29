@@ -1,0 +1,439 @@
+fn fastpq_quantity_write_plan::<impl at crates/iroha_core/src/state/fastpq_quantity_write_plan.rs>::applied(_1: QuantityWritePermit<'_, K, Q>) -> () {
+    debug self => _1;
+    let mut _0: ();
+    let mut _2: (usize, bool);
+    let mut _3: &mut usize;
+    let mut _4: &mut usize;
+    let mut _5: &mut usize;
+
+    bb0: {
+        _3 = no_retag copy (_1.1: &mut usize);
+        _2 = AddWithOverflow(copy (*_3), const 1_usize);
+        _4 = no_retag copy (_1.1: &mut usize);
+        assert(!move (_2.1: bool), "attempt to compute `{} + {}`, which would overflow", copy (*_4), const 1_usize) -> [success: bb1, unwind: bb3];
+    }
+
+    bb1: {
+        _5 = no_retag copy (_1.1: &mut usize);
+        (*_5) = move (_2.0: usize);
+        (_1.3: bool) = const true;
+        drop(_1) -> [return: bb2, unwind continue];
+    }
+
+    bb2: {
+        return;
+    }
+
+    bb3 (cleanup): {
+        drop(_1) -> [return: bb4, unwind terminate(cleanup)];
+    }
+
+    bb4 (cleanup): {
+        resume;
+    }
+}
+
+fn fastpq_quantity_write_plan::<impl at crates/iroha_core/src/state/fastpq_quantity_write_plan.rs>::drop(_1: &mut QuantityWritePermit<'_, K, Q>) -> () {
+    debug self => _1;
+    let mut _0: ();
+    let mut _2: bool;
+    let mut _3: &mut bool;
+
+    bb0: {
+        _2 = copy ((*_1).3: bool);
+        switchInt(move _2) -> [0: bb1, otherwise: bb2];
+    }
+
+    bb1: {
+        _3 = no_retag copy ((*_1).2: &mut bool);
+        (*_3) = const true;
+        goto -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn fastpq_quantity_write_plan::<impl at crates/iroha_core/src/state/fastpq_quantity_write_plan.rs>::consume_matching(_1: &mut fastpq_quantity_write_plan::QuantityWritePlan<K, Q>, _2: impl FnOnce(&K) -> bool, _3: &Q, _4: &Q) -> std::result::Result<QuantityWritePermit<'_, K, Q>, fastpq_quantity_write_plan::QuantityWritePlanError> {
+    debug self => _1;
+    debug matches_key => _2;
+    debug before => _3;
+    debug after => _4;
+    let mut _0: std::result::Result<state::fastpq_quantity_write_plan::QuantityWritePermit<'_, K, Q>, state::fastpq_quantity_write_plan::QuantityWritePlanError>;
+    let mut _5: bool;
+    let mut _6: bool;
+    let mut _7: usize;
+    let mut _8: usize;
+    let _9: &[state::fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>];
+    let mut _10: &state::fastpq_quantity_write_plan::PortRows<state::fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>>;
+    let mut _11: state::fastpq_quantity_write_plan::QuantityWritePlanError;
+    let _12: &state::fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>;
+    let _13: &[state::fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>];
+    let mut _14: &state::fastpq_quantity_write_plan::PortRows<state::fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>>;
+    let _15: usize;
+    let mut _16: usize;
+    let mut _17: bool;
+    let mut _18: bool;
+    let mut _19: impl FnOnce(&K) -> bool;
+    let mut _20: (&K,);
+    let _21: &K;
+    let mut _22: bool;
+    let mut _23: &&Q;
+    let _24: &Q;
+    let mut _25: &&Q;
+    let mut _26: bool;
+    let mut _27: &&Q;
+    let _28: &Q;
+    let mut _29: &&Q;
+    let mut _30: state::fastpq_quantity_write_plan::QuantityWritePlanError;
+    let mut _31: state::fastpq_quantity_write_plan::QuantityWritePermit<'_, K, Q>;
+    let mut _32: &mut usize;
+    let mut _33: &mut bool;
+    let mut _34: bool;
+    scope 1 {
+        debug expected => _12;
+    }
+
+    bb0: {
+        _34 = const false;
+        _34 = const true;
+        _5 = copy ((*_1).6: bool);
+        switchInt(move _5) -> [0: bb1, otherwise: bb3];
+    }
+
+    bb1: {
+        _7 = copy ((*_1).5: usize);
+        _10 = &((*_1).0: state::fastpq_quantity_write_plan::PortRows<state::fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>>);
+        _9 = fastpq_quantity_write_plan::PortRows::<fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>>::as_slice(move _10) -> [return: bb2, unwind: bb19];
+    }
+
+    bb2: {
+        _8 = PtrMetadata(copy _9);
+        _6 = Eq(move _7, move _8);
+        switchInt(move _6) -> [0: bb4, otherwise: bb3];
+    }
+
+    bb3: {
+        ((*_1).6: bool) = const true;
+        _11 = fastpq_quantity_write_plan::QuantityWritePlanError::Exhausted;
+        _0 = std::result::Result::<QuantityWritePermit<'_, K, Q>, fastpq_quantity_write_plan::QuantityWritePlanError>::Err(move _11);
+        goto -> bb14;
+    }
+
+    bb4: {
+        _14 = &((*_1).0: state::fastpq_quantity_write_plan::PortRows<state::fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>>);
+        _13 = fastpq_quantity_write_plan::PortRows::<fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>>::as_slice(move _14) -> [return: bb5, unwind: bb19];
+    }
+
+    bb5: {
+        _15 = copy ((*_1).5: usize);
+        _16 = PtrMetadata(copy _13);
+        _17 = Lt(copy _15, copy _16);
+        assert(move _17, "index out of bounds: the length is {} but the index is {}", move _16, copy _15) -> [success: bb6, unwind: bb19];
+    }
+
+    bb6: {
+        _12 = &(*_13)[_15];
+        _34 = const false;
+        _19 = move _2;
+        _21 = &((*_12).0: K);
+        _20 = (copy _21,);
+        _18 = <impl FnOnce(&K) -> bool as FnOnce<(&K,)>>::call_once(move _19, move _20) -> [return: bb7, unwind: bb19];
+    }
+
+    bb7: {
+        switchInt(move _18) -> [0: bb12, otherwise: bb8];
+    }
+
+    bb8: {
+        _24 = &((*_12).1: Q);
+        _23 = &_24;
+        _25 = &_3;
+        _22 = <&Q as PartialEq>::ne(move _23, move _25) -> [return: bb9, unwind: bb19];
+    }
+
+    bb9: {
+        switchInt(move _22) -> [0: bb10, otherwise: bb12];
+    }
+
+    bb10: {
+        _28 = &((*_12).2: Q);
+        _27 = &_28;
+        _29 = &_4;
+        _26 = <&Q as PartialEq>::ne(move _27, move _29) -> [return: bb11, unwind: bb19];
+    }
+
+    bb11: {
+        switchInt(move _26) -> [0: bb13, otherwise: bb12];
+    }
+
+    bb12: {
+        ((*_1).6: bool) = const true;
+        _30 = fastpq_quantity_write_plan::QuantityWritePlanError::Mismatch;
+        _0 = std::result::Result::<QuantityWritePermit<'_, K, Q>, fastpq_quantity_write_plan::QuantityWritePlanError>::Err(move _30);
+        goto -> bb14;
+    }
+
+    bb13: {
+        _32 = &mut ((*_1).5: usize);
+        _33 = &mut ((*_1).6: bool);
+        _31 = QuantityWritePermit::<'_, K, Q> { expected: copy _12, consumed: copy _32, failed: copy _33, applied: const false };
+        _0 = std::result::Result::<QuantityWritePermit<'_, K, Q>, fastpq_quantity_write_plan::QuantityWritePlanError>::Ok(move _31);
+        goto -> bb15;
+    }
+
+    bb14: {
+        switchInt(copy _34) -> [0: bb15, otherwise: bb17];
+    }
+
+    bb15: {
+        return;
+    }
+
+    bb16 (cleanup): {
+        resume;
+    }
+
+    bb17: {
+        drop(_2) -> [return: bb15, unwind continue];
+    }
+
+    bb18 (cleanup): {
+        drop(_2) -> [return: bb16, unwind terminate(cleanup)];
+    }
+
+    bb19 (cleanup): {
+        switchInt(copy _34) -> [0: bb16, otherwise: bb18];
+    }
+}
+
+fn fastpq_quantity_write_plan::<impl at crates/iroha_core/src/state/fastpq_quantity_write_plan.rs>::finish(_1: fastpq_quantity_write_plan::QuantityWritePlan<K, Q>) -> std::result::Result<(), fastpq_quantity_write_plan::QuantityWritePlanError> {
+    debug self => _1;
+    let mut _0: std::result::Result<(), state::fastpq_quantity_write_plan::QuantityWritePlanError>;
+    let mut _2: bool;
+    let mut _3: state::fastpq_quantity_write_plan::QuantityWritePlanError;
+    let mut _4: bool;
+    let mut _5: usize;
+    let mut _6: usize;
+    let _7: &[state::fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>];
+    let mut _8: &state::fastpq_quantity_write_plan::PortRows<state::fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>>;
+    let mut _9: state::fastpq_quantity_write_plan::QuantityWritePlanError;
+
+    bb0: {
+        _2 = copy (_1.6: bool);
+        switchInt(move _2) -> [0: bb2, otherwise: bb1];
+    }
+
+    bb1: {
+        _3 = fastpq_quantity_write_plan::QuantityWritePlanError::Mismatch;
+        _0 = std::result::Result::<(), fastpq_quantity_write_plan::QuantityWritePlanError>::Err(move _3);
+        goto -> bb6;
+    }
+
+    bb2: {
+        _5 = copy (_1.5: usize);
+        _8 = &(_1.0: state::fastpq_quantity_write_plan::PortRows<state::fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>>);
+        _7 = fastpq_quantity_write_plan::PortRows::<fastpq_quantity_write_plan::ExpectedQuantityWrite<K, Q>>::as_slice(move _8) -> [return: bb3, unwind: bb8];
+    }
+
+    bb3: {
+        _6 = PtrMetadata(copy _7);
+        _4 = Ne(move _5, move _6);
+        switchInt(move _4) -> [0: bb5, otherwise: bb4];
+    }
+
+    bb4: {
+        _9 = fastpq_quantity_write_plan::QuantityWritePlanError::Incomplete;
+        _0 = std::result::Result::<(), fastpq_quantity_write_plan::QuantityWritePlanError>::Err(move _9);
+        goto -> bb6;
+    }
+
+    bb5: {
+        _0 = std::result::Result::<(), fastpq_quantity_write_plan::QuantityWritePlanError>::Ok(const ());
+        drop(_1) -> [return: bb7, unwind continue];
+    }
+
+    bb6: {
+        drop(_1) -> [return: bb7, unwind continue];
+    }
+
+    bb7: {
+        return;
+    }
+
+    bb8 (cleanup): {
+        drop(_1) -> [return: bb9, unwind terminate(cleanup)];
+    }
+
+    bb9 (cleanup): {
+        resume;
+    }
+}
+
+fn fastpq_quantity_write_plan::<impl at crates/iroha_core/src/state/fastpq_quantity_write_plan.rs>::consume_balance::{closure#0}(_1: {closure@crates/iroha_core/src/state/fastpq_quantity_write_plan.rs}, _2: &fastpq_quantity_write_plan::QuantityWriteKey) -> bool {
+    debug expected => _2;
+    debug key => (*(_1.0: &&iroha_data_model::AssetId));
+    let mut _0: bool;
+    let mut _3: isize;
+    let mut _6: bool;
+    let mut _7: &&iroha_data_model::AssetId;
+    scope 1 {
+        let _4: &iroha_data_model::AssetId;
+        let _5: &&iroha_data_model::AssetId;
+        scope 2 {
+            debug value => _4;
+            debug value => _5;
+        }
+    }
+
+    bb0: {
+        _3 = discriminant((*_2));
+        switchInt(move _3) -> [0: bb2, otherwise: bb1];
+    }
+
+    bb1: {
+        _0 = const false;
+        goto -> bb5;
+    }
+
+    bb2: {
+        _4 = &(((*_2) as Balance).0: iroha_data_model::AssetId);
+        _5 = &_4;
+        _7 = no_retag copy (_1.0: &&iroha_data_model::AssetId);
+        _6 = <&iroha_data_model::AssetId as PartialEq>::eq(copy _5, copy _7) -> [return: bb3, unwind continue];
+    }
+
+    bb3: {
+        switchInt(move _6) -> [0: bb1, otherwise: bb4];
+    }
+
+    bb4: {
+        _0 = const true;
+        goto -> bb5;
+    }
+
+    bb5: {
+        return;
+    }
+}
+
+fn fastpq_quantity_write_plan::<impl at crates/iroha_core/src/state/fastpq_quantity_write_plan.rs>::consume_retirement::{closure#0}(_1: {closure@crates/iroha_core/src/state/fastpq_quantity_write_plan.rs}, _2: &fastpq_quantity_write_plan::QuantityWriteKey) -> bool {
+    debug expected => _2;
+    debug key => (*(_1.0: &&ivm::AssetDefinitionId));
+    debug incarnation => (*(_1.1: &std::option::Option<iroha_data_model::nexus::AxtAssetIncarnationV1>));
+    let mut _0: bool;
+    let mut _3: isize;
+    let mut _6: bool;
+    let mut _7: &&ivm::AssetDefinitionId;
+    let _8: &ivm::AssetDefinitionId;
+    let mut _9: bool;
+    let mut _10: &std::option::Option<iroha_data_model::nexus::AxtAssetIncarnationV1>;
+    let _11: std::option::Option<iroha_data_model::nexus::AxtAssetIncarnationV1>;
+    let mut _12: iroha_data_model::nexus::AxtAssetIncarnationV1;
+    let mut _13: &iroha_data_model::fastpq::FastpqExecutionAssetV1;
+    let mut _14: &&ivm::AssetDefinitionId;
+    let mut _15: &iroha_data_model::fastpq::FastpqExecutionAssetV1;
+    let mut _16: &std::option::Option<iroha_data_model::nexus::AxtAssetIncarnationV1>;
+    scope 1 {
+        let _4: &iroha_data_model::fastpq::FastpqExecutionAssetV1;
+        let _5: &&iroha_data_model::fastpq::FastpqExecutionAssetV1;
+        scope 2 {
+            debug asset => _4;
+            debug asset => _5;
+        }
+    }
+
+    bb0: {
+        _3 = discriminant((*_2));
+        switchInt(move _3) -> [2: bb2, otherwise: bb1];
+    }
+
+    bb1: {
+        _0 = const false;
+        goto -> bb7;
+    }
+
+    bb2: {
+        _4 = &(((*_2) as Retire).0: iroha_data_model::fastpq::FastpqExecutionAssetV1);
+        _5 = &_4;
+        _13 = no_retag copy (*_5);
+        _8 = &((*_13).0: ivm::AssetDefinitionId);
+        _7 = &_8;
+        _14 = no_retag copy (_1.0: &&ivm::AssetDefinitionId);
+        _6 = <&ivm::AssetDefinitionId as PartialEq>::eq(move _7, copy _14) -> [return: bb3, unwind continue];
+    }
+
+    bb3: {
+        switchInt(move _6) -> [0: bb1, otherwise: bb4];
+    }
+
+    bb4: {
+        _15 = no_retag copy (*_5);
+        _12 = copy ((*_15).1: iroha_data_model::nexus::AxtAssetIncarnationV1);
+        _11 = std::option::Option::<AxtAssetIncarnationV1>::Some(move _12);
+        _10 = &_11;
+        _16 = no_retag copy (_1.1: &std::option::Option<iroha_data_model::nexus::AxtAssetIncarnationV1>);
+        _9 = <std::option::Option<AxtAssetIncarnationV1> as PartialEq>::eq(move _10, copy _16) -> [return: bb5, unwind continue];
+    }
+
+    bb5: {
+        switchInt(move _9) -> [0: bb1, otherwise: bb6];
+    }
+
+    bb6: {
+        _0 = const true;
+        goto -> bb7;
+    }
+
+    bb7: {
+        return;
+    }
+}
+
+fn fastpq_quantity_write_plan::<impl at crates/iroha_core/src/state/fastpq_quantity_write_plan.rs>::consume_supply::{closure#0}(_1: {closure@crates/iroha_core/src/state/fastpq_quantity_write_plan.rs}, _2: &fastpq_quantity_write_plan::QuantityWriteKey) -> bool {
+    debug expected => _2;
+    debug key => (*(_1.0: &&ivm::AssetDefinitionId));
+    let mut _0: bool;
+    let mut _3: isize;
+    let mut _6: bool;
+    let mut _7: &&ivm::AssetDefinitionId;
+    scope 1 {
+        let _4: &ivm::AssetDefinitionId;
+        let _5: &&ivm::AssetDefinitionId;
+        scope 2 {
+            debug value => _4;
+            debug value => _5;
+        }
+    }
+
+    bb0: {
+        _3 = discriminant((*_2));
+        switchInt(move _3) -> [1: bb2, otherwise: bb1];
+    }
+
+    bb1: {
+        _0 = const false;
+        goto -> bb5;
+    }
+
+    bb2: {
+        _4 = &(((*_2) as Supply).0: ivm::AssetDefinitionId);
+        _5 = &_4;
+        _7 = no_retag copy (_1.0: &&ivm::AssetDefinitionId);
+        _6 = <&ivm::AssetDefinitionId as PartialEq>::eq(copy _5, copy _7) -> [return: bb3, unwind continue];
+    }
+
+    bb3: {
+        switchInt(move _6) -> [0: bb1, otherwise: bb4];
+    }
+
+    bb4: {
+        _0 = const true;
+        goto -> bb5;
+    }
+
+    bb5: {
+        return;
+    }
+}

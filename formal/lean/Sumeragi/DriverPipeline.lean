@@ -7,7 +7,12 @@ import Sumeragi.SigningRefinement
 follows persistence work to its completion and the consequent Kernel::effect calls.
 An effect admitted to that call can still be suppressed by terminal recovery,
 recipient filtering or the transport. Successful worker results refer to the
-specific in-flight write. File operations below interpret the successful OS calls. -/
+specific in-flight write. File operations below interpret the successful OS calls.
+
+The file projection starts with a fixed destination for the seat. After an offline handover,
+`FileRecordStore::write` selects the successor file in the same instance directory. Both paths
+use the same atomic writer and directory barrier. The projection assumes the seat assignment
+is stable during the write and does not model offline takeover or rollback. -/
 namespace Sumeragi.DriverPipeline
 
 

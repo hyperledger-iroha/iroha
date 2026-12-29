@@ -27,6 +27,13 @@ missing or substituted blocks cannot publish unverified progress. No State,
 world, transaction or report guard is held during Kura access. State appends do
 not extend the active target; a replaced target or checkpoint is refused.
 
+On the original Taira network after its governed cut the walk begins at
+`Kura::first_readable_height`, behind the archived blocks. The block height
+starts at the signed last archived height, whose hash has to match the State
+journal, and the genesis time comes from the authenticated genesis header of the
+archive. All sums over blocks begin at the cut there and are not totals since
+genesis.
+
 The existing 1024-message mailbox and absolute 500 ms status service budget stay
 unchanged. Expired queued requests do not start classification. Once started,
 finite catch-up remains owned by the actor after HTTP cancellation or timeout,

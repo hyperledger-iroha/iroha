@@ -871,6 +871,65 @@ mod tests {
     }
 
     #[test]
+    fn attached_ballot_pressure_and_last_reader_refund_agree_with_the_watch() {
+        let mut fixture = CastingFixtureV1::open();
+        let closing_ms = fixture.closing_ms();
+        let state = fixture.state();
+        let (_, time_source) = TimeSource::new_mock(Duration::from_millis(closing_ms - 10));
+        let config = iroha_config::parameters::actual::Queue {
+            max_retained_bytes: super::super::TX_RETAINED_OVERHEAD_BYTES
+                .try_into()
+                .expect("nonzero"),
+            transaction_time_to_live: Duration::from_secs(100),
+            ..iroha_config::parameters::actual::Queue::default()
+        };
+        let queue = Arc::new(Queue::test(config, &time_source));
+        let watch = queue.backpressure_handle();
+        let tx = ballot(envelope(AYE_0));
+        let hash = tx.hash_as_entrypoint();
+        queue
+            .push(tx, state.view())
+            .expect("partition has its own byte budget");
+        let retained = queue.txs.get(&hash).unwrap().value().clone();
+        let cost = queue.retained_bytes();
+        assert!(cost > queue.max_retained_bytes().get());
+        assert_eq!(queue.ballot_residents(), (1, cost));
+        assert_eq!(queue.ordinary_retained_bytes(), 0);
+        let pressure = queue.pressure_snapshot();
+        assert_eq!(pressure.tracked_tx_count, 0);
+        assert_eq!(pressure.retained_bytes, 0);
+        assert_eq!(watch.snapshot().queued(), 0);
+        assert!(!watch.snapshot().is_saturated());
+        assert_eq!(
+            queue.pressure_snapshot().into_backpressure(),
+            watch.snapshot()
+        );
+
+        fixture.accept(closing_ms - 5, &envelope(AYE_0));
+        let committed = fixture.state();
+        let _ = queue.gossip_batch(16, &committed.view());
+        assert_eq!(queue.ballot_residents(), (0, 0));
+        // A detached reader retains the original ballot charge. Its bytes never
+        // transfer to the ordinary queue, even after the pending index retires.
+        assert_eq!(queue.retained_bytes(), cost);
+        assert_eq!(queue.ordinary_retained_bytes(), 0);
+        assert_eq!(queue.pressure_snapshot().retained_bytes, 0);
+        assert_eq!(watch.snapshot().queued(), 0);
+        assert!(!watch.snapshot().is_saturated());
+        assert_eq!(
+            queue.pressure_snapshot().into_backpressure(),
+            watch.snapshot()
+        );
+        drop(retained);
+        assert_eq!(queue.retained_bytes(), 0);
+        assert!(!watch.snapshot().is_saturated());
+        assert_eq!(
+            queue.pressure_snapshot().into_backpressure(),
+            watch.snapshot()
+        );
+    }
+
+    #[test]
     fn the_partition_has_its_own_budget_and_verification_rate() {
         let fixture = CastingFixtureV1::open();
         let closing_ms = fixture.closing_ms();

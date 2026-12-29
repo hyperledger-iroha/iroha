@@ -1,8 +1,9 @@
-//! Continuous native verification from signed genesis with bounded page storage.
+//! Continuous native verification with bounded page storage. The walk starts at signed genesis,
+//! or at the first current block after the authenticated archive of the original Taira network.
 use super::*;
 use crate::sumeragi::certified_chain::{
     AdmittedPrefixInitialization, AdmittedPrefixPush, CertifiedBlock, CertifiedPrefix,
-    CommittedBlock,
+    CommittedBlock, TairaJournalPrefixV1,
 };
 use iroha_data_model::{
     block::consensus::SumeragiRootScope, sumeragi::finality::NativeFinalityFrame,
@@ -55,6 +56,8 @@ pub(super) struct PhaseBase {
     pub(super) height: u64,
     pub(super) max_height: u64,
     prefix: ChargedBuffer<CertifiedPrefix>,
+    // Its publication check also covers the second current block, which a phase can carry.
+    archive: Option<TairaJournalPrefixV1>,
 }
 
 impl PhaseBase {
@@ -83,7 +86,11 @@ impl PhaseBase {
                     .checked_add(1)
                     .ok_or("native phase height overflow")?;
                 let block = decode_frame(frame, height, limits, budget)?;
-                let receipt = successor(&mut scratch, block, budget)?.into_committed();
+                let receipt = successor(&mut scratch, block, budget)?;
+                if let Some(archive) = &self.archive {
+                    archive.check_publication(&receipt)?;
+                }
+                let receipt = receipt.into_committed();
                 if height == prior.height()
                     && (receipt.block_hash() != prior.block_hash()
                         || receipt.core_hash() != prior.core_hash()
@@ -107,6 +114,7 @@ pub(crate) struct CommitteeJournal<'a> {
     max_height: u64,
     prefix: Option<ChargedBuffer<CertifiedPrefix>>,
     height: u64,
+    archive: Option<&'a TairaJournalPrefixV1>,
 }
 
 impl<'a> CommitteeJournal<'a> {
@@ -151,6 +159,37 @@ impl<'a> CommitteeJournal<'a> {
             max_height,
             prefix: None,
             height: 0,
+            archive: None,
+        })
+    }
+
+    /// Continue the authenticated Taira archive. The first frame must be A+1, and
+    /// `max_blocks` counts from there.
+    pub(crate) fn after_archive(
+        chain: &'a ChainId,
+        network: NetworkId,
+        limits: NativeFinalityLimits,
+        budget: &'a AllocationBudget,
+        max_blocks: usize,
+        archive: &'a TairaJournalPrefixV1,
+    ) -> Result<Self, NativeJournalError> {
+        archive.check_network(chain, network)?;
+        limits.validate()?;
+        let height = archive.last_archived();
+        let max_height = u64::try_from(max_blocks)
+            .ok()
+            .filter(|count| *count != 0)
+            .and_then(|count| height.checked_add(count))
+            .ok_or("native history count cannot accommodate a block after the archive")?;
+        Ok(Self {
+            chain,
+            network,
+            limits,
+            budget,
+            max_height,
+            prefix: None,
+            height,
+            archive: Some(archive),
         })
     }
 
@@ -189,12 +228,12 @@ impl<'a> CommitteeJournal<'a> {
                 .checked_add(1)
                 .ok_or("native history height overflow")?;
             let block = decode_frame(frame, self.height, limits, budget)?;
-            if let Some(prefix) = self.prefix.as_mut() {
-                let receipt = successor(prefix, block, budget)?;
-                visit(&receipt, frame.wire())?;
-                if self.height == end {
-                    return Ok(Some(receipt));
-                }
+            let receipt = if let Some(prefix) = self.prefix.as_mut() {
+                successor(prefix, block, budget)?
+            } else if let Some(archive) = self.archive {
+                let (prefix, first) = CertifiedPrefix::from_taira(archive.root(), block, budget)?;
+                self.prefix = Some(prefix);
+                first
             } else {
                 let prefix = AdmittedPrefixInitialization::default().complete(
                     self.chain,
@@ -210,6 +249,15 @@ impl<'a> CommitteeJournal<'a> {
                     return Err("committee history requires a signed Global genesis".into());
                 }
                 self.prefix = Some(prefix);
+                // Its unsigned result has no certificate, so genesis yields no receipt.
+                continue;
+            };
+            if let Some(archive) = self.archive {
+                archive.check_publication(&receipt)?;
+            }
+            visit(&receipt, frame.wire())?;
+            if self.height == end {
+                return Ok(Some(receipt));
             }
         }
         Ok(None)
@@ -235,6 +283,7 @@ impl<'a> CommitteeJournal<'a> {
             height: self.height,
             max_height: self.max_height,
             prefix,
+            archive: self.archive.cloned(),
         });
         clock.tip = Some(latest.committed().clone());
         Ok((latest, clock))

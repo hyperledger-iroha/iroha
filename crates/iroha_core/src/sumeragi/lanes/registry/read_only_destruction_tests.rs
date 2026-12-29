@@ -19,6 +19,9 @@ impl AvailabilitySchedule for ReadDropSchedule {
     fn instance(&self) -> Hash32 {
         self.original.instance()
     }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        self.original.lane_cut_tip()
+    }
     fn height_config(
         &self,
         height: u64,
@@ -210,6 +213,9 @@ struct PostOpenMissingSchedule {
 impl AvailabilitySchedule for PostOpenMissingSchedule {
     fn instance(&self) -> Hash32 {
         self.original.instance()
+    }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        self.original.lane_cut_tip()
     }
     fn height_config(
         &self,

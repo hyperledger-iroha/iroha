@@ -1,6 +1,6 @@
 //! Exercise the real argument parser, release derivation and immutable output.
 use super::*;
-use iroha_core::runtime::keyed_state::genesis_recipe;
+use iroha_core::runtime::keyed_state::{StockFounding, genesis_recipe, genesis_recipe_with};
 use iroha_data_model::parameter::{CustomParameter, CustomParameters, RuntimeUpgradePolicyV1};
 use iroha_data_model::sumeragi_finality::pq_beacon_parameter_v1;
 
@@ -169,5 +169,36 @@ fn refuses_conflicting_partial_plan_without_adding_files() -> Result<()> {
     assert!(run(Options::try_parse_from(args)?.command).is_err());
     assert_eq!(output.entries(1)?.len(), 1);
     assert_eq!(output.read("schema.hex", 65)?.as_slice(), b"different\n");
+    Ok(())
+}
+
+#[test]
+fn stock_plan_needs_both_options_and_exports_the_final_schema() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("plan");
+    let stock = StockFounding {
+        heights: [90_000, 90_001, 90_002],
+        qualifications: [[0x11; 32], [0x12; 32], [0x13; 32]],
+    };
+    let mut args = arguments(&path);
+    args.push("--stock-heights".into());
+    args.extend(stock.heights.map(|height| height.to_string()));
+    assert!(Options::try_parse_from(args.clone()).is_err());
+    args.push("--stock-qualifications".into());
+    args.extend(stock.qualifications.map(hex::encode));
+    run(Options::try_parse_from(args)?.command)?;
+    let output = PrivateDirectory::open(&path)?;
+    let (expected, schema) =
+        genesis_recipe_with(HEIGHTS, QUALIFICATIONS, Some(stock)).map_err(eyre::Report::msg)?;
+    let (_, keyed) = genesis_recipe(HEIGHTS, QUALIFICATIONS).map_err(eyre::Report::msg)?;
+    assert_ne!(schema, keyed);
+    assert_eq!(
+        output.read("parameter.norito", 4096)?.as_slice(),
+        norito::encode_canonical(&expected)?
+    );
+    assert_eq!(
+        output.read("schema.hex", 65)?.as_slice(),
+        format!("{}\n", hex::encode(schema)).as_bytes()
+    );
     Ok(())
 }

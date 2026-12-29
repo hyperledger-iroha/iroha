@@ -20,21 +20,25 @@ fn parse_trigger_decl_with_structured_data_filters_for_core_families() {
     };
     let cases = vec![
         (
+            "peer",
             TriggerDataFamily::Peer,
             "added",
             vec![("peer".to_string(), peer)],
         ),
         (
+            "domain",
             TriggerDataFamily::Domain,
             "created",
             vec![("domain".to_string(), domain)],
         ),
         (
+            "account",
             TriggerDataFamily::Account,
             "created",
             vec![("account".to_string(), account.clone())],
         ),
         (
+            "asset",
             TriggerDataFamily::Asset,
             "added",
             vec![
@@ -43,71 +47,53 @@ fn parse_trigger_decl_with_structured_data_filters_for_core_families() {
             ],
         ),
         (
+            "asset_definition",
             TriggerDataFamily::AssetDefinition,
             "created",
             vec![("asset_definition".to_string(), asset_definition)],
         ),
         (
+            "nft",
             TriggerDataFamily::Nft,
             "created",
             vec![("nft".to_string(), nft)],
         ),
         (
+            "rwa",
             TriggerDataFamily::Rwa,
             "created",
             vec![("rwa".to_string(), rwa)],
         ),
         (
+            "trigger",
             TriggerDataFamily::Trigger,
             "created",
             vec![("trigger".to_string(), trigger)],
         ),
         (
+            "role",
             TriggerDataFamily::Role,
             "created",
             vec![("role".to_string(), role)],
         ),
-        (TriggerDataFamily::Configuration, "changed", vec![]),
-        (TriggerDataFamily::Executor, "upgraded", vec![]),
+        (
+            "configuration",
+            TriggerDataFamily::Configuration,
+            "changed",
+            vec![],
+        ),
+        ("executor", TriggerDataFamily::Executor, "upgraded", vec![]),
     ];
-    for (family, event, expected_matchers) in cases {
-        let family_literal = match family {
-            TriggerDataFamily::Peer => "peer",
-            TriggerDataFamily::Domain => "domain",
-            TriggerDataFamily::Account => "account",
-            TriggerDataFamily::Asset => "asset",
-            TriggerDataFamily::AssetDefinition => "asset_definition",
-            TriggerDataFamily::Nft => "nft",
-            TriggerDataFamily::Rwa => "rwa",
-            TriggerDataFamily::Trigger => "trigger",
-            TriggerDataFamily::Role => "role",
-            TriggerDataFamily::Configuration => "configuration",
-            TriggerDataFamily::Executor => "executor",
-        };
+    for (family_literal, family, event, expected_matchers) in cases {
+        assert_eq!(family.source_name(), family_literal);
         let matcher_block = expected_matchers
             .iter()
-            .map(|(key, value)| format!("                    {key} \"{value}\";\n"))
+            .map(|(key, value)| format!(r#"{key} "{value}"; "#))
             .collect::<String>();
-        let src = format!(
-            r#"
-                seiyaku C {{ permission Run;
-                    kotoage fn run() authorize(Run) {{}}
-                    trigger wake -> run {{
-                        on data {family_literal} {event} {{
-{matcher_block}                        }}
-                    }}
-                }}
-                "#
-        );
-        let prog = parse(&src).expect("parse trigger decl");
-        let trigger = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Trigger(t) => Some(t),
-                _ => None,
-            })
-            .expect("trigger present");
+        let trigger = parse_trigger_body(&format!(
+            "on data {family_literal} {event} {{ {matcher_block} }}"
+        ))
+        .expect("parse trigger decl");
         let TriggerFilter::Data(TriggerDataFilter::Structured(filter)) = &trigger.filter else {
             panic!("expected structured data filter");
         };
@@ -132,25 +118,8 @@ fn parse_trigger_decl_with_pipeline_filter() {
         ("block", TriggerPipelineFilter::BlockApproved),
         ("block approved", TriggerPipelineFilter::BlockApproved),
     ] {
-        let src = format!(
-            r#"
-            seiyaku C {{ permission Run;
-                kotoage fn run() authorize(Run) {{}}
-                trigger wake -> run {{
-                    on pipeline {source_filter};
-                }}
-            }}
-            "#
-        );
-        let prog = parse(&src).expect("parse trigger decl");
-        let trigger = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Trigger(t) => Some(t),
-                _ => None,
-            })
-            .expect("trigger present");
+        let trigger = parse_trigger_body(&format!("on pipeline {source_filter};"))
+            .expect("parse trigger decl");
         assert_eq!(trigger.filter, TriggerFilter::Pipeline(expected_filter));
     }
 }

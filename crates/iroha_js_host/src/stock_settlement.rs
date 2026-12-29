@@ -563,16 +563,26 @@ fn stock_terms(row: &ReplayGameSessionV1) -> napi::Result<Lobby> {
     })
 }
 
+/// What a proposed joint certificate establishes.
+#[derive(norito::derive::JsonSerialize)]
+struct Certificate {
+    tick: u32,
+    terminal: bool,
+    /// Empty until the certificate is terminal, or when every driver was removed.
+    winner_slots: Vec<u8>,
+}
+
 #[derive(norito::derive::JsonSerialize)]
 struct RecoveryReview {
     lobby: Lobby,
     epoch: String,
     next_tick: u32,
     missing_slots: Vec<u8>,
+    certificate: Option<Certificate>,
 }
 
-/// Validate the exact proposed forced-input or refund operation at a wallet's
-/// authenticated tip. No unverified endpoint projection enters this review.
+/// Validate the exact proposed certificate, forced-input or refund operation at a
+/// wallet's authenticated tip. No unverified endpoint projection enters this review.
 #[napi(js_name = "inspectStockRecoveryV1")]
 pub fn inspect_stock_recovery_v1(
     session_record_bytes: Uint8Array,
@@ -591,6 +601,7 @@ pub fn inspect_stock_recovery_v1(
     }
     let bytes = instruction.as_ref();
     let action = match operation.as_str() {
+        "CommitStockCheckpointV1" => StockRecoveryV1::Checkpoint(canonical(bytes, 524_288)?),
         "ChallengeGameSessionV1" => StockRecoveryV1::Challenge(canonical(bytes, 8192)?),
         "CommitGameInputsV1" => StockRecoveryV1::Commit(canonical(bytes, 8192)?),
         "RevealGameInputsV1" => StockRecoveryV1::Reveal(canonical(bytes, 8192)?),
@@ -598,9 +609,24 @@ pub fn inspect_stock_recovery_v1(
         "AdvanceGameDeadlineV1" => StockRecoveryV1::Advance(canonical(bytes, 8192)?),
         _ => return Err(invalid("unknown Stock recovery action")),
     };
-    action
-        .validate(&row, tip)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|now| u64::try_from(now.as_millis()).ok())
+        .ok_or_else(|| invalid("invalid system clock"))?;
+    let next = action
+        .validate(&row, tip, now)
         .map_err(|e| invalid(e.to_string()))?;
+    let certificate = match (&action, &next.checkpoint) {
+        (StockRecoveryV1::Checkpoint(_), Some(signed)) => Some(Certificate {
+            tick: signed.checkpoint.tick,
+            terminal: signed.checkpoint.terminal,
+            winner_slots: iroha_wallet::stock::stock_certificate_outcome_v1(&next)
+                .map_err(|e| invalid(e.to_string()))?
+                .map_or_else(Vec::new, |outcome| outcome.winner_slots),
+        }),
+        _ => None,
+    };
     let missing_slots = row
         .participants
         .iter()
@@ -620,31 +646,7 @@ pub fn inspect_stock_recovery_v1(
         epoch: row.epoch.to_string(),
         next_tick: row.next_tick,
         missing_slots,
-    })
-    .map_err(|e| invalid(e.to_string()))
-}
-
-#[derive(norito::derive::JsonSerialize)]
-struct CheckpointResult {
-    terminal_tick: u32,
-    winner_slots: Vec<u8>,
-}
-
-/// Verify the complete signed terminal prefix in the admitted playing session.
-#[napi(js_name = "verifyStockCheckpointV1")]
-pub fn verify_stock_checkpoint_v1(
-    session_record_bytes: Uint8Array,
-    checkpoint_bytes: Uint8Array,
-    network_prefix: f64,
-) -> napi::Result<String> {
-    let _network = network_guard(network_prefix)?;
-    let row = source(session_record_bytes.as_ref())?;
-    let signed = canonical(checkpoint_bytes.as_ref(), 524_288)?;
-    let outcome = iroha_wallet::stock::stock_checkpoint_result_v1(&row, &signed)
-        .map_err(|e| invalid(e.to_string()))?;
-    norito::json::to_json(&CheckpointResult {
-        terminal_tick: outcome.terminal_tick,
-        winner_slots: outcome.winner_slots,
+        certificate,
     })
     .map_err(|e| invalid(e.to_string()))
 }
@@ -707,7 +709,9 @@ fn stock_session_codec_requires_the_selected_checkpoint_shape() {
         revision: 1,
         epoch: 0,
         deadline_height: 100,
+        deadline_ms: 0,
         checkpoint: None,
+        simulation_state: vec![],
         pending_certificate: None,
         next_tick: 0,
         input_commitments: vec![],

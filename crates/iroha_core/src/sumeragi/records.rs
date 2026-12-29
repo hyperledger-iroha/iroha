@@ -20,6 +20,15 @@
 //! record) are the driver's [`install_records`]; [`install`] runs them over this store with
 //! random store ids and the operator's one-shot [`FreshKeyAssertion`].
 //!
+//! A record of the release before the signature-suite change is never rewritten. The offline
+//! [`FileRecordStore::take_over`] leaves it in place and writes `<H(key) hex>.successor` and
+//! `<H(key) hex>.takeover` beside it. Before the first load of a successor, the directory
+//! `<H(key) hex>.record.tmp` is created. The earlier release stages every record under that
+//! name, so it can no longer make a record durable there, and signs nothing new. The load
+//! compares the record with its receipt before and after that step, so a last write of the
+//! earlier release is refused. Only [`FileRecordStore::roll_back`] replaces that record, by one
+//! with a higher view, and it removes the directory last.
+//!
 //! Every file-system step first asks a [`Faults`] hook, the fault-injection seam of the crash
 //! and disk-error tests (a failed step behaves like `ENOSPC`/`EIO` there, or like a kill when
 //! the test stops using the store). A failed write is retried by the persistence worker
@@ -34,9 +43,10 @@ use std::{
 };
 
 use iroha_crypto::Hash;
+pub use iroha_sumeragi::safety::{SafetyRecord, predecessor};
 use iroha_sumeragi::{
     crypto::Crypto,
-    safety::RecordState,
+    safety::{self, RecordState, predecessor::Held},
     types::{EpochId, Hash32, PublicKey},
 };
 use parking_lot::Mutex;
@@ -50,6 +60,14 @@ use super::driver::{
 pub const STORE_ID_FILE: &str = "store_id";
 /// Extension of a record file.
 const RECORD_EXTENSION: &str = "record";
+/// Extension of the current record beside an unchanged predecessor record.
+const SUCCESSOR_EXTENSION: &str = "successor";
+/// Extension of the receipt that names the predecessor record taken over.
+const TAKEOVER_EXTENSION: &str = "takeover";
+/// The earlier release stages a record under this extension before its rename.
+const FENCE_EXTENSION: &str = "record.tmp";
+/// Extension of a predecessor record with a higher view before it replaces the old one.
+const RAISED_EXTENSION: &str = "raised";
 /// Suffix of a temporary file before its rename.
 const TEMP_SUFFIX: &str = "tmp";
 /// Largest encoded installation-log entry (a key entry is about 100 bytes).
@@ -270,6 +288,40 @@ impl LogEntryV1 {
     }
 }
 
+/// What a successor record was made from.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::sumeragi::records::TakeoverV1")]
+struct TakeoverV1 {
+    /// Digest of the predecessor record's exact bytes.
+    predecessor: [u8; 32],
+    /// Committed height the predecessor record was compared with.
+    tip_height: u64,
+}
+
+/// `None` when nothing exists at `path`.
+fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// How one record of this seat stands before or during a rollback.
+struct Rollback {
+    held: Held,
+    /// The predecessor record that must be in place, if this release may have signed.
+    raised: Option<Vec<u8>>,
+    /// The predecessor record in place now.
+    original: Vec<u8>,
+}
+
+fn refused(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
 /// Parse an installation log: the entries up to the first torn or corrupt one, and the byte
 /// length they span (a tail beyond it is not part of the log).
 fn parse_log(bytes: &[u8]) -> (Vec<LogEntry>, u64) {
@@ -406,6 +458,15 @@ impl FileRecordStore {
         )
     }
 
+    /// The same name with another extension, for the files of a seat transfer. The record itself
+    /// is always named by [`Self::record_name`].
+    fn file_name(key: &PublicKey, extension: &str) -> String {
+        format!(
+            "{}.{extension}",
+            hex::encode(<[u8; 32]>::from(Hash::new(key.as_bytes())))
+        )
+    }
+
     /// The record file of `(instance, key)`.
     pub fn record_path(&self, instance: &Hash32, key: &PublicKey) -> PathBuf {
         self.instance_dir(instance).join(Self::record_name(key))
@@ -448,6 +509,245 @@ impl FileRecordStore {
         }
     }
 
+    fn beside(&self, instance: &Hash32, key: &PublicKey, extension: &str) -> PathBuf {
+        self.instance_dir(instance)
+            .join(Self::file_name(key, extension))
+    }
+
+    /// Whether a current release already loaded the successor of this record.
+    ///
+    /// # Errors
+    /// A store failure, or an unfinished record write of the earlier release.
+    fn is_fenced(&self, instance: &Hash32, key: &PublicKey) -> io::Result<bool> {
+        match optional(fs::symlink_metadata(self.beside(
+            instance,
+            key,
+            FENCE_EXTENSION,
+        )))? {
+            None => Ok(false),
+            Some(entry) if entry.is_dir() => Ok(true),
+            Some(_) => Err(refused("an earlier record write was interrupted")),
+        }
+    }
+
+    /// The successor record and the tip height of its hand-over, if one completed and the
+    /// predecessor record is unchanged.
+    fn successor(&self, instance: &Hash32, key: &PublicKey) -> io::Result<Option<(Vec<u8>, u64)>> {
+        let Some(successor) = optional(fs::read(self.beside(instance, key, SUCCESSOR_EXTENSION)))?
+        else {
+            return Ok(None);
+        };
+        let receipt = fs::read(self.beside(instance, key, TAKEOVER_EXTENSION))?;
+        let receipt: TakeoverV1 =
+            norito::decode_canonical(&receipt).map_err(|error| refused(error.to_string()))?;
+        let original = fs::read(self.record_path(instance, key))?;
+        if <[u8; 32]>::from(Hash::new(&original)) != receipt.predecessor {
+            return Err(refused(
+                "the predecessor record changed after its hand-over",
+            ));
+        }
+        Ok(Some((successor, receipt.tip_height)))
+    }
+
+    /// Whether a completed hand-over of `(instance, key)` is behind this seat: the successor
+    /// passed the first height after it. `None` when no hand-over completed.
+    ///
+    /// # Errors
+    /// An inconsistent hand-over or a store failure.
+    pub fn handed_over(
+        &self,
+        crypto: &dyn Crypto,
+        instance: &Hash32,
+        key: &PublicKey,
+    ) -> io::Result<Option<bool>> {
+        let Some((successor, tip_height)) = self.successor(instance, key)? else {
+            return Ok(None);
+        };
+        let state = RecordState::Present(successor);
+        let record = safety::read_record(crypto, instance, key, &state).map_err(refused)?;
+        Ok(record.map(|record| record.height > tip_height.saturating_add(1)))
+    }
+
+    /// Prepare the predecessor record of `(instance, key)` for this release, offline and
+    /// without changing it. `tip_height` is the last committed height of `instance`. The
+    /// step may be repeated until a node loads the result.
+    ///
+    /// # Errors
+    /// Refuses a record that is not exact or may belong to a block in progress
+    /// ([`predecessor::Refusal`]) and one whose successor was already loaded. A store failure.
+    pub fn take_over(
+        &self,
+        crypto: &dyn Crypto,
+        instance: &Hash32,
+        key: &PublicKey,
+        tip_height: u64,
+    ) -> io::Result<Held> {
+        let _installation = self.installation.lock();
+        if self.is_fenced(instance, key)? {
+            return Err(refused("a node already loaded this record's successor"));
+        }
+        let original = fs::read(self.record_path(instance, key))?;
+        let (held, successor) =
+            predecessor::take_over(crypto, instance, key, &original, tip_height)
+                .map_err(refused)?;
+        // One that differs may cover signatures of this release, or belongs to another cut.
+        let present = optional(fs::read(self.beside(instance, key, SUCCESSOR_EXTENSION)))?;
+        if present.is_some_and(|present| present != successor) {
+            return Err(refused(
+                "the hand-over of another record is still here; roll it back first",
+            ));
+        }
+        let receipt = norito::encode_canonical(&TakeoverV1 {
+            predecessor: Hash::new(&original).into(),
+            tip_height,
+        })
+        .map_err(|error| refused(error.to_string()))?;
+        // The successor is the last file: without it no hand-over happened.
+        let dir = self.instance_dir(instance);
+        for (extension, bytes) in [
+            (TAKEOVER_EXTENSION, &receipt),
+            (SUCCESSOR_EXTENSION, &successor),
+        ] {
+            write_atomic(&*self.faults, &dir, &Self::file_name(key, extension), bytes)?;
+        }
+        Ok(held)
+    }
+
+    /// Where a rollback keeps a file of the hand-over. The name binds it to the predecessor
+    /// record then in place, so a repeated or a later rollback finds the right one.
+    fn withdrawn(
+        &self,
+        instance: &Hash32,
+        key: &PublicKey,
+        record: &[u8],
+        extension: &str,
+    ) -> PathBuf {
+        let digest = hex::encode(<[u8; 32]>::from(Hash::new(record)));
+        self.beside(instance, key, &format!("{digest}.{extension}"))
+    }
+
+    fn rollback(
+        &self,
+        crypto: &dyn Crypto,
+        instance: &Hash32,
+        key: &PublicKey,
+        tip_height: u64,
+    ) -> io::Result<Rollback> {
+        let original = fs::read(self.record_path(instance, key))?;
+        let kept = |extension: &str| {
+            let aside = self.withdrawn(instance, key, &original, extension);
+            match optional(fs::read(self.beside(instance, key, extension)))? {
+                Some(bytes) => Ok(Some(bytes)),
+                None => optional(fs::read(aside)),
+            }
+        };
+        let (Some(successor), Some(receipt)) =
+            (kept(SUCCESSOR_EXTENSION)?, kept(TAKEOVER_EXTENSION)?)
+        else {
+            return Err(refused("this record has no completed hand-over"));
+        };
+        let receipt: TakeoverV1 =
+            norito::decode_canonical(&receipt).map_err(|error| refused(error.to_string()))?;
+        if tip_height != receipt.tip_height {
+            return Err(refused("the last block is not the one of the hand-over"));
+        }
+        let (held, raised) = predecessor::give_back(crypto, instance, key, &successor, tip_height)
+            .map_err(refused)?;
+        let replaced = raised.as_ref() == Some(&original);
+        if !replaced && <[u8; 32]>::from(Hash::new(&original)) != receipt.predecessor {
+            return Err(refused(
+                "the predecessor record changed after its hand-over",
+            ));
+        }
+        // An unloaded successor signed nothing, so the original record still covers all.
+        let loaded = self.is_fenced(instance, key)?;
+        Ok(Rollback {
+            held,
+            raised: raised.filter(|_| loaded || replaced),
+            original,
+        })
+    }
+
+    /// Read what a rollback to the predecessor release must respect, changing nothing.
+    /// Returns the views held and, if this release may have signed at the next height, the
+    /// predecessor record with a timeout above all of them.
+    ///
+    /// # Errors
+    /// Refuses a record that may belong to a block in progress ([`predecessor::Refusal`]), a
+    /// tip other than the one of the hand-over, and a missing or inconsistent hand-over. A
+    /// store failure.
+    pub fn give_back(
+        &self,
+        crypto: &dyn Crypto,
+        instance: &Hash32,
+        key: &PublicKey,
+        tip_height: u64,
+    ) -> io::Result<(Held, Option<Vec<u8>>)> {
+        let _installation = self.installation.lock();
+        let rollback = self.rollback(crypto, instance, key, tip_height)?;
+        Ok((rollback.held, rollback.raised))
+    }
+
+    /// Return every record of a stopped seat, given with the last committed height of its
+    /// instance, to the predecessor release. All validators must have allowed this first
+    /// ([`Self::give_back`]).
+    ///
+    /// Every record is checked before any changes. Then each one that this release loaded is
+    /// replaced by the record with the higher view, the hand-over files are set aside, and
+    /// the directories that stop the predecessor from signing are removed last. A stopped
+    /// call may be repeated.
+    ///
+    /// # Errors
+    /// As [`Self::give_back`], before any change. A store failure.
+    pub fn roll_back(
+        &self,
+        crypto: &dyn Crypto,
+        records: &[(Hash32, PublicKey, u64)],
+    ) -> io::Result<()> {
+        let _installation = self.installation.lock();
+        let mut returned = Vec::new();
+        for (instance, key, tip_height) in records {
+            let rollback = self.rollback(crypto, instance, key, *tip_height)?;
+            returned.push((instance, key, rollback));
+        }
+        let rename = |from: &Path, to: &Path, dir: &Path| {
+            self.faults.before(FsStep::Rename, to)?;
+            fs::rename(from, to)?;
+            sync_dir(&*self.faults, dir)
+        };
+        for (instance, key, rollback) in &returned {
+            let dir = self.instance_dir(instance);
+            match &rollback.raised {
+                Some(raised) if raised != &rollback.original => {
+                    let name = Self::file_name(key, RAISED_EXTENSION);
+                    write_atomic(&*self.faults, &dir, &name, raised)?;
+                    rename(&dir.join(name), &self.record_path(instance, key), &dir)?;
+                }
+                // Also confirms a replacement that an interrupted call left visible.
+                _ => sync_dir(&*self.faults, &dir)?,
+            }
+        }
+        for (instance, key, rollback) in &returned {
+            let record = rollback.raised.as_ref().unwrap_or(&rollback.original);
+            for extension in [SUCCESSOR_EXTENSION, TAKEOVER_EXTENSION] {
+                let from = self.beside(instance, key, extension);
+                if optional(fs::symlink_metadata(&from))?.is_some() {
+                    let to = self.withdrawn(instance, key, record, extension);
+                    rename(&from, &to, &self.instance_dir(instance))?;
+                }
+            }
+        }
+        for (instance, key, _) in &returned {
+            if self.is_fenced(instance, key)? {
+                let fence = self.beside(instance, key, FENCE_EXTENSION);
+                self.faults.before(FsStep::Remove, &fence)?;
+                fs::remove_dir(&fence)?;
+                sync_dir(&*self.faults, &self.instance_dir(instance))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Make `dir` exist with a durable entry in its parent, once per process (a directory made
     /// by a crashed run may not be durable yet).
     fn durable_dir(&self, dir: &Path) -> io::Result<()> {
@@ -474,6 +774,25 @@ impl FileRecordStore {
 
 impl RecordStore for FileRecordStore {
     fn load(&self, instance: &Hash32, key: &PublicKey) -> io::Result<RecordState> {
+        if self.successor(instance, key)?.is_some() {
+            let dir = self.instance_dir(instance);
+            if !self.is_fenced(instance, key)? {
+                let fence = self.beside(instance, key, FENCE_EXTENSION);
+                self.faults.before(FsStep::CreateDir, &fence)?;
+                fs::create_dir(&fence)?;
+            }
+            // Also confirms a fence and a successor that an interrupted start left visible.
+            sync_dir(&*self.faults, &dir)?;
+            // The earlier release may have finished a record after the first comparison. From
+            // here on the fence stops it, so this second comparison is final.
+            let (successor, _) = self
+                .successor(instance, key)?
+                .ok_or_else(|| refused("the successor of this record is missing"))?;
+            return Ok(RecordState::Present(successor));
+        }
+        if self.beside(instance, key, FENCE_EXTENSION).is_dir() {
+            return Err(refused("the successor of this record is missing"));
+        }
         match fs::read(self.record_path(instance, key)) {
             Ok(bytes) => {
                 // The writer syncs the file before rename, but a crash or failed
@@ -491,7 +810,12 @@ impl RecordStore for FileRecordStore {
     fn write(&self, instance: &Hash32, key: &PublicKey, bytes: &[u8]) -> io::Result<()> {
         let dir = self.instance_dir(instance);
         self.durable_dir(&dir)?;
-        write_atomic(&*self.faults, &dir, &Self::record_name(key), bytes)
+        let successor = self.beside(instance, key, SUCCESSOR_EXTENSION);
+        let name = match optional(fs::symlink_metadata(successor))? {
+            Some(_) => Self::file_name(key, SUCCESSOR_EXTENSION),
+            None => Self::record_name(key),
+        };
+        write_atomic(&*self.faults, &dir, &name, bytes)
     }
 
     fn store_id(&self) -> io::Result<Option<u128>> {
@@ -799,7 +1123,7 @@ fn quarantine_record_store_with_faults(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use iroha_sumeragi::{safety::SafetyRecord, testing::FakeCrypto};
+    use iroha_sumeragi::testing::FakeCrypto;
 
     use super::*;
 
@@ -903,6 +1227,365 @@ mod tests {
         )
         .encode(&FakeCrypto::new())
         .unwrap()
+    }
+
+    /// An idle seat's record at height 1, written by the predecessor release's own encoder.
+    const PREDECESSOR: &[u8] = include_bytes!(
+        "../../../iroha_sumeragi/src/safety/predecessor/fixtures/fake-idle-first-seat-0.record"
+    );
+
+    fn seat() -> PublicKey {
+        iroha_sumeragi::testing::FakeValidators::new(4, 7, None).key(0)
+    }
+
+    /// Put the predecessor record where that release leaves it.
+    fn predecessor_node() -> (Node, FileRecordStore) {
+        let node = Node::new();
+        let store = node.open();
+        fs::create_dir(store.instance_dir(&I)).unwrap();
+        fs::write(store.record_path(&I, &seat()), PREDECESSOR).unwrap();
+        (node, store)
+    }
+
+    fn successor_view(store: &FileRecordStore) -> Option<u64> {
+        let RecordState::Present(bytes) = store.load(&I, &seat()).unwrap() else {
+            panic!("no record");
+        };
+        SafetyRecord::decode(&FakeCrypto::new(), &bytes)
+            .unwrap()
+            .timeout_view()
+    }
+
+    /// The names in the instance directory without the key's hash.
+    fn extensions(store: &FileRecordStore) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(store.instance_dir(&I))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|name| name.split_once('.').unwrap().1.to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The production suite over the bytes of the predecessor release. The fixture certifies
+    /// block `22…22` with the result `33…33`, signed by three of four BLS test keys. A reader
+    /// that swaps the two values finds a certificate that nobody signed.
+    #[test]
+    fn the_production_suite_accepts_the_certificate_in_a_predecessor_record() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_sumeragi::{
+            crypto::{CertError, Verifier},
+            message::{Qc, VoteKind},
+            testing::TEST_EPOCH,
+            types::{Bitmap, Committee},
+        };
+
+        const IDLE_NEXT: &[u8] = include_bytes!(
+            "../../../iroha_sumeragi/src/safety/predecessor/fixtures/bls-idle-next.record"
+        );
+        let crypto = crate::sumeragi::crypto::BlsCrypto::new();
+        // The public test label of the generator, see the README beside the fixtures.
+        let seats = (0_u8..4).map(|index| {
+            let seed = [b"TEST ONLY v1 safety record".as_slice(), &[index]].concat();
+            let pair = KeyPair::try_from_seed(seed, Algorithm::BlsNormal).unwrap();
+            let pop = iroha_crypto::consensus_pop_prove(pair.private_key()).unwrap();
+            crypto.admit(pair.public_key(), &pop).unwrap()
+        });
+        let committee = Committee::new(seats.collect()).unwrap();
+        let seat = committee.get(0).unwrap();
+        let old = predecessor::read(&crypto, &I, seat, IDLE_NEXT).unwrap();
+        let epoch = TEST_EPOCH.id;
+        let verifier = Verifier::new(&crypto, &I, &epoch, &committee);
+
+        let parent = old.parent_commit_qc.unwrap();
+        let (block, result) = (Hash32([0x22; 32]), Hash32([0x33; 32]));
+        assert_eq!(parent.kind, VoteKind::Commit);
+        assert_eq!((parent.height, parent.view), (4, 0));
+        assert_eq!((parent.block_hash, parent.result), (block, result));
+        assert_eq!(parent.signers, Bitmap::from_indices(4, 0..3).unwrap());
+        assert_eq!(verifier.verify_qc(&parent), Ok(()));
+        let swapped = Qc {
+            block_hash: result,
+            result: block,
+            ..parent
+        };
+        assert_eq!(verifier.verify_qc(&swapped), Err(CertError::BadSignature));
+        assert_eq!(verifier.verify_tc(&old.high_tc.unwrap()), Ok(()));
+    }
+
+    #[test]
+    fn a_hand_over_leaves_the_predecessor_record_and_blocks_its_writer() {
+        let (node, store) = predecessor_node();
+        // Without the explicit step a start sees the old bytes, which the core refuses.
+        assert_eq!(
+            store.load(&I, &seat()).unwrap(),
+            RecordState::Present(PREDECESSOR.to_vec())
+        );
+        assert_eq!(extensions(&store), ["record"]);
+        // It can be repeated until a node loads the result.
+        for _ in 0..2 {
+            let held = store.take_over(&FakeCrypto::new(), &I, &seat(), 0).unwrap();
+            assert_eq!(held.timeout, Some(36));
+        }
+        assert_eq!(extensions(&store), ["record", "successor", "takeover"]);
+        let (_, back) = store.give_back(&FakeCrypto::new(), &I, &seat(), 0).unwrap();
+        assert_eq!(back, None, "nothing was signed yet");
+
+        assert_eq!(successor_view(&node.open()), Some(37));
+        let all = ["record", "record.tmp", "successor", "takeover"];
+        assert_eq!(extensions(&store), all);
+        // The earlier release opens this path to stage any record. It is a directory now.
+        assert!(fs::File::create(store.beside(&I, &seat(), "record.tmp")).is_err());
+        let error = store
+            .take_over(&FakeCrypto::new(), &I, &seat(), 0)
+            .unwrap_err();
+        assert!(error.to_string().contains("already loaded"), "{error}");
+
+        let passed =
+            |store: &FileRecordStore| store.handed_over(&FakeCrypto::new(), &I, &seat()).unwrap();
+        assert_eq!(passed(&store), Some(false));
+
+        // Later writes and restarts use the successor only.
+        let later = record(I, &seat(), 2);
+        store.write(&I, &seat(), &later).unwrap();
+        assert_eq!(
+            node.open().load(&I, &seat()).unwrap(),
+            RecordState::Present(later)
+        );
+        assert_eq!(
+            fs::read(store.record_path(&I, &seat())).unwrap(),
+            PREDECESSOR
+        );
+        assert_eq!(extensions(&store), all);
+        assert_eq!(passed(&store), Some(true));
+    }
+
+    /// The timeout view in the record that the predecessor would start from.
+    fn predecessor_view(store: &FileRecordStore) -> Option<u64> {
+        let bytes = fs::read(store.record_path(&I, &seat())).unwrap();
+        predecessor::read(&FakeCrypto::new(), &I, &seat(), &bytes)
+            .unwrap()
+            .timeout_view()
+    }
+
+    fn roll_back(store: &FileRecordStore, tip_height: u64) -> io::Result<()> {
+        store.roll_back(&FakeCrypto::new(), &[(I, seat(), tip_height)])
+    }
+
+    #[test]
+    fn a_rollback_puts_the_predecessor_above_every_reserved_view() {
+        let (node, store) = predecessor_node();
+        let crypto = FakeCrypto::new();
+        store.take_over(&crypto, &I, &seat(), 0).unwrap();
+        assert_eq!(successor_view(&store), Some(37));
+        let (held, back) = store.give_back(&crypto, &I, &seat(), 0).unwrap();
+        assert_eq!(held.timeout, Some(37));
+        // A block after the hand-over ends the way back.
+        for error in [
+            store.give_back(&crypto, &I, &seat(), 1).unwrap_err(),
+            roll_back(&store, 1).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("last block"), "{error}");
+        }
+        assert_eq!(predecessor_view(&store), Some(36));
+
+        roll_back(&store, 0).unwrap();
+        assert_eq!(
+            fs::read(store.record_path(&I, &seat())).unwrap(),
+            back.unwrap()
+        );
+        assert_eq!(predecessor_view(&store), Some(38));
+        // The predecessor can stage a record again, and both files stay as evidence.
+        let names = extensions(&store);
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names[0].ends_with(".successor") && names[1].ends_with(".takeover"));
+        assert_eq!(names[2], "record");
+        // Repeating it changes nothing. This release needs a new hand-over, above all views.
+        roll_back(&store, 0).unwrap();
+        assert_eq!(extensions(&store), names);
+        assert_eq!(store.handed_over(&crypto, &I, &seat()).unwrap(), None);
+        store.take_over(&crypto, &I, &seat(), 0).unwrap();
+        assert_eq!(successor_view(&node.open()), Some(39));
+        roll_back(&store, 0).unwrap();
+        assert_eq!(predecessor_view(&store), Some(40));
+        assert_eq!(extensions(&store).len(), 5);
+    }
+
+    #[test]
+    fn a_rollback_before_the_first_start_keeps_the_record_in_place() {
+        let (_node, store) = predecessor_node();
+        store.take_over(&FakeCrypto::new(), &I, &seat(), 0).unwrap();
+        roll_back(&store, 0).unwrap();
+        assert_eq!(
+            fs::read(store.record_path(&I, &seat())).unwrap(),
+            PREDECESSOR
+        );
+        assert_eq!(extensions(&store).len(), 3);
+        // Once the predecessor moved on, its record belongs to no hand-over.
+        fs::write(store.record_path(&I, &seat()), record(I, &seat(), 1)).unwrap();
+        assert!(roll_back(&store, 0).is_err());
+    }
+
+    #[test]
+    fn one_refused_record_leaves_the_whole_seat_unchanged() {
+        let (_node, store) = predecessor_node();
+        let crypto = FakeCrypto::new();
+        store.take_over(&crypto, &I, &seat(), 0).unwrap();
+        successor_view(&store);
+        let before = extensions(&store);
+        let records = [(I, seat(), 0), (J, seat(), 0)];
+        assert!(store.roll_back(&crypto, &records).is_err());
+        assert_eq!(extensions(&store), before);
+        assert_eq!(predecessor_view(&store), Some(36));
+    }
+
+    #[test]
+    fn a_stale_hand_over_is_never_replaced_by_a_lower_one() {
+        let (_node, store) = predecessor_node();
+        let crypto = FakeCrypto::new();
+        store.take_over(&crypto, &I, &seat(), 0).unwrap();
+        successor_view(&store);
+        // This release goes on, and someone removes the directory by hand.
+        store.write(&I, &seat(), &record(I, &seat(), 2)).unwrap();
+        fs::remove_dir(store.beside(&I, &seat(), FENCE_EXTENSION)).unwrap();
+        let error = store.take_over(&crypto, &I, &seat(), 0).unwrap_err();
+        assert!(error.to_string().contains("roll it back"), "{error}");
+    }
+
+    #[test]
+    fn a_crash_during_a_rollback_never_frees_a_lower_record() {
+        for at in 0.. {
+            let (node, store) = predecessor_node();
+            store.take_over(&FakeCrypto::new(), &I, &seat(), 0).unwrap();
+            assert_eq!(successor_view(&store), Some(37));
+            let faults = CrashAt::crash(at);
+            let finished = roll_back(&node.open_faulty(faults.clone()), 0).is_ok();
+            // While the record is not replaced, the predecessor cannot write one.
+            let store = node.open();
+            if predecessor_view(&store) != Some(38) {
+                assert_eq!(predecessor_view(&store), Some(36));
+                assert!(store.beside(&I, &seat(), FENCE_EXTENSION).is_dir());
+            }
+            roll_back(&store, 0).unwrap();
+            assert_eq!(predecessor_view(&store), Some(38), "step {at}");
+            assert!(!store.beside(&I, &seat(), FENCE_EXTENSION).exists());
+            if finished {
+                assert!(faults.steps() > 8);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn an_incomplete_or_changed_hand_over_is_refused() {
+        let crypto = FakeCrypto::new();
+        for (extension, loaded) in [
+            ("record", false),
+            ("takeover", false),
+            ("record", true),
+            ("takeover", true),
+            ("successor", true),
+        ] {
+            let (_node, store) = predecessor_node();
+            store.take_over(&crypto, &I, &seat(), 0).unwrap();
+            if loaded {
+                successor_view(&store);
+            }
+            let path = store.beside(&I, &seat(), extension);
+            fs::remove_file(&path).unwrap();
+            assert!(store.load(&I, &seat()).is_err(), "{extension} {loaded}");
+            assert!(store.give_back(&crypto, &I, &seat(), 0).is_err());
+            if extension != "successor" {
+                fs::write(&path, record(I, &seat(), 1)).unwrap();
+                assert!(store.load(&I, &seat()).is_err(), "{extension} {loaded}");
+            }
+        }
+        // An interrupted write of the earlier release is for the operator to clear.
+        let (_node, store) = predecessor_node();
+        fs::write(store.beside(&I, &seat(), "record.tmp"), b"half").unwrap();
+        assert!(store.take_over(&crypto, &I, &seat(), 0).is_err());
+        assert_eq!(extensions(&store), ["record", "record.tmp"]);
+    }
+
+    /// The earlier release finishes one more record right before the fence exists.
+    struct LateWriter(PathBuf);
+
+    impl Faults for LateWriter {
+        fn before(&self, step: FsStep, path: &Path) -> io::Result<()> {
+            if step == FsStep::CreateDir && path.starts_with(self.0.parent().unwrap()) {
+                fs::write(
+                    &self.0,
+                    include_bytes!(
+                        "../../../iroha_sumeragi/src/safety/predecessor/fixtures/fake-idle-first-late.record"
+                    ),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_last_write_of_the_earlier_release_before_the_fence_is_refused() {
+        let (node, store) = predecessor_node();
+        store.take_over(&FakeCrypto::new(), &I, &seat(), 0).unwrap();
+        let writer = LateWriter(store.record_path(&I, &seat()));
+        let error = node
+            .open_faulty(Arc::new(writer))
+            .load(&I, &seat())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("changed after its hand-over"),
+            "{error}"
+        );
+        // Neither release signs from this record until an operator has decided.
+        assert!(store.beside(&I, &seat(), "record.tmp").is_dir());
+        assert!(store.load(&I, &seat()).is_err());
+    }
+
+    #[test]
+    fn a_refused_record_leaves_no_file() {
+        let (_node, store) = predecessor_node();
+        let error = store
+            .take_over(&FakeCrypto::new(), &J, &seat(), 0)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        fs::write(store.record_path(&I, &seat()), record(I, &seat(), 1)).unwrap();
+        let error = store
+            .take_over(&FakeCrypto::new(), &I, &seat(), 0)
+            .unwrap_err();
+        assert!(error.to_string().contains("unreadable record"), "{error}");
+        assert_eq!(extensions(&store), ["record"]);
+    }
+
+    #[test]
+    fn a_crash_at_any_step_keeps_the_old_record_or_the_complete_successor() {
+        let crypto = FakeCrypto::new();
+        for at in 0.. {
+            let (node, _) = predecessor_node();
+            let faults = CrashAt::crash(at);
+            let store = node.open_faulty(faults.clone());
+            let finished = store
+                .take_over(&crypto, &I, &seat(), 0)
+                .and_then(|_| store.load(&I, &seat()))
+                .is_ok();
+            assert_eq!(
+                fs::read(store.record_path(&I, &seat())).unwrap(),
+                PREDECESSOR
+            );
+            // The next start and the next attempt both work from what is on disk.
+            let store = node.open();
+            let state = store.load(&I, &seat()).unwrap();
+            if state == RecordState::Present(PREDECESSOR.to_vec()) {
+                assert!(!finished);
+                store.take_over(&crypto, &I, &seat(), 0).unwrap();
+            }
+            assert_eq!(successor_view(&store), Some(37), "step {at}");
+            assert!(store.beside(&I, &seat(), "record.tmp").is_dir());
+            if finished {
+                assert!(faults.steps() > 10);
+                break;
+            }
+        }
     }
 
     /// The record of `(instance, key)` is absent or a complete, valid record — never torn.

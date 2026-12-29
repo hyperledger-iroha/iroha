@@ -33,7 +33,7 @@ FILES = (
 )
 # Recheck the native layout, routing interval, exit semantics and allocator
 # placement policy before accepting different worker or trace sources.
-REVIEWED = "3fff26de42f48a129e7a1e00ceb8b5c53657ddcf61a9fba5547fb998cbc14039"
+REVIEWED = "8f4388205eeef48c68e59061087f388b1104ca568ce947de2881ef6d895fa879"
 CONTROL = 64 << 10
 FATAL_HEADER_BYTES = 4 * 8  # memory_entry/fatal.rs::Control and supervisor HEADER (=4Q)
 LIMIT = 64 << 20
@@ -49,7 +49,7 @@ TYPED_FILES = (
     *(f"vendor/num-bigint-0.5.1/src/{name}.rs"
       for name in ("big_digit", "bigint", "biguint", "bigint/convert", "biguint/convert")),
 )
-TYPED_REVIEWED = "26b84b0bf620291fe8ac18afde5cca3551769ffda7e514c18bfd5268f75ba385"
+TYPED_REVIEWED = "2cf9a6e4c3f2772ffaa995b5a9fc20dbf25a4813950ca86beb3e6b9fa7dacb81"
 
 
 def source_digest(repo: Path, files: tuple[str, ...] = FILES) -> str:

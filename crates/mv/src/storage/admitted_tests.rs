@@ -464,6 +464,55 @@ fn refused_admitted_acquisition_signals_only_the_original_released_writer() {
 }
 
 #[test]
+fn reserved_slot_consumes_only_an_unopened_original() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let budget = AllocationBudget::new(16 << 20);
+    let storage =
+        Storage::<u64, u64, Prepaid<ClosedPolicy>>::try_new_admitted(budget.clone()).unwrap();
+    storage
+        .try_with_admitted_block(|block| {
+            let mut reader = block.try_transaction_admitted().unwrap();
+            crate::allocation_test_support::without_allocations(|| {
+                BptreeMapCheckpoint::apply_reserved_slot(&mut reader.blocks);
+            });
+            assert!(reader.blocks.is_none());
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    BptreeMapCheckpoint::apply_reserved_slot(&mut reader.blocks);
+                }))
+                .is_err()
+            );
+            drop(reader);
+
+            // A mutable loan opens the rollback cut, even if the caller
+            // subsequently tries to finish this as an unchanged child.
+            let mut writer = block.try_transaction_admitted().unwrap();
+            writer.try_insert_admitted(7, 10).unwrap();
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    BptreeMapCheckpoint::apply_reserved_slot(&mut writer.blocks);
+                }))
+                .is_err()
+            );
+            assert_eq!(writer.get(&7), Some(&10));
+            drop(writer);
+            assert_eq!(block.get(&7), None);
+            assert_eq!(block.applied_transactions, 0);
+            let mut next = block.try_transaction_admitted().unwrap();
+            next.try_insert_admitted(7, 11).unwrap();
+            next.apply();
+            block.try_transaction_admitted().unwrap().apply();
+            assert_eq!(block.applied_transactions, 2);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(storage.view().get(&7), Some(&11));
+    drop(storage);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn untouched_prepaid_counter_exhaustion_poison_survives_caught_apply() {
     let budget = AllocationBudget::new(16 << 20);
     let storage =

@@ -28,10 +28,13 @@ fn import(
     checkpoint: &SumeragiFinalityCheckpoint,
     selected: &SumeragiFinalityVerifier,
 ) -> Result<(SumeragiFinalityVerifier, VerifiedSumeragiBlock), Error> {
-    let (verifier, tip) = SumeragiFinalityVerifier::from_trusted_checkpoint_with_tip(
+    let (verifier, tip) = SumeragiFinalityVerifier::from_trusted_checkpoint_at_boundary(
         checkpoint,
         &selected.initial_epoch().network_id,
         selected.chain_id(),
+        // Every checkpoint of the original Taira network has the genesis of the selected one.
+        // Its encoding boundary is what tells one archive from another.
+        selected.taira_encoding_boundary(),
     )?;
     if verifier.initial_epoch() != selected.initial_epoch()
         || verifier.instance() != selected.instance()
@@ -105,6 +108,97 @@ fn equal_payment_pins_share_one_import_only_outside_enclosing_decoder_limits() {
         assert_eq!(expected.0.is_ok(), budget == charge);
         assert_eq!(run(budget, true), expected);
     }
+}
+
+#[test]
+fn a_lower_target_restarts_an_ordinary_walk_at_its_selected_genesis() {
+    use super::super::finality_custody::PendingFinalityRecord;
+    use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
+
+    let mut native = NativeFinalityFixture::start("payment-walk-restart");
+    let selected = native.verifier().into_genesis_verifier();
+    let mut proofs = vec![native.genesis_proof().clone()];
+    for _ in 2..=5 {
+        let block = native.block_with_submitted_work(native.next_header());
+        proofs.push(native.certify(block));
+    }
+    let mut cursor = selected.clone();
+    for proof in &proofs {
+        cursor.verify(proof).unwrap();
+        cursor.retain_recent_decisions(3);
+    }
+    let mut walk = Walk {
+        saved: LoadedPendingFinality {
+            record: PendingFinalityRecord::default(),
+            digest: None,
+        },
+        cursor,
+        business: None,
+        carrier: None,
+    };
+    walk.select(5, &selected).unwrap();
+    assert_eq!(walk.cursor.authenticated_height(), Some(5));
+    assert_eq!(walk.cursor.oldest_authenticated_height(), Some(3));
+
+    // Height 2 left the window. The walk must authenticate the genesis execution again.
+    walk.select(2, &selected).unwrap();
+    assert_eq!(walk.cursor.authenticated_height(), None);
+    assert!(walk.cursor.clone().verify(&proofs[1]).is_err());
+    for (height, proof) in (1_u64..).zip(&proofs) {
+        walk.cursor.verify(proof).unwrap();
+        assert_eq!(walk.cursor.authenticated_height(), Some(height));
+    }
+}
+
+/// On an ordinary network both kinds of restart are the same, so the test above cannot see a
+/// return to the older one. Here the older one leaves a walk without a readable next proof.
+#[test]
+fn a_lower_target_restarts_a_taira_walk_at_its_last_archived_block() {
+    use super::super::finality_custody::PendingFinalityRecord;
+    use iroha_data_model::sumeragi_finality::{
+        pq::TAIRA_CHAIN_ID_V1,
+        test_fixtures::taira_cut::{LAST_ARCHIVED, TairaCutFixture},
+    };
+
+    let tip = LAST_ARCHIVED + 5;
+    let fixture = TairaCutFixture::new("payment-taira-walk", tip);
+    let boundary = fixture.boundary();
+    let (selected, _) = SumeragiFinalityVerifier::from_trusted_checkpoint_at_boundary(
+        &fixture.checkpoint(tip),
+        &boundary.network,
+        TAIRA_CHAIN_ID_V1,
+        Some(boundary),
+    )
+    .unwrap();
+    let mut walk = Walk {
+        saved: LoadedPendingFinality {
+            record: PendingFinalityRecord::default(),
+            digest: None,
+        },
+        cursor: selected.clone(),
+        business: None,
+        carrier: None,
+    };
+    walk.select(LAST_ARCHIVED + 1, &selected).unwrap();
+    assert_eq!(walk.cursor.authenticated_height(), Some(LAST_ARCHIVED));
+    for height in LAST_ARCHIVED + 1..=tip {
+        walk.cursor.verify(fixture.proof(height)).unwrap();
+    }
+
+    // Nobody can read a block at or below A. The refusal says so and moves no walk.
+    for height in [2, LAST_ARCHIVED] {
+        let error = walk.select(height, &selected).unwrap_err().to_string();
+        assert!(error.contains("before the archive boundary"), "{error}");
+        assert_eq!(walk.cursor.authenticated_height(), Some(tip));
+    }
+
+    // A saved checkpoint must return to the boundary of the selected verifier. The three values
+    // that `import` compares are the same for every boundary of this network.
+    import(&fixture.checkpoint(LAST_ARCHIVED + 1), &selected).unwrap();
+    let other = TairaCutFixture::new("another payment walk", LAST_ARCHIVED + 1);
+    assert_eq!(other.start().initial_epoch(), selected.initial_epoch());
+    assert_eq!(other.start().instance(), selected.instance());
+    assert!(import(&other.checkpoint(LAST_ARCHIVED + 1), &selected).is_err());
 }
 
 fn carrier(
@@ -291,12 +385,13 @@ impl Walk {
         if height < 2 {
             return Err(Error::CandidateMismatch);
         }
+        warm.check_readable_height(height)?;
         if self
             .cursor
             .authenticated_height()
             .is_some_and(|tip| tip > height)
         {
-            self.cursor = self.cursor.clone().into_genesis_verifier();
+            self.cursor = self.cursor.clone().into_start_verifier();
         }
         // A corrected untrusted locator only resets this pending walk. Shared warm progress
         // is never rewound; a later authenticated warm tip is usable only below the target.

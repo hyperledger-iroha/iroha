@@ -28,6 +28,7 @@ use super::{Admission, admit};
 use super::{
     AdmissionAttemptError, AnchorView, LANE_DEDUP_WINDOW, LaneBatch, LaneChainView,
     TransactionCheck, admit_decoded,
+    original::{LaneCutTip, LaneFrameFormat, OriginalBatch},
 };
 use crate::sumeragi::driver::{
     SharedCrypto,
@@ -320,6 +321,7 @@ pub struct LaneRecovery<A, C, T: LaneTransactions> {
     crypto: SharedCrypto,
     tip: u64,
     next: u64,
+    cut: Option<LaneCutTip>,
     pending: Option<RecoveryRead>,
     refusal: Option<crate::execution_attempt::ExecutionDeferred>,
 }
@@ -344,6 +346,13 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
     /// The executor of `record`'s instance over the lane blocks `store` holds: the applied state
     /// is rebuilt from the stored tip and its last [`LANE_DEDUP_WINDOW`] blocks.
     ///
+    /// Blocks up to the cut tip that `store` declares are read in their original payload
+    /// encoding. A store without a cut tip must hold only current payloads, so a forgotten
+    /// boundary refuses.
+    ///
+    /// No proof covers this choice of the encoding: the `Sumeragi.DriverPipeline` model does not
+    /// know original lane blocks.
+    ///
     /// # Errors
     /// A stored block that is missing or whose payload is not a lane batch.
     pub fn begin_recover(
@@ -362,6 +371,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             .saturating_sub(LANE_DEDUP_WINDOW as u64)
             .saturating_add(1)
             .max(1);
+        let cut = store.lane_cut_tip();
         let genesis_result = super::lane_genesis_result(&record);
         LaneRecovery {
             executor: Self {
@@ -390,6 +400,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             crypto,
             tip,
             next,
+            cut,
             pending: None,
             refusal: None,
         }
@@ -969,29 +980,36 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneRecov
             let Some(RecoveryRead::Decoding(qc, body)) = self.pending.as_ref() else {
                 unreachable!("original authenticated body remains owned through decode");
             };
-            let batch = match LaneBatch::from_payload(body.payload().as_slice()) {
-                Ok(batch) => batch,
-                Err(AdmissionAttemptError::Deferred(original)) => {
-                    if cfg!(all(test, sumeragi_core_mutation = "HC432")) {
-                        return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+            let payload = body.payload().as_slice();
+            let (anchor, hashes) = match LaneFrameFormat::at(self.cut, self.next) {
+                LaneFrameFormat::Original => {
+                    let batch = OriginalBatch::read(payload, &self.executor.config, qc.result)?;
+                    (batch.anchor_height, batch.tx_hashes)
+                }
+                LaneFrameFormat::Current => match LaneBatch::from_payload(payload) {
+                    Ok(batch) => (
+                        batch.anchor_height,
+                        batch
+                            .transactions
+                            .iter()
+                            .map(TransactionEntrypoint::hash)
+                            .collect(),
+                    ),
+                    Err(AdmissionAttemptError::Deferred(original)) => {
+                        if cfg!(all(test, sumeragi_core_mutation = "HC432")) {
+                            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+                        }
+                        return Err(Attempt::Deferred(original.into()));
                     }
-                    return Err(Attempt::Deferred(original.into()));
-                }
-                Err(AdmissionAttemptError::ResourceDeferred(reason)) => {
-                    return Err(Attempt::Deferred(reason));
-                }
-                Err(AdmissionAttemptError::Rejected(error)) => {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, error).into());
-                }
+                    Err(AdmissionAttemptError::ResourceDeferred(reason)) => {
+                        return Err(Attempt::Deferred(reason));
+                    }
+                    Err(AdmissionAttemptError::Rejected(error)) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, error).into());
+                    }
+                },
             };
-            self.executor.applied.state = self.executor.applied.state.after(
-                batch.anchor_height,
-                batch
-                    .transactions
-                    .iter()
-                    .map(TransactionEntrypoint::hash)
-                    .collect(),
-            );
+            self.executor.applied.state = self.executor.applied.state.after(anchor, hashes);
             self.executor.applied.block_hash = qc.block_hash;
             self.executor.applied.result = qc.result;
             self.pending = None;
@@ -1185,6 +1203,15 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
         else {
             return Ok(None);
         };
+        // SPEC: §13.4 HC1108 — the proposer waits for the first block it may anchor at. An
+        // empty answer would not be asked again: work that is already queued sends no signal.
+        if anchor_height < self.anchors.first_anchor()
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1108"))
+        {
+            return Err(PublicationError::Retryable(
+                "lane proposals wait for the first global block in the current encoding".into(),
+            ));
+        }
         if !self.record.admits_anchor(anchor_height) || anchor_height < self.applied.state.anchor {
             return Ok(None);
         }
@@ -1438,6 +1465,9 @@ mod tests {
         }
         fn height(&self) -> u64 {
             0
+        }
+        fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+            None
         }
         fn entry(
             &self,
@@ -2339,6 +2369,10 @@ mod tests {
 #[cfg(test)]
 #[path = "executor/native_decode_tests.rs"]
 mod native_decode_tests;
+
+#[cfg(test)]
+#[path = "executor/original_tests.rs"]
+mod original_tests;
 
 #[cfg(test)]
 #[path = "executor/queue_lease_tests.rs"]

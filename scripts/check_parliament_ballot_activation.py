@@ -61,8 +61,10 @@ COUNTERS = {
     "closed_restart": "validators=4",
     "replayed_after_restart": "",
 }
+# Match iroha_primitives::chain_id::validate_chain_id, including the 128-byte limit.
+CHAIN_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,126}[A-Za-z0-9])?"
 PINS = re.compile(
-    r"BALLOT_REPLAY_PINS chain=([a-zA-Z0-9._-]{1,128}) "
+    rf"BALLOT_REPLAY_PINS chain=({CHAIN_LABEL}) "
     rf"network=(hash:[0-9A-F]{{64}}#[0-9A-F]{{4}}) height=({HEIGHT}) position=(0|[1-9][0-9]{{0,9}})$"
 )
 COMPLETION = re.compile(
@@ -272,6 +274,12 @@ def run_case(binary: Path, name: str, ignored: bool, env: dict[str, str]) -> dic
         return {**verdict, "command": args, "elapsed_ns": time.monotonic_ns() - started}
 
 
+def wrong_chain(chain: str) -> str:
+    """Keep the negative control syntactically valid even at the byte limit."""
+    require(re.fullmatch(CHAIN_LABEL, chain), "invalid replay chain")
+    return ("b" if chain[0] == "a" else "a") + chain[1:]
+
+
 def wrong_network(network: str) -> str:
     # Change one bit outside the marked final byte and recompute the Norito literal
     # checksum. Invalid syntax would only test CLI parsing.
@@ -312,6 +320,22 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
         "other_scope_ballots", "accepted", "casts", "rejected_duplicate", "rejected_outside_window",
     }, "unexpected replay receipt fields")
     closed = data["closure"]
+    # BallotClosureRecordV1 is a closed schema. Keep private or unrecognized
+    # fields out of the retained receipt even if both readers emit them.
+    ids = ("proposal_content_id", "governance_attempt_id", "election_attempt_id", "body_instance_id")
+    digests = ("proposal_digest", "scope", "profile_id", "policy_hash", "list_digest",
+               "registration_mapping_digest", "corpus_root")
+    require(isinstance(closed, dict) and closed.keys() == {
+        *ids, *digests, "network_id", "body_role", "seats", "opening_anchor", "casting_clock_height",
+        "casting_clock_timestamp_ms", "casting_window_ms", "closing_ms", "closure_anchor",
+        "accepted_ballots", "aye", "nay", "abstain", "outcome", "narrow",
+    }, "unexpected replay closure fields")
+    require(all(isinstance(closed[key], str) and re.fullmatch(pattern, closed[key])
+                for keys, pattern in ((ids, "[0-9a-f]{64}"), (digests, "[0-9a-f]{128}"))
+                for key in keys), "invalid replay closure identity")
+    require(closed["body_role"] == "policy-jury" and closed["narrow"] is False
+            and closed["outcome"] == {"kind": "no_quorum", "detail": None},
+            "unexpected replay jury or outcome")
     anchors = (data["seal"], closed["opening_anchor"], closed["closure_anchor"])
     require(all(isinstance(anchor, dict) and anchor.keys() == {"height", "position", "timestamp_ms"}
                 and type(anchor["position"]) is int and 0 <= anchor["position"] < 1 << 32
@@ -344,7 +368,8 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
         == (3, 2, 1, 1, 0) and data["accepted"] == 2 and data["rejected_duplicate"] in (0, 1)
         and data["ballots_verified"] == 2 + data["rejected_duplicate"]
         and data["rejected_outside_window"] == data["other_scope_ballots"] == 0
-        and re.fullmatch("[0-9a-f]{128}", data["result_root"]), "inconsistent replay counters",
+        and isinstance(data["result_root"], str) and re.fullmatch("[0-9a-f]{128}", data["result_root"]),
+        "inconsistent replay counters",
     )
     casts = data["casts"]
     require(
@@ -383,7 +408,7 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
 
     check("offline")
     check("wrong-network", origin=wrong_network(network), reason=b"genesis differs from the configured network")
-    check("wrong-chain", source_chain=chain + "-other", reason=b"proof breaks authenticated instance")
+    check("wrong-chain", source_chain=wrong_chain(chain), reason=b"proof breaks authenticated instance")
     check("wrong-candidate", candidate=f"{int(change, 16) ^ 1:064x}", reason=b"wrong candidate change set")
     check("wrong-daemon", executable=f"{int(daemon, 16) ^ 1:064x}", reason=b"wrong candidate daemon")
     check("wrong-scheduling-height", schedule_height=str(int(scheduled) + 1),

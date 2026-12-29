@@ -64,7 +64,7 @@ def feeTransfer (a created : AccountId) (src dst : AssetKey) (q : Nat) : Prog St
     -- Account-admission custody is not an admitted movement purpose for bond units.
     check (w.fam.custody.bonds src.definition).isNone
     resolvedOwner w a src
-  let p ← prepare a src dst q false (existing dst.account) .payment none
+  let p ← prepare a src dst q true (existing dst.account) .payment none
   let w ← view
   wrap a (w.fam.callHash.getD binding) p
 
@@ -89,7 +89,7 @@ theorem charge_within (c : Effects) (hf : c.fam = true) (hm : c.moves = true) (h
     cases r <;> first | exact Prog.Within.pure _ | exact updateControl_within c hf hm _ _
   have moveW (s t q) : (feeTransfer a created s t q).Within c := by
     unfold feeTransfer
-    have prep := prepare_within c hf hm a s t q false (existing t.account) .payment none (read_within c _)
+    have prep := prepare_within c hf hm a s t q true (existing t.account) .payment none (read_within c _)
     exact Prog.Within.bind (read_within c _) fun binding => Prog.Within.bind (read_within c _) fun _ =>
       Prog.Within.bind prep fun p => Prog.Within.bind Prog.Within.view fun w =>
         wrap_within c hf hm a (w.fam.callHash.getD binding) p

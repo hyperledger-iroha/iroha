@@ -3,7 +3,7 @@
 use super::*;
 use crate::amx_harness::{self as amx, proofs::Observer};
 use iroha::workflow::{
-    TransactionAttemptV1, TransactionIdentityV1, WorkflowJournalV1,
+    TransactionAttemptV1, TransactionIdentityV1, TransactionOperationV1, WorkflowJournalV1,
     contract::MAX_WORKFLOW_JOURNAL_BYTES_V1,
 };
 use iroha_data_model::sumeragi_finality::{VerifiedSumeragiBlock, authenticate_signed_genesis_v1};
@@ -454,6 +454,10 @@ pub(super) struct PendingCarrier {
     pub signed: SignedTransaction,
     pub bytes: Vec<u8>,
     pub dispatches: u8,
+    pub possible_admissions: u8,
+    pub sequence: u64,
+    pub state: iroha::workflow::TransactionStateV1,
+    pub expires_at_ms: u128,
 }
 impl std::ops::Deref for PendingCarrier {
     type Target = SignedTransaction;
@@ -467,23 +471,29 @@ pub(super) enum PendingKind {
     Settle,
 }
 
-// The original ledger uses the same intent hash in both domains for
-// external inputs. The journal can contain a signature before dispatch.
-fn pending_dispatch(attempts: &[TransactionAttemptV1], hash: [u8; 32]) -> Result<u8> {
+// External inputs have the same intent hash in both domains.
+fn external_identity(hash: [u8; 32]) -> TransactionIdentityV1 {
+    TransactionIdentityV1 {
+        signed_transaction_hash: hash,
+        entrypoint_hash: hash,
+    }
+}
+
+fn pending_dispatch(attempts: &[TransactionAttemptV1], hash: [u8; 32]) -> Result<Option<(u8, u8)>> {
     let [attempt] = attempts else {
         return Err(eyre!("expected exactly one delayed carrier identity"));
     };
     ensure!(
         attempt.ordinal == 1
+            && attempt.possible_admissions <= attempt.dispatch_ordinal
             && attempt.evidence.is_none()
-            && attempt.identity
-                == Some(TransactionIdentityV1 {
-                    signed_transaction_hash: hash,
-                    entrypoint_hash: hash,
-                }),
+            && attempt.identity == Some(external_identity(hash)),
         "delayed carrier differs from its original unresolved identity"
     );
-    Ok(attempt.dispatch_ordinal)
+    // DispatchIntent persists an ordinal before polling the transport. Only
+    // a later journal entry establishes even a possible admission.
+    Ok((attempt.possible_admissions > 0)
+        .then_some((attempt.dispatch_ordinal, attempt.possible_admissions)))
 }
 
 #[test]
@@ -499,9 +509,29 @@ fn pending_dispatch_requires_both_hashes_of_the_sole_original_attempt() -> Resul
         possible_admissions: 0,
         evidence: None,
     };
-    assert_eq!(pending_dispatch(std::slice::from_ref(&attempt), hash)?, 0);
+    assert_eq!(
+        pending_dispatch(std::slice::from_ref(&attempt), hash)?,
+        None
+    );
     attempt.dispatch_ordinal = 1;
-    assert_eq!(pending_dispatch(std::slice::from_ref(&attempt), hash)?, 1);
+    assert_eq!(
+        pending_dispatch(std::slice::from_ref(&attempt), hash)?,
+        None,
+        "the first dispatch intent is insufficient to pause the service"
+    );
+    attempt.possible_admissions = 2;
+    assert!(pending_dispatch(std::slice::from_ref(&attempt), hash).is_err());
+    attempt.possible_admissions = 1;
+    assert_eq!(
+        pending_dispatch(std::slice::from_ref(&attempt), hash)?,
+        Some((1, 1))
+    );
+    attempt.dispatch_ordinal = 2;
+    assert_eq!(
+        pending_dispatch(std::slice::from_ref(&attempt), hash)?,
+        Some((2, 1)),
+        "an earlier possible admission survives a later dispatch intent"
+    );
     assert!(pending_dispatch(&[], hash).is_err());
     assert!(pending_dispatch(&[attempt.clone(), attempt.clone()], hash).is_err());
     attempt.identity.as_mut().unwrap().signed_transaction_hash = [2; 32];
@@ -512,16 +542,14 @@ fn pending_dispatch_requires_both_hashes_of_the_sole_original_attempt() -> Resul
     Ok(())
 }
 
-pub(super) fn pending_carrier(
+// Local journal entries describe the relay's attempts. Only the bank's
+// certified history establishes execution.
+fn visit_operations(
     exchange: &amx::Exchange,
-    tx: [u8; 32],
-    kind: PendingKind,
-) -> Result<Option<PendingCarrier>> {
-    // Local bytes identify a pending request only. They never prove execution,
-    // rejection, absence or authority. Actual settlement is checked independently.
+    mut visit: impl FnMut(u64, &TransactionOperationV1) -> Result<()>,
+) -> Result<()> {
     let directory = exchange.custody.as_path().join("workflow-0");
     let mut count = 0;
-    let mut selected = None;
     for row in fs::read_dir(directory)? {
         count += 1;
         ensure!(
@@ -542,36 +570,202 @@ pub(super) fn pending_carrier(
             let Some(operation) = &step.transaction else {
                 continue;
             };
-            let Some(bytes) = &operation.signed_transaction else {
-                continue;
-            };
-            let signed = SignedTransaction::decode_all_versioned(bytes)?;
-            if signed.network_id() != Some(&exchange.roots[2].network.network_id()) {
-                continue;
-            }
-            let Executable::Instructions(instructions) = signed.instructions() else {
-                continue;
-            };
-            if instructions.len() == 1 && instructions.iter().any(|instruction| match kind {
-                PendingKind::Prepare => instruction.as_any().downcast_ref::<PrepareAmxV1>()
-                    .is_some_and(|prepare| prepare.transaction.id().is_ok_and(|id| id == tx)),
-                PendingKind::Settle => instruction.as_any().downcast_ref::<SettleAmxV1>()
-                    .is_some_and(|settle| matches!(&settle.decision.record, AmxRecordV1::Decision(value) if value.tx == tx)),
-            }) {
-                ensure!(selected.is_none(), "one source-bound pending carrier journal expected");
-                let signer = match kind {
-                    PendingKind::Prepare => amx::relay(2),
-                    PendingKind::Settle => amx::recovery(2),
-                };
-                ensure!(signed.authority() == &amx::account(&signer));
-                signed.verify_signature()?;
-                let hash = Hash::from(signed.try_hash_as_entrypoint()?);
-                let dispatches = pending_dispatch(&operation.attempts, *hash.as_ref())?;
-                selected = Some(PendingCarrier { signed, bytes: bytes.clone(), dispatches });
-            }
+            visit(journal.sequence, operation)?;
         }
     }
-    Ok(selected.filter(|carrier| carrier.dispatches > 0))
+    Ok(())
+}
+
+fn checked_carrier(
+    exchange: &amx::Exchange,
+    tx: [u8; 32],
+    kind: PendingKind,
+    bytes: &[u8],
+) -> Result<Option<(SignedTransaction, u128)>> {
+    let signed = SignedTransaction::decode_all_versioned(bytes)?;
+    if signed.network_id() != Some(&exchange.roots[2].network.network_id()) {
+        return Ok(None);
+    }
+    let Executable::Instructions(instructions) = signed.instructions() else {
+        return Ok(None);
+    };
+    if instructions.len() != 1 {
+        return Ok(None);
+    }
+    let instruction = instructions[0].as_any();
+    let signer = match kind {
+        PendingKind::Prepare => {
+            let Some(prepare) = instruction.downcast_ref::<PrepareAmxV1>() else {
+                return Ok(None);
+            };
+            if prepare.transaction.id()? != tx {
+                return Ok(None);
+            }
+            amx::relay(2)
+        }
+        PendingKind::Settle => {
+            let Some(settle) = instruction.downcast_ref::<SettleAmxV1>() else {
+                return Ok(None);
+            };
+            if !matches!(&settle.decision.record, AmxRecordV1::Decision(value) if value.tx == tx) {
+                return Ok(None);
+            }
+            amx::recovery(2)
+        }
+    };
+    ensure!(signed.authority() == &amx::account(&signer));
+    signed.verify_signature()?;
+    let expires_at_ms = signed
+        .time_to_live()
+        .and_then(|ttl| signed.creation_time().checked_add(ttl))
+        .ok_or_else(|| eyre!("missing or unrepresentable signed rotation lifetime"))?
+        .as_millis();
+    Ok(Some((signed, expires_at_ms)))
+}
+
+fn pending_carrier(
+    exchange: &amx::Exchange,
+    tx: [u8; 32],
+    kind: PendingKind,
+) -> Result<Option<PendingCarrier>> {
+    let mut seen = false;
+    let mut selected = None;
+    visit_operations(exchange, |sequence, operation| {
+        let Some(bytes) = &operation.signed_transaction else {
+            return Ok(());
+        };
+        let Some((signed, expires_at_ms)) = checked_carrier(exchange, tx, kind, bytes)? else {
+            return Ok(());
+        };
+        ensure!(!seen, "one source-bound pending carrier journal expected");
+        seen = true;
+        let hash = Hash::from(signed.try_hash_as_entrypoint()?);
+        if let Some((dispatches, possible_admissions)) =
+            pending_dispatch(&operation.attempts, *hash.as_ref())?
+        {
+            selected = Some(PendingCarrier {
+                signed,
+                bytes: bytes.clone(),
+                dispatches,
+                possible_admissions,
+                sequence,
+                state: operation.state,
+                expires_at_ms,
+            });
+        }
+        Ok(())
+    })?;
+    Ok(selected)
+}
+
+// Follow the original identity even if the relay closed it and opened a
+// replacement. A closed or unsigned slot has no current wire to inspect.
+// Emit only counters, enums and comparisons. Evidence detail is arbitrary text.
+pub(super) fn settle_diagnostic(
+    exchange: &amx::Exchange,
+    tx: [u8; 32],
+    original: &PendingCarrier,
+) -> Result<Option<String>> {
+    let hash = Hash::from(original.try_hash_as_entrypoint()?);
+    let identity = external_identity(*hash.as_ref());
+    let mut selected = None;
+    visit_operations(exchange, |sequence, operation| {
+        if operation.attempts.first().and_then(|first| first.identity) != Some(identity) {
+            return Ok(());
+        }
+        ensure!(
+            selected.is_none(),
+            "multiple journals for the original Settle"
+        );
+        let deadline = if let Some(bytes) = &operation.signed_transaction {
+            let (signed, deadline) = checked_carrier(exchange, tx, PendingKind::Settle, bytes)?
+                .ok_or_else(|| eyre!("unexpected Settle wire"))?;
+            let current = Hash::from(signed.try_hash_as_entrypoint()?);
+            ensure!(operation.current_identity() == Some(external_identity(*current.as_ref())));
+            Some(deadline)
+        } else {
+            None
+        };
+        selected = Some(settle_summary(
+            sequence,
+            operation,
+            &original.bytes,
+            deadline,
+        )?);
+        Ok(())
+    })?;
+    Ok(selected)
+}
+
+fn settle_summary(
+    sequence: u64,
+    operation: &TransactionOperationV1,
+    original: &[u8],
+    deadline: Option<u128>,
+) -> Result<String> {
+    let [first, rest @ ..] = operation.attempts.as_slice() else {
+        return Err(eyre!("missing original Settle attempt"));
+    };
+    let current = rest.last().unwrap_or(first);
+    let original_evidence = first.evidence.as_ref().map(|evidence| evidence.kind);
+    let same_wire = operation
+        .signed_transaction
+        .as_deref()
+        .map(|wire| wire == original);
+    Ok(format!(
+        "attempt={} replacement={} original_evidence={original_evidence:?} same_wire={same_wire:?} dispatches={} possible_admissions={} state={:?} sequence={sequence} signed_deadline_ms={deadline:?}",
+        current.ordinal,
+        current.ordinal > 1,
+        current.dispatch_ordinal,
+        current.possible_admissions,
+        operation.state
+    ))
+}
+
+#[test]
+fn settle_timeout_identifies_a_replacement_without_logging_wire_or_details() -> Result<()> {
+    use iroha::workflow::{AttemptEvidenceKindV1, AttemptEvidenceV1, TransactionStateV1};
+    let mut operation = TransactionOperationV1 {
+        state: TransactionStateV1::Prepared,
+        attempts: vec![
+            TransactionAttemptV1 {
+                ordinal: 1,
+                identity: Some(external_identity([1; 32])),
+                dispatch_ordinal: 1,
+                possible_admissions: 1,
+                evidence: Some(AttemptEvidenceV1 {
+                    kind: AttemptEvidenceKindV1::LedgerExpired,
+                    block_height: None,
+                    detail: "private evidence".into(),
+                }),
+            },
+            TransactionAttemptV1 {
+                ordinal: 2,
+                identity: None,
+                dispatch_ordinal: 0,
+                possible_admissions: 0,
+                evidence: None,
+            },
+        ],
+        signed_transaction: None,
+        unsigned_payload: None,
+    };
+    let original = b"original";
+    let unsigned = settle_summary(12, &operation, original, None)?;
+    assert!(unsigned.contains("attempt=2 replacement=true original_evidence=Some(LedgerExpired)"));
+    assert!(unsigned.contains("same_wire=None"));
+    assert!(!unsigned.contains("private evidence"));
+
+    operation.state = TransactionStateV1::Signed;
+    operation.attempts[1].identity = Some(external_identity([2; 32]));
+    operation.signed_transaction = Some(b"private wire".to_vec());
+    let signed = settle_summary(13, &operation, original, Some(19))?;
+    assert_eq!(
+        signed,
+        "attempt=2 replacement=true original_evidence=Some(LedgerExpired) same_wire=Some(false) dispatches=0 possible_admissions=0 state=Signed sequence=13 signed_deadline_ms=Some(19)"
+    );
+    assert!(pending_dispatch(&operation.attempts, [2; 32]).is_err());
+    Ok(())
 }
 
 fn await_pending_dispatch<T>(
@@ -645,8 +839,13 @@ pub(super) fn assert_preserved(
     let actual = pending_carrier(exchange, tx, kind)?
         .ok_or_else(|| eyre!("original dispatch absent while relay paused"))?;
     ensure!(
-        actual.bytes == original.bytes && actual.dispatches == original.dispatches,
-        "deliberate pause must preserve exact signed bytes and original dispatch count"
+        actual.bytes == original.bytes
+            && actual.dispatches == original.dispatches
+            && actual.possible_admissions == original.possible_admissions
+            && actual.state == original.state
+            && actual.sequence == original.sequence
+            && actual.expires_at_ms == original.expires_at_ms,
+        "deliberate pause must preserve the signed wire, lifetime and exact admission journal"
     );
     require_live_carrier(&exchange.roots[2], &actual)
 }

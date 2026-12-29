@@ -3239,6 +3239,31 @@ fn bare_network() -> Option<NetworkBase<DummyMsg, ChaCha20Poly1305>> {
     bare_network_with::<DummyMsg>()
 }
 #[tokio::test]
+async fn reaping_completed_dials_keeps_live_tasks_owned_until_shutdown() {
+    let Some(mut network) = bare_network() else {
+        return;
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let live = tokio::spawn(async move {
+        let _ = rx.await;
+    });
+    let finished = tokio::spawn(async {});
+    while !finished.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    network.peer_tasks.push(AbortOnDropTask::new(finished));
+    network.peer_tasks.push(AbortOnDropTask::new(live));
+
+    network.reap_peer_tasks();
+    assert_eq!(network.peer_tasks.len(), 1);
+    assert!(!tx.is_closed());
+    let task = network.peer_tasks.pop().unwrap();
+    task.abort();
+    task.join().await;
+    assert!(tx.is_closed());
+}
+
+#[tokio::test]
 async fn handshake_actor_ack_preserves_policy_on_rejection() {
     let Some(mut network) = bare_network() else {
         return;
@@ -4748,6 +4773,68 @@ fn public_observer_is_rejected_before_source_authority_and_admitted_after_explic
     assert_eq!(network.peers[peer.id()].conn_id, second_conn_id);
 }
 #[test]
+fn closed_writer_during_connected_flush_does_not_publish_online() {
+    let _guard = deferred_send_test_guard();
+    let mut network = bare_network().expect("actor fixture resources");
+    let peer = test_peer(socket_addr!(127.0.0.1:12806));
+    replace_test_authenticated_source_geometry(
+        &mut network,
+        2,
+        Some(HashSet::from([peer.id().clone()])),
+    );
+    network.current_topology.insert(peer.id().clone());
+    let online = network.online_peers_sender.subscribe();
+    let capabilities = network.online_peer_capabilities_sender.subscribe();
+    let queued = defer_frame!(
+        network.deferred_send_queue,
+        peer.id(),
+        dummy_relay_frame(network.self_id.clone(), peer.id()),
+        Other,
+        None,
+        tokio::time::Instant::now()
+    );
+    assert!(queued.enqueued);
+    reserve_test_incoming(&mut network, 806);
+    let (handle, receivers) = test_wire_peer_handle::<DummyMsg>(1);
+    // The reader can still take the dispatch owners while the writer has closed.
+    drop(receivers);
+    let (peer_message_sender, mut handoff) = oneshot::channel();
+    connect_authenticated_fixture(
+        &mut network,
+        Connected {
+            peer: peer.clone(),
+            connection_id: 806,
+            ready_peer_handle: handle,
+            peer_message_sender,
+            delivery_drain: InboundDeliveryDrain::completed_for_test(),
+            disambiguator: 0,
+            relay_role: RelayRole::Disabled,
+            scion_supported: false,
+            trust_gossip: true,
+        },
+    );
+    drop(handoff.try_recv().expect("handoff must have succeeded"));
+    assert!(!network.peers.contains_key(peer.id()));
+    assert!(network.terminating_connections.contains(&806));
+    assert_eq!(network.deferred_send_queue.by_peer[peer.id()].len(), 1);
+    assert!(online.borrow().is_empty());
+    assert!(capabilities.borrow().is_empty());
+    network.peer_terminated(Terminated {
+        peer: Some(peer.clone()),
+        conn_id: 806,
+    });
+    assert!(online.borrow().is_empty());
+    assert!(capabilities.borrow().is_empty());
+
+    reserve_test_incoming(&mut network, 807);
+    connect_test_peer!(network, peer, 807, 1, Disabled => _receivers, mut receiver);
+    drop(receiver.try_recv().expect("replacement handoff"));
+    assert_eq!(network.peers[peer.id()].conn_id, 807);
+    assert!(!network.deferred_send_queue.by_peer.contains_key(peer.id()));
+    assert!(online.borrow().contains(&peer));
+    assert!(capabilities.borrow().contains_key(peer.id()));
+}
+#[test]
 fn failed_authenticated_handoff_never_installs_a_zombie_peer() {
     let_test_network!(network);
     let conn_id = 79;
@@ -5675,6 +5762,33 @@ fn empty_topology_does_not_add_trusted_observers() {
         network.current_topology.is_empty(),
         "empty topology updates should remain empty even with trusted observers"
     );
+}
+#[tokio::test(start_paused = true)]
+async fn pending_connects_after_idle_honor_each_deadline() {
+    let_test_network!(network);
+    // The first tick after an idle queue can already be due. Only the
+    // elapsed attempt should be revalidated against the empty topology.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let now = tokio::time::Instant::now();
+    let future = now + Duration::from_millis(50);
+    network
+        .pending_connects
+        .push((now, test_peer(socket_addr!(127.0.0.1:45678))));
+    network
+        .pending_connects
+        .push((future, test_peer(socket_addr!(127.0.0.1:45679))));
+    let original = network.pending_connects.as_ptr();
+    network.process_pending_connects();
+    assert_eq!(network.pending_connects.as_ptr(), original);
+    assert_eq!(network.pending_connects.len(), 1);
+    assert_eq!(network.pending_connects[0].0, future);
+    network.process_pending_connects();
+    assert_eq!(network.pending_connects.as_ptr(), original);
+    assert_eq!(network.pending_connects.len(), 1);
+    tokio::time::advance(future - now).await;
+    network.process_pending_connects();
+    assert!(network.pending_connects.is_empty());
+    assert!(network.connecting_peers.is_empty());
 }
 #[test]
 fn process_pending_connects_respects_startup_delay() {
@@ -7695,6 +7809,401 @@ fn actor_progress_retries_exactly_once_on_peer_writer_replacement() {
     assert!(network.dispatch_reliable_actor_message(retained).is_ok());
     assert_eq!(actor_budget.retained().total, 0);
 }
+// Combine the same synthetic reader handoff with the two real service-entry paths.
+// A test may close the writer independently before the handoff, or fill its lane.
+fn joint_handoff(
+    network: &mut NetworkBase<DeferredProgressMsg, ChaCha20Poly1305>,
+    peer: &Peer,
+    connection_id: ConnectionId,
+    writer: PeerHandle<WireMessage<DeferredProgressMsg>>,
+    progress: &mut ReliableActorPending<DeferredProgressMsg>,
+    remaining: &mut usize,
+    predrain: bool,
+) {
+    reserve_test_incoming(network, connection_id);
+    let (reply, mut accepted) = oneshot::channel();
+    network.peer_authenticated(Authenticated {
+        peer: peer.clone(),
+        connection_id,
+        session: [0; iroha_crypto::Hash::LENGTH],
+        relay_role: RelayRole::Disabled,
+        cancel: writer.termination_sender_for_test(),
+        reply,
+    });
+    let permit = accepted.try_recv().expect("authenticated reader");
+    let (peer_message_sender, mut handoff) = oneshot::channel();
+    let connected = ServiceMessage::Connected(Connected {
+        peer: peer.clone(),
+        connection_id,
+        ready_peer_handle: writer,
+        peer_message_sender,
+        delivery_drain: InboundDeliveryDrain::completed_for_test(),
+        disambiguator: 0,
+        relay_role: RelayRole::Disabled,
+        scion_supported: false,
+        trust_gossip: true,
+    });
+    let mut safety = ReliableActorPending::new(1);
+    if predrain {
+        assert!(network.service_message_sender.try_send(connected).is_ok());
+        let drained = network.drain_service_messages_with(SERVICE_MESSAGE_BUDGET, |net, msg| {
+            net.handle_service_with_reliable(msg, &mut safety, progress, remaining);
+        });
+        assert_eq!(drained, 1);
+    } else {
+        network.handle_service_with_reliable(connected, &mut safety, progress, remaining);
+    }
+    drop(handoff.try_recv().expect("actor handoff"));
+    drop(permit);
+    assert_eq!(safety.len(), 0);
+}
+
+#[test]
+fn joint_closed_deferred_writer_preserves_reliable_wake_for_replacement() {
+    let _guard = deferred_send_test_guard();
+    let mut network = bare_network_with::<DeferredProgressMsg>().expect("actor fixture");
+    let peer = test_peer(socket_addr!(127.0.0.1:12820));
+    network.current_topology.insert(peer.id().clone());
+    let online = network.online_peers_sender.subscribe();
+    let capabilities = network.online_peer_capabilities_sender.subscribe();
+    network.dns_refresh_interval = Some(Duration::from_secs(60));
+    network.dns_pending_refresh.insert(peer.id().clone());
+    let mut progress = ReliableActorPending::new(1);
+    let budget = NetworkActorByteBudget::new(1, 0).expect("actor budget");
+    progress.push_back(AdmittedNetworkMessage::new(
+        lane_post(peer.id(), 11),
+        budget.try_reserve(1, false).expect("one actor lease"),
+    ));
+    let earlier = direct_frame!(
+        network.self_id.clone(),
+        peer.id(),
+        DeferredProgressMsg::Lane(10)
+    );
+    assert!(
+        defer_frame!(
+            network.deferred_send_queue,
+            peer.id(),
+            earlier,
+            Consensus,
+            None,
+            tokio::time::Instant::now()
+        )
+        .enqueued
+    );
+    let (dead, receiver) = test_wire_peer_handle::<DeferredProgressMsg>(2);
+    drop(receiver);
+    let mut remaining = 1;
+    joint_handoff(
+        &mut network,
+        &peer,
+        820,
+        dead,
+        &mut progress,
+        &mut remaining,
+        true,
+    );
+    assert_eq!(
+        (remaining, progress.len(), budget.retained().total),
+        (1, 1, 1)
+    );
+    assert!(online.borrow().is_empty());
+    assert!(capabilities.borrow().is_empty());
+    assert!(!network.peers.contains_key(peer.id()));
+    assert!(network.terminating_connections.contains(&820));
+    assert!(network.dns_pending_refresh.contains(peer.id()));
+    assert!(!network.dns_last_refresh.contains_key(peer.id()));
+    assert_eq!(network.deferred_send_queue.by_peer[peer.id()].len(), 1);
+    network.peer_terminated(Terminated {
+        peer: Some(peer.clone()),
+        conn_id: 820,
+    });
+    let (writer, mut live) = test_wire_peer_handle::<DeferredProgressMsg>(2);
+    joint_handoff(
+        &mut network,
+        &peer,
+        821,
+        writer,
+        &mut progress,
+        &mut remaining,
+        false,
+    );
+    assert_eq!(network.peers[peer.id()].conn_id, 821);
+    assert!(online.borrow().contains(&peer));
+    assert!(capabilities.borrow().contains_key(peer.id()));
+    assert!(!network.dns_pending_refresh.contains(peer.id()));
+    assert!(network.dns_last_refresh.contains_key(peer.id()));
+    assert!(!network.deferred_send_queue.by_peer.contains_key(peer.id()));
+    assert_eq!(
+        (remaining, progress.len(), budget.retained().total),
+        (0, 1, 1)
+    );
+    assert_lane_flushed!(live, 10, "ordinary deferred occurrence survives");
+    assert_lane_flushed!(live, 11, "reliable occurrence follows without the timer");
+    assert_eq!(network.retry_reliable_actor_messages(&mut progress, 1), 1);
+    assert_eq!(budget.retained().total, 0);
+    assert!(matches!(live.try_recv_any(), Err(TryRecvError::Empty)));
+}
+
+#[test]
+fn joint_reliable_refusal_withdraws_writer_and_retries_on_replacement() {
+    let _guard = deferred_send_test_guard();
+    for full in [false, true] {
+        let mut network = bare_network_with::<DeferredProgressMsg>().expect("actor fixture");
+        let peer = test_peer(socket_addr!(127.0.0.1:12822));
+        network.current_topology.insert(peer.id().clone());
+        network.disconnect_on_post_overflow = full;
+        let online = network.online_peers_sender.subscribe();
+        let capabilities = network.online_peer_capabilities_sender.subscribe();
+        let mut progress = ReliableActorPending::new(1);
+        let budget = NetworkActorByteBudget::new(1, 0).expect("actor budget");
+        progress.push_back(AdmittedNetworkMessage::new(
+            lane_post(peer.id(), 21),
+            budget.try_reserve(1, false).expect("one actor lease"),
+        ));
+        let (writer, receiver) = test_wire_peer_handle::<DeferredProgressMsg>(1);
+        let retained = if full {
+            writer
+                .post(direct_frame!(
+                    network.self_id.clone(),
+                    peer.id(),
+                    DeferredProgressMsg::Lane(20)
+                ))
+                .expect("fill one lane");
+            Some(receiver)
+        } else {
+            drop(receiver);
+            None
+        };
+        let mut remaining = 1;
+        joint_handoff(
+            &mut network,
+            &peer,
+            822,
+            writer,
+            &mut progress,
+            &mut remaining,
+            false,
+        );
+        assert_eq!(
+            (remaining, progress.len(), budget.retained().total),
+            (0, 1, 1)
+        );
+        assert!(online.borrow().is_empty());
+        assert!(capabilities.borrow().is_empty());
+        assert!(!network.peers.contains_key(peer.id()));
+        assert!(!network.last_active.contains_key(peer.id()));
+        assert!(network.terminating_connections.contains(&822));
+        if let Some(receiver) = retained {
+            assert!(receiver.termination_requested());
+        }
+        assert!(matches!(
+            network.reliable_flush_notice_receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        network.peer_terminated(Terminated {
+            peer: Some(peer.clone()),
+            conn_id: 822,
+        });
+        let (next, mut live) = test_wire_peer_handle::<DeferredProgressMsg>(1);
+        // The next turn has its own wake. The refused occurrence is still actor-owned.
+        remaining = 1;
+        joint_handoff(
+            &mut network,
+            &peer,
+            823,
+            next,
+            &mut progress,
+            &mut remaining,
+            true,
+        );
+        assert_eq!(network.peers[peer.id()].conn_id, 823);
+        assert!(online.borrow().contains(&peer));
+        assert!(capabilities.borrow().contains_key(peer.id()));
+        assert_eq!(
+            (remaining, progress.len(), budget.retained().total),
+            (0, 1, 1)
+        );
+        assert_lane_flushed!(live, 21, "one retry on the replacement");
+        assert_eq!(network.retry_reliable_actor_messages(&mut progress, 1), 1);
+        assert_eq!(budget.retained().total, 0);
+        assert!(matches!(live.try_recv_any(), Err(TryRecvError::Empty)));
+    }
+}
+
+#[test]
+fn joint_full_live_writer_shares_one_wake_with_later_service_event() {
+    let _guard = deferred_send_test_guard();
+    let mut network = bare_network_with::<DeferredProgressMsg>().expect("actor fixture");
+    network.disconnect_on_post_overflow = false;
+    let first = test_peer(socket_addr!(127.0.0.1:12824));
+    let second = test_peer(socket_addr!(127.0.0.1:12825));
+    let mut progress = ReliableActorPending::new(2);
+    let budget = NetworkActorByteBudget::new(2, 0).expect("actor budget");
+    for (peer, tag) in [(&first, 31), (&second, 32)] {
+        network.current_topology.insert(peer.id().clone());
+        progress.push_back(AdmittedNetworkMessage::new(
+            lane_post(peer.id(), tag),
+            budget.try_reserve(1, false).expect("one actor lease"),
+        ));
+    }
+    let online = network.online_peers_sender.subscribe();
+    let capabilities = network.online_peer_capabilities_sender.subscribe();
+    let (busy, mut occupied) = test_wire_peer_handle::<DeferredProgressMsg>(1);
+    busy.post(direct_frame!(
+        network.self_id.clone(),
+        first.id(),
+        DeferredProgressMsg::Lane(30)
+    ))
+    .expect("fill one lane");
+    let mut remaining = 1;
+    joint_handoff(
+        &mut network,
+        &first,
+        824,
+        busy,
+        &mut progress,
+        &mut remaining,
+        true,
+    );
+    assert_eq!(remaining, 0);
+    assert!(!occupied.termination_requested());
+    let (second_writer, mut free) = test_wire_peer_handle::<DeferredProgressMsg>(1);
+    joint_handoff(
+        &mut network,
+        &second,
+        825,
+        second_writer,
+        &mut progress,
+        &mut remaining,
+        false,
+    );
+    for peer in [&first, &second] {
+        assert!(network.peers.contains_key(peer.id()));
+        assert!(online.borrow().contains(peer));
+        assert!(capabilities.borrow().contains_key(peer.id()));
+    }
+    assert_eq!(
+        (remaining, progress.len(), budget.retained().total),
+        (0, 2, 2)
+    );
+    assert!(matches!(
+        network.reliable_flush_notice_receiver.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    assert!(matches!(free.try_recv_any(), Err(TryRecvError::Empty)));
+    assert_lane_flushed!(occupied, 30, "original queued frame");
+    assert_eq!(network.retry_reliable_actor_messages(&mut progress, 2), 0);
+    assert_eq!(budget.retained().total, 2);
+    assert_lane_flushed!(occupied, 31, "full queue recovers on the timer");
+    assert_lane_flushed!(free, 32, "second peer progresses on the same timer");
+    assert_eq!(network.retry_reliable_actor_messages(&mut progress, 2), 2);
+    assert_eq!((progress.len(), budget.retained().total), (0, 0));
+    assert!(matches!(occupied.try_recv_any(), Err(TryRecvError::Empty)));
+    assert!(matches!(free.try_recv_any(), Err(TryRecvError::Empty)));
+}
+
+#[test]
+fn connected_writer_resumes_exact_reliable_source_before_retry_tick() {
+    let _guard = deferred_send_test_guard();
+    let mut network = bare_network_with::<DeferredProgressMsg>().expect("actor fixture");
+    let peer = test_peer(socket_addr!(127.0.0.1:12818));
+    let other = test_peer(socket_addr!(127.0.0.1:12819));
+    network.current_topology.insert(peer.id().clone());
+    network.current_topology.insert(other.id().clone());
+    let mut progress = ReliableActorPending::new(4);
+    let mut safety = ReliableActorPending::new(2);
+    let budget = NetworkActorByteBudget::new(5, 0).expect("admitted bytes");
+    for (target, data) in [
+        (other.id(), DeferredProgressMsg::Lane(1)),
+        (peer.id(), DeferredProgressMsg::Lane(2)),
+        (peer.id(), DeferredProgressMsg::Lane(3)),
+        (peer.id(), DeferredProgressMsg::Safety(4)),
+    ] {
+        let pending = if matches!(data, DeferredProgressMsg::Safety(_)) {
+            &mut safety
+        } else {
+            &mut progress
+        };
+        pending.push_back(AdmittedNetworkMessage::new(
+            NetworkMessage::Post(Post {
+                data,
+                peer_id: target.clone(),
+                priority: Priority::High,
+            }),
+            budget.try_reserve(1, false).expect("item lease"),
+        ));
+    }
+    let_deferred_peer!(mut other_rx = &mut network; other.id().clone(), other.address().clone(), 817);
+    reserve_test_incoming(&mut network, 818);
+    let (writer, mut receivers) = test_wire_peer_handle::<DeferredProgressMsg>(4);
+    let (reply, mut accepted) = oneshot::channel();
+    network.peer_authenticated(Authenticated {
+        peer: peer.clone(),
+        connection_id: 818,
+        session: [0; iroha_crypto::Hash::LENGTH],
+        relay_role: RelayRole::Disabled,
+        cancel: writer.termination_sender_for_test(),
+        reply,
+    });
+    let permit = accepted.try_recv().expect("authenticated reader");
+    let (peer_message_sender, mut handoff) = oneshot::channel();
+    let connected = ServiceMessage::Connected(Connected {
+        peer: peer.clone(),
+        connection_id: 818,
+        ready_peer_handle: writer,
+        peer_message_sender,
+        delivery_drain: InboundDeliveryDrain::completed_for_test(),
+        disambiguator: 0,
+        relay_role: RelayRole::Disabled,
+        scion_supported: false,
+        trust_gossip: true,
+    });
+    let mut remaining = 1;
+    network.handle_service_with_reliable(connected, &mut safety, &mut progress, &mut remaining);
+    drop(handoff.try_recv().expect("reader handoff"));
+    drop(permit);
+    assert_eq!(network.peers[peer.id()].conn_id, 818);
+    assert_eq!(
+        (safety.len(), progress.len(), budget.retained().total),
+        (1, 3, 4)
+    );
+    let mut lane = Vec::new();
+    let mut votes = Vec::new();
+    for _ in 0..3 {
+        let frame = receivers
+            .try_recv_any_and_acknowledge_flush()
+            .expect("connected writer must not wait for the retry timer");
+        match frame.payload {
+            DeferredProgressMsg::Lane(tag) => lane.push(tag),
+            DeferredProgressMsg::Safety(tag) => votes.push(tag),
+            _ => panic!("unexpected actor class"),
+        }
+    }
+    assert_eq!(lane, [2, 3]);
+    assert_eq!(votes, [4]);
+    assert_eq!(remaining, 0);
+    assert!(matches!(other_rx.try_recv_any(), Err(TryRecvError::Empty)));
+    assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
+    for class in ActorProgressClass::ALL {
+        network.service_reliable_flush_notice(
+            &mut safety,
+            &mut progress,
+            &ActorProgressSource {
+                target: Some(peer.id().clone()),
+                class,
+            },
+        );
+    }
+    assert_eq!(
+        (safety.len(), progress.len(), budget.retained().total),
+        (0, 1, 1)
+    );
+    assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
+    assert_eq!(network.retry_reliable_actor_messages(&mut progress, 1), 0);
+    assert_lane_flushed!(other_rx, 1, "periodic fallback is independent");
+    assert_eq!(network.retry_reliable_actor_messages(&mut progress, 1), 1);
+    assert_eq!(budget.retained().total, 0);
+}
 #[test]
 fn actor_progress_retry_round_robin_bypasses_partitioned_target() {
     let_test_network!(network, DeferredProgressMsg);
@@ -8162,6 +8671,85 @@ fn distinct_broadcast_residual_is_target_isolated_and_its_rank_decreases() {
         .broadcast_recoverable(broadcast(2), Some(second_ticket))
         .expect("second exact target copy eventually acquires the lane");
     assert!(progress_rx.try_recv().is_ok());
+}
+#[test]
+fn same_peer_set_checks_membership_and_count_independent_of_order() {
+    let a = random_peer_id();
+    let b = random_peer_id();
+    let c = random_peer_id();
+    let contains = |id: &PeerId| id == &a || id == &b;
+    assert!(same_peer_set([&b, &a].into_iter(), 2, contains));
+    assert!(!same_peer_set([&b].into_iter(), 2, contains));
+    assert!(!same_peer_set([&a, &c].into_iter(), 2, contains));
+    assert!(!same_peer_set([&a, &b, &c].into_iter(), 2, contains));
+    assert!(same_peer_set(std::iter::empty(), 0, contains));
+}
+#[test]
+fn reliable_reconciliation_preserves_overlapping_targets_and_detects_equal_size_swap() {
+    let_test_network!(network);
+    let retained = random_peer_id();
+    let replaced = random_peer_id();
+    let added = random_peer_id();
+    let observer = random_peer_id();
+    let (retained_handle, _retained_receivers) = test_wire_peer_handle::<DummyMsg>(1);
+    insert_dummy_ref_peer(
+        &mut network,
+        retained.clone(),
+        socket_addr!(127.0.0.1:12889),
+        8_889,
+        retained_handle,
+    );
+    let (observer_handle, _observer_receivers) = test_wire_peer_handle::<DummyMsg>(1);
+    insert_dummy_ref_peer(
+        &mut network,
+        observer.clone(),
+        socket_addr!(127.0.0.1:12890),
+        8_890,
+        observer_handle,
+    );
+    network.requested_topology =
+        HashSet::from([network.self_id.clone(), retained.clone(), replaced.clone()]);
+    network.current_topology = network.requested_topology.clone();
+    assert_eq!(network.reconcile_reliable_progress_topologies(), (0, 0));
+    let (original, removed) = {
+        let direct = network.reliable_direct_topology.lock().unwrap();
+        assert_eq!(direct.members.len(), 3);
+        assert!(direct.member(&observer).is_some());
+        assert!(direct.member(&network.self_id).is_none());
+        (
+            direct.member(&retained).unwrap(),
+            direct.member(&replaced).unwrap(),
+        )
+    };
+    assert_eq!(network.reconcile_reliable_progress_topologies(), (0, 0));
+    assert_eq!(network.configured_peer_ids.lock().unwrap().generation, 1);
+    assert_eq!(
+        network.reliable_direct_topology.lock().unwrap().generation,
+        1
+    );
+    assert_eq!(
+        network
+            .reliable_broadcast_topology
+            .lock()
+            .unwrap()
+            .generation,
+        1
+    );
+    network.requested_topology.remove(&replaced);
+    network.requested_topology.insert(added.clone());
+    network.current_topology = network.requested_topology.clone();
+    assert_eq!(network.reconcile_reliable_progress_topologies(), (2, 0));
+    assert!(!removed.is_active());
+    assert!(original.is_active());
+    let direct = network.reliable_direct_topology.lock().unwrap();
+    assert!(Arc::ptr_eq(&original, &direct.member(&retained).unwrap()));
+    assert_eq!(direct.member(&added).unwrap().generation, 2);
+    drop(direct);
+    let configured = network.configured_peer_ids.lock().unwrap();
+    assert_eq!(configured.generation, 2);
+    assert_eq!(configured.peer_ids.len(), 2);
+    assert!(configured.peer_ids.contains(&retained));
+    assert!(configured.peer_ids.contains(&added));
 }
 #[test]
 fn configured_peer_snapshot_keeps_spoke_targets_and_excludes_observers() {
@@ -11348,3 +11936,56 @@ fn pending_connects_drop_outside_topology() {
 }
 include!("link_frame_tests.rs");
 include!("actor_window_tests.rs");
+
+#[test]
+fn joint_idle_handoff_reserves_the_wake_for_the_queued_peer() {
+    let _guard = deferred_send_test_guard();
+    let mut network = bare_network_with::<DeferredProgressMsg>().expect("actor fixture");
+    let idle = test_peer(socket_addr!(127.0.0.1:12826));
+    let target = test_peer(socket_addr!(127.0.0.1:12827));
+    let mut progress = ReliableActorPending::new(1);
+    let budget = NetworkActorByteBudget::new(1, 0).expect("actor budget");
+    for peer in [&idle, &target] {
+        network.current_topology.insert(peer.id().clone());
+    }
+    progress.push_back(AdmittedNetworkMessage::new(
+        lane_post(target.id(), 41),
+        budget.try_reserve(1, false).expect("one actor lease"),
+    ));
+    let (unused, mut other) = test_wire_peer_handle::<DeferredProgressMsg>(1);
+    let (writer, mut recipient) = test_wire_peer_handle::<DeferredProgressMsg>(1);
+    let mut remaining = 1;
+    joint_handoff(
+        &mut network,
+        &idle,
+        826,
+        unused,
+        &mut progress,
+        &mut remaining,
+        true,
+    );
+    assert!(network.peers.contains_key(idle.id()));
+    assert_eq!(remaining, 1, "idle peer consumed a wake");
+    assert_eq!((progress.len(), budget.retained().total), (1, 1));
+    joint_handoff(
+        &mut network,
+        &target,
+        827,
+        writer,
+        &mut progress,
+        &mut remaining,
+        false,
+    );
+    assert!(network.peers.contains_key(target.id()));
+    assert_eq!(remaining, 0);
+    assert!(matches!(other.try_recv_any(), Err(TryRecvError::Empty)));
+    assert_lane_flushed!(
+        recipient,
+        41,
+        "queued peer must not wait for periodic retry"
+    );
+    assert_eq!(network.retry_reliable_actor_messages(&mut progress, 1), 1);
+    assert_eq!((progress.len(), budget.retained().total), (0, 0));
+    assert!(matches!(recipient.try_recv_any(), Err(TryRecvError::Empty)));
+    assert!(matches!(other.try_recv_any(), Err(TryRecvError::Empty)));
+}

@@ -2,6 +2,8 @@
 
 mod committed_outcome;
 mod read_budget;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+mod taira_history_fixture;
 pub use read_budget::CanonicalHistoryReadBudget;
 
 use iroha_allocation::AllocationBudget;
@@ -15,8 +17,10 @@ use iroha_crypto::HashOf;
 use iroha_data_model::{
     block::BlockHeader,
     query::error::{CanonicalHistoryError, QueryExecutionFail},
+    transaction::signed::TransactionEntrypoint,
 };
 
+use super::{StateBlock, StateQueryView, StateTransaction, StateView, TransactionsReadOnly};
 use crate::{
     execution_attempt::{ExecutionAttemptError, kura_read_attempt_error},
     kura::{Kura, history_checkpoints::HistoryCheckpoint},
@@ -664,6 +668,8 @@ impl<'a> CanonicalHistorySource<'a> {
             )
             .into());
         }
+        // CONSENSUS RULE CHANGE: a walk that needs an archived block is refused before any read.
+        self.kura.require_readable(first)?;
         self.expected_hash(first)
             .and_then(|_| self.expected_hash(last))
             .map_err(QueryExecutionFail::CanonicalHistory)?;
@@ -1002,6 +1008,45 @@ impl std::iter::FusedIterator for CanonicalHistoryCursor<'_> {}
 
 #[cfg(test)]
 mod admission_tests;
+#[cfg(test)]
+mod adopted_history_tests;
+
+/// Keep the height of a committed transaction only if its block is archived.
+fn archived_height(kura: &Kura, committed: Option<NonZeroUsize>) -> Option<NonZeroUsize> {
+    committed.filter(|height| *height < kura.first_readable_height())
+}
+impl StateView<'_> {
+    pub(in crate::state) fn archived_transaction_height_value(
+        &self,
+        hash: &HashOf<TransactionEntrypoint>,
+    ) -> Option<NonZeroUsize> {
+        archived_height(self.kura, self.transactions.get(hash))
+    }
+}
+impl StateBlock<'_> {
+    pub(in crate::state) fn archived_transaction_height_value(
+        &self,
+        hash: &HashOf<TransactionEntrypoint>,
+    ) -> Option<NonZeroUsize> {
+        archived_height(self.kura, self.transactions.get(hash))
+    }
+}
+impl StateQueryView<'_> {
+    pub(in crate::state) fn archived_transaction_height_value(
+        &self,
+        hash: &HashOf<TransactionEntrypoint>,
+    ) -> Option<NonZeroUsize> {
+        archived_height(self.kura, self.transactions.view().get(hash))
+    }
+}
+impl StateTransaction<'_, '_> {
+    pub(in crate::state) fn archived_transaction_height_value(
+        &self,
+        hash: &HashOf<TransactionEntrypoint>,
+    ) -> Option<NonZeroUsize> {
+        archived_height(self.kura, self.transactions.get(hash))
+    }
+}
 
 impl CanonicalHistorySource<'_> {
     /// The shared receipt-to-original-ancestry relation, after canonical hash/height admission.

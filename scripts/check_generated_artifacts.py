@@ -34,6 +34,7 @@ GENERATED_HEADER = re.compile(
     re.IGNORECASE,
 )
 CORE_DUMP_NAMES = re.compile(r"^core(?:\.\d+)?$")
+GLOB_META = re.compile(r"[*?\[]")
 # The only tracked content an allowed_tracked_globs entry may exempt: text
 # evidence inside validation records, never a whole build or cache directory.
 EXEMPTIBLE_EVIDENCE_ROOT = "docs/validation/"
@@ -77,12 +78,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def _strict_keys(
     value: dict[str, Any],
     *,
-    allowed: set[str],
     required: set[str],
     label: str,
+    optional: tuple[str, ...] = (),
 ) -> None:
-    missing = sorted(required - set(value))
-    unknown = sorted(set(value) - allowed)
+    missing = sorted(required.difference(value))
+    unknown = sorted(set(value).difference(required, optional))
     if missing:
         raise ValidationError(f"{label} is missing keys: {', '.join(missing)}")
     if unknown:
@@ -99,9 +100,7 @@ def _string_list(value: object, label: str, *, nonempty: bool = False) -> list[s
     if not isinstance(value, list) or (nonempty and not value):
         qualifier = "non-empty " if nonempty else ""
         raise ValidationError(f"{label} must be a {qualifier}array of strings")
-    result: list[str] = []
-    for index, item in enumerate(value):
-        result.append(_string(item, f"{label}[{index}]"))
+    result = [_string(item, f"{label}[{index}]") for index, item in enumerate(value)]
     if len(result) != len(set(result)):
         raise ValidationError(f"{label} contains duplicate entries")
     return result
@@ -117,9 +116,21 @@ def _normalized_path(value: str, label: str, *, allow_glob: bool = False) -> str
         or any(part in {"", ".", ".."} for part in path.split("/"))
     ):
         raise ValidationError(f"{label} must be a normalized repository-relative path")
-    if not allow_glob and any(character in path for character in "*?["):
+    if not allow_glob and GLOB_META.search(path):
         raise ValidationError(f"{label} must not contain glob metacharacters")
     return path
+
+
+def _path_list(
+    table: dict[str, Any], label: str, field: str, *, nonempty: bool = False, allow_glob: bool = False
+) -> list[str]:
+    """Check the complete list before resolving or inspecting any of its files."""
+    key = f"{label}.{field}"
+    values = _string_list(table[field], key, nonempty=nonempty)
+    return [
+        _normalized_path(value, f"{key}[{index}]", allow_glob=allow_glob)
+        for index, value in enumerate(values)
+    ]
 
 
 def _git_tracked_paths(root: Path) -> set[str]:
@@ -178,10 +189,17 @@ def _glob_matches(path: str, pattern: str) -> bool:
 
 
 def _matching_paths(paths: set[str], pattern: str) -> set[str]:
-    return {path for path in paths if _glob_matches(path, pattern)}
+    wildcard = GLOB_META.search(pattern)
+    if wildcard is None:
+        return paths & {pattern}
+    # A trailing /** also matches the prefix itself (zero more segments).
+    prefix = pattern[:wildcard.start()].removesuffix("/")
+    return {path for path in paths if path.startswith(prefix) and _glob_matches(path, pattern)}
 
 
-def _require_regular_file(root: Path, relative: str, label: str) -> None:
+def _require_tracked_file(root: Path, tracked: set[str], relative: str, label: str) -> None:
+    if relative not in tracked:
+        raise ValidationError(f"{label} is not a tracked regular file: {relative}")
     path = root / relative
     if not path.exists():
         raise ValidationError(f"{label} does not exist: {relative}")
@@ -194,12 +212,6 @@ def _validate_policy(raw: object) -> tuple[list[str], set[str], list[str], set[s
         raise ValidationError("policy must be a table")
     _strict_keys(
         raw,
-        allowed={
-            "forbidden_tracked_globs",
-            "allowed_tracked_paths",
-            "allowed_tracked_globs",
-            "generated_source_extensions",
-        },
         required={
             "forbidden_tracked_globs",
             "allowed_tracked_paths",
@@ -208,28 +220,9 @@ def _validate_policy(raw: object) -> tuple[list[str], set[str], list[str], set[s
         },
         label="policy",
     )
-    forbidden = [
-        _normalized_path(value, f"policy.forbidden_tracked_globs[{index}]", allow_glob=True)
-        for index, value in enumerate(
-            _string_list(
-                raw["forbidden_tracked_globs"],
-                "policy.forbidden_tracked_globs",
-                nonempty=True,
-            )
-        )
-    ]
-    allowed = {
-        _normalized_path(value, f"policy.allowed_tracked_paths[{index}]")
-        for index, value in enumerate(
-            _string_list(raw["allowed_tracked_paths"], "policy.allowed_tracked_paths")
-        )
-    }
-    allowed_globs = [
-        _normalized_path(value, f"policy.allowed_tracked_globs[{index}]", allow_glob=True)
-        for index, value in enumerate(
-            _string_list(raw["allowed_tracked_globs"], "policy.allowed_tracked_globs")
-        )
-    ]
+    forbidden = _path_list(raw, "policy", "forbidden_tracked_globs", nonempty=True, allow_glob=True)
+    allowed = set(_path_list(raw, "policy", "allowed_tracked_paths"))
+    allowed_globs = _path_list(raw, "policy", "allowed_tracked_globs", allow_glob=True)
     for pattern in allowed_globs:
         if not pattern.startswith(EXEMPTIBLE_EVIDENCE_ROOT) or not pattern.endswith(
             EXEMPTIBLE_EVIDENCE_SUFFIXES
@@ -264,18 +257,6 @@ def _validate_generated_entries(
 
     names: set[str] = set()
     outputs_seen: dict[str, str] = {}
-    all_outputs: set[str] = set()
-    allowed_keys = {
-        "name",
-        "kind",
-        "outputs",
-        "generator",
-        "generator_sources",
-        "inputs",
-        "check",
-        "external",
-        "provenance",
-    }
     required_keys = {
         "name",
         "kind",
@@ -292,8 +273,8 @@ def _validate_generated_entries(
             raise ValidationError(f"{label} must be a table")
         _strict_keys(
             entry,
-            allowed=allowed_keys,
             required=required_keys,
+            optional=("external", "provenance"),
             label=label,
         )
         name = _string(entry["name"], f"{label}.name")
@@ -319,33 +300,11 @@ def _validate_generated_entries(
                 f"{label}.provenance is only valid for an external generator"
             )
 
-        generator_sources = [
-            _normalized_path(value, f"{label}.generator_sources[{source_index}]")
-            for source_index, value in enumerate(
-                _string_list(
-                    entry["generator_sources"],
-                    f"{label}.generator_sources",
-                    nonempty=not external,
-                )
-            )
-        ]
+        generator_sources = _path_list(entry, label, "generator_sources", nonempty=not external)
         for source in generator_sources:
-            if source not in tracked:
-                raise ValidationError(
-                    f"{label}.generator_sources is not a tracked regular file: {source}"
-                )
-            _require_regular_file(root, source, f"{label}.generator_sources")
+            _require_tracked_file(root, tracked, source, f"{label}.generator_sources")
 
-        inputs = [
-            _normalized_path(value, f"{label}.inputs[{input_index}]", allow_glob=True)
-            for input_index, value in enumerate(
-                _string_list(
-                    entry["inputs"],
-                    f"{label}.inputs",
-                    nonempty=not external,
-                )
-            )
-        ]
+        inputs = _path_list(entry, label, "inputs", nonempty=not external, allow_glob=True)
         for pattern in inputs:
             matches = _matching_paths(tracked, pattern)
             if not matches:
@@ -353,15 +312,9 @@ def _validate_generated_entries(
                     f"{label}.inputs pattern matches no tracked regular files: {pattern}"
                 )
             for matched in sorted(matches):
-                _require_regular_file(root, matched, f"{label}.inputs")
+                _require_tracked_file(root, tracked, matched, f"{label}.inputs")
 
-        outputs = [
-            _normalized_path(value, f"{label}.outputs[{output_index}]")
-            for output_index, value in enumerate(
-                _string_list(entry["outputs"], f"{label}.outputs", nonempty=True)
-            )
-        ]
-        for output in outputs:
+        for output in _path_list(entry, label, "outputs", nonempty=True):
             previous = outputs_seen.get(output)
             if previous is not None:
                 raise ValidationError(
@@ -371,15 +324,10 @@ def _validate_generated_entries(
                 raise ValidationError(
                     f"generated output cannot also be a generator source: {output}"
                 )
+            _require_tracked_file(root, tracked, output, f"{label}.outputs")
             outputs_seen[output] = name
-            if output not in tracked:
-                raise ValidationError(
-                    f"{label}.outputs is not a tracked regular file: {output}"
-                )
-            _require_regular_file(root, output, f"{label}.outputs")
-            all_outputs.add(output)
 
-    return all_outputs
+    return set(outputs_seen)
 
 
 def _generated_header_paths(
@@ -442,10 +390,7 @@ def validate_repository(root: Path, manifest_path: Path) -> tuple[int, int]:
     """Validate one repository and return generated/tracked file counts."""
 
     root = root.resolve()
-    if manifest_path.is_absolute():
-        resolved_manifest = manifest_path
-    else:
-        resolved_manifest = root / manifest_path
+    resolved_manifest = root / manifest_path
     try:
         raw = tomllib.loads(resolved_manifest.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
@@ -454,7 +399,6 @@ def validate_repository(root: Path, manifest_path: Path) -> tuple[int, int]:
         raise ValidationError("manifest root must be a table")
     _strict_keys(
         raw,
-        allowed={"schema_version", "policy", "generated"},
         required={"schema_version", "policy", "generated"},
         label="manifest",
     )

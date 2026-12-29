@@ -23,16 +23,11 @@ import {
 const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 let bundleDistLock;
 
-function splitBuildOptions(target) {
-  return {
-    absWorkingDir: PACKAGE_ROOT,
+function bundleBuildOptions(target) {
+  const options = {
     entryPoints: [target.entryPoint],
     bundle: true,
-    splitting: true,
     write: false,
-    outdir: resolve(PACKAGE_ROOT, ".bundle-audit-test"),
-    entryNames: "entry",
-    chunkNames: "[hash]",
     platform: target.platform,
     target: target.target,
     format: "esm",
@@ -40,11 +35,20 @@ function splitBuildOptions(target) {
     sourcemap: false,
     minify: true,
     metafile: true,
+  };
+  if (!target.lazyChunks?.length) return options;
+  return {
+    ...options,
+    absWorkingDir: PACKAGE_ROOT,
+    splitting: true,
+    outdir: resolve(PACKAGE_ROOT, ".bundle-audit-test"),
+    entryNames: "entry",
+    chunkNames: "[hash]",
     charset: "utf8",
   };
 }
 
-function fakeSplitBundle(options, entryText = "") {
+function fakeSplitBundle(options) {
   const entryPoint = options.entryPoints[0];
   const entryInput = relative(PACKAGE_ROOT, entryPoint).replaceAll("\\", "/");
   const outputRoot = relative(PACKAGE_ROOT, options.outdir).replaceAll("\\", "/");
@@ -108,19 +112,45 @@ function fakeSplitBundle(options, entryText = "") {
       text: "",
     });
   }
-  const entryBytes = new TextEncoder().encode(entryText);
   inputs[entryInput] = { imports: inputImports };
   outputs[outputName("entry")] = {
     entryPoint: entryInput,
     imports: outputImports,
-    bytes: entryBytes.byteLength,
+    bytes: 0,
   };
   outputFiles.unshift({
     path: resolve(PACKAGE_ROOT, outputName("entry")),
-    contents: entryBytes,
-    text: entryText,
+    contents: new Uint8Array(),
+    text: "",
   });
   return { outputFiles, metafile: { inputs, outputs } };
+}
+
+function runFakeAudit(customize, log = () => {}) {
+  return runBundleSizeCheck({
+    loadEsbuild: async () => ({
+      async build(options) {
+        const [entryPoint] = options.entryPoints;
+        const result = options.splitting ? fakeSplitBundle(options) : {
+          outputFiles: [{ text: "export {};" }],
+          metafile: { inputs: { [entryPoint]: {} } },
+        };
+        customize(result, entryPoint);
+        return result;
+      },
+    }),
+    log,
+  });
+}
+
+function setOutputText(result, index, text) {
+  const output = result.outputFiles[index];
+  output.text = text;
+  output.contents = new TextEncoder().encode(text);
+  if (output.path) {
+    const name = relative(PACKAGE_ROOT, output.path).replaceAll("\\", "/");
+    result.metafile.outputs[name].bytes = output.contents.byteLength;
+  }
 }
 
 function assertSplitByteInventory(result, metrics) {
@@ -163,31 +193,13 @@ for (const scope of ["eager", "lazy", "single"]) {
   test(`bundle audit accepts code growth in the ${scope} output`, async () => {
     const padding = `/* ${"x".repeat(2 * 1024 * 1024)} */ export {};`;
     const logs = [];
-    await runBundleSizeCheck({
-      loadEsbuild: async () => ({
-        async build(options) {
-          if (options.splitting === true) {
-            const result = fakeSplitBundle(options, scope === "eager" ? padding : "");
-            if (scope === "lazy") {
-              const output = result.outputFiles[1];
-              output.text = padding;
-              output.contents = new TextEncoder().encode(padding);
-              const name = relative(PACKAGE_ROOT, output.path).replaceAll("\\", "/");
-              result.metafile.outputs[name].bytes = output.contents.byteLength;
-            }
-            return result;
-          }
-          const entryPoint = options.entryPoints[0];
-          const text = scope === "single" && entryPoint.endsWith("/dist/transactionCodec.js")
-            ? padding : "export {};";
-          return {
-            outputFiles: [{ contents: new TextEncoder().encode(text), text }],
-            metafile: { inputs: { [entryPoint]: {} } },
-          };
-        },
-      }),
-      log(line) { logs.push(line); },
-    });
+    await runFakeAudit((result, entryPoint) => {
+      if (result.metafile.outputs && scope !== "single") {
+        setOutputText(result, scope === "lazy" ? 1 : 0, padding);
+      } else if (scope === "single" && entryPoint.endsWith("/dist/transactionCodec.js")) {
+        setOutputText(result, 0, padding);
+      }
+    }, (line) => logs.push(line));
     assert.ok(logs.some((line) => line.includes(`${Buffer.byteLength(padding)} bytes`)));
     assert.ok(logs.every((line) => !/limit|ceiling|reviewed/u.test(line)));
   });
@@ -400,22 +412,10 @@ test("privacy policy stays out of base entry graphs and optional API stays clien
 
 test("browser graph audit catches Node edges in an export omitted from size budgets", async () => {
   await assert.rejects(
-    runBundleSizeCheck({
-      loadEsbuild: async () => ({
-        async build(options) {
-          const entryPoint = options.entryPoints[0];
-          if (options.splitting === true) return fakeSplitBundle(options);
-          return {
-            outputFiles: [{ contents: new Uint8Array(), text: "" }],
-            metafile: {
-              inputs: entryPoint.endsWith("/dist/public/normalizers.js")
-                ? { "node:fs": {} }
-                : { [entryPoint]: {} },
-            },
-          };
-        },
-      }),
-      log() {},
+    runFakeAudit(({ metafile }, entryPoint) => {
+      if (entryPoint.endsWith("/dist/public/normalizers.js")) {
+        metafile.inputs["node:fs"] = {};
+      }
     }),
     /\.\/normalizers explicit browser export includes forbidden Node-only inputs: node:fs/u,
   );
@@ -423,31 +423,46 @@ test("browser graph audit catches Node edges in an export omitted from size budg
 
 test("browser runtime probe catches aliased global Buffer installation", async () => {
   await assert.rejects(
-    runBundleSizeCheck({
-      loadEsbuild: async () => ({
-        async build(options) {
-          const entryPoint = options.entryPoints[0];
-          const installsBuffer = entryPoint.endsWith("/dist/browser.js");
-          const text = installsBuffer
-            ? "const root = globalThis; root.Buffer = class BufferShim {};"
-            : "export {};";
-          if (options.splitting === true) return fakeSplitBundle(options, text);
-          return {
-            outputFiles: [{ contents: new TextEncoder().encode(text), text }],
-            metafile: { inputs: { [entryPoint]: {} } },
-          };
-        },
-      }),
-      log() {},
+    runFakeAudit((result, entryPoint) => {
+      if (entryPoint.endsWith("/dist/browser.js")) {
+        setOutputText(result, 0, "const root = globalThis; root.Buffer = class BufferShim {};");
+      }
     }),
     /\.\/browser explicit browser export installs a forbidden global Buffer shim at runtime/u,
+  );
+});
+
+test("browser audit inspects lazy chunks supplied as bytes without text", async () => {
+  await assert.rejects(
+    runFakeAudit((result, entryPoint) => {
+      if (result.metafile.outputs && entryPoint.endsWith("/dist/browser.js")) {
+        setOutputText(result, 1, 'globalThis.Buffer = "値";');
+        delete result.outputFiles[1].text;
+      }
+    }),
+    /browser\.js \(public aggregate\) installs a forbidden global Buffer shim/u,
+  );
+});
+
+test("split outputs may merge literal imports but must retain each lazy boundary", () => {
+  const target = BUNDLE_TARGETS[0];
+  const result = fakeSplitBundle(bundleBuildOptions(target));
+  const entry = Object.values(result.metafile.outputs).find(
+    (output) => output.entryPoint === "src/toriiClient.js",
+  );
+  entry.imports.pop();
+  assert.equal(analyzeSplitBundle(result, target).lazyChunks.length, 2);
+  entry.imports.pop();
+  assert.throws(
+    () => analyzeSplitBundle(result, target),
+    /cannot reach lazy chunk \.\/sumeragiTyped\.js/u,
   );
 });
 
 test("split graph audit permits only the reviewed literal lazy edges", () => {
   const target = BUNDLE_TARGETS.find(({ label }) => label.includes("public aggregate"));
   assert.ok(target);
-  const options = splitBuildOptions(target);
+  const options = bundleBuildOptions(target);
   const accepted = fakeSplitBundle(options);
   assert.deepEqual(
     analyzeSplitBundle(accepted, target).lazyChunks.map(
@@ -490,7 +505,7 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
   const target = BUNDLE_TARGETS.find(({ label }) => label.includes("public aggregate"));
   assert.ok(target);
   const { build } = await import("esbuild");
-  const result = await build(splitBuildOptions(target));
+  const result = await build(bundleBuildOptions(target));
   const metrics = analyzeSplitBundle(result, target);
   assert.deepEqual(
     findForbiddenBrowserInputs(Object.keys(result.metafile.inputs)),
@@ -526,18 +541,7 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
   const target = BUNDLE_TARGETS.find(({ label }) => label.includes("ivmArtifact"));
   assert.ok(target);
   const { build } = await import("esbuild");
-  const result = await build({
-    entryPoints: [target.entryPoint],
-    bundle: true,
-    write: false,
-    platform: "browser",
-    target: target.target,
-    format: "esm",
-    treeShaking: true,
-    sourcemap: false,
-    minify: true,
-    metafile: true,
-  });
+  const result = await build(bundleBuildOptions(target));
   assert.deepEqual(
     findForbiddenBrowserInputs(Object.keys(result.metafile.inputs)),
     [],
@@ -566,22 +570,7 @@ test("bundle targets retain canonical module ownership and accurate byte invento
   const { build } = await import("esbuild");
   for (const target of BUNDLE_TARGETS.filter(({ label }) => expected.has(label))) {
     const split = (target.lazyChunks?.length ?? 0) > 0;
-    const result = await build(
-      split
-        ? splitBuildOptions(target)
-        : {
-            entryPoints: [target.entryPoint],
-            bundle: true,
-            write: false,
-            platform: target.platform,
-            target: target.target,
-            format: "esm",
-            treeShaking: true,
-            sourcemap: false,
-            minify: true,
-            metafile: true,
-          },
-    );
+    const result = await build(bundleBuildOptions(target));
     const splitMetrics = split ? analyzeSplitBundle(result, target) : undefined;
     const actual = {
       modules: Object.keys(result.metafile.inputs).length,
@@ -701,18 +690,7 @@ test("Kotodama compiler browser export excludes Node and Buffer shims", async ()
   );
   assert.ok(target);
   const { build } = await import("esbuild");
-  const result = await build({
-    entryPoints: [target.entryPoint],
-    bundle: true,
-    write: false,
-    platform: "browser",
-    target: target.target,
-    format: "esm",
-    treeShaking: true,
-    sourcemap: false,
-    minify: true,
-    metafile: true,
-  });
+  const result = await build(bundleBuildOptions(target));
   assert.deepEqual(
     findForbiddenBrowserInputs(Object.keys(result.metafile.inputs)),
     [],

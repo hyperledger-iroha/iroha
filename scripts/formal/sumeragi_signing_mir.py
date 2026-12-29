@@ -693,13 +693,13 @@ bb7:
 switchInt(move _13) -> [0: bb8, otherwise: bb49];
 bb8:
 _19 = &((*_1).34: Option<machine::Held>);
-_18 = Option::<Held>::as_ref(move _19) -> [return: bb9, unwind continue];
+_18 = Option::<machine::Held>::as_ref(move _19) -> [return: bb9, unwind continue];
 bb9:
 _21 = &_6;
 _20 = closure#1 { view: move _21 };
-_17 = Option::<&Held>::filter::<closure#1>(move _18, move _20) -> [return: bb10, unwind continue];
+_17 = Option::<&machine::Held>::filter::<closure#1>(move _18, move _20) -> [return: bb10, unwind continue];
 bb10:
-_16 = Option::<&Held>::map::<Hash32, closure#2>(move _17, const ZeroSized: closure#2) -> [return: bb11, unwind continue];
+_16 = Option::<&machine::Held>::map::<Hash32, closure#2>(move _17, const ZeroSized: closure#2) -> [return: bb11, unwind continue];
 bb11:
 _22 = discriminant(_16);
 switchInt(move _22) -> [1: bb12, 0: bb49, otherwise: bb54];
@@ -838,7 +838,7 @@ _4 = no_retag copy (_1.0: &u64);
 _3 = copy (*_4);
 _0 = {fenceOp}(copy _2, move _3);
 return;""",
-    """(_1: closure#1, _2: &&Held) -> bool
+    """(_1: closure#1, _2: &&machine::Held) -> bool
 bb0:
 _6 = no_retag copy (*_2);
 _4 = copy (((*_6).0: message::Proposal).2: u64);
@@ -854,7 +854,7 @@ _0 = const false;
 goto -> bb3;
 bb3:
 return;""",
-    """(_1: closure#2, _2: &Held) -> Hash32
+    """(_1: closure#2, _2: &machine::Held) -> Hash32
 bb0:
 _0 = copy ((*_2).1: types::Hash32);
 return;""",
@@ -926,7 +926,7 @@ def _prepare_operations(mir):
         "SafetyRecord": {"prepare": 7, "prepare_signature": 8},
         "RecordedVote": {"view": 0, "block_hash": 1, "result": 2},
         "Mine": {"prepare": 1}, "Me": {"index": 1},
-        "Held": {"p": 0, "bh": 1}, "Proposal": {"view": 2},
+        "machine::Held": {"p": 0, "bh": 1}, "Proposal": {"view": 2},
     }
     for typ, used in layout.items():
         resolved = fields(mir, typ)

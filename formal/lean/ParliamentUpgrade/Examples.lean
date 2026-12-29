@@ -67,7 +67,7 @@ def vote (v : Nat) : Attestation := ⟨1, .universal, 7, 30, 31, 7, 9, 6, v, 90 
 def votes : List Attestation := committee.map vote
 def crypto : Crypto := {
   verify := fun a => votes.contains a
-  projects := fun _ _ _ => false
+  projects := fun _ _ _ _ => false
   certified := fun _ _ => false
   ownerDigest := 51
   authorized := fun _ _ _ => false

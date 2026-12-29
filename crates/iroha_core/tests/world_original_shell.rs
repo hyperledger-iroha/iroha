@@ -225,23 +225,25 @@ fn exact_original_world_shell_allocator_refusal_and_release_in_both_modes() {
         assert_eq!(
             pinned,
             world_cell_generation_bytes() + parameter_graph,
-            "all eight funded current/undo pairs and the parameter graph they own retain their original charges while pinned"
+            "all nine funded current/undo pairs and the parameter graph they own retain their original charges while pinned"
         );
         assert_eq!(foreign.reserved_bytes(), 0);
     }
 }
 
-// These are the eight funded Cell types of the initial World; the integration
+// These are the nine funded Cell types of the initial World; the integration
 // boundary does not expose their private fields or treat their values as charges.
 fn world_cell_generation_bytes() -> usize {
     use iroha_allocation::AllocationCharge;
     use iroha_core::{
         smartcontracts::isi::sccp::anchor_record::RetainedSccpAnchors,
-        state::RetainedStateParameters, sumeragi::amx::RetainedNativeAmx,
+        state::RetainedStateParameters,
+        sumeragi::amx::{RetainedGlobalAmx, RetainedNativeAmx},
     };
     use mv::cell::Cell;
     [
         Cell::<RetainedStateParameters, AllocationCharge>::allocation_layouts(),
+        Cell::<RetainedGlobalAmx, AllocationCharge>::allocation_layouts(),
         Cell::<RetainedNativeAmx, AllocationCharge>::allocation_layouts(),
         Cell::<u64, AllocationCharge>::allocation_layouts(), // Musubi shortfall releases.
         Cell::<u64, AllocationCharge>::allocation_layouts(), // SCCP current committee.

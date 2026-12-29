@@ -52,6 +52,10 @@ impl SumeragiCommitCheckpointV1 {
     /// authenticated history. Later authority still requires separately selected local
     /// checkpoint custody or a verified boundary certificate.
     ///
+    /// The original Taira network has no readable certificate up to its last archived block.
+    /// There the record keeps the genesis epoch as identity and selects the epoch of the first
+    /// current block. `native` must come from a checkpoint above the archive.
+    ///
     /// # Errors
     /// Rejects a private root, an oversized chain label or malformed initial authority.
     pub fn from_authenticated_genesis(
@@ -90,13 +94,16 @@ impl SumeragiCommitCheckpointV1 {
         // The native owner has already admitted this exact initial roster. Its size is
         // bounded independently of the number of retained authenticated decisions.
         let initial = native.initial_epoch();
+        let selected = native
+            .taira_current_root()
+            .map_or(initial, |root| root.first_current_epoch());
         let checkpoint = Self {
-            genesis_hash: native.signed_genesis()?.hash(),
+            genesis_hash: native.restart_genesis_hash()?,
             network: initial.network_id,
             chain: native.chain_id().into(),
             instance: native.instance(),
             initial: initial.clone(),
-            selected: initial.clone(),
+            selected: selected.clone(),
         };
         checkpoint.validate_bounds_with_validation(validation)?;
         Ok(checkpoint)
@@ -258,9 +265,15 @@ impl SumeragiCommitVerifierV1 {
     /// contains no frozen election. Before crossing an activation or cancellation boundary,
     /// authenticate the earlier selecting certificate under its own incumbent epoch.
     ///
+    /// On the original Taira network an archived block can have frozen that election, and no
+    /// client can read its certificate. `native` then supplies the election from its root. Its
+    /// root is bound to the encoding boundary that the client pins.
+    ///
     /// # Errors
     /// Rejects malformed/bounded layout, a private root, or any difference in genesis,
-    /// network, chain, native instance or complete initial authority.
+    /// network, chain, native instance or complete initial authority. On the original Taira
+    /// network it also rejects an epoch that ended at or below the last archived block, and
+    /// any change of the epoch that signs the first current block.
     pub fn from_trusted_epoch_checkpoint(
         checkpoint: &SumeragiCommitCheckpointV1,
         native: &SumeragiFinalityVerifier,
@@ -292,14 +305,49 @@ impl SumeragiCommitVerifierV1 {
             matches!(
                 native.root_scope(),
                 crate::block::consensus::SumeragiRootScope::Global
-            ) && checkpoint.genesis_hash == native.signed_genesis()?.hash()
+            ) && checkpoint.genesis_hash == native.restart_genesis_hash()?
                 && checkpoint.network == native.initial_epoch().network_id
                 && checkpoint.chain == native.chain_id()
                 && checkpoint.instance == native.instance()
                 && checkpoint.initial == *native.initial_epoch(),
             "compact checkpoint differs from independently selected global genesis",
         )?;
-        Ok(Self::from_checked_epoch(checkpoint))
+        if let Some(root) = native.taira_current_root() {
+            let selected = &checkpoint.selected;
+            let last_archived = root.boundary().last_archived;
+            need(
+                selected.authorization.last_height > last_archived,
+                "compact checkpoint selects an epoch below the original Taira archive boundary",
+            )?;
+            // The boundary fixes one epoch. The record must be that one if it governs any of
+            // its heights above the archive.
+            let first_governed = selected
+                .authorization
+                .first_height
+                .max(last_archived.saturating_add(1));
+            root.check_first_current_epoch(first_governed, selected)?;
+        }
+        Ok(Self::from_checked_epoch(checkpoint).with_archived_election(native))
+    }
+
+    // The election that the archive froze for the end of the one selected epoch, if any.
+    fn with_archived_election(mut self, native: &SumeragiFinalityVerifier) -> Self {
+        let Some(root) = native.taira_current_root() else {
+            return self;
+        };
+        self.selections.extend(
+            self.epochs
+                .values()
+                .filter_map(|epoch| root.election_during(epoch))
+                .filter_map(|slot| slot.decision.schedule.boundary.as_ref())
+                .map(|boundary| {
+                    (
+                        boundary.next.authorization.epoch,
+                        boundary.preparation.clone(),
+                    )
+                }),
+        );
+        self
     }
 
     /// Genesis-rooted initial epoch of this installed compact verifier.
@@ -310,6 +358,14 @@ impl SumeragiCommitVerifierV1 {
 
     /// Restore one previously certified epoch retrieved from rollback-protected local custody.
     /// A peer-supplied checkpoint has no authority and must never be passed here.
+    ///
+    /// On the original Taira network the genesis is the same for every encoding boundary, so it
+    /// proves too little. There the record must also agree with the epochs that this reader
+    /// holds. They come from a verifier that was started at the pinned boundary: a held epoch
+    /// must be identical, and any other must begin after the first later epoch held. That
+    /// refuses an archived epoch which the root does not authenticate itself. It also refuses a
+    /// readable epoch older than the installed reader; open that one with
+    /// [`Self::from_trusted_epoch_checkpoint`].
     ///
     /// # Errors
     /// Rejects a malformed checkpoint or any disagreement with the independently installed genesis.
@@ -326,7 +382,41 @@ impl SumeragiCommitVerifierV1 {
                 && checkpoint.initial == self.initial,
             "compact checkpoint differs from installed genesis",
         )?;
-        Ok(Self::from_checked_epoch(checkpoint))
+        need(
+            self.network.as_bytes() != &pq::TAIRA_NETWORK_ID_V1
+                || self.continues_installed_epochs(&checkpoint.selected),
+            "compact checkpoint leaves the installed epochs of the original Taira network",
+        )?;
+        Ok(Self::from_checked_epoch(checkpoint).with_installed_election(self))
+    }
+
+    // An election that an archived block froze is in no block that a client can read. So a
+    // restored epoch of the original Taira network keeps the one that `installed` holds for it.
+    // Every other network fetches the earlier certificate, as before.
+    fn with_installed_election(mut self, installed: &Self) -> Self {
+        if self.network.as_bytes() == &pq::TAIRA_NETWORK_ID_V1 {
+            self.selections.extend(
+                installed
+                    .selections
+                    .iter()
+                    .filter(|(epoch, _)| self.epochs.contains_key(*epoch))
+                    .map(|(epoch, election)| (*epoch, election.clone())),
+            );
+        }
+        self
+    }
+
+    // Whether `selected` is held here already or follows the first later epoch held here.
+    fn continues_installed_epochs(&self, selected: &ValidatorEpochContextV1) -> bool {
+        if let Some(held) = self.epochs.get(&selected.authorization.epoch) {
+            return held == selected;
+        }
+        self.epochs
+            .values()
+            .find(|epoch| epoch.authorization.epoch > self.initial.authorization.epoch)
+            .is_none_or(|first| {
+                selected.authorization.first_height > first.authorization.last_height
+            })
     }
 
     fn from_checked_epoch(checkpoint: &SumeragiCommitCheckpointV1) -> Self {
@@ -351,6 +441,8 @@ impl SumeragiCommitVerifierV1 {
     }
 }
 
+#[cfg(all(test, feature = "transparent_api"))]
+mod taira_tests;
 #[cfg(all(test, feature = "transparent_api"))]
 mod tests;
 

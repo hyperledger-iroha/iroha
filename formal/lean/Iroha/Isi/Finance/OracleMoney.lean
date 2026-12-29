@@ -29,7 +29,8 @@ def moveLeg (c : Codec) (purpose : Purpose) (a : AccountId) (src dst : AssetKey)
   if let .bond _ := purpose then require (Numeric.sourceAuthority w a resolved) .unauthorized
   let p ← match purpose with
     | .penalty .. | .escrow .. => Staking.prepareRetained .withdrawal src dst q
-    | _ => Numeric.prepare a src dst q false (Numeric.existing dst.account) .payment none
+    | .bond _ => Numeric.prepare a src dst q true (Numeric.existing dst.account) .payment none
+    | .reward .. => Numeric.prepare a src dst q false (Numeric.existing dst.account) .payment none
   let m ← view
   require (!binding.isEmpty) .malformed
   let call ← expect (m.fam.callHash.orElse (fun _ =>
@@ -41,7 +42,7 @@ def moveLeg (c : Codec) (purpose : Purpose) (a : AccountId) (src dst : AssetKey)
   Transcript.wrap Numeric.transcriptLens Numeric.maintenanceLens a call [p.toTranscript] apply
 
 theorem moveLeg_within (c purpose a src dst q) : (moveLeg c purpose a src dst q).Within Effects.transfers := by
-  have hp := Numeric.prepare_within Effects.transfers rfl rfl a src dst q false
+  have hp (user : Bool) := Numeric.prepare_within Effects.transfers rfl rfl a src dst q user
     (Numeric.existing dst.account) .payment none (Numeric.read_within _ _)
   cases purpose <;> unfold moveLeg <;>
     effects [hp, readResult_within, Staking.prepareRetained_within,

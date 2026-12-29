@@ -123,7 +123,7 @@ def actionGuards (c : Crypto) (k : Keys) (index : List Nat) (m : Admin) (s : Sta
         decide ((noticeFor m.policy cs).blocks ≤ cs.effective - s.height), .policy),
      ((s.records cs.id).isNone, .alreadyExists), (provenanceMet k m.policy cs prov, .verification),
      (index.all (fun i => (s.records i).all (fun r => r.status != .scheduled || ownRoot m r.changeSet)), .policy),
-     (c.projects s.selection (due s index cs.effective) cs, .policy),
+     (c.projects .committed s.selection (due s index cs.effective) cs, .policy),
      (validWindow cs.effective (if cs.spartan then 1 else m.policy.window), .policy)]
   | .cancel id =>
     [((s.records id).isSome, .notFound),

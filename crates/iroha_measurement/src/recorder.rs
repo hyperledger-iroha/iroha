@@ -88,29 +88,15 @@ pub enum DeclaredClass {
 impl DeclaredClass {
     /// Classification and provenance kind written into the record.
     pub const fn schema_pair(self) -> (Classification, ProvenanceKind) {
-        match self {
-            Self::Projection => (Classification::Projection, ProvenanceKind::ModelProjection),
-            Self::EngineeringTarget => (
-                Classification::EngineeringTarget,
-                ProvenanceKind::PlanTarget,
-            ),
-            Self::ConsensusBoundFromProtocolConstant => (
-                Classification::DeterministicConsensusBound,
-                ProvenanceKind::ProtocolConstant,
-            ),
-            Self::ConsensusBoundFromCommittedState => (
-                Classification::DeterministicConsensusBound,
-                ProvenanceKind::CommittedState,
-            ),
-            Self::LocalConfiguration => (
-                Classification::LocalScheduling,
-                ProvenanceKind::LocalConfiguration,
-            ),
-            Self::OperatingSystemLimit => (
-                Classification::LocalScheduling,
-                ProvenanceKind::OperatingSystem,
-            ),
-        }
+        let kind = match self {
+            Self::Projection => ProvenanceKind::ModelProjection,
+            Self::EngineeringTarget => ProvenanceKind::PlanTarget,
+            Self::ConsensusBoundFromProtocolConstant => ProvenanceKind::ProtocolConstant,
+            Self::ConsensusBoundFromCommittedState => ProvenanceKind::CommittedState,
+            Self::LocalConfiguration => ProvenanceKind::LocalConfiguration,
+            Self::OperatingSystemLimit => ProvenanceKind::OperatingSystem,
+        };
+        (kind.classification(), kind)
     }
 }
 

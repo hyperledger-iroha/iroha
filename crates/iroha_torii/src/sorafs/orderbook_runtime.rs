@@ -2367,15 +2367,24 @@ mod tests {
         assert_eq!(app.query_fanout_inflight.available_bytes(), available);
     }
     #[tokio::test]
-    async fn an_orderbook_governance_has_not_activated_is_no_failure() {
-        let empty = crate::mk_app_state_for_tests();
+    async fn an_orderbook_without_a_finalized_tip_is_unavailable() {
+        let app = crate::mk_app_state_for_tests();
         assert_eq!(
-            refresh_sorafs_orderbook_finalized_telemetry(&empty, &mut Default::default()),
+            refresh_sorafs_orderbook_finalized_telemetry(&app, &mut Default::default()),
             Err(SorafsOrderbookFinalizedTelemetryErrorV1::FinalizedViewUnavailable)
         );
-        drop(empty);
-        // Only an authenticated tip can distinguish an inactive policy from missing finality.
+        let policy = app.sorafs_node.config().orderbook_worker_policy();
+        assert!(matches!(
+            generated_orderbook_operation_in_one_finalized_view(&app, policy),
+            Err(())
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_orderbook_governance_has_not_activated_is_no_failure() {
         let app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
+        // Only an authenticated tip can distinguish an inactive policy from missing finality.
+        assert!(orderbook_finalized_tip_from_view(&app.state.view()).is_some());
         assert!(!orderbook_is_activated(&app.state.view()).unwrap());
         assert_eq!(
             refresh_sorafs_orderbook_finalized_telemetry(&app, &mut Default::default()),

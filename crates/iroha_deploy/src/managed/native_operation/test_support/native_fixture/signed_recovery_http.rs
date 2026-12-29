@@ -2,7 +2,6 @@
 //! These finite component transports never provide signing or finality acceptance substitutes.
 
 use super::*;
-use iroha_core::state::WorldReadOnly as _;
 use iroha_data_model::query::{
     CommittedTransaction, CommittedTxFilters, Query, QueryWithParams,
     dsl::{CompoundPredicate, SelectorTuple},

@@ -13,7 +13,7 @@ def dst (l : Leg) : AssetKey := ⟨l.dst,l.asset,.global⟩
 
 def funding (a : AccountId) (l : Leg) : Prog Numeric.State Numeric.Plan := do
   let _ ← Numeric.read fun w => Numeric.resolvedOwner w a (src l)
-  Numeric.prepare a (src l) (dst l) l.amount false (Numeric.existing l.dst) .payment none
+  Numeric.prepare a (src l) (dst l) l.amount true (Numeric.existing l.dst) .payment none
 
 def retained (a : AccountId) (l : Leg) : Prog Numeric.State Locks.Batch.TypedPlan := do
   let p ← EscrowNumeric.prepare .custody a (src l) (dst l) l.amount

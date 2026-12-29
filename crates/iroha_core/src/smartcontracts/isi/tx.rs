@@ -11,7 +11,9 @@ use iroha_data_model::{
     block::{BlockHeader, SignedBlock},
     kaigi::KaigiId,
     query::{
-        CommittedTransaction, CommittedTxFilters, dsl::CompoundPredicate, error::QueryExecutionFail,
+        CommittedTransaction, CommittedTxFilters,
+        dsl::{CommittedTxPredicate, CompoundPredicate},
+        error::QueryExecutionFail,
     },
     transaction::signed::TransactionEntrypoint,
 };
@@ -414,6 +416,7 @@ fn admit_finalized_execution_read(
     if max_work == 0 || max_bytes == 0 {
         return Err(QueryExecutionFail::GasBudgetExceeded.into());
     }
+    kura.require_readable(height)?;
     let height_u64 =
         u64::try_from(height.get()).map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
     if hashes.hash_at(height.get() - 1).copied() != Some(expected_hash) {
@@ -1305,6 +1308,10 @@ pub(crate) fn visit_committed_transactions(
         TransactionHistoryCursor,
     ) -> Result<ControlFlow<()>, QueryExecutionFail>,
 ) -> Result<bool, QueryExecutionFail> {
+    // The first page answers for every later page: what is archived never changes.
+    if resume.is_none() {
+        require_readable_names(state_ro, filter)?;
+    }
     walk_committed_transactions(
         state_ro,
         filter,
@@ -1315,6 +1322,127 @@ pub(crate) fn visit_committed_transactions(
         |transaction, matches, visit, _block| visitor(transaction, matches, visit.next),
     )
     .map_err(crate::smartcontracts::isi::query::history_transport_error)
+}
+/// Never answer an exact question about an archived block or transaction by leaving it out.
+///
+/// CONSENSUS RULE CHANGE, only on a network with the signed Taira boundary: a filter that asks
+/// for the exact hash of an archived block or transaction, alone or inside any other condition,
+/// is refused, and the text names its height. A hash that is not committed, or not yet, is left
+/// out as on every network, so a contract that asks for it gets an empty list and no trap.
+/// The constant false filter is refused too: it stands for a filter whose hashes are lost.
+/// The answer depends only on the filter, the boundary and the committed blocks before it.
+fn require_readable_names(
+    state_ro: &impl StateReadOnly,
+    filter: &CompoundPredicate<CommittedTransaction>,
+) -> Result<(), QueryExecutionFail> {
+    let kura = state_ro.kura();
+    let readable = kura.first_readable_height();
+    if readable == NonZeroUsize::MIN {
+        return Ok(());
+    }
+    let mut names = NamedHashes::default();
+    if let Some(predicate) = filter.committed_tx_predicate() {
+        if matches!(predicate, CommittedTxPredicate::Const(false)) {
+            // The query library sends this in place of a filter that it cannot carry, such as a
+            // list with more than 1,024 hashes or with the same hash twice.
+            return Err(QueryExecutionFail::Conversion(format!(
+                "the filter is constant false, which replaces a filter that is too large or not valid; history starts at block {readable}, so an empty answer could hide an archived transaction"
+            )));
+        }
+        names.collect(predicate, true);
+    }
+    if !names.blocks.is_empty()
+        && let Some(height) = state_ro
+            .block_hashes()
+            .iter()
+            .take(readable.get() - 1)
+            .position(|hash| names.blocks.contains(hash))
+            .and_then(|index| NonZeroUsize::new(index + 1))
+    {
+        kura.require_readable(height)?;
+    }
+    // The set is ordered, so every node names the same hash of a filter with several.
+    for hash in &names.transactions {
+        if let Some(height) = state_ro.archived_transaction_height(hash) {
+            return Err(QueryExecutionFail::Conversion(format!(
+                "transaction {hash} was committed at height {height}, before the cut, and is archived; do not send it again; history starts at block {readable}, so this node cannot tell whether it succeeded: ask the network's archive for the result"
+            )));
+        }
+    }
+    Ok(())
+}
+/// Exact hashes that a transaction filter asks for.
+#[derive(Default)]
+struct NamedHashes {
+    transactions: BTreeSet<HashOf<TransactionEntrypoint>>,
+    blocks: BTreeSet<HashOf<BlockHeader>>,
+}
+impl NamedHashes {
+    /// Collect every hash whose rows `predicate` selects, or excludes if `selects` is false.
+    ///
+    /// A filter that only excludes a hash asks nothing about it, and `Not` turns one into the
+    /// other. The match has no wildcard: a new kind of condition must be sorted here first.
+    fn collect(&mut self, predicate: &CommittedTxPredicate, selects: bool) {
+        match predicate {
+            CommittedTxPredicate::And(children) | CommittedTxPredicate::Or(children) => {
+                for child in children {
+                    self.collect(child, selects);
+                }
+            }
+            CommittedTxPredicate::Not(child) => self.collect(child, !selects),
+            CommittedTxPredicate::EntryEq(hash) => {
+                self.transactions.extend(selects.then_some(*hash));
+            }
+            CommittedTxPredicate::EntryNe(hash) => {
+                self.transactions.extend((!selects).then_some(*hash));
+            }
+            CommittedTxPredicate::EntryIn(hashes) => {
+                self.transactions.extend(hashes.iter().filter(|_| selects));
+            }
+            CommittedTxPredicate::EntryNin(hashes) => {
+                self.transactions.extend(hashes.iter().filter(|_| !selects));
+            }
+            CommittedTxPredicate::BlockEq(hash) => {
+                self.blocks.extend(selects.then_some(*hash));
+            }
+            CommittedTxPredicate::BlockNe(hash) => {
+                self.blocks.extend((!selects).then_some(*hash));
+            }
+            CommittedTxPredicate::BlockIn(hashes) => {
+                self.blocks.extend(hashes.iter().filter(|_| selects));
+            }
+            CommittedTxPredicate::BlockNin(hashes) => {
+                self.blocks.extend(hashes.iter().filter(|_| !selects));
+            }
+            CommittedTxPredicate::BlockExists(_)
+            | CommittedTxPredicate::AuthorityEq(_)
+            | CommittedTxPredicate::AuthorityNe(_)
+            | CommittedTxPredicate::AuthorityIn(_)
+            | CommittedTxPredicate::AuthorityNin(_)
+            | CommittedTxPredicate::AuthorityExists(_)
+            | CommittedTxPredicate::TsEq(_)
+            | CommittedTxPredicate::TsLt(_)
+            | CommittedTxPredicate::TsLte(_)
+            | CommittedTxPredicate::TsGt(_)
+            | CommittedTxPredicate::TsGte(_)
+            | CommittedTxPredicate::TsIn(_)
+            | CommittedTxPredicate::TsNin(_)
+            | CommittedTxPredicate::TsExists(_)
+            | CommittedTxPredicate::EntryExists(_)
+            | CommittedTxPredicate::ResultEq(_)
+            | CommittedTxPredicate::ResultNe(_)
+            | CommittedTxPredicate::ResultIn(_)
+            | CommittedTxPredicate::ResultNin(_)
+            | CommittedTxPredicate::ResultExists(_)
+            | CommittedTxPredicate::MetadataEq { .. }
+            | CommittedTxPredicate::MetadataNe { .. }
+            | CommittedTxPredicate::MetadataIn { .. }
+            | CommittedTxPredicate::MetadataNin { .. }
+            | CommittedTxPredicate::MetadataExists { .. }
+            | CommittedTxPredicate::MetadataIsNull { .. }
+            | CommittedTxPredicate::Const(_) => {}
+        }
+    }
 }
 /// Where a history walk authenticates its first block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1464,10 +1592,13 @@ fn walk_committed_transaction_carriers(
         };
         (*first, *last)
     } else {
-        let Some(last) = NonZeroUsize::new(maximum_height) else {
+        // CONSENSUS RULE CHANGE: a general walk ends at the first block this release can read.
+        // The limit is 1 on every network without the signed Taira boundary.
+        let readable = state_ro.kura().first_readable_height();
+        let Some(last) = NonZeroUsize::new(maximum_height).filter(|last| *last >= readable) else {
             return Ok(true);
         };
-        (NonZeroUsize::MIN, last)
+        (readable, last)
     };
     // This query-owned callback returns semantic query outcomes, including its query
     // work limit. Declare that at the source bridge rather than inferring locality from
