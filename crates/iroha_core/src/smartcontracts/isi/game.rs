@@ -2822,6 +2822,7 @@ mod tests {
                 .execute(&relayer, &mut st)
                 .unwrap_err();
             assert!(error.to_string().contains("commitment is stale"), "{error}");
+            assert_eq!(get(&st, &session.session_id).unwrap(), session);
         }
         let message = game_input_message_hash_v1(&session.network_id, &input);
         for wrong in [key(0), stock_key(1), stock_key(32)] {
@@ -4812,6 +4813,7 @@ mod tests {
                 .execute(&relayer, &mut st)
                 .unwrap_err();
             assert!(error.to_string().contains("reveal is stale"), "{error}");
+            assert_eq!(get(&st, &session.session_id).unwrap(), session);
         }
         let mut substituted = reveal.clone();
         substituted.payload[0] = 2;

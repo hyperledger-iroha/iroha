@@ -29322,16 +29322,6 @@
         }
       },
       {
-        "path": "crates/iroha_torii/src/routing/collection_sources.rs",
-        "reason": "Read-only history queries reserve the smaller of the route body allowance and 64 KiB from the existing allocation budget for the page and its continuation. This partitions the query budget without changing transaction admission, block validation or the response cap.",
-        "symbols": [
-          "HISTORY_CONTINUATION_RESERVE"
-        ],
-        "exprs": {
-          "HISTORY_CONTINUATION_RESERVE": "64 * 1024"
-        }
-      },
-      {
         "path": "crates/iroha_sccp/src/api/evidence.rs",
         "reason": "Product-specific read-only forgery evidence page size: at most 64 records per response. This bounds one query projection, never offence validity, penalty execution or retained-history authority.",
         "symbols": [
@@ -29753,6 +29743,16 @@
           "PUBLISH_EVERY_BLOCKS": "64",
           "MAX_ROWS": "500_000",
           "PAGE_EXAMINED_ROWS": "20_000"
+        }
+      },
+      {
+        "path": "crates/iroha_torii/src/routing/collection_sources.rs",
+        "reason": "Torii reserves the smaller of 64 KiB and the source frame budget when reading transaction history so a short page can carry a continuation cursor. The original request still pays the actual response and cursor costs. This local read budget has no effect on transaction, block or proof validity.",
+        "symbols": [
+          "HISTORY_CONTINUATION_RESERVE"
+        ],
+        "exprs": {
+          "HISTORY_CONTINUATION_RESERVE": "64 * 1024"
         }
       },
       {

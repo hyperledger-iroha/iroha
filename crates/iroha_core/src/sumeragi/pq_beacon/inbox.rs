@@ -39,6 +39,8 @@ struct Progress {
     through: u64,
     freeze: Option<NativeFinalityAtHeightV1>,
     pulse: Option<NativeFinalityAtHeightV1>,
+    #[cfg(test)]
+    batch_cap: NonZeroU16,
 }
 
 /// Original public directory owners for isolated native replay. Never share
@@ -84,6 +86,8 @@ impl Progress {
             through: 0,
             freeze: None,
             pulse: None,
+            #[cfg(test)]
+            batch_cap: NonZeroU16::MAX,
         }
     }
 
@@ -93,12 +97,10 @@ impl Progress {
         target: u64,
         read_only: bool,
     ) -> io::Result<Option<NativeFinalityAtHeightV1>> {
-        self.advance_in_batches(
-            view,
-            target,
-            read_only,
-            NonZeroU16::new(64).expect("nonzero"),
-        )
+        let steps = NonZeroU16::new(64).expect("nonzero");
+        #[cfg(test)]
+        let steps = steps.min(self.batch_cap);
+        self.advance_in_batches(view, target, read_only, steps)
     }
 
     fn advance_in_batches(
@@ -255,6 +257,12 @@ impl Inbox {
             wanted: Mutex::new(None),
             progress: Mutex::new(Progress::new()),
         }
+    }
+
+    /// Exercise cold replay across multiple cursor batches on a short certified chain.
+    #[cfg(test)]
+    pub(super) fn cap_batch_for_test(&self, steps: NonZeroU16) {
+        self.progress.lock().batch_cap = steps;
     }
 
     pub(super) fn wanted(&self, height: u64) -> Option<ControlWitness> {

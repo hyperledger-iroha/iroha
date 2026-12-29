@@ -593,7 +593,6 @@ NONSHIPPING_EXPLICIT_OPT_IN_DEPENDENCY_ALLOWLIST: tuple[
 # whose consumer feature is not such an opt-in is refused.
 EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("iroha", "test-fixtures", "iroha_data_model/test-fixtures"),
-    # Only the unpublished offline cut tool selects this source. Remove with the import.
     ("iroha_adoption_import", "cut-run", "iroha_core/taira-cut"),
     ("iroha_cli", "cli_integration_harness", "iroha_cli_lib/cli_integration_harness"),
     ("iroha_config", "sm-ffi-openssl", "iroha_crypto/sm-ffi-openssl"),
@@ -655,6 +654,8 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
 EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("integration_tests", "atomic-private-settlement-release", "iroha/test-network-private-settlement-evidence"),
     ("integration_tests", "fault_injection", "iroha_data_model/fault_injection"),
+    # The opt-in Taira campaign exercises the typed Kaigi SDK against two real relays.
+    ("integration_tests", "privacy-release-evidence", "iroha/kaigi-soranet"),
     ("iroha_musubi_service", "tls-native", "iroha/tls-native"),
     ("iroha_musubi_service", "tls-native-vendored", "iroha/tls-native-vendored"),
     ("iroha_musubi_service", "tls-rustls-webpki-roots", "iroha/tls-rustls-webpki-roots"),
@@ -1086,6 +1087,42 @@ def _check_mandatory_daemon_cuda(document: dict[str, Any], manifest_path: Path) 
     return []
 
 
+def _check_ed25519_backends(document: dict[str, Any], manifest_path: Path) -> list[str]:
+    # The feature is portable. Cargo resolves Graviola only on its supported
+    # architectures, and the Dalek fallback is available even with defaults off.
+    native = 'target.cfg(any(target_arch = "aarch64", target_arch = "x86_64")).dependencies'
+    expected = {
+        "graviola": (native, True, set()),
+        "ed25519-dalek": ("dependencies", False, {"alloc", "rand_core", "zeroize"}),
+        "curve25519-dalek": ("dependencies", False, set()),
+    }
+    errors = []
+    for name, (section, optional, required_features) in expected.items():
+        declarations = [
+            (scope, alias, dependency)
+            for scope, table in _dependency_tables(document)
+            for alias, dependency in table.items()
+            if alias == name or (isinstance(dependency, dict) and dependency.get("package") == name)
+        ]
+        if len(declarations) == 1:
+            scope, alias, spec = declarations[0]
+            if (
+                (scope, alias) == (section, name)
+                and isinstance(spec, dict)
+                and spec.get("package", name) == name
+                and spec.get("optional", False) is optional
+                and spec.get("default-features") is False
+                and isinstance(spec.get("features", []), list)
+                and all(feature in spec.get("features", []) for feature in required_features)
+            ):
+                continue
+        errors.append(
+            f"{manifest_path}: Ed25519 backend `{name}` must appear only in `{section}` "
+            f"with optional={optional}, default features disabled, and required features {sorted(required_features)}"
+        )
+    return errors
+
+
 def _check_expected_features(
     document: dict[str, Any], manifest_path: Path
 ) -> list[str]:
@@ -1100,6 +1137,8 @@ def _check_expected_features(
     )
     if package_name == "irohad_lib":
         errors.extend(_check_mandatory_daemon_cuda(document, manifest_path))
+    if package_name == "iroha_crypto":
+        errors.extend(_check_ed25519_backends(document, manifest_path))
     if package_name == "iroha_data_model":
         errors.extend(
             _check_mandatory_dependencies(

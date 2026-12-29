@@ -578,12 +578,12 @@ def reread (completed : Bool) : Outcome :=
 theorem reread_iff (b) : reread b = .accepted ↔ b = true := by cases b <;> decide
 
 /-- Reading the currency pin remains mandatory on the global root at a
-zero price. If only the global XOR balance is short, the executor can try
-`swap_output::eligible`. A singleton transfer cannot qualify. After checking
-the fee intent and gas limit, `qualify` calls `resolve`, whose `ContractCall`
-check rejects the transfer before any swap-specific state read. `eligible`
-maps that rejection to no reservation, so the ordinary insufficient-balance
-result still applies. -/
+zero price. If the global XOR balance is short, the executor can try
+`swap_output::eligible`. A singleton transfer cannot use swap proceeds.
+After checking the fee intent and gas limit, `qualify` calls `resolve`,
+which requires a `ContractCall` before reading swap-specific State.
+For a transfer, `eligible` maps the rejection to no reservation, so the
+ordinary insufficient-balance result still applies. -/
 def evaluate (c : Context) (tx : Signed) (p : Policy) (scope : Option UInt64) : Outcome :=
   require (schedule c p scope) ▷ reread c.exemptionScopeRead ▷ claim c tx p scope ▷
   reread c.quoteScopeRead ▷
