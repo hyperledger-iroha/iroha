@@ -1,0 +1,214 @@
+--- a/src/recursive/whole/gap/boundary.rs
++++ b/src/recursive/whole/gap/boundary.rs
+@@ -144,4 +144,5 @@
+         pw: &mut PartialWitness<F>,
+         expected: &mut Vec<F>,
++        trace: &mut Vec<Target>,
+         public: &[Target; P],
+         source: &[Target; 8],
+@@ -163,5 +164,5 @@
+             pw.set_target(id, limb)?;
+             fs.observe_element(id);
+-            b.register_public_input(id);
++            trace.push(id);
+             expected.push(limb);
+         }
+@@ -195,5 +196,5 @@
+                 .chain([(target, self.targets[i])])
+             {
+-                b.register_public_inputs(&wire.0);
++                trace.extend(wire.0);
+                 expected.extend(value.0);
+             }
+--- a/src/recursive/whole/known.rs
++++ b/src/recursive/whole/known.rs
+@@ -149,4 +149,7 @@
+     let mut last = b.zero_extension();
+     let selectors = from_fn(|k| {
++        if k >= g.kinds.len() {
++            return b.zero_extension();
++        }
+         let begin = offset;
+         while offset < g.rows.len() && g.rows[offset].k == k {
+--- a/src/recursive/whole/measure.rs
++++ b/src/recursive/whole/measure.rs
+@@ -216,4 +216,6 @@
+ #[path = "stride.rs"]
+ mod stride;
++#[path = "successor.rs"]
++mod successor;
+ // G_i[0..2] come from the previous fold. G_i[2..4] are the next
+ // two compiled roots. Constrain precisely the 18 minors checked by
+@@ -287,4 +289,12 @@
+     )?;
+     let mut expected = child.to_vec();
++    let mut trace = Vec::new();
++    let register = |b: &mut B, trace: &mut Vec<Target>, ts: &[Target]| {
++        if boundary {
++            trace.extend_from_slice(ts);
++        } else {
++            b.register_public_inputs(ts);
++        }
++    };
+     let transition = b.num_gates();
+     for (parent, c) in parents.into_iter().zip(captures) {
+@@ -303,10 +313,10 @@
+         }
+         vars.assign(&mut pw, c, &v)?;
+-        b.register_public_inputs(&vars.public);
+-        b.register_public_inputs(&vars.digest);
++        register(&mut b, &mut trace, &vars.public);
++        register(&mut b, &mut trace, &vars.digest);
+         for x in vars.rounds.iter().flatten().chain(&vars.wires) {
+-            b.register_public_inputs(&x.0);
+-        }
+-        b.register_public_inputs(&out.0);
++            register(&mut b, &mut trace, &x.0);
++        }
++        register(&mut b, &mut trace, &out.0);
+         expected.extend_from_slice(&c.public);
+         expected.extend(c.tape.digest);
+@@ -322,5 +332,5 @@
+             .chain([&value])
+         {
+-            b.register_public_inputs(&x.0);
++            register(&mut b, &mut trace, &x.0);
+         }
+         for x in c
+@@ -339,4 +349,5 @@
+                 &mut pw,
+                 &mut expected,
++                &mut trace,
+                 &vars.public,
+                 &vars.digest,
+@@ -355,4 +366,7 @@
+             )?;
+         }
++    }
++    if boundary {
++        return successor::prove(b, pw, &trace, &expected);
+     }
+     let gates = b.num_gates();
+--- a/src/recursive/whole/monomial.rs
++++ b/src/recursive/whole/monomial.rs
+@@ -135,5 +135,5 @@
+     }
+     let mut p = Program {
+-        base: [0; 3],
++        base: None,
+         roots: [[0; BUCKETS]; 2],
+         code: Vec::new(),
+--- a/src/recursive/whole/project.rs
++++ b/src/recursive/whole/project.rs
+@@ -69,5 +69,5 @@
+ }
+ pub(super) struct Program {
+-    base: [usize; 3],
++    base: Option<[usize; 3]>,
+     code: Vec<Op>,
+     roots: [[Id; BUCKETS]; 2],
+@@ -131,7 +131,6 @@
+         out
+     }
+-    fn compile(g: &Plan, lead: usize) -> Result<Self> {
++    fn compile(g: &Plan, lead: usize, base: Option<[usize; 3]>) -> Result<Self> {
+         ensure!(g.private.len() + 2 * MASKS == M);
+-        let base = bases(&g.kinds, &g.rows)?;
+         let mut p = Self {
+             base,
+@@ -177,10 +176,15 @@
+         for (i, row) in g.rows.iter().enumerate() {
+             let high = pack(i << AXES);
+-            let block = base.iter().position(|&a| (a..a + TRIPLES).contains(&i));
++            let block = base.and_then(|starts| {
++                starts
++                    .iter()
++                    .position(|&a| (a..a + TRIPLES).contains(&i))
++                    .map(|phase| (phase, starts[phase]))
++            });
+             for (j, &id) in row.src.iter().enumerate() {
+-                if let Some(phase) = block
++                if let Some((phase, first)) = block
+                     && let Some(s) = stride::slot(phase, j, true)
+                 {
+-                    let proposed = pack_addr(stride::address(i - base[phase], s));
++                    let proposed = pack_addr(stride::address(i - first, s));
+                     if id < PUB && code[id as usize] == proposed {
+                         matches += 1;
+@@ -251,5 +255,7 @@
+             values.push(x);
+         }
+-        let common = stride::native(self.base, &r, &v.point, &gamma, true);
++        let common = self.base.map_or([E::ZERO; BUCKETS], |base| {
++            stride::native(base, &r, &v.point, &gamma, true)
++        });
+         let roots = from_fn(|j| {
+             scale[depth(j)]
+@@ -271,5 +277,7 @@
+     ) -> [X; BUCKETS] {
+         let start = b.num_gates();
+-        let common = stride::circuit(b, self.base, r, z, gamma, true);
++        let common = self.base.map_or([b.zero_extension(); BUCKETS], |base| {
++            stride::circuit(b, base, r, z, gamma, true)
++        });
+         let stride = b.num_gates() - start;
+         let one = b.one_extension();
+@@ -325,4 +333,28 @@
+     }
+ }
++// Compile directly from the actual next circuit, without assuming a
++// template run for any gate family. Recheck every public root against
++// the independently folded dense matrix before synthesis.
++pub(super) fn next(g: &Plan, c: &Capture) -> Result<Program> {
++    let q = g.query(&c.public, &c.tape)?;
++    let v = point::reduce(&c.public, &c.tape, &q, &c.messages)?;
++    let mut best = None;
++    for lead in [0, 3, 4, 5, 6, 7, 8, 10, 13, 18] {
++        let p = Program::compile(g, lead, None)?;
++        if best
++            .as_ref()
++            .is_none_or(|old: &Program| old.code.len() > p.code.len())
++        {
++            best = Some(p);
++        }
++    }
++    let p = best.expect("nonempty order list");
++    p.evaluate(c, &q, &v)?;
++    eprintln!(
++        "successor_projection dense_roots={BUCKETS} operations={}",
++        p.code.len()
++    );
++    Ok(p)
++}
+ pub(super) fn check(g: &Plan, captures: [&Capture; 2]) -> Result<Program> {
+     // These are public circuit indices. No witness, challenge or digest
+@@ -330,5 +362,5 @@
+     let mut best = None;
+     for lead in [0, 3, 4, 5, 6, 7, 8, 10, 13, 18] {
+-        let p = Program::compile(g, lead)?;
++        let p = Program::compile(g, lead, Some(bases(&g.kinds, &g.rows)?))?;
+         if best
+             .as_ref()
+--- a/src/recursive/whole.rs
++++ b/src/recursive/whole.rs
+@@ -78,4 +78,10 @@
+ impl Plan {
+     pub(super) fn compile(b: &B) -> Result<Self> {
++        let mut plan = Self::routed(b)?;
++        ensure!(plan.kinds.len() == K);
++        alignment::align(&plan.kinds, &mut plan.rows, &mut plan.private)?;
++        Ok(plan)
++    }
++    fn routed(b: &B) -> Result<Self> {
+         let v = b.formal_export_view();
+         ensure!(
+@@ -186,8 +192,7 @@
+             rows.push(row);
+         }
+-        ensure!(kinds.len() == K);
++        ensure!(!kinds.is_empty() && kinds.len() <= K);
+         // Group equal selectors. Permutation changes only the public row order.
+         rows.sort_by_key(|row| row.k);
+-        alignment::align(&kinds, &mut rows, &mut private)?;
+         Ok(Self {
+             kinds,

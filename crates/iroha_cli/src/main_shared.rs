@@ -6490,6 +6490,15 @@ mod trigger {
         /// List trigger IDs
         #[command(subcommand)]
         List(List),
+        /// Export all registered triggers as a JSON array of canonical base64 frames
+        Export {
+            /// Page size for the signed stored query. All pages are required.
+            #[arg(long, default_value_t = iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)]
+            fetch_size: NonZeroU64,
+            /// Reject a total different from the independently verified registration count
+            #[arg(long)]
+            expected_count: Option<u64>,
+        },
         /// Retrieve details of a specific trigger
         Get(Id),
         /// Register a trigger
@@ -6520,6 +6529,22 @@ mod trigger {
             use self::Command::*;
             match self {
                 List(cmd) => cmd.run(context),
+                Export {
+                    fetch_size,
+                    expected_count,
+                } => {
+                    if context.output_format() != CliOutputFormat::Json || context.json_lines() {
+                        eyre::bail!("trigger export requires --output-format json");
+                    }
+                    let triggers = context
+                        .client_from_config()?
+                        .query_registered_triggers(fetch_size)?;
+                    if expected_count.is_some_and(|count| count != triggers.len() as u64) {
+                        eyre::bail!("trigger export does not match --expected-count");
+                    }
+                    // Trigger's Norito JSON representation is its entire canonical frame.
+                    context.print_data(&triggers)
+                }
                 Get(args) => {
                     let client = context.client_from_config()?;
                     let entry: Trigger = client
