@@ -173,10 +173,20 @@ async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
         } else {
             CollectionTarget::AccountTransactions(sender)
         };
+        // Telemetry builds its own World. Only the history reader should spend
+        // the request's decode budget, including the one-byte refusal below.
+        let telemetry = MaybeTelemetry::for_tests();
+        let visibility = DataspaceReadVisibility::all_for_tests();
         let read = |owner: &Owner, query| {
-            owner.physical_scope(|| {
-                futures::FutureExt::now_or_never(page(store.state(), &target, query)).unwrap()
-            })
+            let result = execute_collection_local(
+                None,
+                store.state(),
+                &target,
+                query,
+                &telemetry,
+                &visibility,
+            );
+            owner.physical_scope(|| futures::FutureExt::now_or_never(result).unwrap())
         };
         let measured = Owner::for_test();
         let exact = read(
