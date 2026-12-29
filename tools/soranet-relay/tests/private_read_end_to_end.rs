@@ -204,9 +204,17 @@ impl Site {
         let (name, port) = (relay.name, relay.port);
         self.object.store(&self.root.join(format!("{name}.pins")));
         let issuer = |key: &str| {
-            let key = self.read(&format!("issuer/issuer_{key}_public.hex"));
+            let path = self
+                .root
+                .join("issuer")
+                .join(format!("issuer_{key}_public.hex"));
+            let key = std::fs::read(path).unwrap();
             String::from_utf8(key).unwrap().trim().to_owned()
         };
+        let bundle = self
+            .root
+            .join("first.certificates")
+            .join(format!("{name}.src.cbor"));
         let digest = hex::encode(compute_snapshot_digest(&self.read(&self.first)));
         self.write_json(
             &format!("{name}.config.json"),
@@ -222,7 +230,7 @@ impl Site {
                     "descriptor_commit_hex":
                         (self.public_identity(name)["descriptor_commit_hex"].clone()),
                     "certificate": {
-                        "bundle_path": (self.path(&format!("first.certificates/{name}.src.cbor"))),
+                        "bundle_path": (bundle.to_str().unwrap()),
                         "issuer_ed25519_hex": (issuer("ed25519")),
                         "issuer_mldsa_hex": (issuer("mldsa"))
                     }
@@ -280,7 +288,7 @@ impl Site {
             &request,
             &json!({ "valid_for_secs": 3600, "relays": relays }),
         );
-        let certificates = self.path(&format!("{tag}.certificates"));
+        let certificates = self.root.join(format!("{tag}.certificates"));
         directory(&[
             "issue",
             "--config",
@@ -288,13 +296,13 @@ impl Site {
             "--issuer-keys",
             &self.path(issuer),
             "--out-dir",
-            &certificates,
+            certificates.to_str().unwrap(),
         ]);
         let snapshot = format!("{tag}.snapshot");
         directory(&[
             "build",
             "--config",
-            &format!("{certificates}/build.json"),
+            certificates.join("build.json").to_str().unwrap(),
             "--out",
             &self.path(&snapshot),
         ]);
@@ -613,7 +621,7 @@ async fn reads_survive_a_rotation_a_revocation_and_a_restart() {
 
     // A restarted relay continues with its spent tickets, or not at all.
     let name = site.relay(next).name;
-    let ledger = site.root.join(format!("{name}.state/tickets.nrt"));
+    let ledger = site.root.join(format!("{name}.state")).join("tickets.nrt");
     let spent = std::fs::read(&ledger).unwrap();
     std::fs::remove_file(&ledger).unwrap();
     let refused = site.relay(next).start().unwrap_err();

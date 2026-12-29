@@ -821,8 +821,13 @@ mod tests {
         block.insert::<AxtAnchoredSpendV1>(Metadata::Struct(spend));
         assert!(wire_root_defects(&block).is_empty());
         let abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
+        let without = hash_with_certified_result_framing(&[&block, &consensus, &execution], abi);
+        eprintln!(
+            "wire_without_spend_source_evidence={}",
+            hex::encode(without)
+        );
         assert_ne!(
-            hash_with_certified_result_framing(&[&block, &consensus, &execution], abi),
+            without,
             wire_schema_hash(),
             "removing the evidence must change the signed block schema"
         );

@@ -981,7 +981,7 @@ fn global_amx_constructor_readmits_both_shells_without_copying_immutable_graphs(
     world.sumeragi_amx = CellInitialization::try_reserve(&foreign)
         .unwrap()
         .initialize(original.clone(), Some(original.clone()));
-    let prior: *const RetainedGlobalAmx = world.sumeragi_amx.view().get();
+    let prior = std::ptr::from_ref(world.sumeragi_amx.view().get());
     assert!(admit_world_state(&mut world, &foreign).is_err());
     let pair_bytes = CellInitialization::<RetainedGlobalAmx>::allocation_layouts()
         .into_iter()

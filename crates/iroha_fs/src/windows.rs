@@ -341,7 +341,15 @@ pub fn with_owner_security_attributes<R>(
 /// Validate the complete ACL and report whether the effective user owns the object.
 /// Only trusted system owners can return `Ok(false)`.
 fn validate_acl(file: &File, private: bool, directory: bool) -> io::Result<bool> {
-    let user = UserSid::current()?;
+    validate_acl_for(file, private, directory, &UserSid::current()?)
+}
+
+fn validate_acl_for(
+    file: &File,
+    private: bool,
+    directory: bool,
+    user: &UserSid,
+) -> io::Result<bool> {
     let mut owner = null_mut();
     let mut dacl: *mut ACL = null_mut();
     let mut descriptor = null_mut();
@@ -538,6 +546,16 @@ fn snapshot_with_links(
     directory: bool,
     links: LinkPolicy,
 ) -> io::Result<Snapshot> {
+    snapshot_for(file, private, directory, links, &UserSid::current()?)
+}
+
+fn snapshot_for(
+    file: &File,
+    private: bool,
+    directory: bool,
+    links: LinkPolicy,
+    user: &UserSid,
+) -> io::Result<Snapshot> {
     let basic: FILE_BASIC_INFO = info(file, FileBasicInfo)?;
     let standard: FILE_STANDARD_INFO = info(file, FileStandardInfo)?;
     if basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -551,7 +569,7 @@ fn snapshot_with_links(
             "native object is a reparse point, has shared links, or has the wrong type",
         ));
     }
-    validate_acl(file, private, directory)?;
+    validate_acl_for(file, private, directory, user)?;
     Ok(Snapshot {
         id: identity(file)?,
         length: u64::try_from(standard.EndOfFile)
@@ -917,11 +935,14 @@ impl Directory {
 
     fn revalidate_from(&self, first: usize) -> io::Result<()> {
         crate::custody_work::record_ancestry_walk(self.links.len().saturating_sub(first));
+        // Resolve the effective principal once per synchronous walk. No caller
+        // code runs between links. Reopen every name and read both ACLs afresh.
+        let user = UserSid::current()?;
         for link in self.links.iter().skip(first) {
             if let Some(sealed) = &link.sealed {
                 sealed.revalidate(&link.file)?;
             }
-            let held = snapshot(&link.file, link.private, true)?;
+            let held = snapshot_for(&link.file, link.private, true, LinkPolicy::Single, &user)?;
             let named = open_file(
                 &link.path,
                 FILE_READ_ATTRIBUTES,
@@ -930,7 +951,7 @@ impl Directory {
                 true,
                 false,
             )?;
-            if held.id != snapshot(&named, link.private, true)?.id {
+            if held.id != snapshot_for(&named, link.private, true, LinkPolicy::Single, &user)?.id {
                 return Err(changed());
             }
         }

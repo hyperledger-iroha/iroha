@@ -11,7 +11,7 @@ use crate::sumeragi::{
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_sumeragi::{
     availability::{PayloadAuthoring, PayloadBytes},
-    crypto::{Crypto, Signer},
+    crypto::Signer,
     types::HeightConfig,
 };
 

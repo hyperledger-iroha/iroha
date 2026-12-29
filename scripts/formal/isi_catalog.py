@@ -199,7 +199,9 @@ def strip_comments(text: str) -> str:
 
 def lean_modules() -> list[Path]:
     """Return every instruction module."""
-    return sorted((LEAN / "Iroha" / "Isi").rglob("*.lean"))
+    # Match the checked-in module order even when the host compares paths
+    # case-insensitively. A directory sorts before its same-stem .lean file.
+    return sorted((LEAN / "Iroha" / "Isi").rglob("*.lean"), key=lambda path: path.parts)
 
 
 def check_sources() -> list[str]:
@@ -337,7 +339,7 @@ def write_sites() -> list[dict]:
         for kind, pattern in WRITE_PATTERNS.items():
             count = len(pattern.findall(text))
             if count:
-                found[(str(path.relative_to(ROOT)), kind)] = count
+                found[(path.relative_to(ROOT).as_posix(), kind)] = count
     return [
         {"file": file, "kind": kind, "count": count} for (file, kind), count in sorted(found.items())
     ]
