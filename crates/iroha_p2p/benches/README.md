@@ -118,9 +118,9 @@ this pattern. Only a delayed stream can send an authenticated marker after
 20 ms without another write following a 4–16 KiB run record. Include packet
 count and link bytes when assessing its effect on loss recovery.
 The sender uses level −7 from 128 KiB. From 64 KiB up to that threshold
-it uses level −7 after two waits of at most 4 ms and 1 after two waits
-of at least 20 ms. Otherwise it uses −3 for an immediate post and −7
-for a queued successor prepared at flush. Negative levels use a 1,024-entry
+it uses level 1 after two consecutive waits of at least 20 ms and −7
+otherwise, for both immediate posts and queued successors.
+Negative levels use a 1,024-entry
 match table with a six-byte minimum match setting below 128 KiB.
 Compare both verified throughput and link bytes
 when testing this trade-off. See

@@ -3856,7 +3856,7 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
             ),
             (
                 "crates/iroha_core/src/sumeragi/amx/mod.rs",
-                "crate::exec_witness::record_write_amx_record(record)",
+                "crate::exec_witness::record_write_amx_record(record, budget)",
             ),
         ],
     },

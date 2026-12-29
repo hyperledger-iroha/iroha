@@ -13,16 +13,14 @@ fn accepted_log(
     state: &State,
     message: &str,
 ) -> AcceptedTransaction<'static> {
-    assert!(
-        state
-            .view()
-            .world()
-            .parameters()
-            .root_fees()
-            .expect("original signed queue fixture fee policy")
-            .per_byte_fee
-            .is_zero(),
-        "fixed fixture has no byte fee"
+    // The shared admission helper quotes the canonical payload and witness
+    // before signing. Every queue scenario must pay both bytes and execution.
+    let expected = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    assert!(!expected.per_byte_fee.is_zero() && !expected.per_gas_unit_fee.is_zero());
+    assert_eq!(
+        state.view().world().parameters().root_fees(),
+        Some(&expected),
+        "the queue fixture must retain its exact signed genesis fee policy"
     );
     accepted_log_as(chain, state, &ALICE_KEYPAIR, message)
 }

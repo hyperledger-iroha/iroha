@@ -664,13 +664,12 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                 .map_or(length >= MEDIUM_LOW_MIN, |next| {
                     next.header.plaintext == header.plaintext
                 });
-        let queued = !self.queued[class.index()].is_empty();
         let record = record::PreparedRecord::data::<E>(
             header,
             &self.reading.layout,
             payload,
             topic,
-            self.path_delay.path().level(length, queued),
+            self.path_delay.path().level(length),
             recycled,
             keep_raw,
         )?;

@@ -76,7 +76,7 @@ pub(crate) fn portable_proof_source(sealed: &VerifiedPortableCheckpointV1) -> Ha
 }
 
 impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
-    fn portable_checkpoint(
+    pub(super) fn portable_checkpoint(
         &self,
         target: u64,
     ) -> Result<Option<VerifiedPortableCheckpointV1>, ExecutionAttemptError<ChainReadError>> {
@@ -125,20 +125,27 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
     }
 }
 
-/// Only a verified transferred parent can construct this transient predecessor owner.
-struct PortableParent {
+/// Only a verified transferred parent can construct this predecessor owner.
+pub(super) struct PortableParent {
     tip: ParentProjection,
     schedule: schedule::ConsensusSchedule,
     authority: PrefixAuthority,
-    validation: EpochValidationScope,
+    pub(super) validation: EpochValidationScope,
+}
+
+/// The AMX reader keeps the parent alive across native successor refusals.
+pub(super) enum PortableReader<'a> {
+    Original,
+    Query,
+    Amx(&'a iroha_allocation::AllocationBudget),
 }
 
 impl PortableParent {
-    fn from_sealed(
+    pub(super) fn from_sealed(
         sealed: &VerifiedPortableCheckpointV1,
         instance: Hash32,
         scope: SumeragiRootScope,
-        query: bool,
+        reader: PortableReader<'_>,
     ) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
         let parent = sealed.checkpoint();
         let height = parent.header().height().get();
@@ -184,10 +191,31 @@ impl PortableParent {
         query_reader::admit_epoch_clone(&outcome.current, height)?;
         norito::core::reserve_decode_arc_allocation::<VerifiedAuthority>()
             .map_err(|error| read_decode_error(height, error))?;
-        let authority = if query {
-            VerifiedAuthority::new_query(outcome.current.clone(), height, &mut validation)?
-        } else {
-            VerifiedAuthority::new(outcome.current.clone(), height, &mut validation)?
+        let authority = match reader {
+            PortableReader::Query => PrefixAuthority::Transient(Arc::new(
+                VerifiedAuthority::new_query(outcome.current.clone(), height, &mut validation)?,
+            )),
+            PortableReader::Original => PrefixAuthority::Transient(Arc::new(
+                VerifiedAuthority::new(outcome.current.clone(), height, &mut validation)?,
+            )),
+            PortableReader::Amx(budget) => {
+                // An unchanged H+1 committee reuses this authority. It must already
+                // belong to the AMX reader's pool before the first native join.
+                schedule_custody::check_prefix(&schedule)?;
+                let current =
+                    schedule
+                        .ready(height)
+                        .map_err(|error| ChainReadError::Committee {
+                            height,
+                            reason: error.to_string(),
+                        })?;
+                PrefixAuthority::Funded(funded_authority::FundedPrefixAuthority::admit(
+                    current,
+                    height,
+                    &mut validation,
+                    budget,
+                )?)
+            }
         };
         Ok(Self {
             tip: ParentProjection {
@@ -202,12 +230,12 @@ impl PortableParent {
                 ),
             },
             schedule,
-            authority: PrefixAuthority::Transient(Arc::new(authority)),
+            authority,
             validation,
         })
     }
 
-    fn borrowed(&mut self) -> PrefixRef<'_> {
+    pub(super) fn borrowed(&mut self) -> PrefixRef<'_> {
         PrefixRef {
             tip: self.tip,
             schedule: &self.schedule,
@@ -226,8 +254,12 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
         let Some(sealed) = self.source.portable_checkpoint(target)? else {
             return Ok(None);
         };
-        let mut parent =
-            PortableParent::from_sealed(&sealed, self.instance, self.root_scope, false)?;
+        let mut parent = PortableParent::from_sealed(
+            &sealed,
+            self.instance,
+            self.root_scope,
+            PortableReader::Original,
+        )?;
         let height = sealed.successor_header().height;
         let original = read_frame_with_validation(
             self.source.block(height)?,
@@ -266,7 +298,12 @@ impl QueryCertifiedChain<'_> {
         let Some(sealed) = self.source.portable_checkpoint(target)? else {
             return Ok(None);
         };
-        let parent = PortableParent::from_sealed(&sealed, self.instance, self.root_scope, true)?;
+        let parent = PortableParent::from_sealed(
+            &sealed,
+            self.instance,
+            self.root_scope,
+            PortableReader::Query,
+        )?;
         // Only a proof-capturing cursor carries a source fence, as from signed genesis.
         let proof_source = self
             .proof_source_genesis
@@ -294,6 +331,7 @@ impl PrefixVerifierContext {
         &self,
         prefix: &mut VerifiedPrefix,
         offered: &CommittedBlock,
+        funded: Option<(PrefixArtifacts, &iroha_allocation::AllocationBudget)>,
     ) -> Result<CertificateVerdict, ExecutionAttemptError<ChainReadError>> {
         let height = offered.height();
         if height != prefix.tip.height()
@@ -311,7 +349,8 @@ impl PrefixVerifierContext {
                 height,
                 reason: error.to_string(),
             })?;
-        self.prepare_certificate(offered, &prefix.authority, Some(&config), None, None)
+        let (artifacts, budget) = funded.unzip();
+        self.prepare_certificate(offered, &prefix.authority, Some(&config), artifacts, budget)
     }
 }
 

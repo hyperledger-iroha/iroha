@@ -40,6 +40,15 @@ coordinator rejects:
 Record the full source commit and epoch with the release evidence. Do not reuse
 an output directory from an earlier attempt.
 
+Review the release source inventory before changing its digest. For Kotodama
+it includes the compiler, language, verifier, IVM, ABI and artifact admission
+packages, the Lean mirror and toolchain inputs, and the threshold escrow
+fixture. These paths remain covered independently of Cargo build scripts.
+Validate the clean commit with
+`python3 -B scripts/check_release_feature_graph.py --validate-source-commit "$(git rev-parse HEAD)"`
+and run `python3 -B scripts/check_release_feature_graph.py` for the shipping
+graphs. Retain both results along with the complete Git tree and lock digest.
+
 An exact-SHA run of `.github/workflows/workspace_release.yml` is optional CI
 evidence for the candidate. No successful full-workspace or regression result
 is a prerequisite for building artifacts or deploying Taira, production, or any
@@ -201,6 +210,29 @@ The release pipeline accepts the signer contract through:
 ```
 
 There is no private-key or in-process signing fallback.
+
+### Reconcile native compiler probes
+
+For Kotodama G8, run the smoke and inventory commands in §5 on each matching
+native host after verifying the downloads. Collect the five host inventories
+under their original `release_bundle_inventory-<os>-<arch>.json` names in a
+separate directory. Preserve the coordinator's inventories in `artifacts/`.
+Use `manifest_sha256` from the successful pinned verification above.
+
+```sh
+python3 -I -B -S scripts/run_isolated_release_tool.py --stdin compare-native \
+  --manifest "$RELEASE_ROOT/release_manifest.json" \
+  --verified-manifest-sha256 "$VERIFIED_MANIFEST_SHA256" \
+  --native-dir "$NATIVE_INVENTORIES" < ci/release_bundle.py
+```
+
+Retain the JSON result with the runner receipts. The comparison checks the
+five bundle and coordinator inventory commitments, executable identities,
+required commands, compiler ABI and matching gas for each private call.
+A foreign-target inventory cannot supply native observations. Authenticate
+each returned host inventory digest against the corresponding runner's
+evidence separately. The comparison itself establishes neither physical host
+identity nor signature validity.
 
 ## 7. Generate and replay the publication plan
 

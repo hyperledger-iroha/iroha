@@ -7,7 +7,9 @@ use crate::{
 };
 use iroha_crypto::{Hash, KeyPair};
 use iroha_data_model::{
+    ValidationFail,
     account::AuthorityWitness,
+    executor::fault::IvmFaultKindV1,
     isi::{
         Grant,
         smart_contract_code::{
@@ -18,6 +20,7 @@ use iroha_data_model::{
     smart_contract::{ContractAddress, ContractAlias, ContractArtifactId},
     transaction::{
         Executable, FeePaymentIntent, TransactionBuilder,
+        error::TransactionRejectionReason,
         executable::{ContractArgumentRecord, ContractInvocation},
     },
 };
@@ -49,19 +52,15 @@ impl Deployment {
             dsids: vec![home],
             touches: Vec::new(),
         };
-        // The issuer signs the deployed code hash. Both spends must therefore
-        // arrive at invocation time. Pass the common proof only once to stay
-        // inside the public argument record limit and reassemble both exact TLVs.
+        // The issuer signs the deployed code hash. Supply the fully signed
+        // spend as one typed TLV at invocation time.
         let source = format!(
             r#"seiyaku Redeem {{
-                permission redeem_pair;
-                kotoage fn redeem(bytes head_a, bytes tail_a, bytes head_b, bytes tail_b, bytes proof) authorize(redeem_pair) {{
+                permission redeem_spend;
+                kotoage fn redeem(bytes raw) authorize(redeem_spend) {{
                     let descriptor = AxtDescriptor::parse("0x{}");
                     axt::begin(descriptor: descriptor);
-                    let first = bytes::concat(bytes::concat(head_a, proof), tail_a);
-                    let second = bytes::concat(bytes::concat(head_b, proof), tail_b);
-                    axt::stage_anchored_spend(spend: AxtAnchoredSpendV1::parse(first));
-                    axt::stage_anchored_spend(spend: AxtAnchoredSpendV1::parse(second));
+                    axt::stage_anchored_spend(spend: AxtAnchoredSpendV1::parse(raw));
                     axt::commit();
                 }}
             }}"#,
@@ -100,7 +99,7 @@ impl Deployment {
         let grant = Grant::account_permission(
             CanUseContractPermission {
                 contract: address.clone(),
-                permission: "redeem_pair".parse().unwrap(),
+                permission: "redeem_spend".parse().unwrap(),
             },
             account,
         );
@@ -123,30 +122,15 @@ impl Deployment {
         self.program.code_hash()
     }
 
-    fn arguments(&self, spends: &[AxtAnchoredSpendV1]) -> ContractArgumentRecord {
-        assert_eq!(spends.len(), 2);
-        let proof = spends[0].draft.proof.as_ref().unwrap().payload.as_slice();
-        assert_eq!(
-            spends[1].draft.proof.as_ref().unwrap().payload.as_slice(),
-            proof
-        );
-        let bytes = |data: &[u8]| {
-            EntrypointValueAtomV1::Pointer(encode_tlv(PointerType::Blob, data).unwrap())
-        };
-        let split = |spend: &AxtAnchoredSpendV1| {
-            let tlv = encode_tlv(
-                PointerType::AxtAnchoredSpendV1,
-                &encode_canonical_norito(spend).unwrap(),
-            )
-            .unwrap();
-            let start = tlv
-                .windows(proof.len())
-                .position(|window| window == proof)
-                .unwrap();
-            (bytes(&tlv[..start]), bytes(&tlv[start + proof.len()..]))
-        };
-        let (head_a, tail_a) = split(&spends[0]);
-        let (head_b, tail_b) = split(&spends[1]);
+    fn spend_tlv(spend: &AxtAnchoredSpendV1) -> Vec<u8> {
+        encode_tlv(
+            PointerType::AxtAnchoredSpendV1,
+            &encode_canonical_norito(spend).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn arguments(&self, tlv: &[u8]) -> ContractArgumentRecord {
         let schema = self
             .program
             .entrypoint_descriptor("redeem")
@@ -156,7 +140,9 @@ impl Deployment {
             .unwrap();
         // Sign the public binary record directly. Hex JSON doubles proof bytes
         // and has its own independent document ceiling.
-        let atoms = vec![head_a, tail_a, head_b, tail_b, bytes(proof)];
+        let atoms = vec![EntrypointValueAtomV1::Pointer(
+            encode_tlv(PointerType::Blob, tlv).unwrap(),
+        )];
         assert!(schema.validate_atoms(&atoms));
         let record = EntrypointArgumentRecordV1 {
             schema_hash: entrypoint_argument_schema_hash_v1(
@@ -165,29 +151,80 @@ impl Deployment {
             atoms,
         };
         let encoded = encode_canonical_norito(&record).unwrap();
-        ContractArgumentRecord::try_new(encoded)
-            .unwrap_or_else(|e| panic!("AXT arguments with {} proof bytes: {e:?}", proof.len()))
+        ContractArgumentRecord::try_new(encoded).expect("full signed spend fits the argument limit")
+    }
+
+    pub(super) fn reject_malformed_inputs(
+        &self,
+        chain: &mut CertifiedTestChain,
+        owner: &KeyPair,
+        spend: &AxtAnchoredSpendV1,
+    ) {
+        // Re-sign each outer Blob so only the nested TLV is malformed.
+        // In particular, a valid nested hash cannot authorize trailing bytes.
+        let valid = Self::spend_tlv(spend);
+        let mut wrong_type = valid.clone();
+        wrong_type[..2].copy_from_slice(&(PointerType::Blob as u16).to_be_bytes());
+        let mut wrong_version = valid.clone();
+        wrong_version[2] ^= 1;
+        let mut wrong_hash = valid.clone();
+        *wrong_hash.last_mut().unwrap() ^= 1;
+        let mut oversized = valid.clone();
+        oversized[3..7].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut trailing = valid;
+        trailing.push(0);
+        use IvmFaultKindV1::{AssertionFailed, NoritoInvalid};
+        for (malformed, expected) in [
+            (vec![0; 7], AssertionFailed),
+            (wrong_type, AssertionFailed),
+            (wrong_version, NoritoInvalid),
+            (wrong_hash, NoritoInvalid),
+            (oversized, AssertionFailed),
+            (trailing, AssertionFailed),
+        ] {
+            let error = self
+                .submit_record(chain, owner, self.arguments(&malformed))
+                .unwrap_err();
+            assert!(
+                matches!(error, ValidationFail::IvmFault(ref fault) if fault.kind == expected),
+                "{error:?}"
+            );
+            check_journals(chain, std::slice::from_ref(spend), false);
+        }
     }
 
     pub(super) fn submit(
         &self,
         chain: &mut CertifiedTestChain,
         owner: &KeyPair,
-        spends: &[AxtAnchoredSpendV1],
-        accept: bool,
-    ) {
+        spend: &AxtAnchoredSpendV1,
+    ) -> Result<(), ValidationFail> {
+        let arguments = self.arguments(&Self::spend_tlv(spend));
+        self.submit_record(chain, owner, arguments)?;
+        let tip = chain.committed(chain.height());
+        let envelopes = tip.block().axt_envelopes().unwrap();
+        assert_eq!(envelopes[0].spends, std::slice::from_ref(spend));
+        Ok(())
+    }
+
+    fn submit_record(
+        &self,
+        chain: &mut CertifiedTestChain,
+        owner: &KeyPair,
+        arguments: ContractArgumentRecord,
+    ) -> Result<(), ValidationFail> {
         let at = chain.committed(chain.height()).block_time_ms() + 1;
         let mut builder = TransactionBuilder::new(
             chain.network_id(),
             chain.genesis_account().clone(),
-            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(100_000_000)),
+            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(4_000_000)),
         );
         builder.set_creation_time(Duration::from_millis(at));
         let builder = builder.with_executable(Executable::ContractCall(ContractInvocation {
             contract_address: self.address.clone(),
             expected_code_hash: self.code_hash(),
             entrypoint: "redeem".to_owned(),
-            arguments: Some(self.arguments(spends)),
+            arguments: Some(arguments),
         }));
         let view = chain.state().view();
         let draft = builder.clone().sign(owner.private_key());
@@ -212,12 +249,17 @@ impl Deployment {
         let tip = chain.committed(chain.height());
         let block = tip.block();
         let (_, output) = block.network_execution_output_at(0).unwrap();
-        assert_eq!(result, [accept], "{:?}", output.result().as_ref().err());
+        let outcome = output.result().as_ref();
+        assert_eq!(result, [outcome.is_ok()]);
         let envelopes = block.axt_envelopes().unwrap_or_default();
-        assert_eq!(envelopes.len(), usize::from(accept));
-        if accept {
-            assert_eq!(envelopes[0].spends, spends);
+        assert_eq!(envelopes.len(), usize::from(outcome.is_ok()));
+        if let Err(rejection) = outcome {
+            let Some(TransactionRejectionReason::Validation(reason)) = rejection.baseline() else {
+                panic!("expected a validation failure, got {rejection:?}");
+            };
+            return Err(reason.clone());
         }
+        Ok(())
     }
 }
 
@@ -228,18 +270,13 @@ pub(super) fn check_journals(
 ) {
     let world = chain.state().world_view();
     let dsid = spends[0].draft.intent.asset_dsid;
+    let count = if used { spends.len() } else { 0 };
     assert_eq!(
         world.axt_handle_counters().get(&dsid).unwrap().next(),
-        if used { 3 } else { 1 }
+        u64::try_from(count).unwrap() + 1
     );
-    assert_eq!(
-        world.axt_spend_nonce_ledger().len(),
-        if used { 2 } else { 0 }
-    );
-    assert_eq!(
-        world.axt_source_transfer_replay_ledger().len(),
-        if used { 2 } else { 0 }
-    );
+    assert_eq!(world.axt_spend_nonce_ledger().len(), count);
+    assert_eq!(world.axt_source_transfer_replay_ledger().len(), count);
     if used {
         for spend in spends {
             let nonce = spend.replay_key_v1();

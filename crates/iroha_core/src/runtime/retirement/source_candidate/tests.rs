@@ -113,10 +113,31 @@ fn descriptor_census_streams_the_frozen_identity_and_rejects_substitution() {
         descriptor_identity(&descriptor).unwrap(),
         descriptor.id().unwrap()
     );
-    validate_definitions(std::iter::once((&id, &descriptor))).unwrap();
+    validate_definitions(std::iter::once((&id, &descriptor)), 1).unwrap();
     let mut wrong = id;
     wrong.0[0] ^= 1;
-    assert!(validate_definitions(std::iter::once((&wrong, &descriptor))).is_err());
+    assert!(validate_definitions(std::iter::once((&wrong, &descriptor)), 1).is_err());
+}
+
+#[test]
+fn descriptor_census_checks_the_entire_release_and_refuses_excess_root_rows() {
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let mut definitions = catalog.definitions.iter();
+    let first = definitions.next().unwrap();
+    let second = definitions.next().unwrap();
+    let rows = [first, second];
+    validate_definitions(rows.into_iter(), rows.len()).unwrap();
+    assert!(matches!(
+        validate_definitions(rows.into_iter(), 1),
+        Err(Attempt::Rejected(Error::Invalid(reason)))
+            if reason == "source candidate definition census exceeds capacity"
+    ));
+    let substituted = [first, (second.0, first.1)];
+    assert!(matches!(
+        validate_definitions(substituted.into_iter(), substituted.len()),
+        Err(Attempt::Rejected(Error::Invalid(reason)))
+            if reason == "source candidate descriptor differs from its immutable identity"
+    ));
 }
 
 #[test]

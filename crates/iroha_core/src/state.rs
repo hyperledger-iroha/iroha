@@ -2090,6 +2090,13 @@ macro_rules! initial_world_field {
             .map(|owner| owner.initialize(0, None))
             .map_err(scalar_cell_custody::admission_error)?
     };
+    (sumeragi_amx, $execution:ident) => {
+        mv::cell::CellInitialization::<crate::sumeragi::amx::RetainedGlobalAmx>::try_reserve(
+            $execution,
+        )
+        .map(|owner| owner.initialize(Default::default(), None))
+        .map_err(scalar_cell_custody::admission_error)?
+    };
     (sumeragi_amx_participant, $execution:ident) => {
         crate::sumeragi::amx::empty_participant_cell($execution)?
     };
@@ -5055,7 +5062,8 @@ pub struct WorldData {
     /// The global chain's lanes and autoscale history (`specs/sumeragi_lanes.md` §2, §6).
     pub(crate) sumeragi_lanes: Cell<iroha_data_model::sumeragi_lanes::SumeragiLaneState>,
     /// The global chain's AMX two-phase-commit state (`specs/sumeragi.md` §11).
-    pub(crate) sumeragi_amx: Cell<iroha_data_model::sumeragi_amx::SumeragiAmxState>,
+    pub(crate) sumeragi_amx:
+        Cell<crate::sumeragi::amx::RetainedGlobalAmx, iroha_allocation::AllocationCharge>,
     /// Original native participant graph and dedicated retained monetary custody.
     pub(crate) sumeragi_amx_participant:
         Cell<crate::sumeragi::amx::RetainedNativeAmx, iroha_allocation::AllocationCharge>,
@@ -5801,7 +5809,11 @@ pub struct WorldBlockFields<'world> {
     pub(crate) sumeragi_lanes:
         CellField<'world, iroha_data_model::sumeragi_lanes::SumeragiLaneState>,
     /// The global chain's AMX two-phase-commit state.
-    pub(crate) sumeragi_amx: CellField<'world, iroha_data_model::sumeragi_amx::SumeragiAmxState>,
+    pub(crate) sumeragi_amx: CellField<
+        'world,
+        crate::sumeragi::amx::RetainedGlobalAmx,
+        iroha_allocation::AllocationCharge,
+    >,
     /// Original native participant Cell and its exact current/undo controls.
     pub(crate) sumeragi_amx_participant: CellField<
         'world,
@@ -7793,8 +7805,12 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) sumeragi_lanes:
         CellTransaction<'block, 'world, iroha_data_model::sumeragi_lanes::SumeragiLaneState>,
     /// The global chain's AMX two-phase-commit state.
-    pub(crate) sumeragi_amx:
-        CellTransaction<'block, 'world, iroha_data_model::sumeragi_amx::SumeragiAmxState>,
+    pub(crate) sumeragi_amx: CellTransaction<
+        'block,
+        'world,
+        crate::sumeragi::amx::RetainedGlobalAmx,
+        iroha_allocation::AllocationCharge,
+    >,
     /// Native participant overlay sharing the original immutable charged graph.
     pub(crate) sumeragi_amx_participant: CellTransaction<
         'block,
@@ -10734,7 +10750,7 @@ pub struct WorldView<'world> {
     pub(crate) sumeragi_lanes:
         CellView<'world, iroha_data_model::sumeragi_lanes::SumeragiLaneState>,
     /// The global chain's AMX two-phase-commit state.
-    pub(crate) sumeragi_amx: CellView<'world, iroha_data_model::sumeragi_amx::SumeragiAmxState>,
+    pub(crate) sumeragi_amx: CellView<'world, crate::sumeragi::amx::RetainedGlobalAmx>,
     /// Read-only original charged native participant graph.
     pub(crate) sumeragi_amx_participant: CellView<'world, crate::sumeragi::amx::RetainedNativeAmx>,
     /// Parent-authorized independent private roots and their contiguous certified cursors.

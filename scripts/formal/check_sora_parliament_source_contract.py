@@ -5264,6 +5264,52 @@ def require_encrypted_beacon_dkg_source(model: str, core: str) -> None:
         raise RuntimeError(f"{core_path}: geometry and original verifier must precede event admission")
 
 
+def require_transfer_payment_order(transfer: str, asset_path: str) -> None:
+    """Bind the consuming wrapper and both balance writers to the checked retail hook."""
+    def body(declaration: str) -> str:
+        method = mask_rust(rust_item(transfer, declaration, asset_path))
+        return compact_rust(method[method.index("{"):])
+
+    payment = "crate::retail_fee::record_payment("
+    principal = ".apply_prechecked_numeric_asset_transfer_delta_exact("
+    wrapper = body("fn apply(")
+    delegate = "self.apply_in_place(state_transaction)?;"
+    if (not wrapper.startswith("{" + delegate + "Ok(AppliedNumericTransfer{")
+            or wrapper.count(".apply_in_place(") != 1 or payment in wrapper or principal in wrapper):
+        raise RuntimeError(f"{asset_path}: transfer must propagate in-place apply before success")
+
+    # Match the whole prefix through the first write. A conditional, early return
+    # or swallowed error around either call must not satisfy an ordering check.
+    checks = {
+        "fn apply_in_place(": """
+            let current = self.ensure_current(state_transaction);
+            let retail_usage_update = self.retail_usage_update.take();
+            current?;
+        """,
+        "fn apply_after_batch_preflight(": """
+            debug_assert!(self.control_update.is_none(), "",);
+        """,
+    }
+    charge_and_apply = """
+        debug_assert!(self.numeric_spec.check(self.amount.as_numeric()).is_ok(), "",);
+        if self.retail_payment {
+            crate::retail_fee::record_payment(
+                state_transaction, &self.source_id, self.destination_id.account(), &self.amount,
+            )?;
+        }
+        state_transaction.world.apply_prechecked_numeric_asset_transfer_delta_exact(
+            &self.source_id, &self.destination_id, &self.amount, &self.prechecked_delta,
+            self.source_policy,
+        )?;
+    """
+    for declaration, check in checks.items():
+        apply = body(declaration)
+        prefix = compact_rust(mask_rust("{" + check + charge_and_apply))
+        if (not apply.startswith(prefix) or apply.count(payment) != 1
+                or apply.count(principal) != 1):
+            raise RuntimeError(f"{asset_path}: native assessment must precede principal transfer in {declaration}")
+
+
 def require_signed_deferred_authority_and_native_fees(
     fee: str, authority: str, retail: str, asset: str, transaction: str, core: str,
     admission_source: str,
@@ -5530,14 +5576,7 @@ def require_signed_deferred_authority_and_native_fees(
         "retail_payment: matches!(source_policy, NumericAssetTransferSourcePolicy::User"
         " | NumericAssetTransferSourcePolicy::PrivacyPoolDeposit(_))",
     ))
-    for declaration in ("fn apply(", "fn apply_after_batch_preflight("):
-        apply = item(transfer, declaration, asset_path)
-        require(asset_path, apply, (
-            "if self.retail_payment {crate::retail_fee::record_payment(state_transaction, &self.source_id, self.destination_id.account(), &self.amount,)?;}",
-            ".apply_prechecked_numeric_asset_transfer_delta_exact(",
-        ))
-        if apply.index("crate::retail_fee::record_payment(") > apply.index(".apply_prechecked_numeric_asset_transfer_delta_exact("):
-            raise RuntimeError(f"{asset_path}: native assessment must precede principal transfer")
+    require_transfer_payment_order(transfer, asset_path)
 
     admission = item(transaction, "pub(crate) fn validate_stateful_admission(", tx_path)
     require(tx_path, admission, (
@@ -5979,6 +6018,7 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
     queue_path = "crates/iroha_core/src/queue.rs"
     signatures = {
         "pub fn requires_transaction_gas_limit(": "pub fn requires_transaction_gas_limit(&self) -> bool",
+        "pub fn explicit_instructions(": "pub fn explicit_instructions(&self) -> impl Iterator<Item = &InstructionBox>",
         "pub const fn parse_transaction_gas_limit(": "pub const fn parse_transaction_gas_limit(fee_payment: &FeePaymentIntent) -> Option<u64>",
         "pub const fn require_transaction_gas_limit(": "pub const fn require_transaction_gas_limit(fee_payment: &FeePaymentIntent,) -> Result<u64, TransactionGasLimitError>",
         "fn signed_executable_proposal_gas_cost(": "fn signed_executable_proposal_gas_cost(signed: &iroha_data_model::transaction::SignedTransaction, zk_gas: &ConfidentialGas,) -> Result<u64, crate::execution_attempt::ExecutionAttemptError<ProposalGasCostError>>",
@@ -6002,6 +6042,23 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
                 .any(|item| matches!(item, ExecutableBatchItem::ContractCall(_))),
             Self::ContractCall(_) | Self::Ivm(_) | Self::IvmProved(_) => true,
         }
+    }""", "impl Executable")
+    # The queue borrows the same ordered projection as fee admission. Bind the
+    # iterator as well as its caller so an omitted batch item changes the guard.
+    exact_body(executable, executable_path, "pub fn explicit_instructions(", """{
+        let instructions = match self {
+            Self::Instructions(instructions) => Some(instructions.as_ref()),
+            _ => None,
+        };
+        let batch = match self {
+            Self::Batch(items) => Some(items.as_ref()),
+            _ => None,
+        };
+        instructions.into_iter().flatten()
+            .chain(batch.into_iter().flatten().filter_map(|item| match item {
+                ExecutableBatchItem::Instruction(instruction) => Some(instruction),
+                ExecutableBatchItem::ContractCall(_) => None,
+            }))
     }""", "impl Executable")
     exact_body(executable, executable_path, "pub const fn parse_transaction_gas_limit(", """{
         match fee_payment.gas_limit() {
@@ -6027,14 +6084,12 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
                 .map_err(|original| {
                     crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
                 }),
-            Executable::Batch(items) => {
-                let instructions = items.iter().filter_map(|item| match item {
-                    ExecutableBatchItem::Instruction(instruction) => Some(instruction.clone()),
-                    ExecutableBatchItem::ContractCall(_) => None,
-                }).collect::<Vec<_>>();
-                gas::meter_instructions(&instructions, zk_gas).map_err(|original| {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
-                })
+            Executable::Batch(_) => {
+                gas::meter_instruction_iter(executable.explicit_instructions(), zk_gas).map_err(
+                    |original| {
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
+                    },
+                )
             }
             Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => {
                 Err(ProposalGasCostError::MissingSignedGasLimit.into())

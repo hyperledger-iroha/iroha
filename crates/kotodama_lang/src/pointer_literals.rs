@@ -200,8 +200,8 @@ mod tests {
             metadata::ProgramMetadata,
             pointer_abi::PointerType,
             syscalls::{
-                SYSCALL_AXT_STAGE_ANCHORED_SPEND, SYSCALL_NORMALIZE_NORITO_BYTES,
-                SYSCALL_POINTER_FROM_NORITO,
+                SYSCALL_AXT_BEGIN, SYSCALL_AXT_STAGE_ANCHORED_SPEND, SYSCALL_INPUT_PUBLISH_TLV,
+                SYSCALL_POINTER_FROM_NORITO, SYSCALL_TLV_LEN,
             },
         };
 
@@ -228,25 +228,33 @@ mod tests {
         let built = session.build(request).expect("live spend arguments build");
         let metadata = ProgramMetadata::parse(&built.artifact).unwrap();
         let code = &built.artifact[metadata.code_offset..];
-        let decode = [
-            encode_scall(SYSCALL_NORMALIZE_NORITO_BYTES),
-            encode_ri(ADDI, 11, 0, PointerType::AxtAnchoredSpendV1 as i16),
-            encode_scall(SYSCALL_POINTER_FROM_NORITO),
-        ]
-        .map(u32::to_le_bytes)
-        .concat();
+        let selector = encode_ri(ADDI, 11, 0, PointerType::AxtAnchoredSpendV1 as i16).to_le_bytes();
+        let extent = encode_scall(SYSCALL_TLV_LEN).to_le_bytes();
+        let copy = encode_scall(SYSCALL_POINTER_FROM_NORITO).to_le_bytes();
         let stage = encode_scall(SYSCALL_AXT_STAGE_ANCHORED_SPEND).to_le_bytes();
-        let mut remaining = code;
+        let begin = encode_scall(SYSCALL_AXT_BEGIN).to_le_bytes();
+        let publish = encode_scall(SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes();
+        let start = code.chunks_exact(4).position(|word| word == begin).unwrap();
+        let mut remaining = &code[4 * (start + 1)..];
         for _ in 0..2 {
             let next = remaining
-                .windows(stage.len())
+                .chunks_exact(4)
                 .position(|word| word == stage)
-                .unwrap();
-            assert!(
-                remaining[..next]
-                    .windows(decode.len())
-                    .any(|bytes| bytes == decode)
+                .unwrap()
+                * 4;
+            let before = &remaining[..next];
+            assert!(before.chunks_exact(4).any(|word| word == selector));
+            // One authenticated outer frame and one typed host stage per
+            // input. Neither the length nor the view needs another full scan.
+            assert_eq!(
+                before
+                    .chunks_exact(4)
+                    .filter(|word| *word == publish)
+                    .count(),
+                1
             );
+            assert!(!before.chunks_exact(4).any(|word| word == extent));
+            assert!(!before.chunks_exact(4).any(|word| word == copy));
             remaining = &remaining[next + stage.len()..];
         }
     }

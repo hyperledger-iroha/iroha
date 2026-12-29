@@ -2397,7 +2397,8 @@ impl Queue {
     fn pending_status(&self, tx: &CheckedTransaction<'static>, state_view: &StateView<'_>) -> bool {
         !tx.is_in_blockchain(state_view)
             && !self.is_expired(tx.as_accepted())
-            && !self.anonymous_ballot_decided(&tx.hash_as_entrypoint(), state_view)
+            && (!matches!(tx.entrypoint(), TransactionEntrypoint::AnonymousBallot(_))
+                || !self.anonymous_ballot_decided(&tx.hash_as_entrypoint(), state_view))
     }
 
     /// The signed transaction whose SCCP exemption admission classifies: the transaction of an
@@ -2559,17 +2560,14 @@ impl Queue {
                 .map_err(|original| {
                     crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
                 }),
-            Executable::Batch(items) => {
-                let instructions = items
-                    .iter()
-                    .filter_map(|item| match item {
-                        ExecutableBatchItem::Instruction(instruction) => Some(instruction.clone()),
-                        ExecutableBatchItem::ContractCall(_) => None,
-                    })
-                    .collect::<Vec<_>>();
-                gas::meter_instructions(&instructions, zk_gas).map_err(|original| {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
-                })
+            // A batch containing a call already took the signed-limit path.
+            // Meter the remaining instructions in order without cloning their payloads.
+            Executable::Batch(_) => {
+                gas::meter_instruction_iter(executable.explicit_instructions(), zk_gas).map_err(
+                    |original| {
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
+                    },
+                )
             }
             Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => {
                 Err(ProposalGasCostError::MissingSignedGasLimit.into())
@@ -4183,26 +4181,30 @@ impl Queue {
     /// index. A terminal transition keeps its per-hash marker live while removing the
     /// transaction; taking the locks in the opposite order here could otherwise make
     /// enumeration wait on that marker while the remover waits for a shard read guard.
-    fn pending_handles(&self, state_view: &StateView<'_>) -> Vec<QueuedTransaction> {
-        let tracked = self
+    fn pending_handles(
+        &self,
+        state_view: &StateView<'_>,
+        authority: Option<&AccountId>,
+    ) -> Vec<QueuedTransaction> {
+        // Only inspect immutable identity under a shard guard. Neither State
+        // lookups nor a caller's predicate can run until the snapshot is owned.
+        let mut tracked = self
             .txs
             .iter()
+            .filter(|entry| {
+                authority.is_none_or(|id| entry.value().as_accepted().authority_opt() == Some(id))
+            })
             .map(|entry| entry.value().clone())
             .collect::<Vec<_>>();
-        let mut pending = Vec::with_capacity(tracked.len());
-        for tx in tracked {
-            if self.pending_status(tx.as_ref(), state_view) {
-                pending.push(tx);
-            }
-        }
-        pending
+        tracked.retain(|tx| self.pending_status(tx.as_ref(), state_view));
+        tracked
     }
     /// Returns copies of all pending transactions.
     pub fn all_transactions<'state>(
         &'state self,
         state_view: &'state StateView,
     ) -> impl Iterator<Item = AcceptedTransaction<'static>> + 'state {
-        self.pending_handles(state_view)
+        self.pending_handles(state_view, None)
             .iter()
             .map(|tx| tx.as_accepted().clone())
             .collect::<Vec<_>>()
@@ -4214,7 +4216,21 @@ impl Queue {
         state_view: &StateView<'_>,
         mut predicate: impl FnMut(&AcceptedTransaction<'static>) -> bool,
     ) -> usize {
-        self.pending_handles(state_view)
+        self.pending_handles(state_view, None)
+            .iter()
+            .filter(|tx| predicate(tx.as_accepted()))
+            .count()
+    }
+    /// Count pending inputs of one authority without retaining other users'
+    /// handles or consulting State for them. Signerless inputs never match.
+    /// The predicate runs outside the queue's shard locks.
+    pub fn count_pending_transactions_for_authority(
+        &self,
+        state_view: &StateView<'_>,
+        authority: &AccountId,
+        mut predicate: impl FnMut(&AcceptedTransaction<'static>) -> bool,
+    ) -> usize {
+        self.pending_handles(state_view, Some(authority))
             .iter()
             .filter(|tx| predicate(tx.as_accepted()))
             .count()
@@ -11549,6 +11565,49 @@ pub mod tests {
         assert_eq!(queue.active_len(), 3, "counting never transfers ownership");
     }
     #[test]
+    fn count_pending_transactions_for_authority_filters_before_the_predicate() {
+        let state = State::new(
+            world_with_test_domains(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let (other, key_pair) = gen_account_in("wonderland");
+        register_test_authority(&state, &other);
+        let (clock, time) = TimeSource::new_mock(Duration::default());
+        let queue = Queue::test(config_factory(), &time);
+        queue
+            .push(accepted_tx_by_someone(&time), state.view())
+            .unwrap();
+        let tx = accepted_tx_by(other.clone(), &key_pair, &time);
+        let hash = tx.hash_as_entrypoint();
+        queue.push(tx, state.view()).unwrap();
+        let view = state.view();
+        assert_eq!(queue.count_pending_transactions(&view, |_| true), 2);
+        let mut visited = Vec::new();
+        let matches = queue.count_pending_transactions_for_authority(&view, &other, |tx| {
+            visited.push(tx.hash_as_entrypoint());
+            false
+        });
+        assert_eq!(matches, 0);
+        assert_eq!(visited, [hash]);
+        assert_eq!(
+            queue.count_pending_transactions_for_authority(&view, &other, |_| true),
+            1
+        );
+        clock.advance(Duration::from_secs(101));
+        assert_eq!(
+            queue.count_pending_transactions_for_authority(&view, &other, |_| {
+                panic!("expired input reached predicate")
+            }),
+            0
+        );
+        assert_eq!(
+            queue.active_len(),
+            2,
+            "enumeration does not remove residents"
+        );
+    }
+    #[test]
     fn admission_privacy_registry_is_rebuilt_only_for_a_new_manifest_snapshot() {
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Queue::test(config_factory(), &time_source);
@@ -11838,6 +11897,13 @@ pub mod tests {
             ),
         ];
         for executable in runtime_executables {
+            let missing = build_unchecked(executable.clone(), None);
+            assert!(matches!(
+                Queue::compute_proposal_gas_cost(&missing, &gas::DEFAULT_ZK_GAS),
+                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
+                    ProposalGasCostError::MissingSignedGasLimit
+                ))
+            ));
             let accepted = build_unchecked(executable, Some(signed_limit));
             assert_eq!(
                 Queue::compute_proposal_gas_cost(&accepted, &gas::DEFAULT_ZK_GAS)
@@ -11849,6 +11915,21 @@ pub mod tests {
         let native_instruction = sample_unregister_instruction();
         let native_expected = gas::meter_instruction(&native_instruction, &gas::DEFAULT_ZK_GAS)
             .expect("native gas quote");
+        let batch = build_unchecked(
+            Executable::Batch(
+                vec![
+                    ExecutableBatchItem::Instruction(native_instruction.clone()),
+                    ExecutableBatchItem::Instruction(native_instruction.clone()),
+                ]
+                .into(),
+            ),
+            None,
+        );
+        assert_eq!(
+            Queue::compute_proposal_gas_cost(&batch, &gas::DEFAULT_ZK_GAS)
+                .expect("instruction-only batch needs no signed limit"),
+            native_expected.saturating_mul(2),
+        );
         let native = build_unchecked(
             Executable::Instructions(vec![native_instruction].into()),
             Some(NonZeroU64::new(999).expect("non-zero ignored native limit")),
@@ -12107,8 +12188,18 @@ pub mod tests {
             default_world.parameters.view().get().root_fees(),
             Some(&defaults)
         );
-        assert_ne!(defaults.per_instruction_fee, Quantity::zero());
+        // The transfer-equivalent schedule prices bytes and metered work.
+        assert_ne!(defaults.per_byte_fee, Quantity::zero());
+        assert_eq!(defaults.per_instruction_fee, Quantity::zero());
         assert_ne!(defaults.per_gas_unit_fee, Quantity::zero());
+        // A separately authored instruction charge must also survive routing.
+        let mut instruction_fees = fees.clone();
+        instruction_fees.per_instruction_fee = Quantity::one();
+        let priced = nexus_routing_fixture_with_nexus(Nexus::default(), instruction_fees.clone());
+        assert_eq!(
+            priced.state.world.parameters.view().get().root_fees(),
+            Some(&instruction_fees)
+        );
         let fixture = nexus_routing_fixture_with_nexus(Nexus::default(), fees.clone());
         assert_eq!(
             fixture.state.world.parameters.view().get().root_fees(),

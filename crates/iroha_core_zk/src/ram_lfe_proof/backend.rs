@@ -1,7 +1,7 @@
 //! Private, unqualified VOLE backend for the experimental RAM-LFE relations.
 //!
 //! Each caller supplies the canonical statement covering every public input.
-//! The purpose fixes the namespace of every oracle in extended FAEST-256f.
+//! The purpose fixes the namespace of every oracle in extended FAEST-256s.
 //! These gates enforce encoding and resource bounds only. TODO(R.8): qualify
 //! each real relation at its actual dimensions, which exceed the published
 //! universal-hash lemma ranges, before considering any use for admission.
@@ -10,7 +10,7 @@ use iroha_zkp_vole::{
     codec,
     field::Gf256,
     hash::{Hasher, Namespace, Oracle},
-    params::{FAEST_256F, IV_BYTES, ProofParams, SecurityLevel},
+    params::{FAEST_256S, IV_BYTES, ProofParams, SecurityLevel},
     proof::{self, ProofContext, ProofError},
     quicksilver::Relation,
     randomness::Tape,
@@ -24,18 +24,18 @@ const LEVEL: SecurityLevel = SecurityLevel::L256;
 pub(super) const PAD_BYTES: usize = LEVEL.bytes();
 
 const DERIVATION_DOMAIN: &[u8] =
-    b"iroha.ram_lfe.v1.identifier_derivation.vole.faest_256f.extended\0";
+    b"iroha.ram_lfe.v1.identifier_derivation.vole.faest_256s.extended\0";
 const DECRYPTION_DOMAIN: &[u8] =
-    b"iroha.ram_lfe.v1.affine_decryption_batch.vole.faest_256f.extended\0";
-const INPUT_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_input_batch.vole.faest_256f.extended\0";
-const PRODUCT_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_product_batch.vole.faest_256f.extended\0";
-const EXECUTION_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_execution.vole.faest_256f.extended\0";
+    b"iroha.ram_lfe.v1.affine_decryption_batch.vole.faest_256s.extended\0";
+const INPUT_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_input_batch.vole.faest_256s.extended\0";
+const PRODUCT_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_product_batch.vole.faest_256s.extended\0";
+const EXECUTION_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_execution.vole.faest_256s.extended\0";
 
 // Thirteen permutations with 12 full 1,600-bit checkpoints each, scalar
 // interpolation, private inputs, pad and nonzero checks. Emitted counts exclude Booleanity.
 const DERIVATION_WITNESS_BITS: usize = 357_872;
 const DERIVATION_EMITTED: usize = 358_450;
-const DERIVATION_PROOF_BYTES: usize = 1_488_530;
+const DERIVATION_PROOF_BYTES: usize = 995_086;
 
 /// Failures do not expose witness material or the index of a failed constraint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -122,7 +122,7 @@ impl Purpose {
                 DERIVATION_PROOF_BYTES,
             ),
         };
-        let params = ProofParams::new(*FAEST_256F.vole(), bits, bits + emitted)
+        let params = ProofParams::new(*FAEST_256S.vole(), bits, bits + emitted)
             .map_err(|_| Error::Bounds)?;
         let proof_bytes = codec::proof_bytes_as(Construction::Extended, &params);
         if proof_bytes != expected {
@@ -199,7 +199,7 @@ fn transcript<R: Relation<Gf256>>(
     let domain = purpose.domain();
     let namespace = Namespace::new(domain).map_err(|_| Error::Backend)?;
     let context =
-        ProofContext::extended(namespace, *FAEST_256F.vole()).map_err(|_| Error::Backend)?;
+        ProofContext::extended(namespace, *FAEST_256S.vole()).map_err(|_| Error::Backend)?;
     let params = context
         .params_for::<Gf256, R>(relation)
         .map_err(|_| Error::Bounds)?;
@@ -467,24 +467,24 @@ mod tests {
                 row.d_zk(),
                 row.n_mult()
             ),
-            (33, 8, 229, 3, 7, 704),
+            (22, 6, 225, 3, 7, 696),
         );
         assert_eq!(params.witness_bits(), 357_872);
         assert_eq!(params.constraints(), 716_322);
         assert!(!params.within_proven_hash_bounds());
         assert_eq!(instance.witness_bytes, 44_734);
-        assert_eq!(instance.proof_bytes, 1_488_530);
+        assert_eq!(instance.proof_bytes, 995_086);
         assert_eq!(
             Field::EXTENDED.map(|field| field.bytes_as(Construction::Extended, &params)),
-            [1_431_488, 880, 128, 44_734, 192, 11_024, 32, 16, 32, 4],
+            [939_414, 870, 128, 44_734, 192, 9_664, 32, 16, 32, 4],
         );
         // Independent SHAKE256(domain || le64(ell) || le64(C) || le64(len)
         // || statement || 08) for the 288 successive bytes 00..ff, 00..1f.
         assert_eq!(
             hex::encode(instance.mu),
             concat!(
-                "e9325ec884a5ba1ce2625a72a62170c0bca78803ea526b6a7b98d10812a47108",
-                "21a1045e865eac4f6ae55b1f191687f787b0270d0da2b248df766edcaff343eb"
+                "2ce457b7e20ada63462c12b0f77cc30b4baa6a1df132146c59875eb2e638cdd6",
+                "324aa40aca75c781ddc8822da7d835830ccc5afff46dce74779a53025d4b3f29"
             )
         );
         for i in 0..statement.len() {
@@ -527,8 +527,8 @@ mod tests {
         assert_eq!(
             hex::encode(Sha3_384::digest(&proof)),
             concat!(
-                "c1147f2d101b3daf9dc6ce72bfe6b23533aef585f69b7388",
-                "e188c8cf2531e199c732f0dfd12dbb99514c65386f4e66c3"
+                "9536da7fc229ccca2c25f0eb7790bf29d4f6e64f24a2d17f",
+                "3723329e69f824bb116b16598d03967fa7bda63888d1eef6"
             )
         );
         verify(circuit, &statement, &public, &proof).unwrap();
@@ -552,29 +552,36 @@ mod tests {
     }
 
     #[test]
-    fn batch_transcripts_match_independent_shake256_vectors() {
+    fn affine_transcripts_match_independent_shake256_vectors() {
         // hashlib.shake_256(domain || le64(ell) || le64(C) || le64(len)
         // || i mod 256 for each statement byte || 08).digest(64)
         for (purpose, expected) in [
             (
                 Purpose::Input,
                 concat!(
-                    "74217526bac7669e286d6ed4183ec4f72c016abb4a7972ca5192538e81d21382",
-                    "152cb3d57fdc2eb241e9c38a3040c867c6e56a6e427d47f5e53cedb46c8c7a05"
+                    "69173351be2ee680116dc796edccd2d41d3a1e0c4a498f6d3057fe02ff0077be",
+                    "6b2a59a2b0c66018d6f393062ac8708f8fc364e5177b128f265446d524a72648"
+                ),
+            ),
+            (
+                Purpose::Execution,
+                concat!(
+                    "d6d4f03d53094c13ea5409ceff67803a7ce52a676b2d0bb7f7099ce75e9d71e3",
+                    "3e7c30bedeae156698eedd262e8b65b21d4ae753c1be6147f714d331c0ae6550"
                 ),
             ),
             (
                 Purpose::Product,
                 concat!(
-                    "06be3eac944b725fbd67055cf088644981699105436b9ce3f55057914edb94fb",
-                    "e73a239163d7a5929db23f3548e7a03689d1a2b5bf67c16f662a81fda890fab3"
+                    "6488abeb8622dd0e38eb379f2c0bb8002b2f3b87b2a055f8aa8448f720da7964",
+                    "c4fcdedeae2adef06e48abcd4d70d45fb766f2d81f9c11d5c4eaf5f11a38e105"
                 ),
             ),
             (
                 Purpose::Decryption,
                 concat!(
-                    "798d6b31fcdbd1263ddc7a91f608e851d8cbdf198d708d27adc5abad31d8abf1",
-                    "b94a825c55e56ea7560357bdc0673e9da700a9f716a452c2c81b4eb874c877b1"
+                    "304e69aad8e332cd9cb03483239c8ea6c11b74697d764fef1f4315cf427814b4",
+                    "9205e0fd8c5625628d32519843d57d0497595dca377808e7e3274d777b754e4a"
                 ),
             ),
         ] {
@@ -602,18 +609,18 @@ mod tests {
         assert_eq!(rows.map(|r| r.statement_bytes), [288, 288, 1056, 288, 288]);
         assert_eq!(
             rows.map(|r| r.params.vole_hash_len()),
-            [2_190_798, 3_226_454, 1_809_790, 2_224_142, 357_878]
+            [2_190_798, 3_127_446, 1_809_790, 2_224_142, 357_878]
         );
         assert_eq!(
             rows.map(|r| r.params.constraints() + 1),
-            [4_377_733, 6_463_653, 3_619_520, 4_438_154, 716_323]
+            [4_377_733, 6_265_637, 3_619_520, 4_438_154, 716_323]
         );
         assert!(rows.iter().all(|r| !r.params.within_proven_hash_bounds()));
         assert_eq!(
             rows.iter()
                 .map(|r| r.repetitions * r.proof_bytes as u64)
                 .sum::<u64>(),
-            4_736_460_000
+            3_141_303_188
         );
         for (purpose, row) in [
             Purpose::Input,
@@ -633,6 +640,59 @@ mod tests {
             assert!(prepare(purpose, &Bit(bits - 8, emitted), &statement).is_err());
             assert!(prepare(purpose, &Bit(bits, emitted - 1), &statement).is_err());
             assert!(prepare(purpose, &Bit(bits, emitted), &statement[1..]).is_err());
+        }
+    }
+
+    // Evaluate the length-dependent terms from ProofParams::new with
+    // integer numerators. Each sum budgets one fixed comparison per proof,
+    // under the uniform-seed conditions of the respective hash lemma.
+    // These are not whole-proof, adaptive-query or composition bounds.
+    #[test]
+    fn extended_hash_terms_cover_all_five_actual_relation_lengths() {
+        use iroha_zkp_vole::params::{PROVEN_VOLE_HASH_LEN, PROVEN_ZK_HASH_LEN};
+        let rows = proof_workload().unwrap();
+        let (mut v, mut z) = (0u128, 0u128);
+        let unit = 1u128 << 64;
+        for row in rows {
+            let params = row.params;
+            assert_eq!(params.vole().lambda(), SecurityLevel::L256);
+            assert_eq!(params.vole().d_zk(), 7);
+            assert!(params.vole_hash_len() > PROVEN_VOLE_HASH_LEN);
+            assert!(params.constraints() + 1 > PROVEN_ZK_HASH_LEN);
+            let ell = (params.vole_hash_len() - 1) as u128;
+            let c = (params.constraints() + 1) as u128;
+            let repetitions = u128::from(row.repetitions);
+            let term = |length: u128, power: u32| {
+                length
+                    .checked_pow(power)
+                    .and_then(|n| unit.checked_add(n))
+                    .and_then(|n| n.checked_mul(repetitions))
+                    .expect("exact fixed-comparison term")
+            };
+            v = v.checked_add(term(ell, 5)).unwrap();
+            z = z.checked_add(term(c, 2)).unwrap();
+        }
+        // Independently computed using arbitrary-precision integers. Denominators
+        // are 2^(4*256+64) for VOLEHash and 2^(256+64) for ZKHash.
+        assert_eq!(v, 40_772_385_643_765_037_912_662_053_181_948_954);
+        assert_eq!(z, 9_186_489_225_396_246_393_570);
+        assert!(v < 1 << 115 && z < 1 << 73);
+    }
+
+    #[test]
+    fn compact_codec_matches_independent_field_lengths_for_every_relation() {
+        // The extended 256s row uses 21 correction strings plus a masked
+        // witness. The remaining fields have fixed overhead.
+        for row in proof_workload().unwrap() {
+            let bytes = row.params.witness_bits() / 8;
+            let fields = Field::EXTENDED.map(|f| f.bytes_as(Construction::Extended, &row.params));
+            assert_eq!(
+                fields,
+                [21 * bytes, 870, 128, bytes, 192, 9664, 32, 16, 32, 4]
+            );
+            assert_eq!(row.proof_bytes, 22 * bytes + 10_938);
+            assert_eq!(fields.iter().sum::<usize>(), row.proof_bytes);
+            assert_eq!(row.params.vole(), FAEST_256S.vole());
         }
     }
 
@@ -703,12 +763,12 @@ mod tests {
         );
         let statement: [u8; 288] = std::array::from_fn(|i| i as u8);
         let instance = transcript(Purpose::Execution, &BIT, &statement).unwrap();
-        assert_eq!(instance.proof_bytes, 13_397);
+        assert_eq!(instance.proof_bytes, 11_664);
         assert_eq!(
             hex::encode(instance.mu),
             concat!(
-                "1121d2838bbd85ca2f7bdbf421318ea7610ea89dc8d17fbdd4dfd9d423cbfd0b",
-                "e311bbe8591224c9347e7ae340558c5b6f3a486882e9c5e477aa677a8d15c061"
+                "47a3a4153245af551de5040f739c7a7874371d303992836dc7a598ba05705769",
+                "fa5a048b24326c94adc63db98f4abd30665caf7229144c7b5cf11855d717eff6"
             )
         );
         assert_eq!(bit_proof(true, &[]), Err(Error::Witness));
@@ -743,10 +803,10 @@ mod tests {
         assert_eq!(fields.iv_pre, &[3; 16]);
         assert_eq!(fields.salt, Some(&[4; 32]));
         // Fixed-tape regression for this test relation in the execution namespace.
-        assert_eq!(fields.counter, 21);
+        assert_eq!(fields.counter, 547);
         assert_eq!(
             hex::encode(fields.challenge),
-            "12de09d569e060d11156dd2f942a4ac1331a2384a80507c3edcc4dc300f73300"
+            "ca2dc153efea2bd4c36c6238a8fe8a73fb8206a9c30282e6f44a034398d7bc03"
         );
 
         assert_eq!(bit_proof(false, &witness), Err(Error::Witness));

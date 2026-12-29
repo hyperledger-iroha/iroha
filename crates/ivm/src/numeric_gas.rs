@@ -36,7 +36,7 @@ pub const MAX_VALUE_LIMBS: u64 = (iroha_primitives::numeric::MAX_MANTISSA_BITS /
 pub const MAX_PRODUCT_LIMBS: u64 = MAX_VALUE_LIMBS * 2;
 // Exact bit length of 10^n for n=0..=56. Keeping the table in the consensus
 // module avoids floating-point logarithms and their cross-platform edge cases.
-const POW10_BIT_LENGTH: [u16; 57] = [
+pub(crate) const POW10_BIT_LENGTH: [u16; 57] = [
     1, 4, 7, 10, 14, 17, 20, 24, 27, 30, 34, 37, 40, 44, 47, 50, 54, 57, 60, 64, 67, 70, 74, 77,
     80, 84, 87, 90, 94, 97, 100, 103, 107, 110, 113, 117, 120, 123, 127, 130, 133, 137, 140, 143,
     147, 150, 153, 157, 160, 163, 167, 170, 173, 177, 180, 183, 187,

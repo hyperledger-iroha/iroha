@@ -745,7 +745,7 @@ fn initialize_execution_read_prefix(
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<(), NativeExecutionReadError> {
     if slot.as_slice().is_empty() {
-        CertifiedPrefix::initialize_admitted(slot, frame, chain_id, network, block, budget)?;
+        CertifiedPrefix::initialize_admitted(slot, frame, chain_id, network, block, budget, None)?;
     }
     Ok(())
 }

@@ -97,14 +97,18 @@ fn create_nfts_recipient_prefix_reproduces_the_complete_account_snapshot() {
                 )
                 .expect("quote the bounded snapshot"),
         );
-        assert_eq!(
-            eager
-                .syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &mut eager_vm)
-                .expect("run on the complete snapshot"),
-            bounded
-                .syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &mut bounded_vm)
-                .expect("run on the bounded snapshot"),
-        );
+        let eager_gas = eager
+            .syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &mut eager_vm)
+            .expect("run on the complete snapshot");
+        let bounded_gas = bounded
+            .syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &mut bounded_vm)
+            .expect("run on the bounded snapshot");
+        assert_eq!(eager_gas, bounded_gas);
+        // Independently pin the prepared normal-return maximum, including
+        // the no-op floor and a sequence with room for just one more pair.
+        let recipients = (u64::MAX - nft_seq).min(256);
+        assert_eq!(bounded.queued.len() as u64, 2 * recipients);
+        assert_eq!(bounded_gas, 16_u64.max(380 * recipients));
         assert_eq!(eager.next_nft_sequence(), bounded.next_nft_sequence());
         assert_eq!(queued_instructions(&eager), queued_instructions(&bounded));
     }

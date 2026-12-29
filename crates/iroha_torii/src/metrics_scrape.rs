@@ -1,22 +1,70 @@
 //! Bound concurrent Prometheus collection without blocking HTTP workers.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::body::Bytes;
 use parking_lot::Mutex;
-use tokio::sync::broadcast;
+use tokio::sync::Notify;
 
 use crate::{Error, panic_recovery};
 
 type Sample = Result<Bytes, Arc<str>>;
 
+/// A detached batch publishes once. Readers share the immutable sample without
+/// contending for a broadcast slot or updating a channel cursor on drop.
+#[derive(Default)]
+struct Completion {
+    sample: OnceLock<Sample>,
+    ready: Notify,
+}
+
+impl Completion {
+    async fn wait(&self) -> Sample {
+        // notify_waiters covers futures from creation, even before their first
+        // poll. Create this one before checking for an earlier publication.
+        let ready = self.ready.notified();
+        if let Some(sample) = self.sample.get() {
+            return sample.clone();
+        }
+        ready.await;
+        self.sample
+            .get()
+            .expect("sample precedes notification")
+            .clone()
+    }
+}
+
+/// Only the worker can publish, including on cancellation or unwind.
+struct Publisher(Arc<Completion>);
+
+impl Publisher {
+    // Once detached from the queue the only other owners are subscribers.
+    fn has_subscribers(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
+    fn send(&self, sample: Sample) {
+        if self.0.sample.set(sample).is_ok() {
+            self.0.ready.notify_waiters();
+        }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        if self.0.sample.get().is_none() && self.has_subscribers() {
+            self.send(Err(Arc::from("metrics worker stopped: channel closed")));
+        }
+    }
+}
+
 struct Scrape {
     collect: Box<dyn FnOnce() -> eyre::Result<String> + Send>,
-    result: broadcast::Sender<Sample>,
+    result: Publisher,
 }
 
 impl Scrape {
     fn publish(self) {
-        if self.result.receiver_count() == 0 {
+        if !self.result.has_subscribers() {
             return;
         }
         // Isolate a provider panic to this batch, including when a later
@@ -26,7 +74,7 @@ impl Scrape {
             .and_then(|sample| sample)
             .map(Bytes::from)
             .map_err(|error| Arc::from(format!("{error:#}")));
-        let _ = self.result.send(result);
+        self.result.send(result);
     }
 }
 
@@ -79,8 +127,8 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         if self.armed {
-            // A runtime can cancel a queued task before it starts. Close its
-            // channel outside the lock and let a new request start a worker.
+            // A runtime can cancel a queued task before it starts. Wake its
+            // subscribers outside the lock and let a new request start a worker.
             let mut queue = self.queue.lock();
             queue.active = false;
             let cancelled = queue.waiting.take();
@@ -98,19 +146,18 @@ pub(super) struct MetricsScrapes {
 }
 
 impl MetricsScrapes {
-    fn subscribe(
-        &self,
-        collect: impl FnOnce() -> eyre::Result<String> + Send + 'static,
-    ) -> (broadcast::Receiver<Sample>, Option<Worker>) {
+    fn subscribe<C>(&self, prepare: impl FnOnce() -> C) -> (Arc<Completion>, Option<Worker>)
+    where
+        C: FnOnce() -> eyre::Result<String> + Send + 'static,
+    {
         let mut queue = self.queue.lock();
         if let Some(batch) = &queue.waiting {
-            return (batch.result.subscribe(), None);
+            return (Arc::clone(&batch.result.0), None);
         }
-        // Each batch has one publication, so even a slow reader cannot lag.
-        let (result, receiver) = broadcast::channel(1);
+        let completion = Arc::new(Completion::default());
         queue.waiting = Some(Scrape {
-            collect: Box::new(collect),
-            result,
+            collect: Box::new(prepare()),
+            result: Publisher(Arc::clone(&completion)),
         });
         let worker = (!queue.active).then(|| {
             queue.active = true;
@@ -119,21 +166,23 @@ impl MetricsScrapes {
                 armed: true,
             }
         });
-        (receiver, worker)
+        (completion, worker)
     }
 
-    pub(super) async fn render(
-        &self,
-        collect: impl FnOnce() -> eyre::Result<String> + Send + 'static,
-    ) -> Result<Bytes, Error> {
-        let (mut receiver, worker) = self.subscribe(collect);
+    /// Only the first subscriber takes ownership of the telemetry handle.
+    /// Preparation runs under the queue lock and must only capture the handle.
+    /// Collection runs separately on the blocking worker.
+    pub(super) async fn render_with<C>(&self, prepare: impl FnOnce() -> C) -> Result<Bytes, Error>
+    where
+        C: FnOnce() -> eyre::Result<String> + Send + 'static,
+    {
+        let (completion, worker) = self.subscribe(prepare);
         if let Some(worker) = worker {
             worker.spawn();
         }
-        receiver
-            .recv()
+        completion
+            .wait()
             .await
-            .map_err(|error| Error::Prometheus(eyre::eyre!("metrics worker stopped: {error}")))?
             .map_err(|error| Error::Prometheus(eyre::eyre!("{error}")))
     }
 }
@@ -143,6 +192,39 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     use super::*;
+
+    impl MetricsScrapes {
+        async fn render(
+            &self,
+            collect: impl FnOnce() -> eyre::Result<String> + Send + 'static,
+        ) -> Result<Bytes, Error> {
+            self.render_with(|| collect).await
+        }
+    }
+
+    #[tokio::test]
+    async fn one_collector_is_prepared_for_all_waiting_subscribers() {
+        let scrapes = MetricsScrapes::default();
+        let release = hold_collector(&scrapes).await;
+        let prepared = std::cell::Cell::new(0);
+        let prepare = || {
+            prepared.set(prepared.get() + 1);
+            || Ok("shared".to_owned())
+        };
+        let mut waiters: Vec<_> = (0..31)
+            .map(|_| Box::pin(scrapes.render_with(prepare)))
+            .collect();
+        for waiter in &mut waiters {
+            assert!(futures::poll!(waiter).is_pending());
+        }
+        assert_eq!(prepared.get(), 1);
+        release.send(()).unwrap();
+        for waiter in waiters {
+            assert_eq!(waiter.await.unwrap(), "shared");
+        }
+        assert_eq!(scrapes.render_with(prepare).await.unwrap(), "shared");
+        assert_eq!(prepared.get(), 2);
+    }
 
     async fn hold_collector(scrapes: &MetricsScrapes) -> mpsc::Sender<()> {
         let (started, running) = tokio::sync::oneshot::channel();
@@ -211,14 +293,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_wakes_a_parked_subscriber_and_survives_a_late_first_poll() {
+        let scrapes = MetricsScrapes::default();
+        let (early, worker) = scrapes.subscribe(|| || Ok("sample".into()));
+        let (late, extra_worker) = scrapes.subscribe(|| || panic!("collected twice"));
+        assert!(extra_worker.is_none());
+        let (parked, waiting) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut pending = std::pin::pin!(early.wait());
+            assert!(futures::poll!(&mut pending).is_pending());
+            parked.send(()).unwrap();
+            pending.await.unwrap()
+        });
+        // On this current-thread runtime the reader has returned Pending.
+        // Only publication can wake it. The second subscriber hasn't polled.
+        waiting.await.unwrap();
+        worker.unwrap().spawn();
+        let sample = tokio::time::timeout(Duration::from_secs(30), reader)
+            .await
+            .expect("subscriber missed the wake")
+            .unwrap();
+        assert_eq!(sample, "sample");
+        let late = std::pin::pin!(late.wait());
+        assert_eq!(futures::poll!(late), std::task::Poll::Ready(Ok(sample)));
+    }
+
+    #[tokio::test]
     async fn cancellation_before_worker_start_does_not_poison_the_waiting_batch() {
         let scrapes = MetricsScrapes::default();
-        let (mut receiver, queued) = scrapes.subscribe(|| panic!("cancelled task"));
+        let (completion, queued) = scrapes.subscribe(|| || panic!("cancelled task"));
         let mut second = std::pin::pin!(scrapes.render(|| panic!("worker already queued")));
         assert!(futures::poll!(&mut second).is_pending());
         drop(queued);
-        assert!(receiver.recv().await.is_err());
-        assert!(matches!(second.await, Err(Error::Prometheus(_))));
+        let err = completion.wait().await.unwrap_err();
+        assert_eq!(&*err, "metrics worker stopped: channel closed");
+        let Err(Error::Prometheus(error)) = second.await else {
+            panic!("expected a cancelled worker error");
+        };
+        assert_eq!(error.to_string(), &*err);
         assert_eq!(
             scrapes.render(|| Ok("retry".into())).await.unwrap(),
             "retry"

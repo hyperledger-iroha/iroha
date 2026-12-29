@@ -97,21 +97,19 @@ macro_rules! impl_box_decode_from_slice {
     ($ty:ident { $($tag:literal => $variant:ident($variant_ty:ty)),+ $(,)? }) => {
         impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
             fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = $crate::isi::instruction_tuple_flags();
                 // A `u32` word in minor-0 layouts, a varint in the dense layout.
                 let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-                let value = match tag {
-                    $($tag => Self::$variant($crate::isi::decode_aos_slice_field::<$variant_ty>(
-                        $crate::isi::read_aos_field(bytes, &mut offset, flags)?,
-                        flags,
-                    )?),)+
-                    _ => {
-                        return Err(norito::core::Error::Message(format!(
-                            concat!("invalid ", stringify!($ty), " tag {}"),
-                            tag
-                        )));
-                    }
-                };
+                let value = norito::core::with_slice_record_decoder(|decoder| match tag {
+                    $($tag => {
+                        let field = decoder.take_field(bytes, &mut offset)?;
+                        decoder.with_layout(|| decoder.decode_slice::<$variant_ty>(field))
+                            .map(Self::$variant)
+                    },)+
+                    _ => Err(norito::core::Error::Message(format!(
+                        concat!("invalid ", stringify!($ty), " tag {}"),
+                        tag
+                    ))),
+                })?;
                 if offset != bytes.len() {
                     return Err(norito::core::Error::LengthMismatch);
                 }
@@ -1742,57 +1740,27 @@ fn instruction_canonical_framing_error() -> norito::Error {
 fn decode_instruction_pair_fields_from_slice(
     bytes: &[u8],
 ) -> Result<(&str, &[u8], usize), norito::Error> {
-    let flags =
-        norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags);
-    let (name_field_len, name_hdr) = norito::core::read_len_from_slice_with_flags(bytes, flags)?;
-    let name_field_start = name_hdr;
-    let name_field_end = name_field_start
-        .checked_add(name_field_len)
-        .ok_or(norito::Error::LengthMismatch)?;
-    let name_field = bytes
-        .get(name_field_start..name_field_end)
-        .ok_or(norito::Error::LengthMismatch)?;
-    let (name_len, inner_name_hdr) =
-        norito::core::read_len_from_slice_with_flags(name_field, flags)?;
-    let name_start = inner_name_hdr;
-    let name_end = name_start
-        .checked_add(name_len)
-        .ok_or(norito::Error::LengthMismatch)?;
-    if name_end != name_field.len() {
-        return Err(norito::Error::LengthMismatch);
-    }
-    let name = core::str::from_utf8(
-        name_field
-            .get(name_start..name_end)
-            .ok_or(norito::Error::LengthMismatch)?,
-    )
-    .map_err(|_| norito::Error::InvalidUtf8)?;
-    let payload_field_prefix = bytes
-        .get(name_field_end..)
-        .ok_or(norito::Error::LengthMismatch)?;
-    let (payload_field_len, payload_hdr) =
-        norito::core::read_len_from_slice_with_flags(payload_field_prefix, flags)?;
-    let payload_field_start = name_field_end
-        .checked_add(payload_hdr)
-        .ok_or(norito::Error::LengthMismatch)?;
-    let payload_field_end = payload_field_start
-        .checked_add(payload_field_len)
-        .ok_or(norito::Error::LengthMismatch)?;
-    let payload_field = bytes
-        .get(payload_field_start..payload_field_end)
-        .ok_or(norito::Error::LengthMismatch)?;
-    let (payload_len, payload_inner_hdr) = norito::core::read_seq_len_slice(payload_field)?;
-    let payload_start = payload_inner_hdr;
-    let payload_end = payload_start
-        .checked_add(payload_len)
-        .ok_or(norito::Error::LengthMismatch)?;
-    if payload_end != payload_field.len() {
-        return Err(norito::Error::LengthMismatch);
-    }
-    let payload = payload_field
-        .get(payload_start..payload_end)
-        .ok_or(norito::Error::LengthMismatch)?;
-    Ok((name, payload, payload_field_end))
+    norito::core::with_slice_record_decoder(|decoder| {
+        let mut offset = 0;
+        let name_field = decoder.take_field(bytes, &mut offset)?;
+        let mut name_end = 0;
+        let name = decoder.take_field(name_field, &mut name_end)?;
+        if name_end != name_field.len() {
+            return Err(norito::Error::LengthMismatch);
+        }
+        let name = core::str::from_utf8(name).map_err(|_| norito::Error::InvalidUtf8)?;
+        let payload_field = decoder.take_field(bytes, &mut offset)?;
+        // The embedded byte vector has a sequence count. Keep its element
+        // debit and the layout's count width independent of field lengths.
+        let (count, width) = norito::core::read_seq_len_slice(payload_field)?;
+        let payload = payload_field
+            .get(width..)
+            .ok_or(norito::Error::LengthMismatch)?;
+        if payload.len() != count {
+            return Err(norito::Error::LengthMismatch);
+        }
+        Ok((name, payload, offset))
+    })
 }
 fn decode_instruction_from_borrowed_pair(
     bytes: &[u8],
@@ -2189,6 +2157,15 @@ where
     T: for<'de> norito::core::DeserializePayload<'de> + norito::core::SerializePayload,
 {
     let _guard = norito::core::DecodeFlagsGuard::enter(flags);
+    decode_complete_member(field)
+}
+
+/// Decode an entire member under the layout already selected by the caller.
+#[inline]
+fn decode_complete_member<T>(field: &[u8]) -> Result<T, norito::core::Error>
+where
+    T: for<'de> norito::core::DeserializePayload<'de> + norito::core::SerializePayload,
+{
     let (value, used) = norito::core::decode_field_canonical::<T>(field)?;
     if used != field.len() {
         return Err(norito::core::Error::LengthMismatch);

@@ -3,8 +3,8 @@ import FastpqBundleMachine
 /-! Register-directed control flow for the arm64 transfer and effect
 wrappers. Instruction fetch uses the absolute program counter. Internal
 BL writes its UInt64 return address to X30 and RET branches through the
-restored register. Only the proof consults procedure indices or a
-return stack. The other ABI words and call contracts are those of
+restored register. The symbol table classifies BL destinations as
+internal or external. There is no return stack. Data and contracts follow
 Native.Abi and Codegen. -/
 
 namespace Fastpq.Security.BundlePC
@@ -170,22 +170,28 @@ private theorem putSP (s : State) (i n : Nat) :
     Abi.put (state f s) i (.sp n) = state f (Abi.put s i (.sp n)) :=
   put f s i (.sp n)
 
+private theorem takeYes {α : Type} {p : Prop} [Decidable p] {a b : α} (h : p) :
+    (if p then a else b) = a := by simp [h]
+
+private theorem takeNo {α : Type} {p : Prop} [Decidable p] {a b : α} (h : ¬p) :
+    (if p then a else b) = b := by simp [h]
+
 private theorem step (i j w : Nat) (s t : State)
     (h : Codegen.localStep ⟨[],[]⟩ i w s = some (j,t)) :
     ∃ k, j = i+k ∧ Codegen.localStep ⟨[],[]⟩ 0 w (state f s) = some (k,state f t) := by
   unfold Codegen.localStep Abi.step at h ⊢
   dsimp only at h ⊢
   by_cases arm : (w/2^18 == 0x37000000/2^18) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     split at h
     · next n x =>
       simp only [*,regs,num,pure,Nat.zero_add] at h ⊢
       cases h
       split <;> exact ⟨_,rfl,rfl⟩
     · contradiction
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^22 == 0xf9000000/2^22 && w%32 == 31) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     cases val : Abi.store s (s.r (w/32%32)) (8*(w/1024%4096)) (.num 0) with
     | none => simp only [val,bind,Option.bind_none] at h; contradiction
     | some v =>
@@ -198,47 +204,47 @@ private theorem step (i j w : Nat) (s t : State)
       simp only [num] at e
       rw [e]
       rfl
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w == 0x94000000) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     contradiction
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^25 == 0xa) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     cases h
     simp only [*,Nat.zero_add]
     exact ⟨_,rfl,rfl⟩
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^24 == 0xb5) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     split at h
     · next n x =>
       by_cases ok : (w/2^23%2 == 0) = true
-      · simp only [*,regs,num,guard,pure,bind,Option.bind_some,Nat.zero_add] at h ⊢
+      · simp only [*,regs,num,guard,pure,bind,Nat.zero_add] at h ⊢
         cases h
         split <;> exact ⟨_,rfl,rfl⟩
       · simp only [guard,ok] at h; contradiction
     · contradiction
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^22 == 0x91000000/2^22 || w/2^22 == 0xd1000000/2^22) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     split at h
     · next pos x =>
       by_cases ok : (w/2^24 == 0x91 || w/1024%4096 ≤ pos) = true
-      · simp only [*,regs,sp,putSP,guard,pure,bind,Option.bind_some] at h ⊢
+      · simp only [*,regs,sp,putSP,guard,pure,bind] at h ⊢
         cases h
         exact ⟨1,rfl,rfl⟩
       · simp only [guard,ok] at h; contradiction
     · contradiction
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^22 == 0xf9400000/2^22) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     cases h
     simp only [*,regs,load,put]
     exact ⟨1,rfl,rfl⟩
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^22 == 0xf9000000/2^22) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     cases val : Abi.store s (s.r (w/32%32)) (8*(w/1024%4096)) (s.r (w%32)) with
     | none => simp only [val,bind,Option.bind_none] at h; contradiction
     | some v =>
@@ -246,9 +252,9 @@ private theorem step (i j w : Nat) (s t : State)
       cases h
       simp only [*,regs,store]
       exact ⟨1,rfl,rfl⟩
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^21 == 0xa9000000/2^21) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     cases a : Abi.store s (s.r (w/32%32)) (8*(w/2^15%64)) (s.r (w%32)) with
     | none => simp only [a,bind,Option.bind_none] at h; contradiction
     | some v =>
@@ -259,35 +265,35 @@ private theorem step (i j w : Nat) (s t : State)
         cases h
         simp only [*,regs,store,Option.map_some,bind,Option.bind_some]
         exact ⟨1,rfl,rfl⟩
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^21 == 0xa9400000/2^21) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     cases h
     simp only [*,regs,load,put]
     exact ⟨1,rfl,rfl⟩
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^21 == 0xaa000000/2^21 && w%65536/32 == 31) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     cases h
     simp only [*,regs,put]
     exact ⟨1,rfl,rfl⟩
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^22 == 0x52800000/2^22) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     cases h
     simp only [*,putNum]
     exact ⟨1,rfl,rfl⟩
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w/2^21 == 0x72a00000/2^21) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     split at h
     · cases h
       simp only [*,regs,num,putNum]
       exact ⟨1,rfl,rfl⟩
     · contradiction
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   by_cases arm : (w == 0x9bca7d28 || w == 0x9baa7d29) = true
-  · rw [if_pos arm] at h ⊢
+  · rw [takeYes arm] at h ⊢
     split at h
     · split at h
       · cases h
@@ -295,7 +301,7 @@ private theorem step (i j w : Nat) (s t : State)
         exact ⟨1,rfl,rfl⟩
       · contradiction
     · contradiction
-  rw [if_neg arm] at h ⊢
+  rw [takeNo arm] at h ⊢
   contradiction
 
 end Transport
@@ -315,6 +321,7 @@ private theorem advance (slide : UInt64) (z : Slot) (i k : Nat) :
     UInt64.add_assoc]
 
 def Short (rs : List Codegen.Return) := ∀ ret ∈ rs, ret.pc < 256
+set_option maxHeartbeats 2000000
 
 private theorem isReturn (w : Nat) :
     (w == 0xd65f03c0) = (Link.clean w == 0xd65f03c0) := by
@@ -328,7 +335,7 @@ private theorem keep {w : Nat} (no : (Link.clean w == 0x94000000) = false) :
     Link.clean w = w := by
   unfold Link.clean at *
   split
-  · next h => rw [if_pos h] at no;contradiction
+  · next h => rw [takeYes h] at no;contradiction
   rfl
 
 /-- Forward simulation at every successful control state and every fuel.
@@ -349,33 +356,37 @@ theorem simulate (r : Abi.Relation) (slide exit : UInt64) (ok : NativeLoading.pl
       obtain ⟨width,_,bl⟩ := LoadedImage.decoded slide _ hw
       have len := (List.getElem?_eq_some_iff.mp hw).choose
       have small : (Link.words (Link.slot r o)).length < 256 := by cases r <;> cases o <;> decide
-      simp only [hw,Option.map_some,bind,Option.bind_some,width] at done
+      simp only [hw,Option.map_some,bind,Option.bind_some,width,Option.pure_def] at done
+      try simp only [Option.bind_fun_some] at done
       simp only [run,BundleLoad.retained slide ok _ hw]
-      simp only [bind,Option.bind_some,width,isReturn,bl]
+      simp only [bind,Option.bind_some,width,isReturn w,bl]
       cases ret : Link.clean w == 0xd65f03c0 with
       | true =>
         simp only [ret,↓reduceIte] at done ⊢
         cases rs with
         | nil =>
-          simp only [List.all_cons,List.all_nil,guard] at done
-          split at done
-          · next saved =>
+          simp only [guard] at done
+          by_cases saved : (s.r 31 == .sp 4096 &&
+              [27,28,29,30].all (fun j => s.r j == .arg j)) = true
+          · rw [takeYes saved] at done
+            simp only [List.all_cons,List.all_nil] at saved
             simp only [Bool.and_eq_true,beq_iff_eq] at saved
             have lr : s.r 30 = .arg 30 := saved.2.2.2.2.1
             cases done
             simp only [regs,lr,word]
             rfl
-          · contradiction
+          · rw [takeNo saved] at done; contradiction
         | cons frame rs =>
           simp only [guard] at done
-          split at done
-          · next saved =>
-            have lr := beq_iff_eq.mp (Bool.and_eq_true.mp saved).1
+          by_cases saved : (s.r 30 == Codegen.link frame.owner frame.pc && s.r 31 == frame.sp) = true
+          · rw [takeYes saved] at done
+            simp only [Bool.and_eq_true,beq_iff_eq] at saved
+            have lr := saved.1
             have size := short frame (List.mem_cons_self ..)
             have rest : Short rs := fun v m => short v (.tail _ m)
             simp only [regs,lr,link _ _ _ size,addressWord,UInt64.ofNat_toNat]
             exact ih frame.owner frame.pc rs s rest done
-          · contradiction
+          · rw [takeNo saved] at done; contradiction
       | false =>
         simp only [ret,Bool.false_eq_true,↓reduceIte] at done ⊢
         cases call : Link.clean w == 0x94000000 with
@@ -400,13 +411,14 @@ theorem simulate (r : Abi.Relation) (slide exit : UInt64) (ok : NativeLoading.pl
               have arrived := LoadedImage.entered r slide _ dest
               have bounded : i+1 < 256 := by omega
               simp only [Option.isSome_some,↓reduceIte,arrived,← link r slide o bounded,put]
-              apply ih child 0 _ _ _ done
+              refine ih child 0 _ _ ?_ done
               intro y mem
               rcases List.mem_cons.mp mem with rfl|later
               · exact bounded
               exact short _ later
         | false =>
-          simp only [call,Bool.false_eq_true,↓reduceIte,keep call] at done ⊢
+          simp only [call,Bool.false_eq_true,↓reduceIte] at done ⊢
+          rw [keep call] at done
           cases act : Codegen.localStep ⟨[],[]⟩ i w s with
           | none => simp only [act,Option.bind_none] at done; contradiction
           | some pair =>
@@ -415,3 +427,113 @@ theorem simulate (r : Abi.Relation) (slide exit : UInt64) (ok : NativeLoading.pl
             obtain ⟨k,rfl,moved⟩ := step (label r slide) _ _ _ _ _ act
             simp only [moved,Option.bind_some,advance]
             exact ih o (i+k) rs v short done
+
+def inspect (s : State) : Codegen.Trace :=
+  ⟨s.log.reverse.filter Codegen.visible,Abi.words s (.arg 8) 14⟩
+
+private theorem initialized (f : Nat → Nat) : state f {} = {} := by
+  simp only [state,Function.comp_def,apply_ite]
+  rfl
+
+private theorem inspect_eq (f : Nat → Nat) (s : State) :
+    inspect (state f s) = ⟨(inspect s).events.map (event f),(inspect s).result.map (word f)⟩ := by
+  have vals := words f s (.arg 8) 14
+  change Abi.words (state f s) (.arg 8) 14 = _ at vals
+  have vis : Codegen.visible ∘ event f = Codegen.visible := rfl
+  have logs : (state f s).log = s.log.map (event f) := rfl
+  simp only [inspect,vals,logs,← List.map_reverse,List.filter_map,vis]
+
+private theorem expected (r : Abi.Relation) (slide : UInt64)
+    (ok : NativeLoading.placement slide) (err : Bool) :
+    BundleMachine.trace r slide err =
+      some ⟨[(.body,Codegen.inputs),(.observe,Codegen.notified err)],Codegen.bodyWords err⟩ := by
+  rw [BundleMachine.traced r slide ok,LoadedImage.trace_eq,Live.trace_eq,Link.program_eq,
+    Codegen.lowered]
+
+theorem returned (r : Abi.Relation) (slide exit : UInt64)
+    (ok : NativeLoading.placement slide) (err : Bool) :
+    ∃ t, run r slide exit err 320 (LoadedImage.pc slide (Link.slot r .frame) 0) {} = some (exit,t) ∧
+      inspect t = ⟨[(.body,Codegen.inputs),(.observe,Codegen.notified err)],Codegen.bodyWords err⟩ := by
+  have h := expected r slide ok err
+  unfold BundleMachine.trace at h
+  cases finished : BundleMachine.run r slide err 320 .frame 0 [] {} with
+  | none => rw [finished] at h; contradiction
+  | some s =>
+    rw [finished] at h
+    have view : inspect s = ⟨[(.body,Codegen.inputs),(.observe,Codegen.notified err)],
+        Codegen.bodyWords err⟩ := Option.some.inj h
+    have result := simulate r slide exit ok err 320 .frame 0 [] {} s (by simp [Short]) finished
+    rw [initialized] at result
+    refine ⟨_,result,?_⟩
+    rw [inspect_eq,view]
+    cases err <;> rfl
+
+def trace (r : Abi.Relation) (slide exit : UInt64) (err : Bool) : Option Codegen.Trace := do
+  let (_,s) ← run r slide exit err 320 (LoadedImage.pc slide (Link.slot r .frame) 0) {}
+  return inspect s
+
+theorem traced (r : Abi.Relation) (slide exit : UInt64)
+    (ok : NativeLoading.placement slide) (err : Bool) :
+    trace r slide exit err = BundleMachine.trace r slide err := by
+  obtain ⟨s,result,view⟩ := returned r slide exit ok err
+  simp only [trace,result,bind,Option.bind_some,pure,expected r slide ok,view]
+
+def fromCaller (r : Abi.Relation) (slide : UInt64) (err : Bool) := do
+  let (pc,lr) ← BundleCall.jump r slide
+  let (resume,s) ← run r slide lr err 320 pc {}
+  return (resume,inspect s)
+
+theorem caller (r : Abi.Relation) (slide : UInt64) (ok : NativeLoading.placement slide)
+    (err : Bool) :
+    fromCaller r slide err = some (UInt64.ofNat (BundleCall.site r+4) + slide,
+      ⟨[(.body,Codegen.inputs),(.observe,Codegen.notified err)],Codegen.bodyWords err⟩) := by
+  obtain ⟨s,result,view⟩ := returned r slide (UInt64.ofNat (BundleCall.site r+4) + slide) ok err
+  simp only [fromCaller,BundleCall.destination r slide ok,BundleCall.entry,
+    bind,Option.bind_some,pure,result,view]
+
+variable {E σ : Type}
+
+/-- Read the call arguments and replay the path selected by the returned
+tag, using the same observer and error representation as BundleMachine. -/
+def execute (r : Abi.Relation) (slide : UInt64) (l : Codegen.Segment)
+    (body : VerifierPolicy.Limits → Codegen.Outcome E) (raw : E → Fin 13 → Nat)
+    (f : VerifierReport.Event → σ) : Option (List Nat × σ) := do
+  let ⟨(.body,args)::_,_⟩ ← (fromCaller r slide false).map Prod.snd | none
+  let limits ← Codegen.decodeInputs l args
+  let value := body limits
+  let slots := Codegen.pack raw value
+  let ⟨[(.body,again),(.observe,report)],result⟩ ←
+    (fromCaller r slide value.toOption.isNone).map Prod.snd | none
+  guard (args == again)
+  let observed ← Codegen.event slots report
+  let out ← result.mapM (Codegen.resolve slots)
+  return (out,f observed)
+
+theorem execute_eq (r : Abi.Relation) (slide : UInt64) (ok : NativeLoading.placement slide)
+    (l : Codegen.Segment) (body : VerifierPolicy.Limits → Codegen.Outcome E)
+    (raw : E → Fin 13 → Nat) (f : VerifierReport.Event → σ) :
+    execute r slide l body raw f = BundleMachine.execute r slide l body raw f := by
+  have agree (err : Bool) : (fromCaller r slide err).map Prod.snd =
+      BundleMachine.trace r slide err := by rw [caller r slide ok,expected r slide ok];rfl
+  simp only [execute,agree,BundleMachine.execute]
+  rfl
+
+open FieldRealization FixedAirInputs
+noncomputable section
+variable (v : Verifier.Profile Base Extension) (p : NoritoProof.Bytes)
+  (h : StatementVerifier.Program) (a : Implementation.Submission) (log : Oracle.Table)
+  (l : Codegen.Segment) (raw : RustLib.Failure → Fin 13 → Nat)
+  (f : VerifierReport.Event → σ) (r : Abi.Relation) (slide : UInt64)
+
+def accepts : Bool :=
+  let value := execute r slide l (Codegen.closure v p h a log) raw f
+  ((value.map fun z => (Codegen.unpack z.1,z.2)).bind Prod.fst).isSome
+
+theorem decision (ok : NativeLoading.placement slide) :
+    accepts v p h a log l raw f r slide =
+      (Implementation.decision v p h (Codegen.submitted a l) log).isSome := by
+  rw [← BundleMachine.decision v p h a log l raw f r slide ok]
+  simp only [accepts,execute_eq r slide ok,BundleMachine.accepts]
+
+end
+end Fastpq.Security.BundlePC

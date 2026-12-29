@@ -15,6 +15,24 @@ const INITIAL: usize = 3;
 // on demand, so a three-row journal still pays for exactly three entries.
 const LIMIT: usize = INITIAL + 1;
 
+// A journal has at most four sorted rows before promotion. Stop on the
+// first matching or greater key. In particular a single balance or supply
+// replacement needs just one comparison, including on a miss.
+#[inline]
+fn pending_position<K, V, Q: Ord + ?Sized>(rows: &[(K, V)], key: &Q) -> Result<usize, usize>
+where
+    K: Borrow<Q>,
+{
+    for (i, (candidate, _)) in rows.iter().enumerate() {
+        match candidate.borrow().cmp(key) {
+            std::cmp::Ordering::Less => {}
+            std::cmp::Ordering::Equal => return Ok(i),
+            std::cmp::Ordering::Greater => return Err(i),
+        }
+    }
+    Err(rows.len())
+}
+
 /// Reusable backing for the private replacements of one child at a time.
 ///
 /// This owner only receives empty vectors. The child takes the backing by
@@ -158,7 +176,7 @@ impl<'block, 'store, K: Key, V: Value> ValueTransaction<'block, 'store, K, V> {
                 .journal_mut()
                 .get_mut(key)
         } else {
-            match self.pending.binary_search_by(|(k, _)| k.cmp(key)) {
+            match pending_position(&self.pending, key) {
                 Ok(i) => Some(&mut self.pending[i].1),
                 Err(position) => {
                     let Some(current) = self.base.as_ref().expect("live child").get(key) else {
@@ -298,9 +316,7 @@ fn substitute<'a, K: Ord, V>(
 ) -> (&'a K, &'a V) {
     (
         key,
-        pending
-            .binary_search_by(|(k, _)| k.cmp(key))
-            .map_or(value, |i| &pending[i].1),
+        pending_position(pending, key).map_or(value, |i| &pending[i].1),
     )
 }
 
@@ -342,7 +358,7 @@ impl<'block, K: Key, V: Value> StorageReadOnly<K, V> for ValueTransaction<'block
         K: Borrow<Q>,
     {
         let base = self.base();
-        if let Ok(i) = self.pending.binary_search_by(|(k, _)| k.borrow().cmp(key)) {
+        if let Ok(i) = pending_position(&self.pending, key) {
             Some(&self.pending[i].1)
         } else {
             base.get(key)
@@ -383,6 +399,20 @@ mod tests {
     use super::*;
     use crate::storage::Storage;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn private_rows_match_sorted_search_for_borrowed_keys_and_every_gap() {
+        let rows = ["b", "d", "f", "h"].map(|k| (k.to_owned(), ()));
+        for end in 0..=LIMIT {
+            let prefix = &rows[..end];
+            for query in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+                assert_eq!(
+                    pending_position(prefix, query),
+                    prefix.binary_search_by(|(k, _)| k.as_str().cmp(query)),
+                );
+            }
+        }
+    }
 
     #[test]
     fn observed_replacements_borrow_the_parent_then_follow_private_rows_and_promotion() {

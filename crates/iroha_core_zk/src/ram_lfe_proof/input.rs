@@ -35,7 +35,7 @@ const N: usize = 32768;
 pub(super) const BLOCKS: usize = N / WIDTH;
 pub(super) const WITNESS_BITS: usize = Block::<Weights>::WITNESS_BITS;
 pub(super) const EMITTED: usize = Block::<Weights>::EMITTED;
-pub(super) const PROOF_BYTES: usize = 9_049_325;
+pub(super) const PROOF_BYTES: usize = 6_035_616;
 
 /// Ordered client stream for a single request.
 pub enum InputPart {

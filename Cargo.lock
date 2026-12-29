@@ -976,8 +976,6 @@ checksum = "89af0b093cc13baa4e51e64e65ec2422f7e73aea0e612e5ad3872986671622f1"
 [[package]]
 name = "block"
 version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a"
 
 [[package]]
 name = "block-buffer"
@@ -4026,8 +4024,6 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
- "color_quant",
- "gif",
  "moxcms",
  "num-traits",
  "png",
@@ -4344,9 +4340,9 @@ dependencies = [
  "eyre",
  "fastpq_prover",
  "futures",
+ "gif",
  "hex",
  "humantime",
- "image",
  "iroha",
  "iroha_allocation",
  "iroha_cli_docs",
@@ -4636,7 +4632,6 @@ dependencies = [
  "iroha_sumeragi",
  "iroha_version",
  "iroha_zkp_halo2",
- "iroha_zkp_poseidon",
  "iroha_zkp_vole",
  "ivm_abi",
  "kaigi_zk",

@@ -41,7 +41,7 @@ const KEY_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.identifier_key";
 /// Propagates canonical descriptor encoding failures.
 pub fn relation_id() -> Result<RamLfeRelationIdV1, RamLfeError> {
     RamLfeRelationIdV1::from_descriptor(
-        b"iroha.ram_lfe.v1.experimental.affine_input_execution_decryption_and_identifier/f257/n32768-q6-level1/input-128-blocks-of-256/length-63-bytes/256-rows/65-columns/64-broadcasts/shake256-6-rounds/4-products/256-blocks-of-128/6-key-2-phase/64-le16/128-packed-le16/sha3-384/hmac-sha3-384/vole-faest-256f-extended",
+        b"iroha.ram_lfe.v1.experimental.affine_input_execution_decryption_and_identifier/f257/n32768-q6-level1/input-128-blocks-of-256/length-63-bytes/256-rows/65-columns/64-broadcasts/shake256-6-rounds/4-products/256-blocks-of-128/6-key-2-phase/64-le16/128-packed-le16/sha3-384/hmac-sha3-384/vole-faest-256s-extended",
     )
 }
 

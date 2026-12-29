@@ -36,7 +36,10 @@ impl<'store, K: Key, V: Value> Block<'store, K, V> {
     pub fn deferred_transaction(&mut self) -> DeferredTransaction<'_, 'store, K, V> {
         // An unopened apply can poison the parent by exhausting its counter
         // without borrowing either writer. Always check the parent separately.
-        if self.failed || !self.has_checked_deferred_pair() {
+        // Both checks inspect only inline state. Combine them into a
+        // single branch in the wide World constructor. The slow path
+        // still checks failure before accessing either writer.
+        if self.failed | !self.has_checked_deferred_pair() {
             self.check_deferred_pair();
         }
         DeferredTransaction {

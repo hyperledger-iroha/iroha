@@ -304,10 +304,13 @@ activation cannot yield a receipt.
 An issuer signs the deployed code hash. A Kotodama entrypoint can accept a
 fresh spend as `bytes` and call `AxtAnchoredSpendV1::parse(raw)` inside
 `axt::begin` and `axt::commit`. The bytes contain a complete V1 pointer TLV
-of type `0x0013` wrapping the canonical Norito spend. The compiler normalizes
-the outer bytes and checks the inner type through the existing ABI. The
-entrypoint stages the result with `axt::stage_anchored_spend`. The normal
-argument size, authorization, proof, replay and gas checks apply.
+of type `0x0013` wrapping the canonical Norito spend. The compiler checks the
+inner type and exact length, then publishes a view of that TLV in the existing
+argument buffer. The host verifies the pointer, version and hash in place.
+The entrypoint stages the result with `axt::stage_anchored_spend`. The normal
+argument size, authorization, proof, replay and gas checks apply. A standalone
+call must carry all claims in its proof. A proof covering two transfers cannot
+be split across independent redemptions.
 
 Core maps local FASTPQ allocation failure to operational deferral in the block,
 Core host, lane relay and fee sponsor vault consumers. The current-source

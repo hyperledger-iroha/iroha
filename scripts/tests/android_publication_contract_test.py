@@ -17,6 +17,22 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class AndroidDryRunTest(unittest.TestCase):
+    def test_android_builders_install_the_compile_platform_and_agp_build_tools(self):
+        for project in ("kotlin/client-android", "kotlin/kagemusha-wallet-android",
+                        "java/iroha_android/android", "java/iroha_android/samples-android"):
+            self.assertIn("compileSdk = 37",
+                          [line.strip() for line in (ROOT / project / "build.gradle.kts").read_text().splitlines()])
+        for name in ("mobile_sdk_artifacts.yml", "sorafs-orchestrator-sdk.yml"):
+            with self.subTest(workflow=name):
+                source = (ROOT / ".github/workflows" / name).read_text()
+                lines = [line.strip() for line in source.splitlines()]
+                self.assertEqual([line for line in lines if line.startswith("ANDROID_PLATFORM_PACKAGE:")],
+                                 ["ANDROID_PLATFORM_PACKAGE: platforms;android-37.0"])
+                self.assertEqual([line for line in lines if line.startswith("ANDROID_BUILD_TOOLS_PACKAGE:")],
+                                 ["ANDROID_BUILD_TOOLS_PACKAGE: build-tools;36.0.0"])
+                self.assertEqual(source.count(
+                    '"$sdkmanager" "$ANDROID_PLATFORM_PACKAGE" "$ANDROID_BUILD_TOOLS_PACKAGE"'), 1)
+
     def test_default_python_matches_isolated_publication_validator(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary).resolve()

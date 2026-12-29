@@ -26,12 +26,12 @@ private def replay (input : String) : Except String String := do
     | 0, [k], _ => pure (admit cap before k)
     | 1, _, some r => pure (stage cap before r)
     | 2, [k, _, next], _ =>
-      -- A matched pre-sign refusal followed by another admission. The three
+      -- A matched pre-sign refusal followed by another admission. The four
       -- checkpoint kinds carry opaque bytes and never count as Reserved.
       let observed ← match raw[1]? with
         | some 0 => pure (Record.reserved 0)
         | some 1 => pure (Record.signed ⟨1,1⟩ 1)
-        | some n => if n ≤ 4 then pure (Record.checkpoint n) else throw "invalid progress"
+        | some n => if n ≤ 5 then pure (Record.checkpoint n) else throw "invalid progress"
         | none => throw "missing progress"
       pure (admit cap (deferInventory before k observed) next)
     | _, _, _ => throw "invalid replay mode"

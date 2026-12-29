@@ -150,6 +150,7 @@ impl From<crate::state::StateViewError> for StatusSnapshotError {
 
 #[derive(Default)]
 struct ClassifiedDelta {
+    genesis_creation_time: Option<std::time::Duration>,
     accepted: u64,
     rejected: u64,
     non_empty: u64,
@@ -195,7 +196,7 @@ fn network_result_counts(
 impl Actor {
     /// Read canonical history using the original State pool, retaining local retry ownership
     /// in the actor even when the waiting status request expires or is dropped.
-    pub(super) fn read_status_block(
+    fn read_status_block(
         &mut self,
         height: NonZeroUsize,
     ) -> Result<Option<iroha_data_model::block::SharedSignedBlock>, StatusSnapshotError> {
@@ -264,6 +265,11 @@ impl Actor {
                                 .map_err(|_| StatusSnapshotError::CounterOverflow)?
                         {
                             return Err(StatusSnapshotError::JournalMismatch);
+                        }
+                        // Keep this timestamp private until the entire chunk
+                        // matches its journal witness and can be published.
+                        if height == 1 {
+                            delta.genesis_creation_time = Some(header.creation_time());
                         }
                         // TODO: authenticate exact finalized output provenance and fund
                         // complete decode/work, beyond the original shared-control charge.
@@ -387,6 +393,9 @@ impl Actor {
                 self.metrics
                     .last_non_empty_block_committed_at_ms
                     .set(observed);
+            }
+            if let Some(timestamp) = delta.genesis_creation_time {
+                self.genesis_creation_time = Some(timestamp);
             }
             self.last_sync_block = chunk.end;
             self.last_sync_hash = chunk.tip;

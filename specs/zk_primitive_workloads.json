@@ -3473,11 +3473,11 @@
    }
   },
   "ram-lfe": {
-   "description": "RAM-LFE canonical records, policy secrets, owner PRF, experimental affine execution, decryption and identifier derivation.",
+   "description": "RAM-LFE canonical records, policy secrets, owner PRF, experimental client encryption, affine execution, decryption and identifier derivation.",
    "uses": {
     "blake2b": {
      "class": "ledger-identity",
-     "note": "Ledger identity hashes and test-only constrained framing references.",
+     "note": "Ledger identity hashes and the independent descriptor digest in the initialization tests.",
      "roles": ["ledger.identity-hash"]
     },
     "blake3": {
@@ -3506,11 +3506,7 @@
     },
     "keccak": {
      "class": "in-circuit",
-     "note": "The affine circuits use the shared two-round Keccak gadget for every SHA3-384 sponge block, including the tape, packed columns, partial sums, decryption witnesses, output commitments and both HMAC pads."
-    },
-    "poseidon": {
-     "class": "test-or-tooling",
-     "note": "Test-only Pasta Poseidon circuit candidate."
+     "note": "The affine circuits use the shared two-round Keccak gadget for every SHA3-384 sponge block, including the input frame, encryption coins, tape, packed columns, partial sums, decryption witnesses, output commitments and both HMAC pads."
     },
     "sha3": {
      "class": "role",
@@ -3519,7 +3515,7 @@
     },
     "shake": {
      "class": "proof-internal",
-     "note": "The VOLE backend computes H2Mu with SHAKE256 over the relation dimensions and length-bound statement in separate projection, product, decryption and derivation domains."
+     "note": "The VOLE backend computes H2Mu with SHAKE256 over the relation dimensions and length-bound statement in separate input, projection, product, decryption and derivation domains."
     }
    }
   },
@@ -5085,6 +5081,7 @@
    "crates/iroha_core/src/smartcontracts/ivm/host/native_events.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/ivm/host/nested_contract_state_and_rollback_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/ivm/host/nested_return_funding_tests.rs": ["iroha-hash"],
+   "crates/iroha_core/src/smartcontracts/ivm/host/oracle_gas_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/ivm/host/oracle_reading.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/ivm/host/point_state_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/ivm/host/pointer_abi_and_sm_tests.rs": ["blake2b", "sm3"],
@@ -5611,8 +5608,6 @@
    "crates/iroha_core_zk/src/kaigi_client_v1/statement_tests.rs": ["iroha-hash"],
    "crates/iroha_core_zk/src/lib.rs": ["blake2b", "digest384", "iroha-hash", "poseidon", "poseidon2", "sha2-256", "sha2-512"],
    "crates/iroha_core_zk/src/native_pipa_r_tests.rs": ["iroha-hash"],
-   "crates/iroha_core_zk/src/ram_lfe_poseidon.rs": ["poseidon"],
-   "crates/iroha_core_zk/src/ram_lfe_poseidon_tests.rs": ["poseidon"],
    "crates/iroha_core_zk/src/ram_lfe_proof.rs": ["hmac", "sha3", "shake"],
    "crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs": ["iroha-hash"],
    "crates/iroha_core_zk/src/ram_lfe_proof/backend.rs": ["sha3", "shake"],
@@ -5624,8 +5619,6 @@
    "crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs": ["sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/input.rs": ["sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs": ["sha3"],
-   "crates/iroha_core_zk/src/ram_lfe_word.rs": ["blake2b", "blake3"],
-   "crates/iroha_core_zk/src/ram_lfe_word_tests.rs": ["blake3"],
    "crates/iroha_core_zk/src/stark.rs": ["digest384", "poseidon"],
    "crates/iroha_core_zk/src/stark/bfv_full_bootstrap_tests.rs": ["digest384", "iroha-hash", "poseidon"],
    "crates/iroha_core_zk/src/stark/frame_identity_tests.rs": ["digest384", "poseidon"],
@@ -6443,6 +6436,7 @@
    "crates/ivm/src/cuda_provenance.rs": ["sha2-256"],
    "crates/ivm/src/execution_memory.rs": ["iroha-hash"],
    "crates/ivm/src/gas.rs": ["iroha-hash", "pedersen"],
+   "crates/ivm/src/gas/prepared.rs": ["iroha-hash"],
    "crates/ivm/src/host.rs": ["blake2b", "iroha-hash", "keccak", "sha2-256", "sha3", "sm3"],
    "crates/ivm/src/host/stateless_memory.rs": ["iroha-hash"],
    "crates/ivm/src/host/tests/quantity_pointer_tests.rs": ["iroha-hash", "sha2-256"],
@@ -6855,7 +6849,7 @@
    "crates/izanami#other": ["iroha-hash", "sha3"],
    "crates/kotodama_lang#other": ["blake2b", "iroha-hash", "keccak", "sha2-256", "sha3", "sm3"],
    "crates/kotodama_surface#other": ["blake2b", "keccak", "sha2-256", "sm3"],
-   "crates/kotodama_toolchain#other": ["iroha-hash", "sha2-256"],
+   "crates/kotodama_toolchain#other": ["blake2b", "iroha-hash", "keccak", "sha2-256", "sm3"],
    "crates/musubi#other": ["blake3", "iroha-hash", "sha2-256", "sha3"],
    "crates/norito#other": ["blake3", "hkdf", "sha2-256", "sha3"],
    "crates/sm3_neon#other": ["sm3"],

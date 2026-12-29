@@ -144,10 +144,10 @@ and [single-key decryption and identifier derivation](ram_lfe_execution_proof.md
 The affine claim binds the private length-prefixed bytes and their BGV
 encryption under the registered public key to the execution request.
 Each of the 128 input proofs checks 36 projected equations over a block of
-256 coefficients and occupies 9,049,325 bytes. Adding 65 projection proofs,
+256 coefficients and occupies 6,035,616 bytes. Adding 65 projection proofs,
 48 encrypted product proofs, 256 decryption proofs and one identifier proof
-brings the total to 498 proofs and 4,736,460,000 bytes before framing and
-commitments. The complete stream verifies in the full-degree test.
+brings the total to 498 proofs and 3,141,303,188 bytes before framing and
+commitments. The full-degree test verified the complete stream and identifier.
 All five relations exceed the reviewed hash ranges. Practical resource
 limits and independent backend qualification remain open.
 

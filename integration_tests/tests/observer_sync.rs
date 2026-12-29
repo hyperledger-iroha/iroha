@@ -426,6 +426,8 @@ fn observer_node_catches_up() -> Result<()> {
         integration_tests::sync::rebind_blocking_client(&network.peer().client(), |client| {
             client.transaction_status_timeout = std::time::Duration::from_millis(180_000);
         });
+    // The observer's storage height does not establish the submitting validator's readiness.
+    integration_tests::sync::get_status_with_retry_at_least(&client, 1)?;
     // 1st block: set note = "v1"
     println!("observer_sync: submitting v1");
     let t1_lo = now_ms();

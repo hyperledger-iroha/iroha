@@ -172,7 +172,7 @@
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof.rs", "symbol": "OpeningContext::verify_claim"},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/input.rs", "symbol": "InputMaterial::verify"},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs", "symbol": "ExecutionContext::verify_execution"},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs", "symbol": "OpeningContext::verify_opening"}
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs", "symbol": "OpeningContext::begin_opening"}
    ]
   },
   {
@@ -15702,14 +15702,10 @@
    "component": "iroha_core_zk",
    "role": "consumer",
    "tasks": ["R.3", "R.7", "R.8", "R.11", "C.8", "C.5"],
-   "summary": "Core ZK binds three experimental proof streams to one affine claim. The input verifier checks the private byte frame and projected BGV encryption equations. The execution verifier checks the hidden offset and 64 packed columns against the committed tape, recomputes public input broadcasts and checks projections of both output components. The opening verifier checks the projected key and decryption equations and shares a packed plaintext commitment with the identifier circuit. The complete claim exceeds practical submission limits. Core admits no RAM-LFE proof. This group also includes test-only execution prototypes, the BFV full-bootstrap STARK verifier and the MKHE RNS-native source spool adapter.",
+   "summary": "Core ZK binds three experimental proof streams to one affine claim. The input verifier checks the private byte frame and projected BGV encryption equations. The execution verifier checks the hidden offset and 64 packed columns against the committed tape, recomputes public input broadcasts and checks projections of both output components. The opening verifier checks the projected key and decryption equations and shares a packed plaintext commitment with the identifier circuit. The complete claim exceeds practical submission limits. Core admits no RAM-LFE proof. This group also includes the BFV full-bootstrap STARK verifier and the MKHE RNS-native source spool adapter.",
    "files": [
     {"path": "crates/iroha_core_zk/Cargo.toml", "patterns": ["fhe"]},
     {"path": "crates/iroha_core_zk/src/lib.rs", "patterns": ["bfv", "fhe", "mkhe", "ram_lfe", "rns"]},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_byte.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_byte_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_poseidon.rs", "patterns": ["bfv", "ram_lfe"], "cfg": ["test"], "test_only": true},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_poseidon_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof.rs", "patterns": ["bgv", "ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/arithmetic.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
@@ -15734,9 +15730,6 @@
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/input/relation.rs", "patterns": ["bgv", "ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs", "patterns": ["ram_lfe"]},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_test_support.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_word.rs", "patterns": ["bfv", "ram_lfe"], "cfg": ["test"], "test_only": true},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_word_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/rns_native_source_v1.rs", "patterns": ["mkhe", "rns"]},
     {"path": "crates/iroha_core_zk/src/stark.rs", "patterns": ["bfv", "fhe"]},
     {"path": "crates/iroha_core_zk/src/stark/bfv_full_bootstrap_tests.rs", "patterns": ["bfv"], "cfg": ["test"], "test_only": true},
@@ -16406,6 +16399,18 @@
     },
     {"path": "csharp/tests/Hyperledger.Iroha.Sdk.Tests/ToriiIdentifierRequestTests.cs", "patterns": ["ram_lfe"], "test_only": true},
     {"path": "csharp/tests/Hyperledger.Iroha.Sdk.Tests/ToriiRamFheProfileTests.cs", "patterns": ["bfv", "fhe"], "test_only": true}
+   ]
+  },
+  {
+   "id": "tooling.ram_lfe_derivation",
+   "component": "scripts",
+   "role": "tooling",
+   "tasks": ["R.8"],
+   "summary": "Independent Python replay of the public identifier proof vector, its slot transform, ordered output, HMAC and verifier transcript. Uses only test inputs.",
+   "files": [
+    {"path": "scripts/check_ram_lfe_derivation.py", "patterns": ["ram_lfe"]},
+    {"path": "scripts/ram_lfe_derivation_packing.py", "patterns": ["ram_lfe"]},
+    {"path": "scripts/ram_lfe_derivation_relation.py", "patterns": ["ram_lfe"]}
    ]
   },
   {

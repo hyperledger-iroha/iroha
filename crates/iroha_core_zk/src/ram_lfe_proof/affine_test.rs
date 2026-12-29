@@ -35,7 +35,7 @@ fn affine_opening_proves_derivation_and_rejects_substitutions() {
 }
 
 #[test]
-#[ignore = "498 proofs totalling 4.74 GB, streamed without persistent storage"]
+#[ignore = "498 proofs totalling 3.14 GB, streamed without persistent storage"]
 fn complete_affine_claim_stream() {
     exercise_claim(true);
 }
@@ -298,7 +298,7 @@ fn exercise_claim(complete: bool) {
                 bytes,
                 schedule.map(|row| row.repetitions * row.proof_bytes as u64)
             );
-            assert_eq!(bytes.iter().sum::<u64>(), 4_736_460_000);
+            assert_eq!(bytes.iter().sum::<u64>(), 3_141_303_188);
             eprintln!("Verified {counts:?} proofs and {bytes:?} proof bytes by relation");
         } else {
             assert!(matches!(client_result, Err(Error::Incomplete)));

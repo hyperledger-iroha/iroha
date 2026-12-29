@@ -5508,29 +5508,32 @@ $<2^{-157}$ and $\le 2^{-114}$, respectively.
 \label{sec:fastpq-compiled}
 
 \textbf{Compiler output.}
-Lean checks 336 normal control-flow blocks and 48 transfers in
-Rust 1.99.1's intermediate representation (MIR) for 17 functions and
-closures. The challenge loop yields slots 0 through 4, then
-\texttt{None}. Given the same call results, the branch tests alone
-determine the decision.
+Lean checks 336 normal blocks and 48 transfers in Rust 1.99.1's
+intermediate representation (MIR) of 17 functions and closures.
+The challenge loop yields slots 0 through 4, then \texttt{None}.
 
-\textbf{Linking.}
-Lean checks 460 arm64 words, 16 routines, 24 symbols and 37
-relocated calls in a development \mbox{Mach-O} file. Both callers reach
-the verifier at every permitted address. A separate arm64 bundle
-supplies two Rust iterator imports. Lean checks its export trie,
-pointer fixups and 72 words. Descriptor $i$ starts at byte~$24i$.
-With two reserved slots and a caller that updates only registers,
-\texttt{PlanBounds.retained} preserves all 65,536 mapped bytes and their
-permissions at every modeled iterator instruction.
+Four Core methods and three key predicates add 58 MIR blocks.
+Dropping an unused write permit invalidates the plan.
 
-The transfer wrapper starts at byte 151,508. Its call at word 25
-lies at byte 151,608 and targets byte 843,664. The linker stores
-\[
-  (843{,}664-151{,}608)/4=173{,}014
-\]
-in the low 26 bits of \texttt{0x9402a3d6}. Moving both addresses
-by the same amount preserves the displacement.
+\textbf{Linking and loading.}
+Lean checks 460 arm64 words, 16 routines, 24 symbols and 37 relocated
+calls in a development \mbox{Mach-O} file. Both wrappers return through X30.
+The model maps 317 executable pages of 16~KiB each. No permitted
+eight-byte store can alter a fetched instruction.
+
+For the permit routines in the Core test binary, Lean checks eight
+relocations, 53 arm64 instructions and 12 words in branch islands.
+
+The iterator reads descriptor $i$ at byte~$24i$. Lean checks two exports,
+the fixups and 72 instructions. With the image reserved and inputs stored
+separately, \texttt{PlanBounds.retained} follows each segment from the
+iterator to the verifier wrapper in one process. Both binding orders
+preserve the segment roots and total work.
+
+The transfer wrapper starts at byte 151,508. The call at word 25
+targets byte 843,664. Its displacement in words,
+$(843{,}664-151{,}608)/4=173{,}014$, occupies the low 26 bits of
+\texttt{0x9402a3d6} and survives relocation of both addresses together.
 
 \textbf{Inside the verifier.}
 The six bodies contain 3,100 arm64 words and 376 calls. Lean counts
@@ -5542,28 +5545,27 @@ routine computes
 \[
   \min\bigl(2^{64}-1,\;n+\min(a,8{,}388{,}608)\bigr).
 \]
-The caller passes nine limits and an allocation ceiling. The verifier
-copies 72~bytes of counts, then 104~bytes for the root and counts.
-The tag adds eight bytes. Caller and observer see the same counts.
+The caller supplies nine limits and an allocation ceiling. The verifier
+copies 72~bytes for counts and 104~bytes for the root and counts.
+The tag adds eight bytes. The observer sees the same counts as the caller.
 
 \textbf{Allocation and release.}
 Lean tracks 39 vectors, 20 in the proof and 19 in the opening plans.
-It follows 29 headers through 41 copies and ten more through five
-rounds. On error the collector drops each completed round's buffers
-in order, then frees its 384-byte buffer if it allocated one.
+It follows 29 headers through 41 copies and ten more through five rounds.
+On error the collector drops completed rounds in order, then frees
+its 384-byte buffer if present.
 
-The verifier releases the composition pairs, selectors, query indices
-and coefficients in order. The 77 indices occupy $77\cdot4=308$ bytes.
-The transcript drops one of two references to the prefix. The binding
-drops the last, freeing the encoded bytes and the 448-byte allocation.
+The verifier releases composition pairs, selectors, query indices and
+coefficients in order. The 77 indices occupy $77\cdot4=308$ bytes.
+The transcript and binding share a prefix. Dropping the last reference
+frees the encoded bytes and the 448-byte allocation.
 
-For two 32-byte elements Norito charges 64 bytes and reserves four
-slots. If the second read fails, it drops the first element and
-frees the buffer. The charge stands. The largest proof vector needs
-$77\cdot2{,}416=186{,}032$ bytes. The 20 proof vectors and their temporary
-span tables use at most 664,664 bytes. Opening plans allocate separately.
+The largest proof vector needs $77\cdot2{,}416=186{,}032$ bytes. All 20
+vectors and their temporary span tables use at most 664,664 bytes.
+Opening plans allocate separately.
 
-Shared counters record only successful debits, even after retries.
+Each row owns a key and two value buffers. Cleanup returns the same
+credit whether refunds precede or follow the closing swap.
 
 \newpage
 \subsection{From Ledger Updates to Witness Rows}
@@ -5647,11 +5649,9 @@ state $W$ as caller $a$. For fixed $s$ and $k$,
   \bigl(\forall W,a,\; P(s)\Rightarrow A(W,a,k)\bigr)
   \quad\Longleftrightarrow\quad \neg P(s).
 \]
-Take a state with no private fee custody and no transfer grants.
-The owner passes the check and a different caller fails it, with
-no change to the witness. Hence a satisfiable statement cannot
-authorize every caller. If the statement has no witness, the implication
-holds vacuously. Lean proves both decisions in \texttt{TransferPolicy.separate}.
+Without private fee custody or grants, the owner passes and another
+caller fails with the same witness. If $s$ has no witness, the implication
+holds vacuously. Lean proves the two decisions in \texttt{TransferPolicy.separate}.
 
 \textbf{Binding the source.}
 Lean checks the network, height, hash, result and ordered transcripts
@@ -5683,13 +5683,14 @@ decimal scale on the tape. It rescales the amount and four balances
 from units of $10^{-28}$. Each value occupies 141 bytes with its header.
 Repeated keys start at their last balance, even on a self-transfer.
 
-The verifier selects the transfer by its original ordinal. For a
-direct user transfer, Lean recovers the same decimal bytes from the
-signed instruction and the archived effect. The authorization digest
-binds the signer, transfer policy, routed assets and amount.
-With successful preparation, charged admission and 64-bit scopes,
-every matching AIR witness uses the authorized plan's two paths and
-four leaf digests. The transfer preserves supply.
+The producer sorts rows by key, operation rank, effect number and leg
+before hashing them. The tree follows execution order. Each path starts
+at the first balance read for its key. Each pair of updates yields the next root.
+
+For a direct transfer the signed and archived amount bytes agree.
+The authorization digest binds signer, policy, routed assets and amount.
+With successful preparation, charged admission and 64-bit scopes, every
+AIR witness uses the plan's two paths and four leaf digests. Supply is conserved.
 
 \textbf{Soundness with authorization.}
 The adverse event requires both $G$ and the verifier to accept a
@@ -5710,66 +5711,61 @@ Iroha's $H$ sets the low bit of the last byte of a 32-byte BLAKE2b digest.
   e=H(\underbrace{00\,00\,00\,00}_{\text{external tag}}
        \parallel\mathrm{len}(|P|)\parallel P).
 \]
-The node checks the signature on $m$ and tests $e$ for replay. Here $\mathrm{len}$
-encodes the compact Norito length. Lean checks $S$ and the Ed25519
-equation with \mbox{$\mathrm{SHA512}(R\parallel A\parallel m)$}.
-The strict key check on $A$ uses nine translated 64-bit Fiat Crypto routines.
+The node verifies $(R,S)$ on $m$ and checks $e$ for replay. $\mathrm{len}$ is a Norito length.
+Lean checks six arm64 returns and both square roots. Graviola decodes key $A$.
+Three load/store pairs copy both coordinates and $A$ into a 96-byte key object.
 
-In the 607-byte example, a version byte precedes four framed fields
-of 140, 413, 2 and 51 bytes. These hold a 64-byte signature,
-411-byte payload, absent multisig option and 32-byte key.
-Lean recovers $P$ from nine fields. The prefix \texttt{00 00 00 00 9b 03}
-encodes the external tag and \mbox{$27+3\cdot128=411$}.
+Six copies and one clear build the 128-byte block in the caller's address space.
+Lean checks all 80 rounds on three arm64 paths. Reading the stored digest
+$\mathrm{SHA512}(R\parallel A\parallel m)$ little-endian and reducing modulo the order $\ell$ of $B$
+gives $k$. For $S<\ell$, the release test compares
+$[S]B+[k](-A)$ with $R$ using the top digit, 63 signed windows and 590 inversion steps.
+
+In the 607-byte example, a version byte precedes four fields of 140, 413, 2 and
+51 bytes. They frame the 64-byte signature, 411-byte payload, absent multisig
+option and 32-byte key. Lean recovers $P$ from nine fields. The prefix
+\texttt{00 00 00 00 9b 03} encodes the external tag and \mbox{$27+3\cdot128=411$}.
 The signature verifies on $m$ and fails on $e$.
 
 \textbf{What the node counts.}
-Replacing the version byte with a 40-byte header gives a \mbox{646-byte}
-signed frame. The fee meter counts the payload, its header and the
-witness body, \mbox{$411+40+50=501$ bytes}. For the 606-byte signed body,
-Rust and \texttt{ComputedPayment} agree on 462 elements and 2,714 bytes.
-The instruction alone uses 316 elements and 1,535 bytes.
+A 40-byte header replaces the version byte in the \mbox{646-byte} frame.
+Fees cover payload, header and witness body, \mbox{$411+40+50=501$ bytes}.
+For the 606-byte body, Rust and \texttt{ComputedPayment} count 462 elements
+and 2,714 bytes. The instruction uses 316 elements and 1,535 bytes.
 
-The transaction must predate the block. The node checks the network,
-account, sequence policy and fees. Lean rebuilds the replay index.
-A hash from block~4 cannot recur in block~5. Replacing block~4 checks
-heights 1 through~3.
+The node checks time, network, account, sequence and fees. A hash from block~4
+cannot recur in block~5. A replacement for block~4 checks heights~1 through~3.
 
 \textbf{Which effect reaches the verifier?}
-The manifest numbers calls with quantity effects from zero.
-In the 164-byte example, only calls 2 and 5 change balances, so
-leaf 1 belongs to call~5.
+The manifest numbers calls with quantity effects from zero. In the 164-byte example,
+only calls 2 and 5 change balances, so leaf 1 belongs to call~5.
 \texttt{BundleSelection} gives caller and ledger the same leaf and effect number.
-Lean replays each tape, hashing the previous chain value, ordinal
-and framed effect's digest at each step. The final hash binds the
-context digest, count and chain.
+Each effect adds its ordinal and framed digest to the hash chain.
+The transfer and journal share $e$ and the signer digest. Concurrent cache hits agree on $e$.
 
-\textbf{The joint result.}
-\texttt{CheckedPayment.witness} links the witness to the debit and credit.
-\texttt{ManifestPayment.witness} binds the payment to the manifest.
-\texttt{BundlePayment} reads the proof and limits.
+\textbf{From storage to the proof.}
+A self-transfer writes once. A balance uses eight \mbox{64-bit} words and a scale.
 \texttt{BudgetPayment} checks the signed bytes.
-Given the imports and two reserved slots, \texttt{BoundPayment} follows
-the iterator to exhaustion.
+\texttt{BundlePayment} reads the proof and limits.
+\texttt{ManifestPayment.witness} binds the payment to the manifest.
+\texttt{CheckedPayment.witness} checks the debit and credit.
 
-With a valid image and caller frame, \texttt{PlanBounds.archive\_witness}
-identifies the exact archived tape in the selected segment.
-For each successfully prepared transfer and every oracle table,
-the same accepted proofs lack a matching witness whether or not
-the witness must also agree with the archive and signer. With the AIR loaded and $2^{40}$ queries, charged
-acceptance without a matching witness has probability below $2^{-157}$
-classically and at most $2^{-114}$ in the quantum experiment.
-These bounds exclude signature forgery.
+For an admitted, prepared transfer, \texttt{PlanBounds.captured\_witness}
+ties the signed call, batch and journal to both AIR updates in the submitted statement.
 
-The proof assumes finalized state, archive contents, carrier identities
-and allocation results. Verification of native storage, compilation,
-linking, loading and the Rust runtime remains open.
+For a loaded AIR, the same event bounds hold at $2^{40}$ queries. The classical bound
+is $<2^{-157}$ and the quantum bound $\le 2^{-114}$. Both exclude signature forgery.
+
+The proof assumes finalized state, accurate indexes, capture inputs and valid frames.
+It covers selected routines. Verification of the full node build and runtime remains open.
 
 \clearpage
 \section{Guide to the Sources}
 The source links point to Iroha revision \texttt{c8466f0406e3}.
 Appendix~C uses the archived source changes over \texttt{1d2221496371}
-and compiler output from \texttt{808e759c1895}. The project documentation
-covers client integration and operation~\cite{iroha3docs}.
+and verifier output from \texttt{808e759c1895}. The verification report identifies
+the Core and signature test builds separately. For client integration and
+operation, see the project documentation~\cite{iroha3docs}.
 
 \begin{center}
 \small

@@ -97,7 +97,7 @@ pub enum StateStorageAdmissionError {
     /// The original decoder scope or allocator refused while executing an AMX instruction.
     #[error("local AMX decoder resource refusal: {0}")]
     AmxDecode(#[source] norito::core::DecodeLocalRefusal),
-    /// The original native participant graph or allocator refused before monetary execution.
+    /// The original AMX graph, witness recorder or allocator refused admission.
     #[error("local native AMX graph refusal: {0}")]
     NativeAmx(crate::sumeragi::amx::NativeAmxAdmissionError),
     /// The original execution-root metadata decoder refused before instruction authority existed.

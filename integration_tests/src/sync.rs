@@ -256,10 +256,12 @@ pub async fn get_status_with_retry_async(client: &Client) -> Result<Status> {
     .await
 }
 /// Poll asynchronously until the authoritative applied height reaches the target.
+/// Keep the source bound to one endpoint for the entire wait. A peer's
+/// storage snapshot does not establish that its HTTP service is ready.
 ///
 /// # Errors
 /// Returns the final request error, below-height exhaustion, or sandbox denial.
-pub(crate) async fn get_status_with_retry_at_least_async<F, Fut>(
+pub async fn get_status_with_retry_at_least_async<F, Fut>(
     endpoint: &str,
     minimum_blocks: u64,
     mut read_status: F,
@@ -800,6 +802,7 @@ mod tests {
         set_env_var("IROHA_TEST_STATUS_RETRY_BUDGET_MS", "2");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
+            .start_paused(true)
             .build()
             .expect("status source test runtime");
         let mut attempts = 0;
@@ -808,10 +811,14 @@ mod tests {
                 "http://status-source.invalid/",
                 1,
                 || {
-                    let blocks = attempts;
                     attempts += 1;
+                    if attempts == 1 {
+                        return std::future::ready(Err(eyre::Report::from(std::io::Error::from(
+                            std::io::ErrorKind::ConnectionRefused,
+                        ))));
+                    }
                     std::future::ready(Ok(Status {
-                        blocks,
+                        blocks: attempts - 2,
                         ..Status::default()
                     }))
                 },
@@ -819,8 +826,8 @@ mod tests {
             .expect("source must reach the applied-height barrier");
         assert_eq!(status.blocks, 1);
         assert_eq!(
-            attempts, 2,
-            "height zero is not an applied genesis observation"
+            attempts, 3,
+            "a refused connection and height zero must both precede applied genesis"
         );
         let mut denied_attempts = 0;
         let error = runtime

@@ -510,6 +510,11 @@ use one run. State applies balances, fees and triggers in the original order. Ex
 compare the complete packed preimage before using the prepared digest. A miss
 takes the ordinary CPU path. Sealing also compares the supplied digest against
 the computed value and rejects a mismatch.
+For at least 256 transcript bundles and two pipeline workers, the seal can
+verify prepared singletons in batches of up to 64 under an unmetered compact
+codec. Each worker checks the call, live delta and supplied digest. Any miss
+returns the entire map to ordered validation, preserving the first error and
+the original handling of missing digests.
 
 For a recurring payer the charged account row can retain one compact Norito
 prefix up to the call hash, including the partial last word. Reuse requires
@@ -1013,8 +1018,9 @@ journal and reverse apply order.
 A prepaid map still checks both writers and its original funding before
 opening a child. It advances both generations in the same order. It saves
 the root and buffer lengths on the first edit or before a nested checkpoint.
-An untouched rollback restores the original tags. An untouched apply
-retains the advances and counts one successful child. Only after consuming
+An untouched rollback restores the original tags. An untouched apply checks
+and disarms each generation in its original slot before emptying that slot.
+It retains the advances and counts one successful child. Only after consuming
 both checkpoints and advancing the counter can it skip empty journal
 cleanup. The first attempted edit installs the touch set
 and cleanup guard before admission can refuse it. Counter exhaustion
@@ -1132,7 +1138,10 @@ is empty. Every other case uses the complete range and existing decoders.
 An authority-paid ordinary burn can reuse one digest per payer when its
 resolved asset, scope, authority, amount and scale match the empty-binding
 burn frame. Supply policy, custody, balance, fee and receipt checks run for
-each operation. A mint, another purpose, changed binding or active codec
+each operation. A burn can keep the subtraction from its first custody
+check if the computed balance plus the debit still equals the live balance
+after settlement. It rechecks the scope and reserves even on a match.
+A mint, another purpose, changed binding or active codec
 meter computes the frame from the original fields.
 
 ### Ordered numeric execution
@@ -1638,6 +1647,10 @@ It compares the entire graph to the current frame again and checks pool
 ownership. After independent strict decodes, ordinary and prepared readers
 can share the two hash projections for identical bytes and registry. Each
 decoded graph retains its own pool and decoder-mode requirements.
+A prepared read can carry its complete ordinary comparison through strict
+decoding. Measurement can skip a second byte scan only for the same
+immutable input span, registry and retained cache image. A replaced image
+requires a fresh comparison including the certificate.
 The two height slots per store share a process-wide 64 MiB
 ceiling for these optional frame copies and their shared controls. An
 active reader can retain the charged image across slot replacement.

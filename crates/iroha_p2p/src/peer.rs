@@ -7967,6 +7967,19 @@ pub mod message {
                 _owner: Some(self.clone()),
             })
         }
+        /// Take the three optional Low permits in one operation. Each split
+        /// retains the authenticated owner independently across reconnects.
+        pub(super) fn try_low_successors(&self) -> Option<[AuthenticatedSourceCreditGuard; 3]> {
+            let mut permits = Arc::clone(&self.owner.low).try_acquire_many_owned(3).ok()?;
+            let first = permits.split(1)?;
+            let second = permits.split(1)?;
+            Some(
+                [first, second, permits].map(|permit| AuthenticatedSourceCreditGuard {
+                    _permit: permit,
+                    _owner: Some(self.clone()),
+                }),
+            )
+        }
         #[cfg(any(test, feature = "test-fixtures"))]
         pub(crate) fn new(per_lane_capacity: usize) -> Self {
             Self {

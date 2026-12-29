@@ -19,7 +19,7 @@ const AUX: usize = (COLUMNS + 17 * 288) * 8;
 const BINDINGS: usize = product::BINDINGS + (17 * 4 + 2) * 12 * 1600;
 pub(super) type Carry = Zeroizing<[u8; 40]>;
 pub(super) type Images = [[u8; 48]; 19];
-pub(super) const PROOF_BYTES: usize = 7_477_667;
+pub(super) const PROOF_BYTES: usize = 4_987_844;
 
 pub(super) struct Link {
     pub(super) prime: u64,

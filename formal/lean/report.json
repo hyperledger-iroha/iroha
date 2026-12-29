@@ -30884,6 +30884,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::CreateFeeSponsorProgram",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_fee_sponsor_program_owner(",
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn refuse_private_fee_program(",
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn dispatch_private_sponsorship(",
     "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::fn owns_family(",
     "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn custody_protected(",

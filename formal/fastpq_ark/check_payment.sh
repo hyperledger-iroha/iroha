@@ -35,7 +35,7 @@ modules=(HashWriter BlakeCore Digest SignatureInput PaymentInput PrefixRelease
          HeapGrants LocalRecords LocalDrops LocalOwner LocalFrame LocalExit
          LocalReceipt LocalPrefix LocalLayout PhaseImage PlanMoves PlanObject PlanEntry PlanCollect Constructed
          FiatWord FiatSource FiatNormalize FiatOutput FiatPoint
-         BundleLoad BundleCall BundleMachine BundleVerify
+         BundleLoad BundleCall BundleMachine BundlePC BundleVerify
          PlanResidual StrictSource
          ManifestTree ManifestCodec ManifestEvidence ManifestIdentity BundleAdmission BundleCapture BundleSelection
          IteratorImage IteratorMachine IteratorFrames IteratorMemory IteratorWire IteratorLayout
@@ -68,13 +68,87 @@ modules=(HashWriter BlakeCore Digest SignatureInput PaymentInput PrefixRelease
          FundedTape FundedSlice FundedPositions ScaleAssets FundedDecimal
          FundedTrace FundedOrigin FundedBinding FundedAuthority IteratorRetention
          TapeInput EffectQuantity EffectContext EffectJournal EffectWire EffectTape
-         UserPurpose ArchiveJournal ArchiveBinding)
+         UserPurpose ArchiveJournal ArchiveBinding
+         ExactWriter EffectPublic TransitionWire TransitionRows TransitionStatement
+         TransitionLimits TransitionStorage TransitionRefund TransitionAcquire TransitionTree TransitionSerial
+         TransitionMaterial TransitionCapacity TransitionReceipt TransitionCaller
+         WritePermits PermitMir WriteOrder WriteProjection CaptureLedger RemovalOrder
+         CaptureEffects CaptureTrace CaptureGroup CaptureScope CaptureStamp
+         CaptureBatch CaptureArchive CaptureProducer CaptureRuntime CaptureLoading
+         BundleWindows BundleTrace BundleLimits BundleHandoff BundleProcess BundleProcessLoop
+         PermitRows PermitRowsGrant PermitQuantity PermitKey
+         PermitNativeLink PermitNative PermitNativeLoad PermitExecution
+         CapturePermit PermitBatch PermitDomain
+         ShaBlock ShaArm ShaSoft ShaEngine ShaContext ShaGraviola
+         ScalarWords ScalarLink ScalarMachine
+         WideStack WideLink WideLimbs WideEstimate WideCode WideTrace WideMachine
+         AffineArgs AffineFrame AffineLink AffineNeg AffineMachine
+         ChallengeLink ContextStubs ContextFrame ContextUpdate ContextPad
+         CompressCode CompressRound CompressLoop CompressMachine
+         ChallengeProgram ContextLink ChallengeMachine
+         ChallengeStack ChallengeInputs CompressTable ImportLink
+         GroupText GroupReloc GroupLink ReturnSave ReturnFrame ReturnPoint
+         GroupDecode GroupFlow GroupBase GroupScan GroupLookup GroupRecode
+         KeyText BorrowedLink BorrowedKey ReturnMachine BorrowedCall
+         GroupWords GroupProduct GroupSquare GroupLinear GroupFold GroupReduce
+         GroupOps GroupBlocks GroupSites GroupPointBase GroupPoint GroupDouble
+         GroupCurve GroupVariable GroupBuild GroupSchedule GroupArithmetic
+         GroupPrime GroupFermat GroupCertificate GroupInverse GroupCalls
+         GroupDecoded GroupAffine GroupWindows
+         InvSteps InvMatrix InvPrecision InvPacked InvBlock InvRegisters InvBatch InvCombine
+         InvSetup InvSplit InvCone InvTermination InvCode InvFold InvOperands
+         InvLinear InvExtract InvSign InvResidue InvFinal InvLoop InvColumns InvMachine
+         GroupPath
+         GroupDigits GroupScalar GroupLaw GroupSummand GroupEquation
+         KeyInput KeyProduct KeySchedule KeyRoot KeySquareBody KeySquare
+         KeySignOps KeySign KeyStoreOps KeyStore KeyChain KeyMachine
+         SignatureExit
+         GuardText GuardLink GuardControl GuardImage GuardPoint GuardZero GuardCopy
+         GuardMask GuardRows GuardScalar GuardCanonical GuardLoad GuardRead GuardConstants
+         GuardRound GuardOps GuardSquare GuardMulOps GuardProduct GuardPower
+         GuardPackOps GuardPack GuardCompare GuardCarry GuardInlineOps GuardInline GuardWiring GuardStack GuardField GuardDecision
+         GuardSave GuardBorrow GuardBranch GuardDalekText GuardDalekLink GuardDalekStore GuardDalek
+         GuardBuffer GuardMove GuardOrigins GuardSchedule GuardLive GuardRootOps GuardRoot
+         GuardPreCode GuardPreMemory GuardPre GuardStrict
+         GuardHandoff GuardOpeningCode GuardOpening GuardFactor
+         GuardRootPlan GuardParent GuardPreReturn GuardKeyFrame GuardChildFrame
+         GuardRootCall GuardLeafFrame GuardRootBytes GuardRootExecute GuardRootFrame
+         GuardPair GuardProbeExit GuardSequence GuardDispatch GuardChild
+         GuardLeafSite GuardLeafLink GuardRootNative GuardLeafBridge
+         GuardDenial GuardAttempt GuardKeys
+         GuardTrace GuardStatus GuardInvoke GuardEntry
+         ImportResolve ImportBinder ImportMemory ImportCalls
+         ImportArchive ImportBind ImportGot ImportRebase
+         ImportProviderData ImportProvider ImportStack ImportRequest
+         ImportLoader ImportDispatch ImportHistory ImportFrames ImportSchedule
+         PlatformMemory PlatformCPU PlatformBus PlatformProcess
+         PlatformLink PlatformKeep PlatformResident
+         PlatformCopy PlatformClear PlatformSequence PlatformBorrow
+         PlatformArguments PlatformExec PlatformTrace PlatformGate
+         PlatformSlices PlatformLocal PlatformAccess PlatformCoherence
+         PlatformUnified PlatformMapped PlatformFaults
+         CallerInput CallerWrites CallerMemory CallerEntry CallerCopy
+         CallerMapped CallerDecision CallerVerify SignatureRoute)
 for name in "${modules[@]}"; do
   m="Fastpq$name"
   lean --root="$src/tools" -o "$build/$m.olean" "$src/tools/$m.lean"
   leanchecker "$m"
   echo "Checked $m"
 done
+"${PYTHON:-python3.12}" -B - "$here/../../fixtures/norito_rpc/iroha_compact_hash_vector.properties" "$build/signed.bin" <<'PYTHON'
+import base64
+from pathlib import Path
+import sys
+values = dict(line.split("=", 1) for line in Path(sys.argv[1]).read_text().splitlines())
+Path(sys.argv[2]).write_bytes(base64.b64decode(values["versioned.base64"], validate=True))
+PYTHON
+FASTPQ_SIGNED_TRANSFER="$build/signed.bin" lean "$src/tools/FastpqSignatureRouteTests.lean"
+FASTPQ_SIGNED_TRANSFER="$build/signed.bin" lean "$src/tools/FastpqGroupReplay.lean"
+lean --run "$src/tools/FastpqGroupFieldTests.lean"
+lean "$src/tools/FastpqInvTests.lean"
+lean "$src/tools/FastpqKeyTests.lean"
+lean "$src/tools/FastpqPlatformProcessTests.lean"
+lean "$src/tools/FastpqBundleWindowTests.lean"
 lean --run "$src/tools/FastpqDecodedExamples.lean"
 lean "$src/tools/FastpqHeapExamples.lean"
 lean "$src/tools/FastpqResidualReplay.lean"
@@ -91,6 +165,82 @@ if [[ -n "${FASTPQ_REVEAL_FIXTURES:-}" ]]; then
   lean "$src/tools/FastpqLedgerRevealReplay.lean"
   lean "$src/tools/FastpqChargedExample.lean"
 fi
+cmp "$src/tools/FastpqPermitMir.lean" "$here/../lean/tools/FastpqPermitMir.lean"
+for name in PermitKey BundleWindows BundleTrace BundleLimits BundleHandoff \
+    BundleProcess BundleProcessLoop PermitNativeLink PermitNativeLoad SignatureInput ShaBlock ShaArm ShaSoft \
+    ShaEngine ShaContext ShaGraviola ScalarWords ScalarLink ScalarMachine \
+    WideStack WideLink WideLimbs WideEstimate WideCode WideTrace WideMachine \
+    AffineArgs AffineFrame AffineLink AffineNeg AffineMachine \
+    ChallengeLink ContextStubs ContextFrame ContextUpdate ContextPad \
+    CompressCode CompressRound CompressLoop CompressMachine \
+    ChallengeProgram ContextLink ChallengeMachine \
+    ChallengeStack ChallengeInputs CompressTable ImportLink \
+    GroupText GroupReloc GroupLink ReturnSave ReturnFrame ReturnPoint \
+    GroupDecode GroupFlow GroupBase GroupScan GroupLookup GroupRecode \
+    KeyText BorrowedLink BorrowedKey ReturnMachine BorrowedCall \
+    GroupWords GroupProduct GroupSquare GroupLinear GroupFold GroupReduce \
+    GroupOps GroupBlocks GroupSites GroupPointBase GroupPoint GroupDouble \
+    GroupCurve GroupVariable GroupBuild GroupSchedule GroupArithmetic \
+    GroupPrime GroupFermat GroupCertificate GroupInverse GroupCalls \
+    GroupDecoded GroupAffine GroupWindows \
+    InvSteps InvMatrix InvPrecision InvPacked InvBlock InvRegisters InvBatch InvCombine \
+    InvSetup InvSplit InvCone InvTermination InvCode InvFold InvOperands \
+    InvLinear InvExtract InvSign InvResidue InvFinal InvLoop InvColumns InvMachine \
+    GroupPath \
+    GroupDigits GroupScalar GroupLaw GroupSummand GroupEquation \
+    KeyInput KeyProduct KeySchedule KeyRoot KeySquareBody KeySquare \
+    KeySignOps KeySign KeyStoreOps KeyStore KeyChain KeyMachine \
+    SignatureExit \
+    GuardText GuardLink GuardControl GuardImage GuardPoint GuardZero GuardCopy \
+    GuardMask GuardRows GuardScalar GuardCanonical GuardLoad GuardRead GuardConstants \
+    GuardRound GuardOps GuardSquare GuardMulOps GuardProduct GuardPower \
+    GuardPackOps GuardPack GuardCompare GuardCarry GuardInlineOps GuardInline GuardWiring GuardStack GuardField GuardDecision \
+    GuardSave GuardBorrow GuardBranch GuardDalekText GuardDalekLink GuardDalekStore GuardDalek \
+    GuardBuffer GuardMove GuardOrigins GuardSchedule GuardLive GuardRootOps GuardRoot \
+    GuardPreCode GuardPreMemory GuardPre GuardStrict \
+    GuardHandoff GuardOpeningCode GuardOpening GuardFactor \
+    GuardRootPlan GuardParent GuardPreReturn GuardKeyFrame GuardChildFrame \
+    GuardRootCall GuardLeafFrame GuardRootBytes GuardRootExecute GuardRootFrame \
+    GuardPair GuardProbeExit GuardSequence GuardDispatch GuardChild \
+    GuardLeafSite GuardLeafLink GuardRootNative GuardLeafBridge \
+    GuardDenial GuardAttempt GuardKeys \
+    GuardTrace GuardStatus GuardInvoke GuardEntry \
+    ImportResolve ImportBinder ImportMemory ImportCalls \
+    ImportArchive ImportBind ImportGot ImportRebase \
+    ImportProviderData ImportProvider ImportStack ImportRequest \
+    ImportLoader ImportDispatch ImportHistory ImportFrames ImportSchedule \
+    PlatformMemory PlatformCPU PlatformBus PlatformProcess \
+    PlatformLink PlatformKeep PlatformResident \
+    PlatformCopy PlatformClear PlatformSequence PlatformBorrow \
+    PlatformArguments PlatformExec PlatformTrace PlatformGate \
+    PlatformSlices PlatformLocal PlatformAccess PlatformCoherence \
+    PlatformUnified PlatformMapped PlatformFaults \
+    CallerInput CallerWrites CallerMemory CallerEntry CallerCopy \
+    CallerMapped CallerDecision CallerVerify SignatureRoute \
+    SignatureRouteTests GroupReplay GroupFieldTests InvTests KeyTests PlatformProcessTests BundleWindowTests; do
+  cmp "$src/tools/Fastpq$name.lean" "$here/../lean/tools/Fastpq$name.lean"
+done
+permit_mir=(--check)
+permit_native=(--check)
+if [[ -n "${FASTPQ_PERMIT_MIR:-}" ]]; then
+  permit_mir+=(--mir "$FASTPQ_PERMIT_MIR")
+fi
+if [[ -n "${FASTPQ_PERMIT_TARGET:-}" ]]; then
+  permit_native+=(--target-dir "$FASTPQ_PERMIT_TARGET")
+fi
+"${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_permit_mir.py" "${permit_mir[@]}"
+"${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_permit_native.py" "${permit_native[@]}"
+scalar_native=(--check)
+if [[ -n "${FASTPQ_SCALAR_TARGET:-}" ]]; then
+  scalar_native+=(--target-dir "$FASTPQ_SCALAR_TARGET")
+fi
+"${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_scalar_native.py" "${scalar_native[@]}"
+"${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_sha512.py" --check
+if [[ -n "${FASTPQ_SCALAR_TARGET:-}" && $(uname -m) == arm64 ]]; then
+  cmp "$src/tools/FastpqWideReplay.lean" "$here/../lean/tools/FastpqWideReplay.lean"
+  "${PYTHON:-python3.12}" -B -m pytest -q -s -p no:cacheprovider \
+    "$here/../../pytests/scripts/fastpq_wide_replay_test.py"
+fi
 lean "$src/tools/FastpqFundedBoundary.lean"
 if [[ -n "${FASTPQ_FUNDED_FIXTURES:-}" ]]; then
   lean "$src/tools/FastpqPortReplay.lean" > "$build/port.txt"
@@ -103,7 +253,20 @@ if [[ -n "${FASTPQ_FUNDED_FIXTURES:-}" ]]; then
       FASTPQ_JOURNAL_CONTEXT="$FASTPQ_FUNDED_FIXTURES/journal-$case-context.tsv" \
       lean "$src/tools/FastpqJournalReplay.lean" > "$build/journal-$case.tsv"
     cmp "$build/journal-$case.tsv" "$FASTPQ_FUNDED_FIXTURES/journal-$case-rows.tsv"
+    FASTPQ_TAPE_CASE="$case" FASTPQ_TAPE_INPUT="$FASTPQ_FUNDED_FIXTURES/tape-$case-input.tsv" \
+      FASTPQ_JOURNAL_CONTEXT="$FASTPQ_FUNDED_FIXTURES/journal-$case-context.tsv" \
+      FASTPQ_TRANSITION_PUBLIC="$FASTPQ_FUNDED_FIXTURES/transition-$case-public.tsv" \
+      lean "$src/tools/FastpqTransitionReplay.lean" > "$build/transition-$case.tsv"
+    cmp "$build/transition-$case.tsv" "$FASTPQ_FUNDED_FIXTURES/transition-$case-rows.tsv"
   done
+  FASTPQ_CORE_PORTS="$FASTPQ_FUNDED_FIXTURES/ports.tsv" \
+    FASTPQ_TAPE_INPUT="$FASTPQ_FUNDED_FIXTURES/tape-core-input.tsv" \
+    FASTPQ_JOURNAL_CONTEXT="$FASTPQ_FUNDED_FIXTURES/journal-core-context.tsv" \
+    FASTPQ_CORE_JOURNAL="$FASTPQ_FUNDED_FIXTURES/journal-core-rows.tsv" \
+    lean "$src/tools/FastpqCaptureReplay.lean" > "$build/ports.tsv"
+  cmp "$build/ports.tsv" "$FASTPQ_FUNDED_FIXTURES/ports-normalized.tsv"
+  echo "Core writes, permit order and sorted projections match the captured tape"
+  echo "All transitions, root chains and full statement frames match"
   echo "All journal frames, prefix hashes and source commitments match"
   echo "Chronological preparation matches the Core capture and both synthetic tapes"
   head -n 1820 "$FASTPQ_FUNDED_FIXTURES/funded-input.txt" | lean --run "$src/tools/FastpqFundedReplay.lean" > "$build/pair.txt"
@@ -157,6 +320,9 @@ if [[ -f "$here/../../crates/fastpq_prover/src/backend/deep_proof.rs" ]]; then
     "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_journal_replay.py" \
       --deps "${FASTPQ_TAPE_DEPS:-${FASTPQ_PORT_DEPS:?set FASTPQ_TAPE_DEPS or FASTPQ_PORT_DEPS}}" \
       --frame "${FASTPQ_TAPE_FRAME:?missing tape}" --digest "${FASTPQ_TAPE_DIGEST:?missing digest}"
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_transition_replay.py" \
+      --deps "${FASTPQ_TAPE_DEPS:-${FASTPQ_PORT_DEPS:?set FASTPQ_TAPE_DEPS or FASTPQ_PORT_DEPS}}" \
+      --frame "${FASTPQ_TAPE_FRAME:?missing tape}" --digest "${FASTPQ_TAPE_DIGEST:?missing digest}"
   fi
   "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_opening_heap.py" --compare
   "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_local_records.py" --compare
@@ -197,6 +363,10 @@ if [[ -z "$work" ]]; then
   done
   lean --root="$src/tools" -o "$build/FastpqSignedAmount.olean" "$src/tools/FastpqSignedAmount.lean"
   leanchecker FastpqSignedAmount
+  lean --root="$src/tools" -o "$build/FastpqExecutorEntry.olean" "$src/tools/FastpqExecutorEntry.lean"
+  leanchecker FastpqExecutorEntry
+  lean --root="$src/tools" -o "$build/FastpqExecutorMemo.olean" "$src/tools/FastpqExecutorMemo.lean"
+  leanchecker FastpqExecutorMemo
   exit 0
 fi
 
@@ -324,6 +494,8 @@ done
   unset LEAN_PATH
   patch -s -F 0 -p1 < "$here/ledger436.patch"
   lake build Iroha.Isi.Asset.NumericTransfer
+  # Replay the registered instruction and all of its imports in one empty kernel.
+  LEAN_NUM_THREADS=1 lake env leanchecker --fresh -v Iroha.Isi.Asset.NumericTransfer
 )
 export LEAN_PATH="$stage/.lake/build/lib/lean:$LEAN_PATH"
 for name in TransferAuthority TransferBridge LedgerPayment PlanPayment; do
@@ -333,10 +505,14 @@ for name in TransferAuthority TransferBridge LedgerPayment PlanPayment; do
 done
 lean --root="$src/tools" -o "$build/FastpqSignedAmount.olean" "$src/tools/FastpqSignedAmount.lean"
 leanchecker FastpqSignedAmount
+lean --root="$src/tools" -o "$build/FastpqExecutorEntry.olean" "$src/tools/FastpqExecutorEntry.lean"
+leanchecker FastpqExecutorEntry
+lean --root="$src/tools" -o "$build/FastpqExecutorMemo.olean" "$src/tools/FastpqExecutorMemo.lean"
+leanchecker FastpqExecutorMemo
 lean -o "$build/PlanBounds.olean" PlanBounds.lean
 leanchecker -v PlanBounds
 roots=()
-for name in executed witness subset play_le classical quantum produced authenticated tape_witness tape_event retained archived archive_witness archive_event; do
+for name in executed witness subset play_le classical quantum produced authenticated tape_witness tape_event retained archived archive_witness archive_event materialized materialized_witness materialized_event captured captured_witness captured_event; do
   roots+=("Fastpq.Security.PlanBounds.$name")
 done
 evidence="$build/PlanBounds.ndjson"

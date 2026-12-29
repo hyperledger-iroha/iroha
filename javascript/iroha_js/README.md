@@ -321,6 +321,16 @@ and `test:pack-install` verifies exact source/distribution parity and the packag
 portable public imports. Native codec qualification separately requires a built
 and verified Rust host.
 
+For the installed Kotodama compiler gate, run `npm run build:native` from a
+clean checkout with `IROHA_JS_NATIVE_BUILD_PROFILE=release` and the locked
+offline producer settings above. In the same environment, run
+`npm run test:pack-install -- --native-kotodama` without a loader override.
+The `javascript-installed-kotodama` job in `kotodama_perf.yml` runs both.
+The consumer checks the loaded image and packaged manifest, compares the
+compiled bytes, manifest and hashes with the Rust fixture, and requires a
+refuted progress claim to return a diagnostic without an artifact. The gate
+rechecks the completed Cargo build and exact source identity after the probe.
+
 When publishing or testing the packaged layout, build the ESM dist tree:
 
 ```bash
@@ -1782,7 +1792,9 @@ can be supplied with `imports: [{ alias, package }]` and
 paths are relative to that package's root. Compiled contract imports use complete
 `.to` bytes in `artifacts: [{ sourceName, artifact }]`, where `artifact` is an
 array of bytes. Root and package artifacts belong to their respective immutable
-inventories and count toward the shared file and byte limits. Compilation
+inventories and count toward the shared file and byte limits. The SDK charges
+UTF-8 source sizes and checks each import against the remaining file and byte
+budget before copying its artifact bytes. Compilation
 performs no file or network discovery. The native and remote adapters use the
 same request shape.
 

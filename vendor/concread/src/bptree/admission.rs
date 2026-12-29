@@ -1683,15 +1683,21 @@ where
     V: Clone + 'static,
     P: ClonePlanning<K, V>,
 {
-    /// Keep the reserved private generation of an untouched deferred checkpoint.
-    /// No displaced storage or user cleanup is possible in this state.
+    /// Keep an untouched prepaid generation and empty its owning slot.
+    ///
+    /// Check the original cursor in place, before removing its rollback
+    /// authority. No saved root or displaced buffers exist on success.
     ///
     /// # Panics
-    /// Panics for an eager checkpoint, a failed cursor, or after a mutable
-    /// operation or nested checkpoint opened the rollback journal.
+    /// Panics for an empty slot, an eager checkpoint, a failed cursor, or
+    /// after a mutable operation or nested checkpoint opened the journal.
     #[inline]
-    pub fn apply_reserved(self) {
-        self.inner.apply_reserved();
+    pub fn apply_reserved_slot(slot: &mut Option<Self>) {
+        let Self { inner } = slot.as_mut().expect("original reserved checkpoint");
+        inner.disarm_reserved();
+        // The disarmed checkpoint has no destructor work. Taking the slot
+        // only after the checks avoids moving the entire backing record.
+        std::mem::forget(slot.take());
     }
 
     /// Prepare an insertion retaining this checkpoint's exact rollback ownership.

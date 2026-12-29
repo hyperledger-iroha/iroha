@@ -79,17 +79,17 @@ pub fn write_telemetry_journal_row(
 
 impl State {
     /// Sample the three World cells used by the status prelude and runtime validation.
-    /// An unclassified height needs the full catch-up path. A refused reader keeps
-    /// its exact release source and never falls through to a second acquisition.
-    pub(crate) fn try_classified_status_prelude<R>(
+    /// Capture the target before any history work, including on the first request.
+    /// A refused reader keeps its exact release source and never falls through
+    /// to a second acquisition.
+    pub(crate) fn try_status_prelude<R>(
         &self,
-        classified_height: usize,
         sample: impl FnOnce(
             usize,
             &crate::sumeragi::schedule::RetainedConsensusSchedule,
             &crate::Peers,
         ) -> R,
-    ) -> Result<Option<(TelemetryStatusTarget, R)>, StateViewError> {
+    ) -> Result<(TelemetryStatusTarget, R), StateViewError> {
         let publication = self.view_publication_release();
         let before = self.state_view_generation();
         if !before.is_multiple_of(2) {
@@ -105,9 +105,6 @@ impl State {
         let mut prepared = self.pipeline_ivm_prepared_cache.defer_notifications();
         let mut crypto = self.crypto.defer_notifications();
         let journal = self.block_hashes.try_view_retaining(&mut hashes)?;
-        if journal.len() != classified_height {
-            return Ok(None);
-        }
         drop(header.try_read_or_wait()?);
         let runtime = self.canonical_runtime.view();
         let parameters = self.world.parameters.view();
@@ -141,43 +138,8 @@ impl State {
         drop((
             hashes, header, manifests, nexus, membership, prepared, crypto,
         ));
-        Ok(Some((
-            target,
-            sample(classified_height, schedule.get(), peers.get()),
-        )))
-    }
-
-    /// Copy only one applied target and Nexus policy under the publication generation.
-    pub(crate) fn telemetry_status_target(
-        &self,
-    ) -> Result<TelemetryStatusTarget, TelemetryStatusSourceError> {
-        for _ in 0..super::DIAGNOSTIC_STABLE_STATE_GENERATION_ATTEMPTS {
-            let before = self.state_view_generation();
-            if !before.is_multiple_of(2) {
-                continue;
-            }
-            let journal = self
-                .block_hashes
-                .try_view()
-                .map_err(TelemetryStatusSourceError::from)?;
-            let Some(nexus) = self.nexus.try_read() else {
-                return Err(TelemetryStatusSourceError::Busy);
-            };
-            let hashes = &journal;
-            let target = TelemetryStatusTarget {
-                height: hashes.len(),
-                tip: hashes.last().copied(),
-                #[cfg(any(test, feature = "telemetry"))]
-                routing_policy: nexus.routing_policy.clone(),
-            };
-            let after = self.state_view_generation();
-            drop(nexus);
-            drop(journal);
-            if is_stable_state_view_generation(before, after) {
-                return Ok(target);
-            }
-        }
-        Err(TelemetryStatusSourceError::Busy)
+        let observation = sample(target.height, schedule.get(), peers.get());
+        Ok((target, observation))
     }
 
     /// Witness at most 64 hashes while preserving the original captured target.
@@ -252,6 +214,11 @@ mod tests {
             LiveQueryStore::start_test(),
         )
     }
+    fn capture_target(state: &State) -> Result<TelemetryStatusTarget, StateViewError> {
+        state
+            .try_status_prelude(|_, _, _| ())
+            .map(|(target, ())| target)
+    }
     fn hash(value: u8) -> HashOf<BlockHeader> {
         HashOf::from_untyped_unchecked(Hash::new([value]))
     }
@@ -269,7 +236,7 @@ mod tests {
     async fn classified_prelude_preserves_busy_sources_and_rejects_invalid_runtime() {
         let state = state();
         append(&state, [hash(1)]);
-        let capture = || state.try_classified_status_prelude(1, |_, _, _| ());
+        let capture = || capture_target(&state);
         state.with_held_view_publication_for_reader_test(|original| {
             assert!(matches!(capture(), Err(StateViewError::Busy(wait)) if wait == original));
         });
@@ -280,26 +247,50 @@ mod tests {
         let original = state.nexus.observe_release();
         assert!(matches!(capture(), Err(StateViewError::Busy(wait)) if wait == original));
         drop(held);
-        let (target, ()) = capture().unwrap().expect("current classified height");
+        let target = capture().unwrap();
         assert_eq!((target.height, target.tip), (1, Some(hash(1))));
         assert!(state.latest_block_header.try_write().is_some());
         assert!(state.nexus.try_write().is_some());
         assert!(state.block_hashes.writer_available());
-        assert!(
-            state
-                .try_classified_status_prelude(0, |_, _, _| panic!("requires catch-up"))
-                .unwrap()
-                .is_none()
-        );
+        append(&state, [hash(2)]);
+        let (next, height) = state.try_status_prelude(|height, _, _| height).unwrap();
+        assert_eq!((next.height, next.tip, height), (2, Some(hash(2)), 2));
 
         // An unchanged height is not evidence for the current runtime.
         let mut runtime = state.canonical_runtime.block();
         runtime.get_mut().version = 0;
         runtime.commit();
         assert!(matches!(
-            state.try_classified_status_prelude(1, |_, _, _| panic!("invalid runtime")),
+            state.try_status_prelude(|_, _, _| panic!("invalid runtime")),
             Err(StateViewError::Runtime(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn status_inputs_do_not_contend_with_an_unrelated_world_reader_mutex() {
+        let state = state();
+        append(&state, [hash(1)]);
+        let table = &state.world.smart_contract_state;
+        // Only a dirty block locks the current reader map during preparation.
+        // Keep the enclosing State generation stable and abandon the write.
+        let mut block = table.block();
+        let key = "sorafs_pin_accounting_v1/global".parse().unwrap();
+        assert!(block.insert(key, vec![7, 8]).is_none());
+        let held = block
+            .try_detach(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .try_prepare_publication(table, |_, _| Ok::<_, ()>(()))
+            .unwrap_or_else(|(_, error, _)| panic!("contract table preparation: {error:?}"));
+        let original = table.observe_reader_release();
+        assert!(matches!(
+            state.try_status_world_once(|_, _| ()),
+            Err(StateViewError::Busy(wait)) if wait == original
+        ));
+        let target = capture_target(&state).expect("independent status reader");
+        assert_eq!((target.height, target.tip), (1, Some(hash(1))));
+        assert_eq!(table.observe_reader_release(), original);
+        drop(held);
+        assert!(state.try_status_world_once(|_, _| ()).is_ok());
     }
 
     #[tokio::test]
@@ -308,13 +299,11 @@ mod tests {
 
         let state = state();
         append(&state, [hash(1)]);
-        let target = state.telemetry_status_target().expect("first target");
+        let target = capture_target(&state).expect("first target");
         let mut publication_notice = state.state_view_publication();
         let publication = publication_notice.begin();
         assert!(matches!(
-            state
-                .telemetry_status_target()
-                .map_err(StatusSnapshotError::from),
+            capture_target(&state).map_err(StatusSnapshotError::from),
             Err(StatusSnapshotError::StateBusy)
         ));
         assert!(matches!(
@@ -325,9 +314,7 @@ mod tests {
         ));
         drop(publication);
         drop(publication_notice);
-        let recovered = state
-            .telemetry_status_target()
-            .expect("publication released");
+        let recovered = capture_target(&state).expect("publication released");
         assert_eq!(
             (recovered.height, recovered.tip),
             (target.height, target.tip)
@@ -340,9 +327,7 @@ mod tests {
             .try_prepare_publication(&state.block_hashes, |_, _| Ok::<_, ()>(()))
             .unwrap_or_else(|_| panic!("prepare hash writer"));
         assert!(matches!(
-            state
-                .telemetry_status_target()
-                .map_err(StatusSnapshotError::from),
+            capture_target(&state).map_err(StatusSnapshotError::from),
             Err(StatusSnapshotError::StateBusy)
         ));
         assert!(matches!(
@@ -378,12 +363,12 @@ mod tests {
     async fn target_binds_one_even_publication_and_releases_all_source_guards() {
         let state = state();
         append(&state, [hash(1)]);
-        let old = state.telemetry_status_target().expect("first target");
+        let old = capture_target(&state).expect("first target");
         let mut publication_notice = state.state_view_publication();
         let publication = publication_notice.begin();
         assert!(matches!(
-            state.telemetry_status_target(),
-            Err(TelemetryStatusSourceError::Busy)
+            capture_target(&state),
+            Err(StateViewError::Busy(_))
         ));
         state.nexus.write().routing_policy.rules.push(
             iroha_config::parameters::actual::LaneRoutingRule {
@@ -401,7 +386,7 @@ mod tests {
         journal.commit();
         drop(publication);
         drop(publication_notice);
-        let new = state.telemetry_status_target().expect("new target");
+        let new = capture_target(&state).expect("new target");
         assert_eq!((old.height, old.tip), (1, Some(hash(1))));
         assert!(old.routing_policy.rules.is_empty());
         assert_eq!((new.height, new.tip), (2, Some(hash(2))));
@@ -413,7 +398,7 @@ mod tests {
     async fn journal_chunks_are_bounded_and_bind_checkpoint_and_original_target() {
         let state = state();
         append(&state, (1..=70).map(hash));
-        let target = state.telemetry_status_target().unwrap();
+        let target = capture_target(&state).unwrap();
         let first = state.telemetry_journal_chunk(&target, 0).unwrap();
         assert_eq!(
             (first.start, first.end, first.checkpoint, first.tip),
@@ -458,7 +443,7 @@ mod tests {
         use crate::telemetry::StatusSnapshotError;
         let state = state();
         append(&state, [hash(1)]);
-        let target = state.telemetry_status_target().unwrap();
+        let target = capture_target(&state).unwrap();
         let journal = state.block_hashes.block().detach();
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -470,8 +455,8 @@ mod tests {
             .is_err()
         );
         assert!(matches!(
-            state.telemetry_status_target(),
-            Err(TelemetryStatusSourceError::Poisoned)
+            capture_target(&state),
+            Err(StateViewError::Poisoned)
         ));
         assert!(matches!(
             state

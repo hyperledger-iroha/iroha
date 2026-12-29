@@ -166,4 +166,63 @@ theorem at_prefix {r : Roots} {xs ys : List Entry} {m : State}
   rw [List.length_map,start] at idx
   exact idx
 
+open DecoderRefinement (little writeLE)
+open FundedLeaf (limbs)
+
+/-- Inverse public-leaf conversion in materialize.rs::digest. -/
+def limbBytes (d : SmtFixedRows.Digest) : Hash :=
+  Vector.ofFn fun i : Fin 32 =>
+    (writeLE 4 (d ⟨i.val/4,by omega⟩).toNat)[i.val%4]'(by rw [CompactFields.width];omega)
+
+def readDigest (d : SmtFixedRows.Digest) : Option Hash :=
+  let h := limbBytes d
+  if SourceAdmission.marked h then some (HashWriter.mark h) else none
+
+private theorem block (h : Hash) (i : Fin 8) :
+    writeLE 4 (limbs h i).toNat = (h.toList.drop (4*i.val)).take 4 := by
+  obtain ⟨back,lt⟩ := CompactFields.write_little ((h.toList.drop (4*i.val)).take 4)
+  rw [FundedLeaf.limb_width] at back lt
+  rw [limbs,Nat.toUInt32,UInt32.toNat_ofNat',Nat.mod_eq_of_lt (show _ < 2^32 from lt)]
+  exact back
+
+theorem roundtrip (h : Hash) : limbBytes (limbs h) = h := by
+  apply Vector.ext
+  intro i hi
+  simp only [limbBytes,Vector.getElem_ofFn,block,List.getElem_take,List.getElem_drop,
+    Vector.getElem_toList]
+  congr 1
+  omega
+
+theorem read_marked (h : Hash) : readDigest (limbs (HashWriter.mark h)) = some (HashWriter.mark h) := by
+  have ok : SourceAdmission.marked (HashWriter.mark h) = true := by
+    rw [SourceAdmission.marked_iff,HashWriter.mark,Vector.getElem_set_self,UInt8.toNat_or,
+      Nat.or_mod_two_eq_one]
+    exact Or.inr rfl
+  simp only [readDigest,roundtrip,ok,ite_true]
+  simp only [HashWriter.mark,Vector.getElem_set_self,
+    UInt8.or_assoc,UInt8.or_self,Vector.set_set]
+
+def readUpdate (u : SmtFixedRows.Update) : Option TransitionTree.Update := do
+  let before ← readDigest u.oldLeaf
+  let after ← readDigest u.newLeaf
+  return ⟨u.path,before,after⟩
+
+theorem leaf_digest (key v : NoritoProof.Bytes) :
+    readDigest (limbs (leaf key v)) = some (leaf key v) := read_marked _
+
+theorem read_original (o : Result) (r : EffectExecution.Row) :
+    readUpdate (original o r).publicData = some (original o r) := by
+  simp only [original,TransitionTree.Update.publicData,readUpdate,leaf_digest]
+  rfl
+
+theorem from_public {i : Nat} {e u p} (pass : prepare t lim = some o) (hit : t[i]? = some e)
+    (row : o.rows[i]? = some u) (read : TransitionTree.pair t o i = some p) :
+    readUpdate (EffectExecution.pair (FundedDictionary.commitment o.table) u 0) = some p.1 ∧
+    readUpdate (EffectExecution.pair (FundedDictionary.commitment o.table) u 1) = some p.2 := by
+  obtain ⟨firstLeg,secondLeg⟩ := TransitionTree.public_pair pass hit row read
+  rw [← firstLeg,← secondLeg]
+  rw [TransitionTree.exact_pair pass hit row] at read
+  cases read
+  exact ⟨read_original o u.first,read_original o u.second⟩
+
 end Fastpq.Security.TransitionSerial

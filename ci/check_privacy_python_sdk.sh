@@ -489,7 +489,9 @@ PY
 
 assert_expected_venv_distributions() {
   local include_sdk="$1"
-  "${PYTHON_BIN}" -I - \
+  # Both calls follow the hash-locked install and startup-file inspection.
+  # Evaluate markers with the private interpreter and its pinned packaging.
+  "${VENV_DIR}/bin/python" -I -B - \
     "${VENV_DIR}" \
     "${REQUIREMENTS_LOCKFILE}" \
     "${BOOTSTRAP_VENV_DISTRIBUTIONS}" \
@@ -500,23 +502,41 @@ import re
 import sys
 from pathlib import Path
 
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
+
 root = Path(sys.argv[1]).resolve(strict=True)
 requirements = Path(sys.argv[2]).read_text(encoding="utf-8")
 baseline = set(json.loads(sys.argv[3]))
 include_sdk = sys.argv[4] == "1"
 
 
-def canonical(name):
-    return re.sub(r"[-_.]+", "-", name).lower()
-
-
-locked = {
-    canonical(match.group(1))
-    for match in re.finditer(r"(?m)^([A-Za-z0-9_.-]+)==", requirements)
-}
+locked = {}
+declared = set()
+for line in requirements.replace("\\\n", " ").splitlines():
+    line = line.strip()
+    if not line or line.startswith("#"):
+        continue
+    # pip --require-hashes already authenticated the wheel selection. Parse
+    # the whole PEP 508 requirement before its pip-only artifact options.
+    spec = re.split(r"\s+--hash=", line, maxsplit=1)[0]
+    try:
+        requirement = Requirement(spec)
+    except InvalidRequirement as exc:
+        raise SystemExit(f"error: invalid locked requirement: {spec}") from exc
+    pins = list(requirement.specifier)
+    if len(pins) != 1 or pins[0].operator != "==" or "*" in pins[0].version:
+        raise SystemExit(f"error: expected an exact locked version: {spec}")
+    name = canonicalize_name(requirement.name)
+    declared.add(name)
+    if requirement.marker is not None and not requirement.marker.evaluate():
+        continue
+    if name in locked:
+        raise SystemExit(f"error: duplicate active locked requirement: {name}")
+    locked[name] = pins[0].version
 if not locked:
     raise SystemExit("error: requirements lock contains no pinned distributions")
-expected = baseline | locked
+expected = (baseline - declared) | set(locked)
 if include_sdk:
     expected.update(("iroha-native", "iroha-python"))
 
@@ -525,22 +545,25 @@ site_roots = sorted(
     for path in root.rglob("site-packages")
     if path.is_dir() and not path.is_symlink()
 )
-observed_list = []
+observed = {}
 for distribution in importlib.metadata.distributions(path=[str(path) for path in site_roots]):
     name = distribution.metadata.get("Name")
     if not name:
         raise SystemExit("error: installed distribution is missing its canonical Name")
-    observed_list.append(canonical(name))
-if len(observed_list) != len(set(observed_list)):
-    raise SystemExit("error: privacy Python SDK venv contains duplicate distributions")
-observed = set(observed_list)
-if observed != expected:
-    missing = sorted(expected - observed)
-    extra = sorted(observed - expected)
+    name = canonicalize_name(name)
+    if name in observed:
+        raise SystemExit("error: privacy Python SDK venv contains duplicate distributions")
+    observed[name] = distribution.version
+if set(observed) != expected:
+    missing = sorted(expected - set(observed))
+    extra = sorted(set(observed) - expected)
     raise SystemExit(
         "error: privacy Python SDK venv distribution set is not lock-complete; "
         f"missing={missing}, extra={extra}"
     )
+for name, version in locked.items():
+    if observed[name] != version:
+        raise SystemExit(f"error: privacy Python SDK venv version mismatch for {name}")
 PY
 }
 
@@ -1084,6 +1107,15 @@ if [[ "${MATURIN_VERSION}" != "1.15.0" ]]; then
   echo "error: privacy Python SDK requires authenticated Maturin 1.15.0" >&2
   exit 1
 fi
+# The Python module launcher searches every sysconfig installation scheme.
+# Only the executable from this hash-locked installation can build the wheel.
+MATURIN_BIN="${VENV_DIR}/bin/maturin"
+if [[ ! -f "${MATURIN_BIN}" || ! -x "${MATURIN_BIN}" || -L "${MATURIN_BIN}" ]] ||
+   ! MATURIN_REPORTED="$("${MATURIN_BIN}" --version)" ||
+   [[ "${MATURIN_REPORTED}" != "maturin ${MATURIN_VERSION}" ]]; then
+  echo "error: expected the pinned Maturin executable in the private venv" >&2
+  exit 1
+fi
 export IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION="${MATURIN_VERSION}"
 case "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR}" in
   1.99.1-x86_64-unknown-linux-gnu)
@@ -1126,7 +1158,7 @@ if [[ -z "${SOURCE_BEFORE_PIN}" ]]; then
 fi
 
 cd "${ROOT_DIR}/python/iroha_native"
-"${VENV_DIR}/bin/python" -I -m maturin build \
+"${MATURIN_BIN}" build \
   --release \
   --locked \
   --offline \

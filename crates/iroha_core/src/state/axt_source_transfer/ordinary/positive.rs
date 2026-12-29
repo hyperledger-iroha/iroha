@@ -1,4 +1,4 @@
-//! Prove both ordered uses from the finalized transfer tape with one compact AXT artifact.
+//! Prove all ordered uses from the finalized transfer tape with one compact AXT artifact.
 
 use std::collections::BTreeMap;
 
@@ -6,10 +6,8 @@ use fastpq_prover::{
     AXT_DEFAULT_PARAMETER, axt_proof_blob_from_bound_batch, bind_axt_batch_with_proof_metadata,
     gadgets::public_transfer_statement::{PublicTransferLimits, TransferSmtBuildLimits},
     offline_compact::{VerificationLimits, quantity_profile_id},
-    prove_axt_bound_batch, set_axt_remote_spend_claims, set_axt_source_transfer_occurrences,
-    transition_batch_from_model,
+    set_axt_remote_spend_claims, set_axt_source_transfer_occurrences, transition_batch_from_model,
 };
-use iroha_allocation::AllocationBudget;
 use iroha_crypto::{Hash, KeyPair};
 use iroha_data_model::{
     fastpq::{
@@ -25,7 +23,7 @@ use iroha_data_model::{
 };
 use iroha_primitives::numeric::Quantity;
 
-/// The supplied signed template names the second leg and carries both
+/// The supplied signed template names the last leg and carries both
 /// authenticated openings. Only the issuer's test key re-signs the new uses.
 #[allow(clippy::too_many_lines)]
 pub(super) fn prove_spends(
@@ -39,7 +37,13 @@ pub(super) fn prove_spends(
     let receipt = &spend.draft.source_receipt;
     let leaf = &opening.leaf;
     assert!(!spend.source_evidence.is_empty());
-    assert_eq!(spend.draft.source_occurrence.pair_ordinal, 1);
+    let pairs = transcripts.iter().map(|t| t.deltas.len()).sum::<usize>();
+    assert!((1..=2).contains(&pairs));
+    let updates = 2 * pairs;
+    assert_eq!(
+        spend.draft.source_occurrence.pair_ordinal,
+        u32::try_from(pairs - 1).unwrap()
+    );
     assert_eq!(receipt.finalized_anchor_digest, anchor.digest_v1());
     assert_eq!(
         receipt.source_tx_commitment,
@@ -54,7 +58,7 @@ pub(super) fn prove_spends(
     // Materialize the same complete chronological statement that the State
     // verifier reconstructs. The balance roots are distinct from the complete
     // World roots in the certified source header.
-    let limits = TransferSmtBuildLimits::for_update_limit(4).unwrap();
+    let limits = TransferSmtBuildLimits::for_update_limit(updates).unwrap();
     let (expected, witnesses) =
         crate::fastpq::quantity_statement_from_finalized_transcripts_for_testing(
             FastpqPublicInputs {
@@ -71,7 +75,7 @@ pub(super) fn prove_spends(
         )
         .expect("derive the original source statement and private transfer paths")
         .into_parts();
-    assert_eq!(witnesses.pairs().len(), 2);
+    assert_eq!(witnesses.pairs().len(), pairs);
     let mut private = transcripts.to_vec();
     let mut drafts = Vec::new();
     let mut bound = Vec::new();
@@ -119,7 +123,7 @@ pub(super) fn prove_spends(
                 )),
                 remote_spend_claim_commitment: compute_remote_spend_claim_commitment_v1(&claim),
             };
-            if ordinal == 1 {
+            if ordinal == pairs - 1 {
                 assert_eq!(
                     draft.source_occurrence.transfer_digest,
                     spend.draft.source_occurrence.transfer_digest
@@ -185,15 +189,9 @@ pub(super) fn prove_spends(
     let da = Some(anchor.da_manifest_digest.into());
     let expiry = spend.authorization.expiry_slot;
     bind_axt_batch_with_proof_metadata(&mut batch, &binding, manifest, da, Some(2), Some(expiry))
-        .expect("seal both transfer occurrences under the original public metadata");
-    assert_eq!(batch.transitions.len(), 4);
-    let bytes = limits.allocation_bytes(4, 4).unwrap();
-    let budget = AllocationBudget::new(bytes);
-    let mut reservation = budget.try_reserve_bytes(bytes).unwrap();
-    let proof = prove_axt_bound_batch(&batch, &binding, &budget, &mut reservation)
-        .expect("produce and self-verify the canonical masked AXT artifact");
-    drop(reservation);
-    assert_eq!(budget.reserved_bytes(), 0);
+        .expect("seal all transfer occurrences under the original public metadata");
+    assert_eq!(batch.transitions.len(), updates);
+    let proof = crate::unit_test_support::prove_axt_bound_batch_when_available(&batch, &binding);
     let artifact = FastpqAxtCompactArtifactV1::decode_canonical_with_limits(
         &proof,
         quantity_profile_id(),
@@ -222,8 +220,11 @@ pub(super) fn prove_spends(
             signed
         })
         .collect();
-    assert_ne!(spends[0].replay_key_v1(), spends[1].replay_key_v1());
+    assert_eq!(spends.len(), pairs);
     crate::block::valid::check_axt_spend_claims(&spends).unwrap();
-    assert!(crate::block::valid::check_axt_spend_claims(&spends[..1]).is_err());
+    if pairs == 2 {
+        assert_ne!(spends[0].replay_key_v1(), spends[1].replay_key_v1());
+        assert!(crate::block::valid::check_axt_spend_claims(&spends[..1]).is_err());
+    }
     spends
 }

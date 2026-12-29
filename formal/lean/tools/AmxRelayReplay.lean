@@ -1,7 +1,8 @@
 import Amx.RelayHistoricalHandoff
 
-/-! Replay carrier searches and scheduling decisions. The window vectors
-start after verification of a contiguous prefix with no matching effect. -/
+/-! Replay carrier searches, scheduling and the certified expiry guard. Window
+vectors start after verification of a contiguous prefix with no matching effect.
+Expiry vectors supply the native tip, block time, signed deadline and inclusion bit. -/
 open Amx.RelayDelivery
 open Amx.RelayHistoricalHandoff (Negative Window visit boundary)
 
@@ -43,6 +44,9 @@ def main : IO Unit := do
         | .readCarrier _ next => IO.println s!"carrier {next.through}"
         | .refused => IO.println "refused"
       else throw (IO.userError "missing inspected handoff prefix")
+      continue
+    if kind == 6 then
+      IO.println (certifiedExpiry tip target height (failed == 1))
       continue
     let locator ← match kind with
       | 0 => pure (Locator.located height)

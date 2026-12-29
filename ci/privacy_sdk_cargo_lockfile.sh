@@ -12,7 +12,7 @@
 # authenticated selection, never aliases or fallback inputs.
 
 readonly PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256=\
-"eacd3aa050f2282eaf7ce2a3eef6e574fd9e633bbc73233fe705e9bbcd2e0c86"
+"a8c168793048536a9b0110bc7e9d2291c4158d142ba6586d63409823f4fdb80f"
 
 privacy_sdk_resolve_cargo_lockfile() {
   local repository_root="$1"
@@ -1083,6 +1083,13 @@ PY
         "${private_cargo_home}/${component}" || return 1
     fi
   done
+  if [[ "${OSTYPE}" == darwin* ]]; then
+    # Cargo writes a FileProvider attribute on each registry lookup. Protect
+    # only the new private link before sealing its ctime. The shared cache
+    # directory and its contents retain their original permissions.
+    /bin/chmod -h +a "user:$(/usr/bin/id -un) deny writeextattr" \
+      "${private_cargo_home}/registry" || return 1
+  fi
 }
 
 # Stock Cargo consumes the original workspace graph; the selected external

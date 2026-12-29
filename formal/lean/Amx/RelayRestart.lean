@@ -8,7 +8,12 @@ It distinguishes a process exit from loss of unsynced directory metadata. Its pe
 assumption is atomic old-or-new replacement of an existing previously durable file,
 and durability after successful file and directory sync. Media loss and hostile rollback
 are outside those assumptions. The native step gates the attempt before inventory.
-RelayHistoricalHandoff.publication_gate models this shared check. -/
+RelayHistoricalHandoff.publication_gate models this shared check.
+
+An expiry read projects the locally signed deadline and the certified checkpoint's
+height, block time and signature lookup. It carries no unverified locator. The link
+to the original wire, uninterrupted prior walk and admission law are explicit
+AuthenticatedExpiry hypotheses in the non-inclusion theorem. -/
 
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn open(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn read_body(
@@ -20,18 +25,20 @@ RelayHistoricalHandoff.publication_gate models this shared check. -/
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn compare_and_publish(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn bind_signed_identity(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn rebind_after_durable_rejected_attempt(
+-- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn rebind_after_durable_expiry(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn decode_checked(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn verify_step(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn advance_native(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn carrier_block(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn select_carrier_identity_native(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn verified_expiry(
 -- Rust: crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(
 -- Rust: crates/iroha_fs/src/unix.rs::pub(super) fn reconcile_atomic_staging(
 
 namespace Amx.RelayRestart
 
-open RelayDelivery (Identity Cursor Plan Archive evidence extend)
+open RelayDelivery (Identity Cursor Plan Archive ExpiryRead AuthenticatedExpiry evidence extend)
 
 /-- The original route tuple, pending slot key and native verifier trust tuple are atoms.
 The slot includes the original source plan and the instruction digest. -/
@@ -45,6 +52,7 @@ inductive Tag where
   | reserved
   | signed (id : Identity)
   | carrier (id : Identity) (target : Nat)
+  | expired (id : Identity) (read : ExpiryRead)
   deriving DecidableEq
 
 structure Frame where
@@ -67,6 +75,7 @@ inductive Saved where
   | reserved
   | signed (id : Identity)
   | carrier (id : Identity) (cursor : Cursor)
+  | expired (id : Identity) (read : ExpiryRead)
   deriving DecidableEq
 
 /-- Full reopening checks the locally signed route/slot, native import, original trust,
@@ -79,6 +88,9 @@ def load (o : Owner) (e : Envelope) : Option Saved := do
   | .carrier id t, some f =>
     guard (f.verified && f.trust == o.trust && decide (1 ≤ f.height ∧ 2 ≤ t ∧ f.height ≤ t))
     return .carrier id ⟨t, f.height⟩
+  | .expired id read, some f =>
+    if f.verified && f.trust == o.trust && f.height == read.inspected &&
+        read.permits id read.inspected then some (.expired id read) else none
   | _, _ => none
 
 private def pack (o : Owner) (s : Saved) : Envelope :=
@@ -87,9 +99,12 @@ private def pack (o : Owner) (s : Saved) : Envelope :=
   | .signed id => ⟨o.route, o.slot, .signed id, none, true, 0⟩
   | .carrier id c =>
     ⟨o.route, o.slot, .carrier id c.target, some ⟨o.trust, c.tip, true⟩, true, 0⟩
+  | .expired id read =>
+    ⟨o.route, o.slot, .expired id read, some ⟨o.trust, read.inspected, true⟩, true, 0⟩
 
 def Valid : Saved → Prop
   | .carrier _ c => 1 ≤ c.tip ∧ 2 ≤ c.target ∧ c.tip ≤ c.target
+  | .expired id read => read.permits id read.inspected = true
   | _ => True
 
 private theorem load_pack {o s} (ok : Valid s) : load o (pack o s) = some s := by
@@ -98,6 +113,9 @@ private theorem load_pack {o s} (ok : Valid s) : load o (pack o s) = some s := b
   | signed => simp [load, pack, guard]
   | carrier id c =>
     cases c
+    unfold Valid at ok
+    simp [load, pack, guard, ok]
+  | expired id read =>
     unfold Valid at ok
     simp [load, pack, guard, ok]
 
@@ -119,6 +137,19 @@ theorem imported_frontier {o e id c} (ok : load o e = some (.carrier id c)) :
         simp_all [Valid]
       · simp [fh] at ok
         contradiction
+    all_goals split at ok <;> contradiction
+  · simp [bh, guard] at ok
+    contradiction
+
+/-- The authenticated deadline is checked again at the imported checkpoint.
+A valid route signature by itself cannot authorize a retry. -/
+theorem imported_expiry {o e id read} (ok : load o e = some (.expired id read)) :
+    read.permits id read.inspected = true := by
+  unfold load at ok
+  by_cases bh : (e.signatureOK && e.route == o.route && e.slot == o.slot) = true
+  · simp [bh, guard] at ok
+    cases ht : e.tag <;> cases hf : e.checkpoint <;> simp [ht, hf] at ok
+    all_goals split at ok <;> simp_all
   · simp [bh, guard] at ok
     contradiction
 
@@ -178,12 +209,14 @@ This is the native custody gate used when binding that durable journal selection
 inductive Action where
   | select (journalId : Identity)
   | advance (journalId : Identity) (effectiveHeight : Nat)
+  | expire (read : ExpiryRead)
   deriving DecidableEq
 
 def frontier : Saved → Option (Identity × Cursor)
   | .reserved => none
   | .signed id => some (id, ⟨0,0⟩)
   | .carrier id c => some (id,c)
+  | .expired .. => none
 
 private def select (p : Plan) (a : Archive) (id : Identity) : Saved → Option Saved
   | .reserved => some (.signed id)
@@ -192,9 +225,19 @@ private def select (p : Plan) (a : Archive) (id : Identity) : Saved → Option S
     if old = id then some (.carrier old c)
     else if c.tip = c.target ∧ evidence p a c.tip old = some false then some (.signed id)
     else none
+  | .expired old read =>
+    if old = id then some (.expired old read)
+    else if id.signedHash = id.entryHash then some (.signed id) else none
 
 def propose (p : Plan) (a : Archive) (old : Saved) : Action → Option Saved
   | .select id => select p a id old
+  | .expire read =>
+    match old with
+    | .carrier original c =>
+      if (read.inspected = c.tip ∨ read.inspected = c.tip + 1) ∧
+          read.permits original read.inspected = true then some (.expired original read)
+      else none
+    | _ => none
   | .advance id h => do
     let (original, c) ← frontier old
     guard (id == original && decide (2 ≤ h ∧ h < 2^64))
@@ -249,6 +292,42 @@ theorem reopened_replacement_requires_rejection {o p a expected named old c id c
       simp at ready
       subst candidate
       exact ⟨eq, gate.1, gate.2, load_pack trivial⟩
+    next => simp at ready
+  · simp [prepare, eq, guard] at ready
+    contradiction
+
+/-- An expiry publication keeps the same identity at the current checkpoint or
+its direct successor. No equality to the untrusted target is needed. -/
+theorem expiry_publication {o p a named old c candidate} (proof : AuthenticatedExpiry a)
+    (oldFile : load o named = some (.carrier old c))
+    (ready : prepare o p a named named (.expire proof.read) = some candidate) :
+    (proof.read.inspected = c.tip ∨ proof.read.inspected = c.tip + 1) ∧
+      (∀ h, ¬ RelayDelivery.Occurs a old.signedHash h) ∧
+      load o candidate = some (.expired old proof.read) := by
+  simp [prepare, oldFile, propose, guard] at ready
+  split at ready
+  next gate =>
+    simp at ready
+    subst candidate
+    exact ⟨gate.1, RelayDelivery.expiry_excludes_occurrence proof gate.2, load_pack gate.2⟩
+  next => simp at ready
+
+/-- Rebinding a durably expired checkpoint is a separate compare-and-publish.
+This theorem assumes the signed local record originates in the authenticated walk. -/
+theorem reopened_expiry_requires_absence {o p a expected named old id candidate}
+    (proof : AuthenticatedExpiry a)
+    (oldFile : load o named = some (.expired old proof.read)) (distinct : old ≠ id)
+    (ready : prepare o p a expected named (.select id) = some candidate) :
+    expected = named ∧ id.signedHash = id.entryHash ∧
+      (∀ h, ¬ RelayDelivery.Occurs a old.signedHash h) ∧ load o candidate = some (.signed id) := by
+  have absent := RelayDelivery.expiry_excludes_occurrence proof (imported_expiry oldFile)
+  by_cases eq : expected = named
+  · simp [prepare, eq, oldFile, propose, select, distinct, guard] at ready
+    split at ready
+    next gate =>
+      simp at ready
+      subst candidate
+      exact ⟨eq, gate, absent, load_pack trivial⟩
     next => simp at ready
   · simp [prepare, eq, guard] at ready
     contradiction
@@ -439,6 +518,26 @@ private def original : Identity := ⟨6,6⟩
 private def retryId : Identity := ⟨9,9⟩
 private def archive (applied : Bool) : Archive := fun height =>
   if height = 4 then [⟨true,original,some 3,7,some [5],true,true,true,applied⟩] else []
+
+/-- Restart at a certified negative prefix before an inflated locator. A gap,
+tie, signed occurrence, swapped identity or missing native checkpoint refuses. -/
+theorem expiry_reopen_controls :
+    let a : Archive := fun _ => []
+    let before := pack owner (.carrier original ⟨9,3⟩)
+    let read : ExpiryRead := ⟨6,4,11,10,false⟩
+    let sealed := pack owner (.expired original read)
+    prepare owner route a before before (.expire read) = some sealed ∧
+    prepare owner route a before before (.expire {read with inspected := 6}) = none ∧
+    prepare owner route a before before (.expire {read with signedHash := 7}) = none ∧
+    load owner (pack owner (.expired original {read with certifiedTimeMs := 10})) = none ∧
+    load owner (pack owner (.expired original {read with included := true})) = none ∧
+    load owner {sealed with checkpoint := none} = none ∧
+    load owner {sealed with checkpoint := some ⟨20,3,true⟩} = none ∧
+    prepare owner route a sealed sealed (.advance original 9) = none ∧
+    prepare owner route a before sealed (.select retryId) = none ∧
+    prepare owner route a sealed sealed (.select original) = some sealed ∧
+    prepare owner route a sealed sealed (.select retryId) = some (pack owner (.signed retryId)) :=
+  by decide
 
 /-- A hint at height seven cannot push the checkpoint past the carrier at four.
 A stale compare-and-publish still fails even when the carrier was found. -/

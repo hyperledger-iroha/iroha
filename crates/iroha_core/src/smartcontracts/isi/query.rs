@@ -1734,7 +1734,7 @@ fn prepare_materialized_transaction_start(
                 fetch_size,
                 first_cursor.get(),
             ),
-            QueryCountMode::Bounded => ErasedQueryIterator::new_streaming_with_cursor(
+            QueryCountMode::Bounded => ErasedQueryIterator::new_bounded_with_cursor(
                 deferred_values.into_iter(),
                 selector,
                 fetch_size,
@@ -2065,23 +2065,19 @@ fn collect_ephemeral_sorted_prefix<I>(
     keep: usize,
     budget: Option<QueryExecutionBudget>,
     execution_stats: &mut QueryExecutionStats,
-) -> Result<(Vec<I::Item>, u64), Error>
+) -> Result<(impl ExactSizeIterator<Item = I::Item> + use<I>, u64), Error>
 where
     I: Iterator,
     I::Item: SortableQueryOutput + SerializePayload,
 {
     let mut count = 0_u64;
-    if keep == 0 {
-        for value in iter {
-            count = count.saturating_add(1);
-            execution_stats.record_item(&value, budget)?;
-        }
-        return Ok((Vec::new(), count));
-    }
     let (mut heap, _) = ordinary_iterable::ExactTopK::new(keep, u64::MAX)?;
     for value in iter {
         count = count.saturating_add(1);
         execution_stats.record_item(&value, budget)?;
+        if keep == 0 {
+            continue;
+        }
         let sort_key = value.get_metadata_sorting_key(key);
         if let Some(sort_key) = sort_key {
             execution_stats.record_value_bytes(sort_key, budget)?;
@@ -2096,7 +2092,9 @@ where
         };
         let _ = heap.retain_smallest(entry);
     }
-    Ok((heap.into_sorted().map(|entry| entry.value).collect(), count))
+    // Drain directly into the final page and optional cursor. A separate
+    // prefix vector would also materialize rows skipped by the offset.
+    Ok((heap.into_sorted().map(|entry| entry.value), count))
 }
 fn prepare_ordinary_stored_sorted_start<I>(
     iter: I,
@@ -2141,7 +2139,7 @@ where
         .saturating_sub(offset)
         .min(requested);
     let first_len = available.min(fetch_size_usize);
-    let mut requested_values = values.into_iter().skip(offset).take(available);
+    let mut requested_values = values.skip(offset).take(available);
     let mut first_values = Vec::new();
     crate::execution_attempt::query_reservation(first_values.try_reserve_exact(first_len))?;
     first_values.extend(requested_values.by_ref().take(first_len));
@@ -2150,9 +2148,8 @@ where
         deferred_values.try_reserve_exact(available.saturating_sub(first_len)),
     )?;
     deferred_values.extend(requested_values);
-    let selector_for_deferred = selector.clone();
-    let mut batch_iter = ErasedQueryIterator::new(first_values.into_iter(), selector, fetch_size);
-    let (first_batch, _next) = batch_iter.next_batch(0)?;
+    let first_batch =
+        ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(first_values))?;
     let remaining_items = u64::try_from(deferred_values.len()).map_err(|_| Error::CapacityLimit)?;
     if deferred_values.is_empty() {
         return Ok(PreparedQueryStart {
@@ -2165,9 +2162,9 @@ where
         .ok_or(Error::CapacityLimit)?;
     let deferred_continuation =
         DeferredQueryContinuation::new(first_cursor, Some(remaining_items), move || {
-            ErasedQueryIterator::new_streaming_with_cursor(
+            ErasedQueryIterator::new_with_cursor(
                 deferred_values.into_iter(),
-                selector_for_deferred,
+                selector,
                 fetch_size,
                 first_cursor.get(),
             )
@@ -2222,6 +2219,79 @@ fn stored_sorted_fast_start_params(
         keep,
     }))
 }
+struct StoredSortedRows<T> {
+    first: Vec<T>,
+    deferred: Vec<T>,
+    remaining_items: u64,
+}
+fn collect_stored_sorted_rows<I>(
+    iter: I,
+    fast: &StoredSortedFastStartParams,
+    budget_items: Option<u64>,
+) -> Result<StoredSortedRows<I::Item>, Error>
+where
+    I: Iterator<Item: SortableQueryOutput>,
+{
+    let fetch = usize::try_from(fast.fetch_size.get()).unwrap_or(usize::MAX);
+    let may_continue = fast.limit > fetch;
+    let mut count = 0_u64;
+    let mut deferred = Vec::new();
+    let (mut heap, _) = ordinary_iterable::ExactTopK::new(fast.keep, u64::MAX)?;
+    for value in iter {
+        count = count.saturating_add(1);
+        if budget_items.is_some_and(|limit| count > limit) {
+            return Err(Error::GasBudgetExceeded);
+        }
+        if fast.keep == 0 {
+            continue;
+        }
+        let entry = EphemeralSortedEntry {
+            sort_key: value.get_metadata_sorting_key(&fast.key).cloned(),
+            tiebreak_key: value.tiebreak_key(),
+            value,
+            order: fast.order,
+        };
+        // Every row competes for the prefix. Only a cursor can use displaced rows.
+        if let Some(dropped) = heap.retain_smallest(entry)
+            && may_continue
+        {
+            if deferred.len() == deferred.capacity() {
+                crate::execution_attempt::query_reservation(deferred.try_reserve(1))?;
+            }
+            deferred.push(dropped.value);
+        }
+    }
+    let total_after_pagination = usize::try_from(count)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(fast.offset)
+        .min(fast.limit);
+    let batch_len = total_after_pagination.min(fetch);
+    let remaining_items =
+        u64::try_from(total_after_pagination.saturating_sub(batch_len)).unwrap_or(u64::MAX);
+    let mut first = Vec::new();
+    crate::execution_attempt::query_reservation(first.try_reserve_exact(batch_len))?;
+    let overflow_len = deferred.len();
+    if remaining_items > 0 && fast.offset > 0 {
+        crate::execution_attempt::query_reservation(deferred.try_reserve_exact(fast.offset))?;
+    }
+    for (index, entry) in heap.into_sorted().enumerate() {
+        if index >= fast.offset {
+            first.push(entry.value);
+        } else if remaining_items > 0 {
+            deferred.push(entry.value);
+        }
+    }
+    // The continuation reapplies the offset. Preserve skipped rows before the
+    // evictions in their original order without allocating a second tail.
+    if remaining_items > 0 && fast.offset > 0 {
+        deferred.rotate_left(overflow_len);
+    }
+    Ok(StoredSortedRows {
+        first,
+        deferred,
+        remaining_items,
+    })
+}
 fn prepare_stored_sorted_start<I>(
     iter: I,
     selector: SelectorTuple<I::Item>,
@@ -2233,61 +2303,13 @@ where
     I::Item: HasProjection<SelectorMarker, AtomType = ()> + Send + Sync + 'static,
     QueryOutputBatchBox: From<Vec<I::Item>>,
 {
-    let StoredSortedFastStartParams {
-        key,
-        order,
-        fetch_size,
-        offset,
-        offset_u64,
-        limit,
-        keep,
-    } = fast;
-    let mut count = 0_u64;
-    let mut overflow_values = Vec::new();
-    let (mut heap, _) = ordinary_iterable::ExactTopK::new(keep, u64::MAX)?;
-    for value in iter {
-        count = count.saturating_add(1);
-        if budget_items.is_some_and(|limit| count > limit) {
-            return Err(Error::GasBudgetExceeded);
-        }
-        if keep == 0 {
-            overflow_values.push(value);
-            continue;
-        }
-        let entry = EphemeralSortedEntry {
-            sort_key: value.get_metadata_sorting_key(&key).cloned(),
-            tiebreak_key: value.tiebreak_key(),
-            value,
-            order,
-        };
-        if let Some(dropped) = heap.retain_smallest(entry) {
-            overflow_values.push(dropped.value);
-        }
-    }
-    let total_after_pagination = usize::try_from(count)
-        .unwrap_or(usize::MAX)
-        .saturating_sub(offset)
-        .min(limit);
-    let batch_len =
-        total_after_pagination.min(usize::try_from(fetch_size.get()).unwrap_or(usize::MAX));
-    let mut first_batch_values = Vec::with_capacity(batch_len);
-    let mut deferred_raw_values = Vec::with_capacity(overflow_values.len().saturating_add(offset));
-    for (index, entry) in heap.into_sorted().enumerate() {
-        if index < offset {
-            deferred_raw_values.push(entry.value);
-        } else if first_batch_values.len() < batch_len {
-            first_batch_values.push(entry.value);
-        } else {
-            deferred_raw_values.push(entry.value);
-        }
-    }
-    deferred_raw_values.append(&mut overflow_values);
-    let selector_for_deferred = selector.clone();
-    let mut batch_iter =
-        ErasedQueryIterator::new(first_batch_values.into_iter(), selector, fetch_size);
-    let (first_batch, _next) = batch_iter.next_batch(0)?;
-    let remaining_items =
-        u64::try_from(total_after_pagination.saturating_sub(batch_len)).unwrap_or(u64::MAX);
+    let StoredSortedRows {
+        first,
+        deferred,
+        remaining_items,
+    } = collect_stored_sorted_rows(iter, &fast, budget_items)?;
+    let batch_len = first.len();
+    let first_batch = ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(first))?;
     if remaining_items == 0 {
         return Ok(PreparedQueryStart {
             first_batch,
@@ -2295,6 +2317,15 @@ where
             deferred_continuation: None,
         });
     }
+    let StoredSortedFastStartParams {
+        key,
+        order,
+        fetch_size,
+        offset_u64,
+        ..
+    } = fast;
+    // Avoid keeping spare growth capacity alive while the cursor is idle.
+    let deferred_raw_values = deferred.into_boxed_slice();
     let first_cursor = NonZeroU64::new(u64::try_from(batch_len).unwrap_or(u64::MAX))
         .expect("non-empty first batch is required for continuation");
     let continuation_limit =
@@ -2322,7 +2353,7 @@ where
                     fetch_size,
                     order,
                 ),
-                selector_for_deferred,
+                selector,
                 fetch_size,
                 first_cursor.get(),
             )
@@ -2387,9 +2418,9 @@ where
         .transpose()?;
     if remaining_limit == Some(0) {
         drop(iter);
-        let mut batch_iter =
-            ErasedQueryIterator::new(first_batch_values.into_iter(), selector, fetch_size);
-        let (first_batch, _next) = batch_iter.next_batch(0)?;
+        let first_batch = ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(
+            first_batch_values,
+        ))?;
         return Ok(PreparedQueryStart {
             first_batch,
             remaining_items: None,
@@ -2439,10 +2470,8 @@ where
         return Err(Error::CapacityLimit);
     }
     drop(iter);
-    let selector_for_deferred = selector.clone();
-    let mut batch_iter =
-        ErasedQueryIterator::new(first_batch_values.into_iter(), selector, fetch_size);
-    let (first_batch, _next) = batch_iter.next_batch(0)?;
+    let first_batch =
+        ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(first_batch_values))?;
     if deferred_values.is_empty() {
         return Ok(PreparedQueryStart {
             first_batch,
@@ -2453,9 +2482,9 @@ where
     let first_cursor = NonZeroU64::new(batch_len_u64)
         .expect("stored bounded continuation requires a non-empty first batch");
     let deferred_continuation = DeferredQueryContinuation::new(first_cursor, None, move || {
-        ErasedQueryIterator::new_streaming_with_cursor(
+        ErasedQueryIterator::new_bounded_with_cursor(
             deferred_values.into_iter(),
-            selector_for_deferred,
+            selector,
             fetch_size,
             first_cursor.get(),
         )
@@ -2763,7 +2792,7 @@ where
 }
 fn apply_query_postprocessing_ephemeral_with_budget_from_stats<I>(
     iter: I,
-    selector: SelectorTuple<I::Item>,
+    _selector: SelectorTuple<I::Item>,
     params: &QueryParams,
     limits: QueryLimits,
     budget: Option<QueryExecutionBudget>,
@@ -2861,9 +2890,9 @@ where
             }
         }
         drop(iter);
-        let mut batch_iter =
-            ErasedQueryIterator::new(first_batch_values.into_iter(), selector, batch_size);
-        let (batch, _next) = batch_iter.next_batch(0)?;
+        let batch = ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(
+            first_batch_values,
+        ))?;
         debug_assert_eq!(
             execution_stats.processed_items(),
             initial_processed_items
@@ -2897,10 +2926,11 @@ where
                 .saturating_sub(offset)
                 .min(limit);
             let batch_len = total_after_pagination.min(fetch_size);
-            let batch_values: Vec<_> = values.into_iter().skip(offset).take(batch_len).collect();
-            let mut batch_iter =
-                ErasedQueryIterator::new(batch_values.into_iter(), selector, batch_size);
-            let (batch, _next) = batch_iter.next_batch(0)?;
+            let mut batch_values = Vec::new();
+            crate::execution_attempt::query_reservation(batch_values.try_reserve_exact(batch_len))?;
+            batch_values.extend(values.skip(offset).take(batch_len));
+            let batch =
+                ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(batch_values))?;
             let remaining_items =
                 u64::try_from(total_after_pagination.saturating_sub(batch_len)).unwrap_or(u64::MAX);
             debug_assert_eq!(
@@ -2943,19 +2973,21 @@ where
             );
             order_indices.truncate(keep);
         }
-        let batch_values: Vec<_> = order_indices
-            .into_iter()
-            .skip(offset)
-            .take(batch_len)
-            .map(|index| {
-                values[index]
-                    .take()
-                    .expect("sorted query item should be present")
-            })
-            .collect();
-        let mut batch_iter =
-            ErasedQueryIterator::new(batch_values.into_iter(), selector, batch_size);
-        let (batch, _next) = batch_iter.next_batch(0)?;
+        let mut batch_values = Vec::new();
+        crate::execution_attempt::query_reservation(batch_values.try_reserve_exact(batch_len))?;
+        batch_values.extend(
+            order_indices
+                .into_iter()
+                .skip(offset)
+                .take(batch_len)
+                .map(|index| {
+                    values[index]
+                        .take()
+                        .expect("sorted query item should be present")
+                }),
+        );
+        let batch =
+            ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(batch_values))?;
         let remaining_items =
             u64::try_from(total_after_pagination.saturating_sub(batch_len)).unwrap_or(u64::MAX);
         debug_assert_eq!(
@@ -2992,9 +3024,8 @@ where
         }
     }
     let batch_len = first_batch_values.len();
-    let mut batch_iter =
-        ErasedQueryIterator::new(first_batch_values.into_iter(), selector, batch_size);
-    let (batch, _next) = batch_iter.next_batch(0)?;
+    let batch =
+        ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(first_batch_values))?;
     let batch_len = u64::try_from(batch_len).map_err(|_| Error::GasBudgetExceeded)?;
     let remaining_items = count
         .checked_sub(batch_len)
@@ -5354,6 +5385,148 @@ mod tests {
             ["d2", "d3"].map(|name| DomainId::try_new(name, "universal").unwrap())
         );
     }
+    #[test]
+    fn stored_sorted_ordinary_and_ephemeral_pages_share_order_and_counts() {
+        use iroha_data_model::query::parameters::{FetchSize, Pagination, Sorting};
+        for (order, expected) in [
+            (SortOrder::Asc, ["d3", "d1", "d5", "d4", "d6"]),
+            (SortOrder::Desc, ["d1", "d5", "d2", "d3", "d6"]),
+        ] {
+            let mut sorting = Sorting::by_metadata_key("rank".parse().unwrap());
+            sorting.order = Some(order);
+            let params = QueryParams {
+                pagination: Pagination {
+                    offset: 1,
+                    limit: NonZeroU64::new(5),
+                },
+                sorting,
+                fetch_size: FetchSize::new(NonZeroU64::new(2)),
+            };
+            let (ephemeral, stats) = apply_query_postprocessing_ephemeral_with_budget(
+                sample_sorted_domains().into_iter(),
+                SelectorTuple::<Domain>::default(),
+                &params,
+                QueryLimits::default(),
+                None,
+            )
+            .unwrap();
+            let prepared = prepare_ordinary_stored_sorted_start(
+                sample_sorted_domains().into_iter(),
+                SelectorTuple::<Domain>::default(),
+                &params,
+                QueryLimits::default(),
+            )
+            .unwrap();
+            let handle = LiveQueryStore::start_test();
+            let (first, remaining, mut cursor) = handle
+                .handle_iter_start_prepared(prepared, &ALICE_ID, None)
+                .unwrap()
+                .into_parts();
+            let (batch, count, next) = ephemeral.into_parts();
+            assert_eq!(stats.processed_items(), 6);
+            assert_eq!((remaining, count), (3, 3));
+            assert!(next.is_none());
+            let mut ids = domain_ids_from_batch(first);
+            assert_eq!(ids, domain_ids_from_batch(batch));
+            while let Some(current) = cursor {
+                let (batch, remaining, has_more, next) = handle
+                    .handle_iter_continue(current, &ALICE_ID)
+                    .unwrap()
+                    .into_parts_with_count_mode();
+                ids.extend(domain_ids_from_batch(batch));
+                let left = expected.len() - ids.len();
+                assert_eq!(remaining, Some(u64::try_from(left).unwrap()));
+                assert_eq!(has_more, left != 0);
+                cursor = next;
+            }
+            assert_eq!(
+                ids,
+                expected.map(|name| DomainId::try_new(name, "universal").unwrap())
+            );
+        }
+    }
+    #[test]
+    fn stored_sorted_single_page_drops_displaced_rows_and_meters_the_full_scan() {
+        use iroha_data_model::query::parameters::{FetchSize, Pagination, Sorting};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for fetch in [2, 4] {
+            let params = QueryParams {
+                pagination: Pagination {
+                    offset: 2,
+                    limit: NonZeroU64::new(2),
+                },
+                sorting: Sorting::by_metadata_key("rank".parse().unwrap()),
+                fetch_size: FetchSize::new(NonZeroU64::new(fetch)),
+            };
+            let fast = stored_sorted_fast_start_params(&params, QueryLimits::default())
+                .unwrap()
+                .unwrap();
+            let derivations = Arc::new(AtomicUsize::new(0));
+            let rows = || {
+                (0_u8..32).rev().map(|id| {
+                    assert!(
+                        Arc::strong_count(&derivations) <= fast.keep + 1,
+                        "only the heap prefix should still own rows between reads"
+                    );
+                    CountingTiebreakValue {
+                        id,
+                        derivations: Arc::clone(&derivations),
+                    }
+                })
+            };
+            let page = collect_stored_sorted_rows(rows(), &fast, Some(32)).unwrap();
+            assert_eq!(derivations.load(Ordering::Relaxed), 32);
+            assert_eq!(
+                page.first.iter().map(|row| row.id).collect::<Vec<_>>(),
+                [2, 3]
+            );
+            assert_eq!(Arc::strong_count(&derivations), 3);
+            assert_eq!(page.remaining_items, 0);
+            assert_eq!(page.deferred.capacity(), 0);
+            drop(page);
+
+            derivations.store(0, Ordering::Relaxed);
+            assert!(matches!(
+                collect_stored_sorted_rows(rows(), &fast, Some(31)),
+                Err(Error::GasBudgetExceeded)
+            ));
+            assert_eq!(derivations.load(Ordering::Relaxed), 31);
+            assert_eq!(Arc::strong_count(&derivations), 1);
+        }
+    }
+    #[test]
+    fn stored_sorted_continuation_keeps_skipped_prefix_before_evictions() {
+        use iroha_data_model::query::parameters::{FetchSize, Pagination, Sorting};
+        use std::sync::atomic::AtomicUsize;
+
+        let params = QueryParams {
+            pagination: Pagination {
+                offset: 2,
+                limit: NonZeroU64::new(5),
+            },
+            sorting: Sorting::by_metadata_key("rank".parse().unwrap()),
+            fetch_size: FetchSize::new(NonZeroU64::new(2)),
+        };
+        let fast = stored_sorted_fast_start_params(&params, QueryLimits::default())
+            .unwrap()
+            .unwrap();
+        let derivations = Arc::new(AtomicUsize::new(0));
+        let rows = (0_u8..8).rev().map(|id| CountingTiebreakValue {
+            id,
+            derivations: Arc::clone(&derivations),
+        });
+        let page = collect_stored_sorted_rows(rows, &fast, None).unwrap();
+        assert_eq!(
+            page.first.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(page.remaining_items, 3);
+        assert_eq!(
+            page.deferred.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [0, 1, 7, 6, 5, 4]
+        );
+    }
     #[tokio::test]
     async fn stored_sorted_fast_start_matches_legacy_first_batch_variants() {
         use iroha_data_model::query::parameters::{FetchSize, Pagination, QueryParams, Sorting};
@@ -5361,10 +5534,12 @@ mod tests {
         let cases = [
             (0_u64, None, 1_u64),
             (0_u64, None, 2_u64),
+            (0_u64, Some(1_u64), 2_u64),
             (1_u64, None, 2_u64),
             (1_u64, Some(3_u64), 2_u64),
             (2_u64, Some(3_u64), 1_u64),
             (3_u64, Some(2_u64), 2_u64),
+            (8_u64, None, 2_u64),
         ];
         for (offset, limit, fetch_size) in cases {
             let params = QueryParams {

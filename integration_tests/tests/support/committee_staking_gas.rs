@@ -135,6 +135,7 @@ impl Charges {
         ensure!(
             receipt.debit_source == FeeDebitSource::Account(payer.clone())
                 && receipt.settlement == NexusFeeSettlementV1::Burn
+                && !receipt.fee_amount.is_zero()
                 && receipt.fee_amount == self.root.per_instruction_fee
                 && receipt.schedule.per_instruction_fee == self.root.per_instruction_fee
                 && receipt.schedule.instruction_count == 1
@@ -461,9 +462,16 @@ pub(super) async fn refuse_fee(
 /// Require all four daemons to replay the original paid self-bond without snapshots.
 pub(super) async fn run() -> Result<()> {
     init_instruction_registry();
-    let mut root = defaults::nexus::fees::genesis_policy();
-    root.fee_sink_account_id = ALICE_ID.clone();
-    root.per_gas_unit_fee = Quantity::zero();
+    // Isolate a fixed XOR burn from the independently metered pipeline gas.
+    // The general genesis schedule also prices bytes and execution gas.
+    let root = RootFeePolicy {
+        fee_sink_account_id: ALICE_ID.clone(),
+        base_fee: Quantity::zero(),
+        per_byte_fee: Quantity::zero(),
+        per_instruction_fee: "0.001".parse()?,
+        per_gas_unit_fee: Quantity::zero(),
+        ..defaults::nexus::fees::genesis_policy()
+    };
     let charges = Charges {
         root,
         gas: AssetDefinitionId::derive_from_components(

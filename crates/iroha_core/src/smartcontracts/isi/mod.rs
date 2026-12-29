@@ -1116,6 +1116,8 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     let native_game_export: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
     let reliability: InstructionHandler = dispatch_sorafs_reliability;
+    let private_custody: InstructionHandler = refuse_private_fee_program;
+    let private_sponsorship: InstructionHandler = dispatch_private_sponsorship;
     let sccp_risk: InstructionHandler = dispatch_sccp_risk;
     let kaigi_sessions: InstructionHandler = dispatch_kaigi_sessions;
     // Candidate admission, signature checks and escrow stay identical. The bound
@@ -1254,8 +1256,56 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .map(|wire| (*wire, restricted_read))
                 .collect(),
         ),
+        (
+            crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY.module,
+            crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, private_custody))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP.module,
+            crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, private_sponsorship))
+                .collect(),
+        ),
     ])
 });
+
+/// The custody guard reserves the vault. An authorized drain uses ordinary transfer.
+fn refuse_private_fee_program(
+    _instruction: &InstructionBox,
+    _authority: &AccountId,
+    _state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    Some(Err(Error::InvalidParameter(
+        error::InvalidParameterError::SmartContract(
+            "reserved private custody does not enable sponsor programs".into(),
+        ),
+    )))
+}
+
+/// A partial selection must never reach the global fee program rules. The typed handlers
+/// enforce the signed root, authority and asset scope and refuse relay allocations.
+fn dispatch_private_sponsorship(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    if !crate::executor::root_fees::private_sponsorship_enabled(&*state_transaction.world) {
+        return Some(Err(Error::InvalidParameter(
+            error::InvalidParameterError::SmartContract(
+                "private sponsorship is not selected".into(),
+            ),
+        )));
+    }
+    NATIVE_INSTRUCTIONS
+        .get(instruction)
+        .and_then(|native| (native.handler)(instruction, authority, state_transaction))
+}
 
 /// The handler that executes `instruction` for the `implementation` its root binds (§5.2).
 ///
@@ -1359,6 +1409,66 @@ mod registry_dispatch_tests {
                 "handlers registered for {module}, which is not an addition of this release"
             );
         }
+    }
+    #[test]
+    fn private_fee_sponsor_dispatch_requires_the_complete_program_owner() {
+        use crate::runtime::catalog::additions::{PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP};
+        use iroha_data_model::isi::nexus::CreateFeeSponsorProgram;
+        use iroha_test_samples::ALICE_ID;
+
+        let (state, ds, _) = crate::executor::root_fees::private_sponsor_fixture();
+        let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1, 0));
+        let mut tx = block.transaction();
+        tx.current_dataspace_id = Some(ds);
+        tx.world.current_dataspace_id = Some(ds);
+        let id = FeeSponsorProgramId::new(ALICE_ID.clone(), "local".parse().unwrap());
+        let create = InstructionBox::from(CreateFeeSponsorProgram {
+            program: FeeSponsorProgram::new(id.clone(), ALICE_ID.clone()),
+        });
+        let wire = iroha_data_model::isi::instruction_wire_id(&create).unwrap();
+        let (guard, _) = crate::runtime::release_catalog()
+            .unwrap()
+            .signed_child_foundation(
+                crate::runtime::guarded_child_foundation_selection_id().unwrap(),
+            )
+            .unwrap();
+        let guarded = guard.bindings.iter().find(|b| b.wire_id == wire).unwrap();
+        // A previously resolved custody handler still refuses on a program-enabled root.
+        let refuse = native_handler(Some(guarded.implementation), &create).unwrap();
+        let error = refuse(&create, &ALICE_ID, &mut tx).unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidParameter(error::InvalidParameterError::SmartContract(reason))
+                if reason == "reserved private custody does not enable sponsor programs"
+        ));
+        assert!(tx.world.fee_sponsor_programs.get(&id).is_none());
+
+        let complete = tx.world.runtime_selection().clone();
+        let binding = complete
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == wire)
+            .unwrap();
+        let handler = native_handler(Some(binding.implementation), &create).unwrap();
+        // Even the relay wire, which this root cannot invoke, belongs to the atomic family.
+        let bindings = &mut tx.world.runtime_selection.get_mut().bindings;
+        let count = bindings.len();
+        bindings.retain(|b| b.wire_id != "nexus::RegisterVerifiedFeeSponsorVaultAllocation");
+        assert_eq!(bindings.len() + 1, count);
+        let error = handler(&create, &ALICE_ID, &mut tx).unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidParameter(error::InvalidParameterError::SmartContract(reason))
+                if reason == "private sponsorship is not selected"
+        ));
+        assert!(tx.world.fee_sponsor_programs.get(&id).is_none());
+
+        *tx.world.runtime_selection.get_mut() = complete;
+        for owner in [PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP] {
+            assert_eq!(ADDITION_HANDLERS[owner.module].len(), 11);
+        }
+        execute_borrowed_instruction(&create, &ALICE_ID, &mut tx).unwrap();
+        assert!(tx.world.fee_sponsor_programs.get(&id).is_some());
     }
     #[test]
     fn the_bound_implementation_selects_the_handler() {

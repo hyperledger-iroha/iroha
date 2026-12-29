@@ -122,13 +122,17 @@ where
     Self: norito::codec::Decode,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = super::instruction_tuple_flags();
         norito::core::with_slice_record_decoder(|decoder| {
             let mut offset = 0;
-            let mut next = || decoder.take_field(bytes, &mut offset);
-            let source = super::decode_aos_canonical_field::<S::Id>(next()?, flags)?;
-            let object = super::decode_aos_canonical_field::<O>(next()?, flags)?;
-            let destination = super::decode_aos_canonical_field::<D::Id>(next()?, flags)?;
+            // Each child still owns its canonical depth and allocations. Use
+            // the borrowed layout guard separately so one cannot affect the next.
+            let source = decoder.take_field(bytes, &mut offset)?;
+            let source = decoder.with_layout(|| super::decode_complete_member::<S::Id>(source))?;
+            let object = decoder.take_field(bytes, &mut offset)?;
+            let object = decoder.with_layout(|| super::decode_complete_member::<O>(object))?;
+            let destination = decoder.take_field(bytes, &mut offset)?;
+            let destination =
+                decoder.with_layout(|| super::decode_complete_member::<D::Id>(destination))?;
             if offset != bytes.len() {
                 return Err(norito::core::Error::LengthMismatch);
             }
@@ -391,6 +395,48 @@ mod tests {
             assert_eq!(effective_layout(), layout);
         }
     }
+    #[test]
+    fn transfer_box_preserves_each_member_charge_and_exact_extent() {
+        use norito::core::{
+            DecodeLimits, Error, WireLayout, WireLayoutGuard, with_decode_limits_measured,
+        };
+        let transfer = TransferBox::Asset(Transfer::asset_quantity(
+            AssetId::of(asset_definition(), account(0x31)),
+            12_u32,
+            account(0x41),
+        ));
+        let limits = DecodeLimits::new(4096, 4096, 4096, 8192, 32);
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let mut bytes = norito::codec::encode_bare_with_layout(&transfer, layout).unwrap();
+            let flags = crate::isi::instruction_tuple_flags();
+            // Reproduce the individual charged boundaries under the ordinary
+            // canonical member readers, including both owned account vectors.
+            let (_, expected) = with_decode_limits_measured(limits, || {
+                let (tag, mut offset) = norito::core::read_enum_tag_from_slice(&bytes).unwrap();
+                assert_eq!(tag, 2);
+                let body = crate::isi::read_aos_field(&bytes, &mut offset, flags).unwrap();
+                assert_eq!(offset, bytes.len());
+                let mut end = 0;
+                let mut next = || crate::isi::read_aos_field(body, &mut end, flags).unwrap();
+                crate::isi::decode_aos_canonical_field::<AssetId>(next(), flags).unwrap();
+                crate::isi::decode_aos_canonical_field::<Quantity>(next(), flags).unwrap();
+                crate::isi::decode_aos_canonical_field::<AccountId>(next(), flags).unwrap();
+                assert_eq!(end, body.len());
+            });
+            let (actual, meter) =
+                with_decode_limits_measured(limits, || TransferBox::decode_from_slice(&bytes));
+            assert_eq!(actual.unwrap(), (transfer.clone(), bytes.len()));
+            assert_eq!(meter, expected);
+            bytes.push(0);
+            let (trailing, meter) =
+                with_decode_limits_measured(limits, || TransferBox::decode_from_slice(&bytes));
+            assert!(matches!(trailing, Err(Error::LengthMismatch)));
+            assert_eq!(meter, expected);
+            assert_eq!(norito::core::effective_layout(), layout);
+        }
+    }
+
     #[test]
     fn negative_asset_quantity_cannot_decode_as_transfer() {
         let from = account(0x19);

@@ -2,6 +2,16 @@
 use super::*;
 use zstd::zstd_safe;
 
+// The workspace belongs to the synchronous call's thread, never the peer.
+// Cap idle native storage independently of the number of live connections.
+// No caller holds a context across an await or shares frame history.
+const MAX_ENCODER_WORKSPACE: usize = 640 * 1024;
+const MAX_DECODER_WORKSPACE: usize = 128 * 1024;
+thread_local! {
+    static ENCODER: std::cell::Cell<Option<zstd_safe::CCtx<'static>>> = const { std::cell::Cell::new(None) };
+    static DECODER: std::cell::Cell<Option<zstd_safe::DCtx<'static>>> = const { std::cell::Cell::new(None) };
+}
+
 pub(in crate::peer) const HEADER_CAP: usize = 512;
 const RECORD_VERSION: u8 = 1;
 const AAD_DOMAIN: &[u8] = b"iroha:p2p:receive-credit-record:v1|";
@@ -20,7 +30,7 @@ const _: () = assert!(GOSSIP_RUN == 4 && GOSSIP_RUN <= super::CREDIT_WINDOW);
 /// Smallest canonical gossip record eligible for one idle tail marker.
 pub(super) const GOSSIP_TAIL_MIN: u32 = 4 * 1024;
 
-/// Canonical length at which queued Low posts can switch fast compression levels.
+/// Canonical length at which Low posts can use fast compression.
 pub(super) const MEDIUM_LOW_MIN: usize = 64 * 1024;
 /// Only bulk Low records get longer read turns or extra requests before ready Data.
 pub(super) const BULK_LOW_MIN: usize = 128 * 1024;
@@ -29,28 +39,17 @@ pub(super) const BULK_LOW_MIN: usize = 128 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GossipPath {
     Unknown,
-    Short,
     Delayed,
 }
 
 impl GossipPath {
-    /// Keep small records raw on short paths. At 128 KiB and above,
-    /// reduce synchronous codec work even when local scheduling delays
-    /// inflate grant waits. The receiver enforces the same savings floor.
-    pub(super) fn level(self, length: usize, queued: bool) -> Option<i32> {
+    /// Limit synchronous compression work for medium and bulk frames.
+    /// Keep the denser medium encoding on consistently delayed links.
+    pub(super) fn level(self, length: usize) -> Option<i32> {
         if length < 16 * 1024 && self != Self::Delayed {
             None
-        } else if length >= BULK_LOW_MIN {
+        } else if length >= BULK_LOW_MIN || (length >= MEDIUM_LOW_MIN && self != Self::Delayed) {
             Some(-7)
-        } else if length >= MEDIUM_LOW_MIN {
-            // A queued successor is prepared synchronously at flush, while
-            // the connection is unable to service reads or other writers.
-            // Keep the denser setting on consistently delayed links.
-            match self {
-                Self::Delayed => Some(1),
-                Self::Unknown if !queued => Some(-3),
-                Self::Unknown | Self::Short => Some(-7),
-            }
         } else {
             Some(1)
         }
@@ -432,47 +431,107 @@ impl PreparedRecord {
         (recycled, spare_raw): (Vec<u8>, Vec<u8>),
         keep_raw: bool,
     ) -> Result<Self, Error> {
-        let mut header = request.with_kind(Kind::Data);
+        let header = request.with_kind(Kind::Data);
         let length = usize::try_from(request.plaintext).map_err(|_| Error::FrameTooLarge)?;
         // A flushed raw allocation includes the envelope. Compressed
         // allocations always fit within the canonical length. Only reuse
         // storage, never the previous prefix, body, nonce or tag.
-        let (raw, mut packed) = if recycled.capacity() > length {
+        let (raw, packed) = if recycled.capacity() > length {
             (recycled, Vec::new())
         } else {
             (spare_raw, recycled)
         };
-        let mut record = Self::new::<E>(&header, layout, length, raw, |out, prefix| {
+        let compression = compression_level
+            .filter(|_| topic == crate::network::message::Topic::TxGossip)
+            .map(|level| (level, packed, keep_raw));
+        Self::new::<E>(header, layout, length, raw, compression, |out, prefix| {
             run::receive_credit_encode_with_prefix(payload, out, prefix)
-        })?;
-        if topic != crate::network::message::Topic::TxGossip {
-            return Ok(record);
+        })
+    }
+
+    pub(super) fn new<E: Enc>(
+        mut header: Header,
+        layout: &ncore::FixedFrameLayout<Header>,
+        plaintext_len: usize,
+        mut bytes: Vec<u8>,
+        compression: Option<(i32, Vec<u8>, bool)>,
+        encode: impl FnOnce(&mut Vec<u8>, &[u8]) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let expected = header.body_len()?;
+        if plaintext_len != expected || encrypted_len::<E>(0)? > MAX_CRYPTO_OVERHEAD {
+            return Err(Error::Format);
         }
-        let Some(level) = compression_level else {
-            return Ok(record);
+        let header_len = layout.frame_len();
+        if header_len > HEADER_CAP {
+            return Err(Error::FrameTooLarge);
+        }
+        let sealed_start = 4 + header_len;
+        let headroom = sealed_start + core::mem::size_of::<aead::Nonce<E>>();
+        let total = sealed_start
+            .checked_add(encrypted_len::<E>(plaintext_len)?)
+            .ok_or(Error::FrameTooLarge)?;
+        bytes.clear();
+        bytes
+            .try_reserve_exact(total)
+            .map_err(|_| Error::FrameTooLarge)?;
+        // Compression may replace the body and its allocation. Leave room
+        // for the fixed prefix but checksum only the final header.
+        encode(&mut bytes, &[0_u8; ENVELOPE_BYTES][..headroom])?;
+        if bytes.len() != headroom + plaintext_len {
+            return Err(Error::Format);
+        }
+        bytes.resize(total, 0);
+        let mut record = Self {
+            bytes,
+            sealed_start,
+            spare_raw: Vec::new(),
         };
+        if let Some((level, packed, keep_raw)) = compression {
+            record.try_pack::<E>(&mut header, plaintext_len, level, packed, keep_raw)?;
+        }
+        let prefix = &mut record.bytes[..sealed_start];
+        prefix[..4].copy_from_slice(
+            &u32::try_from(header_len)
+                .map_err(|_| Error::Format)?
+                .to_be_bytes(),
+        );
+        if header.write_into(layout, &mut prefix[4..])? != header_len {
+            return Err(Error::Format);
+        }
+        Ok(record)
+    }
+
+    /// Keep the raw body unless a bounded frame saves at least one eighth.
+    fn try_pack<E: Enc>(
+        &mut self,
+        header: &mut Header,
+        length: usize,
+        level: i32,
+        mut packed: Vec<u8>,
+        keep_raw: bool,
+    ) -> Result<(), Error> {
         let Some(limit) = compressed_limit(length) else {
-            return Ok(record);
+            return Ok(());
         };
-        let start = record.sealed_start + core::mem::size_of::<aead::Nonce<E>>();
-        let canonical = &record.bytes[start..start + length];
+        let start = self.sealed_start + core::mem::size_of::<aead::Nonce<E>>();
+        let canonical = &self.bytes[start..start + length];
         if !has_repetition(canonical) {
-            return Ok(record);
+            return Ok(());
         }
 
         // Compress directly into the second buffer's final wire position.
         // The required savings pay for its prefix, nonce and tag, so the
         // two buffers together still fit 2 * length + ENVELOPE_BYTES.
-        let capacity = record.sealed_start + encrypted_len::<E>(limit)?;
+        let capacity = self.sealed_start + encrypted_len::<E>(limit)?;
         packed.clear();
         if capacity > length || packed.try_reserve_exact(capacity).is_err() {
-            return Ok(record);
+            return Ok(());
         }
-        packed.extend_from_slice(&record.bytes[..start]);
+        packed.resize(start, 0);
         let mut destination = std::io::Cursor::new(&mut packed);
         destination.set_position(start as u64);
-        let Some(mut codec) = zstd_safe::CCtx::try_create() else {
-            return Ok(record);
+        let Some(mut codec) = ENCODER.take().or_else(zstd_safe::CCtx::try_create) else {
+            return Ok(());
         };
         use zstd_safe::CParameter;
         if codec
@@ -485,74 +544,36 @@ impl PreparedRecord {
                 && length < BULK_LOW_MIN
                 && codec.set_parameter(CParameter::MinMatch(6)).is_err())
         {
-            return Ok(record);
+            return Ok(());
         }
         let Ok(n) = codec.compress2(&mut destination, canonical) else {
-            return Ok(record);
+            return Ok(());
         };
         if n > limit {
-            return Ok(record);
+            return Ok(());
         }
 
-        // Only the authenticated header changes. Its fixed width leaves
-        // the length prefix and the start of the compressed body unchanged.
-        header.zstd_len = u32::try_from(n).map_err(|_| Error::FrameTooLarge)?;
-        if header.body_len()? != n
-            || packed.len() != start + n
-            || header.write_into(layout, &mut packed[4..record.sealed_start])?
-                != record.sealed_start - 4
+        if codec.sizeof() <= MAX_ENCODER_WORKSPACE
+            && codec
+                .reset(zstd_safe::ResetDirective::SessionAndParameters)
+                .is_ok()
         {
+            ENCODER.set(Some(codec));
+        }
+        header.zstd_len = u32::try_from(n).map_err(|_| Error::FrameTooLarge)?;
+        if header.body_len()? != n || packed.len() != start + n {
             return Err(Error::Format);
         }
-        packed.resize(record.sealed_start + encrypted_len::<E>(n)?, 0);
+        packed.resize(self.sealed_start + encrypted_len::<E>(n)?, 0);
         // The writer may keep the cleared canonical allocation for a
         // matching successor, including one arriving during the write.
         // Both allocations remain under one lease through the flush.
         if keep_raw {
-            record.bytes.clear();
-            record.spare_raw = record.bytes;
+            self.bytes.clear();
+            self.spare_raw = core::mem::take(&mut self.bytes);
         }
-        record.bytes = packed;
-        Ok(record)
-    }
-
-    pub(super) fn new<E: Enc>(
-        header: &Header,
-        layout: &ncore::FixedFrameLayout<Header>,
-        plaintext_len: usize,
-        mut bytes: Vec<u8>,
-        encode: impl FnOnce(&mut Vec<u8>, &[u8]) -> Result<(), Error>,
-    ) -> Result<Self, Error> {
-        let expected = header.body_len()?;
-        if plaintext_len != expected || encrypted_len::<E>(0)? > MAX_CRYPTO_OVERHEAD {
-            return Err(Error::Format);
-        }
-        let mut prefix = [0_u8; ENVELOPE_BYTES];
-        let header_len = header.write_into(layout, &mut prefix[4..])?;
-        let sealed_start = 4 + header_len;
-        let headroom = sealed_start + core::mem::size_of::<aead::Nonce<E>>();
-        let total = sealed_start
-            .checked_add(encrypted_len::<E>(plaintext_len)?)
-            .ok_or(Error::FrameTooLarge)?;
-        prefix[..4].copy_from_slice(
-            &u32::try_from(header_len)
-                .map_err(|_| Error::Format)?
-                .to_be_bytes(),
-        );
-        bytes.clear();
-        bytes
-            .try_reserve_exact(total)
-            .map_err(|_| Error::FrameTooLarge)?;
-        encode(&mut bytes, &prefix[..headroom])?;
-        if bytes.len() != headroom + plaintext_len {
-            return Err(Error::Format);
-        }
-        bytes.resize(total, 0);
-        Ok(Self {
-            bytes,
-            sealed_start,
-            spare_raw: Vec::new(),
-        })
+        self.bytes = packed;
+        Ok(())
     }
 
     pub(super) fn seal<E: Enc>(
@@ -621,10 +642,11 @@ pub(in crate::peer) fn seal_record<E: Enc>(
     plaintext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     PreparedRecord::new::<E>(
-        header,
+        *header,
         &Header::layout()?,
         plaintext.len(),
         Vec::new(),
+        None,
         |out, prefix| {
             out.extend_from_slice(prefix);
             out.extend_from_slice(plaintext);
@@ -661,7 +683,8 @@ pub(super) fn expand_gossip<'a>(
     }
     let mut offset = stream::aligned_body_start(scratch, 0, align);
     if scratch.capacity() == length && offset == 0 {
-        if zstd_safe::decompress(scratch, packed) != Ok(length) || scratch.len() != length {
+        decompress_gossip(scratch, packed, length)?;
+        if scratch.len() != length {
             return Err(Error::Format);
         }
         return Ok(scratch);
@@ -678,10 +701,32 @@ pub(super) fn expand_gossip<'a>(
     // An oversized destination must still expose only the granted length.
     scratch.resize(offset + length, 0);
     let frame = &mut scratch[offset..];
-    if zstd_safe::decompress(frame, packed) != Ok(length) {
+    decompress_gossip(frame, packed, length)?;
+    Ok(frame)
+}
+
+/// Expand exactly one frame. Discard the workspace after a native error
+/// or an unexpected output length, even if the next frame is on this thread.
+fn decompress_gossip<B: zstd_safe::WriteBuf + ?Sized>(
+    frame: &mut B,
+    packed: &[u8],
+    length: usize,
+) -> Result<(), Error> {
+    let mut codec = DECODER
+        .take()
+        .or_else(zstd_safe::DCtx::try_create)
+        .ok_or(Error::Format)?;
+    if codec.decompress(frame, packed) != Ok(length) {
         return Err(Error::Format);
     }
-    Ok(frame)
+    if codec.sizeof() <= MAX_DECODER_WORKSPACE
+        && codec
+            .reset(zstd_safe::ResetDirective::SessionAndParameters)
+            .is_ok()
+    {
+        DECODER.set(Some(codec));
+    }
+    Ok(())
 }
 /// Length of the header carried by a sealed record.
 #[cfg(test)]
@@ -895,7 +940,7 @@ mod gossip_tests {
             &Header::layout().unwrap(),
             payload,
             topic,
-            path.level(canonical.len(), false),
+            path.level(canonical.len()),
             (Vec::new(), Vec::new()),
             false,
         )
@@ -935,13 +980,38 @@ mod gossip_tests {
         }
     }
 
+    fn assert_prepared_bytes(record: &PreparedRecord, header: Header, body: &[u8]) {
+        let encoded = header.bytes().unwrap();
+        let mut expected = u32::try_from(encoded.len()).unwrap().to_be_bytes().to_vec();
+        expected.extend_from_slice(&encoded);
+        let start = expected.len();
+        expected.resize(start + core::mem::size_of::<aead::Nonce<Cipher>>(), 0);
+        expected.extend_from_slice(body);
+        expected.resize(start + encrypted_len::<Cipher>(body.len()).unwrap(), 0);
+        assert_eq!(record.bytes(), expected);
+    }
+
+    #[test]
+    fn small_and_failed_compression_records_preserve_wire_bytes() {
+        let mut opaque = vec![0; 64 * 1024];
+        StdRng::from_seed([57; 32]).fill_bytes(&mut opaque[256..]);
+        for payload in [vec![7; 4096], opaque] {
+            let (data, record, canonical) = prepared(&payload, Topic::TxGossip);
+            assert!(has_repetition(&canonical));
+            let expected = Header::request([5; 32], Class::Low, 1, canonical.len())
+                .unwrap()
+                .with_kind(Kind::Data);
+            assert_eq!(data, expected);
+            assert_prepared_bytes(&record, expected, &canonical);
+        }
+    }
+
     #[test]
     fn compressed_records_fit_the_second_buffer_and_preserve_wire_bytes() {
         let cipher = crypto();
         for (size, path, level, hash_log) in [
             (4096, GossipPath::Delayed, 1, None),
-            (64 * 1024, GossipPath::Short, -7, Some(10)),
-            (64 * 1024, GossipPath::Unknown, -3, Some(10)),
+            (64 * 1024, GossipPath::Unknown, -7, Some(10)),
             (64 * 1024, GossipPath::Delayed, 1, None),
             (128 * 1024, GossipPath::Delayed, -7, Some(10)),
             (256 * 1024, GossipPath::Unknown, -7, Some(10)),
@@ -966,7 +1036,12 @@ mod gossip_tests {
             reference
                 .compress_to_buffer(&canonical, &mut expected)
                 .unwrap();
-            assert_eq!(header.zstd_len as usize, expected.len());
+            let mut expected_header = Header::request([5; 32], Class::Low, 1, canonical.len())
+                .unwrap()
+                .with_kind(Kind::Data);
+            expected_header.zstd_len = u32::try_from(expected.len()).unwrap();
+            assert_eq!(header, expected_header);
+            assert_prepared_bytes(&record, expected_header, &expected);
             assert!(record.bytes.capacity() <= canonical.len());
             let allocation = record.bytes.as_ptr();
             let mut wire = record.seal(&cipher).unwrap();
@@ -976,6 +1051,48 @@ mod gossip_tests {
             assert_eq!(prefix[4..], header.bytes().unwrap());
             assert_eq!(open(&cipher, &prefix[4..], sealed).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn codec_workspaces_are_bounded_and_failed_frames_do_not_recycle_them() {
+        ENCODER.set(None);
+        DECODER.set(None);
+        let payload = vec![12; 64 * 1024];
+        let (header, _, canonical) = prepared(&payload, Topic::TxGossip);
+        assert_ne!(header.zstd_len, 0);
+        let encoder = ENCODER.take().expect("small encoder fits");
+        assert!(encoder.sizeof() <= MAX_ENCODER_WORKSPACE);
+        ENCODER.set(Some(encoder));
+
+        // Pass the repetition estimate but exceed the compression limit.
+        let mut opaque = vec![0; payload.len()];
+        StdRng::from_seed([57; 32]).fill_bytes(&mut opaque[256..]);
+        assert!(has_repetition(&opaque));
+        assert_eq!(prepared(&opaque, Topic::TxGossip).0.zstd_len, 0);
+        assert!(ENCODER.take().is_none());
+
+        let packed = zstd::bulk::compress(&canonical, 1).unwrap();
+        let mut scratch = Vec::new();
+        let length = canonical.len();
+        assert_eq!(
+            expand_gossip(&packed, length, 1, &mut scratch).unwrap(),
+            canonical
+        );
+        let decoder = DECODER.take().expect("single-frame decoder fits");
+        assert!(decoder.sizeof() <= MAX_DECODER_WORKSPACE);
+        DECODER.set(Some(decoder));
+        scratch.clear();
+        assert!(decompress_gossip(&mut scratch, &packed, length - 1).is_err());
+        assert!(DECODER.take().is_none());
+
+        // A new frame and an oversized destination still expose only its grant.
+        let other = vec![97; 8192];
+        let packed = zstd::bulk::compress(&other, 1).unwrap();
+        assert_eq!(
+            expand_gossip(&packed, other.len(), 8, &mut scratch).unwrap(),
+            other
+        );
+        assert!(DECODER.take().is_some());
     }
 
     #[test]
@@ -1072,53 +1189,28 @@ mod gossip_tests {
     }
 
     #[test]
-    fn large_gossip_uses_fast_matching_even_when_grants_are_delayed() {
-        let threshold = 128 * 1024;
-        assert_eq!(GossipPath::Unknown.level(threshold - 1, false), Some(-3));
-        assert_eq!(GossipPath::Delayed.level(threshold - 1, false), Some(1));
-        for path in [GossipPath::Unknown, GossipPath::Delayed] {
-            assert_eq!(path.level(threshold, false), Some(-7));
-            assert_eq!(path.level(1024 * 1024, false), Some(-7));
-        }
-        assert_eq!(GossipPath::Short.level(threshold, false), Some(-7));
-    }
-
-    #[test]
-    fn queued_successors_only_change_medium_gossip_with_variable_grant_waits() {
-        for length in [
-            4096,
-            16 * 1024,
-            64 * 1024 - 1,
-            64 * 1024,
-            128 * 1024 - 1,
-            128 * 1024,
-            1024 * 1024,
+    fn compression_thresholds_preserve_dense_medium_frames_on_delayed_paths() {
+        for (length, normal, delayed) in [
+            (4096, None, Some(1)),
+            (16 * 1024 - 1, None, Some(1)),
+            (16 * 1024, Some(1), Some(1)),
+            (MEDIUM_LOW_MIN - 1, Some(1), Some(1)),
+            (MEDIUM_LOW_MIN, Some(-7), Some(1)),
+            (BULK_LOW_MIN - 1, Some(-7), Some(1)),
+            (BULK_LOW_MIN, Some(-7), Some(-7)),
+            (1024 * 1024, Some(-7), Some(-7)),
         ] {
-            for path in [GossipPath::Short, GossipPath::Unknown, GossipPath::Delayed] {
-                let immediate = path.level(length, false);
-                let queued = path.level(length, true);
-                if path == GossipPath::Unknown && (64 * 1024..128 * 1024).contains(&length) {
-                    assert_eq!(immediate, Some(-3));
-                    assert_eq!(queued, Some(-7));
-                } else {
-                    assert_eq!(queued, immediate);
-                }
-            }
+            assert_eq!(GossipPath::Unknown.level(length), normal);
+            assert_eq!(GossipPath::Delayed.level(length), delayed);
         }
     }
 
     #[test]
-    fn short_grants_only_change_large_public_gossip() {
+    fn medium_public_gossip_uses_fast_matching_from_the_first_post() {
         let large = 64 * 1024;
-        assert_eq!(GossipPath::Short.level(4096, false), None);
-        assert_eq!(GossipPath::Short.level(large - 1, false), Some(1));
-        assert_eq!(GossipPath::Short.level(large, false), Some(-7));
-        assert_eq!(GossipPath::Unknown.level(large - 1, false), Some(1));
-        assert_eq!(GossipPath::Unknown.level(large, false), Some(-3));
-        assert_eq!(GossipPath::Delayed.level(large, false), Some(1));
         let payload = (0..=u8::MAX).cycle().take(large).collect();
         let (data, record, canonical) =
-            prepared_on_path(&payload, Topic::TxGossip, GossipPath::Short);
+            prepared_on_path(&payload, Topic::TxGossip, GossipPath::Unknown);
         assert!(data.zstd_len > 0);
         let cipher = crypto();
         let mut wire = record.seal(&cipher).unwrap();
@@ -1209,7 +1301,10 @@ mod gossip_tests {
             zstd_safe::find_frame_compressed_size(&corrupt),
             Ok(corrupt.len())
         );
+        assert_eq!(expand_gossip(&packed, size, 8, &mut scratch).unwrap(), body);
+        scratch = Vec::new();
         assert!(expand_gossip(&corrupt, size, 8, &mut scratch).is_err());
+        assert!(DECODER.take().is_none());
         // The codec initializes the Vec's length only on success. Capacity
         // confirms this frame reached expansion after passing the size checks.
         assert!(scratch.capacity() >= size);

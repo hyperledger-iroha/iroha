@@ -7,9 +7,9 @@ use iroha_data_model::{
 };
 use std::collections::BTreeMap;
 
-struct FixtureSource {
-    proofs: BTreeMap<u64, SumeragiFinalityProof>,
-    location: Option<Location>,
+pub(super) struct FixtureSource {
+    pub(super) proofs: BTreeMap<u64, SumeragiFinalityProof>,
+    pub(super) location: Option<Location>,
 }
 impl Source for FixtureSource {
     fn applied_height(&self) -> WorkflowFuture<'_, Result<u64>> {
@@ -161,6 +161,9 @@ async fn relay_recovers_exact_checkpoint_before_pruned_status_or_redispatch() {
             .await
             .expect("an inflated locator must not skip the original certified carrier");
         assert_eq!(block.height(), 2);
+        // Even a purported deadline before this block cannot turn an
+        // authenticated inclusion into proof of non-execution.
+        assert!(!verified_expiry(&block, identity, 0).unwrap());
         assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
         let wire = block
             .block()
@@ -529,6 +532,14 @@ async fn cold_journal_reset_cannot_resign_a_retained_unknown_or_applied_identity
 #[test]
 fn signed_custody_failures_keep_their_original_operational_categories() {
     use super::super::pending_custody::CustodyError;
+    assert_eq!(
+        carrier_payload_error(norito::Error::AllocationFailed { bytes: 1 }.into()).code,
+        WorkflowErrorCode::LocalResourceUnavailable
+    );
+    assert_eq!(
+        carrier_payload_error(norito::Error::NonCanonicalEncoding.into()).code,
+        WorkflowErrorCode::BindingMismatch
+    );
     for (error, expected) in [
         (CustodyError::Binding, WorkflowErrorCode::BindingMismatch),
         (
@@ -1111,4 +1122,39 @@ async fn relay_changed_fee_policy_preserves_authenticated_delivery_but_cannot_di
             block_height: Some(2)
         }
     );
+}
+
+#[test]
+fn a_revealed_signed_identity_stops_the_negative_walk_even_with_another_outer_hash() {
+    use iroha_data_model::transaction::signed::{
+        SealedTransactionReveal, compute_sealed_transaction_commitment,
+    };
+    let fixture = NativeFinalityFixture::new();
+    let mut block = fixture.block_with_submitted_work(fixture.next_header());
+    let transaction = block.external_transactions().next().unwrap().clone();
+    let identity = TransactionIdentityV1 {
+        signed_transaction_hash: *Hash::from(transaction.hash()).as_ref(),
+        entrypoint_hash: *Hash::from(transaction.hash_as_entrypoint()).as_ref(),
+    };
+    let salt = [37; 32];
+    let commitment =
+        compute_sealed_transaction_commitment(&fixture.network_id(), &transaction, salt, 100);
+    let reveal = TransactionEntrypoint::SealedReveal(SealedTransactionReveal::new(
+        commitment,
+        transaction,
+        salt,
+    ));
+    assert_ne!(
+        Hash::from(reveal.hash()).as_ref(),
+        &identity.entrypoint_hash
+    );
+    block.set_external_entrypoints(vec![reveal]);
+    assert_eq!(
+        RelayLedger::carrier_index(&block, &identity).unwrap(),
+        Some(0)
+    );
+    let mut foreign = identity;
+    foreign.signed_transaction_hash[0] ^= 1;
+    foreign.entrypoint_hash[0] ^= 1;
+    assert_eq!(RelayLedger::carrier_index(&block, &foreign).unwrap(), None);
 }

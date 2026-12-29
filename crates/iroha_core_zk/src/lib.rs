@@ -66,20 +66,10 @@ pub mod kagemusha_wallet_suffix_unload_v1;
 pub mod kaigi_client_v1;
 /// Exact native PIPA-R built-in relations and their canonical proof containers.
 pub mod native_pipa_r;
-#[cfg(all(test, windows))]
-mod windows_custody_test;
-// TODO: Qualify the complete private RAM-LFE relation before admitting a circuit.
-// These internal experiments have no production verifier entry point.
-#[cfg(test)]
-mod ram_lfe_byte;
-#[cfg(test)]
-mod ram_lfe_poseidon;
-#[cfg(test)]
-mod ram_lfe_test_support;
-#[cfg(test)]
-mod ram_lfe_word;
 /// Core-owned authenticated confidential-spool adapter for MKHE RNS-native sources.
 pub mod rns_native_source_v1;
+#[cfg(all(test, windows))]
+mod windows_custody_test;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroha_data_model::proof::{ProofBox, VerifyingKeyBox, VerifyingKeyId, VerifyingKeyRecord};
 use iroha_data_model::zk::StarkFriOpenProofV1;

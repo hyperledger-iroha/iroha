@@ -988,6 +988,65 @@ fn exact_same_account_scope_transfer_rebuilds_all_holder_indexes_after_source_ex
 }
 
 #[test]
+fn balance_assignment_checks_accounts_and_both_sides_of_a_scale_limit() {
+    use iroha_data_model::asset::AssetValue;
+
+    let coin = wonderland_asset_definition_id("coin");
+    let rose = wonderland_asset_definition_id("rose");
+    let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
+    let integer = AssetDefinition::new(
+        coin.clone(),
+        "coin".to_owned(),
+        NumericSpec::integer(),
+        AssetBalancePolicy::Global,
+        None,
+    )
+    .build(&ALICE_ID);
+    let world = World::with(
+        [Domain::new(wonderland_domain_id()).build(&ALICE_ID)],
+        [account],
+        [
+            integer,
+            build_numeric_asset_definition(&rose, "rose", &ALICE_ID),
+        ],
+    );
+    let state = asset_route_test_state(world);
+    let mut block = state.block(occurrence_header());
+    let mut tx = block.transaction();
+    let loose = AssetId::new(rose.clone(), ALICE_ID.clone());
+    let missing = AssetId::new(rose, BOB_ID.clone());
+    let strict = AssetId::new(coin, ALICE_ID.clone());
+    let fraction: Quantity = "0.125".parse().unwrap();
+    let whole = Quantity::from(1_u32);
+    let world = &mut tx.world;
+    assert!(
+        world
+            .precheck_quantity_balance_assignment(&missing, &fraction)
+            .is_err()
+    );
+    world
+        .assign_quantity_balance_exact(&loose, fraction.clone())
+        .unwrap();
+    world
+        .precheck_quantity_balance_assignment(&loose, &whole)
+        .unwrap();
+    assert!(
+        world
+            .precheck_quantity_balance_assignment(&strict, &fraction)
+            .is_err()
+    );
+    world
+        .precheck_quantity_balance_assignment(&strict, &whole)
+        .unwrap();
+    // Inject an out-of-spec old row. Even a valid replacement must be refused.
+    world
+        .assets
+        .insert(strict.clone(), AssetValue::new(fraction.clone()));
+    assert!(world.assign_quantity_balance_exact(&strict, whole).is_err());
+    assert_eq!(world.assets.get(&strict).unwrap().as_ref(), &fraction);
+}
+
+#[test]
 fn exact_pair_rechecks_destination_before_touching_source_or_its_indexes() {
     let (state, definition, source) = build_asset_transfer_control_test_state(10);
     let destination = AssetId::of(definition.clone(), BOB_ID.clone());
@@ -1038,8 +1097,18 @@ fn original_supply_preparation_is_read_only_and_consumes_exact_balance_then_tota
         let mut transaction = block.transaction();
         let amount = Quantity::from(amount);
         let events_before = transaction.world.internal_event_buf.len();
-        let prepared =
-            PreparedNumericSupplyChange::prepare(&mut transaction, &source, &amount, mint).unwrap();
+        let operation = if mint {
+            NumericSupplyOperation::Mint
+        } else {
+            NumericSupplyOperation::Burn(None)
+        };
+        let prepared = PreparedNumericSupplyChange::prepare(
+            &mut transaction,
+            source.clone(),
+            &amount,
+            operation,
+        )
+        .unwrap();
         assert_eq!(prepared.balance_after, Quantity::from(expected));
         assert_eq!(
             prepared.supply_after.as_ref().unwrap(),
@@ -1107,6 +1176,79 @@ fn original_supply_preparation_is_read_only_and_consumes_exact_balance_then_tota
 }
 
 #[test]
+fn burn_custody_arithmetic_tracks_the_live_balance_after_settlement() {
+    let (state, definition, source) = build_asset_transfer_control_test_state(10);
+    let mut block = state.block(occurrence_header());
+    let mut tx = block.transaction();
+    let amount = Quantity::from(3_u32);
+    let after =
+        crate::validation_fee_rewards::ensure_reward_custody_debit(&tx, &source, &amount).unwrap();
+    assert_eq!(after, Quantity::from(7_u32));
+    let operation = || NumericSupplyOperation::Burn(Some(after.clone()));
+    let events = tx.world.internal_event_buf.len();
+    let conflicting_scope = AssetId::with_scope(
+        definition.clone(),
+        ALICE_ID.clone(),
+        AssetBalanceScope::Dataspace(DataSpaceId::new(7)),
+    );
+    let scope_error = tx
+        .world
+        .resolve_asset_id_for_current_scope(&conflicting_scope)
+        .unwrap_err();
+    assert_eq!(
+        PreparedNumericSupplyChange::prepare(&mut tx, conflicting_scope, &amount, operation())
+            .err()
+            .unwrap(),
+        scope_error
+    );
+    for (live, expected) in [(10_u32, 7_u32), (8, 5), (3, 0)] {
+        **tx.world.assets.get_mut(&source).unwrap() = Quantity::from(live);
+        let prepared =
+            PreparedNumericSupplyChange::prepare(&mut tx, source.clone(), &amount, operation())
+                .unwrap();
+        assert_eq!(prepared.balance_after, Quantity::from(expected));
+        assert_eq!(asset_balance_or_zero(&tx, &source), Quantity::from(live));
+    }
+    **tx.world.assets.get_mut(&source).unwrap() = Quantity::from(2_u32);
+    assert!(matches!(
+        PreparedNumericSupplyChange::prepare(&mut tx, source.clone(), &amount, operation()),
+        Err(Error::Math(MathError::NotEnoughQuantity))
+    ));
+    assert_eq!(asset_balance_or_zero(&tx, &source), Quantity::from(2_u32));
+    assert_eq!(tx.world.internal_event_buf.len(), events);
+    assert_eq!(
+        tx.world
+            .asset_definition(&definition)
+            .unwrap()
+            .total_quantity(),
+        &Quantity::from(10_u32)
+    );
+}
+
+#[test]
+fn burn_custody_arithmetic_does_not_authorize_a_debit_below_live_reserves() {
+    let (state, _, source) = build_asset_transfer_control_test_state(10);
+    let mut block = state.block(occurrence_header());
+    let mut tx = block.transaction();
+    let amount = Quantity::from(3_u32);
+    let after =
+        crate::validation_fee_rewards::ensure_reward_custody_debit(&tx, &source, &amount).unwrap();
+    tx.world
+        .public_lane_stake_reserves
+        .insert(source.clone(), Quantity::from(8_u32));
+    let operation = NumericSupplyOperation::Burn(Some(after));
+    let error = PreparedNumericSupplyChange::prepare(&mut tx, source.clone(), &amount, operation)
+        .err()
+        .expect("live stake must remain reserved");
+    assert!(
+        error
+            .to_string()
+            .contains("reserved public-lane stake custody")
+    );
+    assert_eq!(asset_balance_or_zero(&tx, &source), Quantity::from(10_u32));
+}
+
+#[test]
 fn original_supply_preparation_preserves_deferred_total_error_and_rollback() {
     let (state, definition, source) = build_asset_transfer_control_test_state(10);
     let mut block = state.block(occurrence_header());
@@ -1120,8 +1262,13 @@ fn original_supply_preparation_preserves_deferred_total_error_and_rollback() {
         .unwrap()
         .total_quantity = Quantity::one();
     let amount = Quantity::from(2_u32);
-    let prepared =
-        PreparedNumericSupplyChange::prepare(&mut transaction, &source, &amount, false).unwrap();
+    let prepared = PreparedNumericSupplyChange::prepare(
+        &mut transaction,
+        source.clone(),
+        &amount,
+        NumericSupplyOperation::Burn(None),
+    )
+    .unwrap();
     assert!(matches!(
         &prepared.supply_after,
         Err(Error::Math(MathError::NotEnoughQuantity))
@@ -1177,7 +1324,12 @@ fn original_supply_preparation_rejects_source_and_recipient_controls_before_writ
     .unwrap();
     let events_before = transaction.world.internal_event_buf.len();
     assert!(matches!(
-        PreparedNumericSupplyChange::prepare(&mut transaction, &source, &amount, true),
+        PreparedNumericSupplyChange::prepare(
+            &mut transaction,
+            source.clone(),
+            &amount,
+            NumericSupplyOperation::Mint
+        ),
         Err(Error::AssetTransferAdmission(
             AssetTransferAdmissionError::HoldingLimitExceeded(_)
         ))
@@ -1185,9 +1337,14 @@ fn original_supply_preparation_rejects_source_and_recipient_controls_before_writ
     assert_eq!(transaction.world.internal_event_buf.len(), events_before);
     seed_prepared_test_orchard_reserve(&mut transaction, &source);
     let events_before = transaction.world.internal_event_buf.len();
-    let error = PreparedNumericSupplyChange::prepare(&mut transaction, &source, &amount, false)
-        .err()
-        .unwrap();
+    let error = PreparedNumericSupplyChange::prepare(
+        &mut transaction,
+        source.clone(),
+        &amount,
+        NumericSupplyOperation::Burn(None),
+    )
+    .err()
+    .unwrap();
     assert!(
         error
             .to_string()

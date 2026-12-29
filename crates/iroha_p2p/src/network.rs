@@ -525,10 +525,11 @@ async fn receive_low<T>(receiver: &mut mpsc::Receiver<T>) -> (Option<T>, bool) {
     })
     .await
 }
-/// Allow up to eight ready low-priority messages between explicit yields.
+/// Allow up to 32 ready low-priority messages between explicit yields so
+/// peers can group queued requests without waiting for another actor turn.
 /// Each one still passes through the full actor select and priority drains.
 fn should_yield_actor(low_turns: &mut usize, low_only: bool, post_capacity: usize) -> bool {
-    if low_only && *low_turns + 1 < post_capacity.min(8) {
+    if low_only && *low_turns + 1 < post_capacity.min(32) {
         *low_turns += 1;
         false
     } else {
@@ -1885,6 +1886,24 @@ impl ReliableProgressMembership {
         self.active.store(false, Ordering::Release);
     }
 }
+/// Compare a unique set of actor inputs with a published snapshot without
+/// rebuilding or sorting it on each periodic reconciliation. The count also
+/// catches strict subsets when every remaining peer is still present.
+fn same_peer_set<'a>(
+    expected: impl Iterator<Item = &'a PeerId>,
+    published_len: usize,
+    contains: impl Fn(&PeerId) -> bool,
+) -> bool {
+    let mut seen = 0;
+    for peer_id in expected {
+        if seen == published_len || !contains(peer_id) {
+            return false;
+        }
+        seen += 1;
+    }
+    seen == published_len
+}
+
 #[derive(Debug)]
 struct ReliableProgressTopology {
     generation: u64,
@@ -1917,16 +1936,15 @@ impl ReliableProgressTopology {
         let mut expected: Vec<_> = topology
             .into_iter()
             .filter(|peer_id| *peer_id != self_id)
-            .cloned()
             .collect();
-        expected.sort();
+        expected.sort_unstable();
         expected.dedup();
-        let current: Vec<_> = self
+        if self
             .members
             .iter()
-            .map(|membership| membership.peer_id.clone())
-            .collect();
-        if current == expected {
+            .map(|membership| &membership.peer_id)
+            .eq(expected.iter().copied())
+        {
             return Vec::new();
         }
         let next_generation = self
@@ -1940,11 +1958,11 @@ impl ReliableProgressTopology {
             .collect();
         let mut members = Vec::with_capacity(expected.len());
         for peer_id in expected {
-            if let Some(membership) = prior.remove(&peer_id) {
+            if let Some(membership) = prior.remove(peer_id) {
                 members.push(membership);
             } else {
                 members.push(Arc::new(ReliableProgressMembership {
-                    peer_id,
+                    peer_id: peer_id.clone(),
                     generation: next_generation,
                     active: AtomicBool::new(true),
                 }));
@@ -12242,6 +12260,7 @@ where
     .with_single_cert(cert_chain, priv_key)
     .map_err(|e| std::io::Error::other(format!("tls config: {e}")))?;
     server_cfg.alpn_protocols = vec![crate::transport::P2P_ALPN.to_vec()];
+    server_cfg.max_fragment_size = Some(crate::transport::tls::P2P_FRAGMENT_SIZE);
     let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
     let listener = prepare_tcp_listener(addr, prebound_listener)
         .await
@@ -12353,7 +12372,7 @@ where
                     .run(Some(idle_timeout), acceptor.accept(tcp))
                     .await
                 {
-                    Ok(Ok(tls_stream)) => {
+                    Ok(Ok(mut tls_stream)) => {
                         if tls_stream.get_ref().1.alpn_protocol()
                             != Some(crate::transport::P2P_ALPN)
                         {
@@ -12375,6 +12394,7 @@ where
                             }
                         };
                         let trust_gossip = trust_gossip_config && soranet_policy.trust_gossip();
+                        tls_stream.get_mut().1.set_buffer_limit(Some(crate::transport::tls::P2P_WRITE_BATCH));
                         let (read_half, write_half) = tokio::io::split(tls_stream);
                         let (auth_completion, auth_receiver) =
                             preauth_deadline.completion_channel();
@@ -13370,7 +13390,6 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         );
         let mut low_turns = 0;
         loop {
-            self.peer_tasks.retain(|task| !task.is_finished());
             if shutdown_signal.is_sent() {
                 iroha_logger::debug!("Shutting down due to signal");
                 break;
@@ -13564,13 +13583,15 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 Some(trusted_update) = trusted_peers_updates.next() => {
                     self.set_reply_source_trusted(trusted_update);
                 }
-                // Process staggered connect attempts
-                _ = pending_connects_interval.tick() => {
+                // Only this actor enqueues attempts. After an idle interval the
+                // first tick can be overdue, so recheck every deadline below.
+                _ = pending_connects_interval.tick(), if !self.pending_connects.is_empty() => {
                     self.process_pending_connects();
                 }
                 // A retained frame must resume when peer-channel capacity opens;
                 // it must not depend on an unrelated future outbound message.
                 _ = deferred_retry_interval.tick() => {
+                    self.reap_peer_tasks();
                     self.reliable_topology_dirty = true;
                     let _ = self.retry_pending_reply_source_authority();
                     self.retry_deferred_frames();
@@ -13705,9 +13726,8 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     break
                 },
             }
-            // Republishing memberships clones and sorts every peer identity,
-            // so it runs only after one of its inputs changed (and on the
-            // retry tick as a backstop).
+            // Recheck membership after an input change or a retry tick.
+            // Stable snapshots need only borrowed identity comparisons.
             let (removed_memberships, cancelled_waiters) = if self.reliable_topology_dirty {
                 self.reliable_topology_dirty = false;
                 self.reconcile_reliable_progress_topologies()
@@ -14446,17 +14466,17 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         frame.sign_in_place(&self.key_pair);
         true
     }
-    /// Keep the authenticated endpoint for a direct delivery unless the
-    /// address book overrides it. A relay supplies its own decoded origin.
-    fn resolve_origin_peer(&self, origin: PeerId, via: Peer) -> Peer {
+    /// If the authenticated endpoint already names the origin at its current
+    /// address, the reply route can take the decoded key without copying it.
+    fn resolve_origin_peer(&self, origin: PeerId, via: Peer) -> (Peer, Option<PeerId>) {
         let address = self
             .address_book
             .get(&origin)
             .unwrap_or_else(|| via.address());
         if via.id() == &origin && via.address() == address {
-            via
+            (via, Some(origin))
         } else {
-            Peer::new(address.clone(), origin)
+            (Peer::new(address.clone(), origin), None)
         }
     }
     fn record_trust_gossip_skip(peer_id: &PeerId, direction: TrustDirection, reason: &'static str) {
@@ -15288,16 +15308,16 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
     fn process_pending_connects(&mut self) {
         let now = tokio::time::Instant::now();
         let delay_until = self.connect_startup_delay_until;
-        let mut rest = Vec::with_capacity(self.pending_connects.len());
-        let mut due_peers = Vec::new();
-        for (when, peer) in self.pending_connects.drain(..) {
-            let when = apply_connect_startup_delay(when, delay_until);
-            if when > now {
-                rest.push((when, peer));
-            } else {
-                due_peers.push(peer);
-            }
-        }
+        // Keep the pending allocation and order across ticks. A future-only
+        // queue needs no temporary vector storage until a dial is due.
+        let mut due_peers: Vec<_> = self
+            .pending_connects
+            .extract_if(.., |(when, _)| {
+                *when = apply_connect_startup_delay(*when, delay_until);
+                *when <= now
+            })
+            .map(|(_, peer)| peer)
+            .collect();
         due_peers.sort_by(|a, b| {
             let ta = self.peer_reputations.is_trusted(a.id());
             let tb = self.peer_reputations.is_trusted(b.id());
@@ -15309,7 +15329,6 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 ord => ord,
             }
         });
-        self.pending_connects = rest;
         for peer in due_peers {
             let id = peer.id().clone();
             let addr = peer.address().clone();
@@ -15397,6 +15416,13 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             SocketAddr::Ipv4(_) => 2,
         }
     }
+    /// Completion releases the connection through service messages. Reap
+    /// only the finished join handles on the maintenance tick and before
+    /// growing their vector, keeping the live handles for shutdown.
+    fn reap_peer_tasks(&mut self) {
+        self.peer_tasks.retain(|task| !task.is_finished());
+    }
+
     fn connect_peer(&mut self, peer: &Peer) -> bool {
         if self.exceeds_outbound_connection_cap(peer) {
             return false;
@@ -15476,6 +15502,9 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             self.quic_datagrams_enabled,
             self.quic_datagram_max_payload_bytes,
         );
+        if self.peer_tasks.len() == self.peer_tasks.capacity() {
+            self.reap_peer_tasks();
+        }
         self.peer_tasks.push(AbortOnDropTask::new(task));
         true
     }
@@ -16206,16 +16235,30 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         );
         false
     }
-    fn reconcile_reliable_topology(
+    fn reconcile_reliable_topology<'a>(
         &self,
         published: &Arc<Mutex<ReliableProgressTopology>>,
-        expected: &HashSet<PeerId>,
+        expected: impl Iterator<Item = &'a PeerId> + Clone,
         broadcast: bool,
     ) -> (usize, usize) {
-        let removed = published
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(expected, &self.self_id);
+        let removed = {
+            let mut published = published
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if same_peer_set(
+                expected.clone().filter(|peer_id| *peer_id != &self.self_id),
+                published.members.len(),
+                |peer_id| {
+                    published
+                        .members
+                        .binary_search_by(|member| member.peer_id.cmp(peer_id))
+                        .is_ok()
+                },
+            ) {
+                return (0, 0);
+            }
+            published.reconcile(expected, &self.self_id)
+        };
         // `reconcile` marks every removed token inactive before this budget
         // lock is acquired. A concurrent reservation therefore either sees
         // the inactive token or is included in this exact removed-membership sweep.
@@ -16231,7 +16274,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         (removed.len(), cancelled_waiters)
     }
     fn reconcile_reliable_progress_topologies(&mut self) -> (usize, usize) {
-        let mut configured_peer_ids = self
+        let configured_peer_ids = self
             .requested_topology
             .iter()
             .filter(|peer_id| *peer_id != &self.self_id)
@@ -16244,15 +16287,18 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     .as_ref()
                     .is_none_or(|pending| pending.0.contains(peer_id))
             })
-            .filter(|peer_id| self.projected_reply_source_acl_allows(peer_id))
-            .cloned()
-            .collect::<Vec<_>>();
-        configured_peer_ids.sort();
+            .filter(|peer_id| self.projected_reply_source_acl_allows(peer_id));
         let mut state = self
             .configured_peer_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.peer_ids != configured_peer_ids {
+        if !same_peer_set(
+            configured_peer_ids.clone(),
+            state.peer_ids.len(),
+            |peer_id| state.peer_ids.binary_search(peer_id).is_ok(),
+        ) {
+            let mut configured_peer_ids = configured_peer_ids.cloned().collect::<Vec<_>>();
+            configured_peer_ids.sort_unstable();
             state.generation = state
                 .generation
                 .checked_add(1)
@@ -16263,21 +16309,23 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
 
         let (removed_broadcast, cancelled_broadcast_waiters) = self.reconcile_reliable_topology(
             &self.reliable_broadcast_topology,
-            &self.current_topology,
+            self.current_topology.iter(),
             true,
         );
-        let mut direct_targets = self.requested_topology.clone();
-        direct_targets.extend(self.peers.keys().cloned());
+        // Only authenticated peers outside the requested set extend the
+        // direct snapshot. Keep both the comparison and capacity check unique.
+        let direct_targets = self.requested_topology.iter().chain(
+            self.peers
+                .keys()
+                .filter(|peer_id| !self.requested_topology.contains(*peer_id)),
+        );
         debug_assert!(
-            direct_targets.len()
+            direct_targets.clone().count()
                 <= network_actor_progress_target_capacity(self.reliable_actor_target_capacity())
                     .expect("validated reliable direct target geometry")
         );
-        let (removed_direct, cancelled_direct_waiters) = self.reconcile_reliable_topology(
-            &self.reliable_direct_topology,
-            &direct_targets,
-            false,
-        );
+        let (removed_direct, cancelled_direct_waiters) =
+            self.reconcile_reliable_topology(&self.reliable_direct_topology, direct_targets, false);
         (
             removed_broadcast.saturating_add(removed_direct),
             cancelled_broadcast_waiters.saturating_add(cancelled_direct_waiters),
@@ -16627,18 +16675,19 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 .and_then(|connection_id| self.reply_route_tenures.get(&connection_id))
                 .filter(|tenure| tenure.is_active() && tenure.delivery_peer == *incoming_peer.id())
                 .cloned();
-            let reply_route = reply_tenure.map(|tenure| {
+            let mut spare_origin = None;
+            let mut deliver = msg.map_payload(|via, relay| {
+                let (peer, spare) = self.resolve_origin_peer(relay.origin, via);
+                spare_origin = spare;
+                (peer, relay.payload)
+            });
+            if let Some(tenure) = reply_tenure {
                 let delivery_ordinal = self.next_reply_delivery_ordinal;
                 self.next_reply_delivery_ordinal = delivery_ordinal
                     .checked_add(1)
                     .expect("reply-route delivery ordinal cannot wrap while the actor is live");
-                NetworkReplyRoute::new(origin.clone(), tenure, delivery_ordinal)
-            });
-            let mut deliver = msg.map_payload(|via, relay| {
-                (self.resolve_origin_peer(relay.origin, via), relay.payload)
-            });
-            if let Some(reply_route) = reply_route {
-                deliver.set_reply_route(reply_route);
+                let target = spare_origin.unwrap_or_else(|| deliver.peer.id().clone());
+                deliver.set_reply_route(NetworkReplyRoute::new(target, tenure, delivery_ordinal));
             }
             if matches!(
                 topic,

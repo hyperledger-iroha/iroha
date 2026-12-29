@@ -74,11 +74,9 @@ fn router(app: SharedAppState, failure: Failure) -> Router {
     let (router, manifest) = builder.finish().expect("complete test router");
     router
         .layer(axum::middleware::from_fn(capture_response_format))
-        .layer(axum::middleware::from_fn(enforce_typed_error_contract))
-        .layer(axum::middleware::from_fn(enforce_json_utf8_charset))
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
-            record_http_metrics,
+            serve_with_http_metrics,
         ))
         .layer(
             TraceLayer::new_for_http()

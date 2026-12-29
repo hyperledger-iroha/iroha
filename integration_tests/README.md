@@ -343,6 +343,14 @@ or the last quiescent height observation.
 
 The subsequent 240-second settlement deadline covers both banks. Failure
 diagnostics report their certified heights, carriers and balance checks separately.
+Before pausing for Prepare or Settle, setup requires exactly one unresolved
+identity with at least one possible admission. A dispatch intent alone cannot
+satisfy this check. The paused journal must remain unchanged.
+The delayed Settle report includes the journal sequence, state, dispatch
+ordinal, possible admissions and any retained signed deadline. On failure it
+follows the original identity through any replacement, even before signing,
+and reports the original outcome category and whether the current wire matches.
+It omits transaction bytes and free-form evidence details.
 This P0 isolation deliberately pauses the Global relay and is separate from the
 autonomous healthy/idle-finality cases above.
 

@@ -94,11 +94,11 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "EncoderSink::Writer(_) | EncoderSink::Compare(_) => {", "EncoderSink::Compare(_) => {", "encoding.framed_child_declines_streams"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "value.serialize(self)?;", "let _ = value;", "encoding.framed_child_single_emission"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if self.rejected_write {", "if false {", "encoding.framed_child_rejects_overrun"),
-            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "self.patch_prefix(body_at, compact)?", "()", "encoding.framed_child_patches_written_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "self.patch_prefix(body_at, reserved)?", "()", "encoding.framed_child_patches_written_length"),
             (GATE.validate_encoding, GATE.ENCODER, "count_framed_child", ".checked_sub(start)", ".checked_sub(0)", "encoding.framed_child_counts_counted_length"),
             (GATE.validate_encoding, GATE.ENCODER, "patch_prefix", ".checked_sub(body_at)", ".checked_sub(0)", "encoding.prefix_patch_uses_written_length"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "field.begin_child(compact, measured)?;", "", "encoding.scratch_child_exact_fill"),
-            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "self.patch_prefix(start, compact)?", "()", "encoding.framed_child_patches_written_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "self.patch_prefix(start, if compact { 1 } else { FIXED_PREFIX_LEN })?", "()", "encoding.framed_child_patches_written_length"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "&self.sink else {\n                    return Err(Error::LengthMismatch);", "&self.sink else {\n                    return Ok(());", "encoding.scratch_child_exact_fill"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if !matches!(self.sink, EncoderSink::Buffer(_))", "if false", "encoding.framed_child_patches_written_length"),
             (GATE.validate_encoding, GATE.ENCODER, "in_place_frame_bytes", "if self.limit.is_some()\n            || self.rejected_write", "if self.rejected_write", "encoding.in_place_declines_untrusted"),
@@ -204,6 +204,7 @@ class NoritoCodecContractsTest(unittest.TestCase):
         immutable = [item.name for item in GATE.functions(GATE.production(self.sources[GATE.ENCODER])) if "ChildLengths{" in item.code]
         self.assertEqual(len(immutable), 1)
         names += [framed.name, measure, staged, recording, immutable[0]]
+        names += ["reserve_prefix", "patch_prefix", "patch_varint", "begin_child", "end_after", "append", "encode_varint", "note_compact_len"]
         combined = dict(self.sources)
         for index, name in enumerate(names):
             with self.subTest(helper=name):
@@ -228,6 +229,76 @@ class NoritoCodecContractsTest(unittest.TestCase):
         for path, owner, old, new, diagnostic in cases:
             with self.subTest(owner=owner, diagnostic=diagnostic):
                 self.assert_rejected(GATE.validate_encoding, self.mutated(path, old, new, owner), diagnostic)
+
+    def test_prefix_reservation_and_patch_mutations_have_exact_diagnostics(self) -> None:
+        # These mutations exercise the values handed across the constructor, reservation,
+        # child, patch and move boundaries. Never accept a stale mutation or a different failure.
+        cases = (
+            (None, "FIXED_PREFIX_LEN: usize = 8;", "FIXED_PREFIX_LEN: usize = 4;", "prefix_constant:FIXED_PREFIX_LEN"),
+            (None, "WIDE_PREFIX_LEN: usize = 3;", "WIDE_PREFIX_LEN: usize = 2;", "prefix_constant:WIDE_PREFIX_LEN"),
+            (None, "WIDE_BODY_MIN: usize = 1 << 14;", "WIDE_BODY_MIN: usize = 1 << 7;", "prefix_constant:WIDE_BODY_MIN"),
+            (None, "WIDE_PREFIX_BUDGET: u8 = 16;", "WIDE_PREFIX_BUDGET: u8 = 17;", "prefix_constant:WIDE_PREFIX_BUDGET"),
+            ("with_sink", "wide_prefixes_left: 0,", "wide_prefixes_left: 1,", "prefix_budget_starts_empty"),
+            ("for_byte_sink", "sink.headroom >= super::Header::SIZE", "true", "byte_sink_uses_buffer"),
+            ("for_byte_sink", "sink.buf.capacity() - sink.buf.len()", "sink.buf.capacity()", "byte_sink_uses_buffer"),
+            ("for_byte_sink", "if preallocated", "if true", "byte_sink_uses_buffer"),
+            ("for_byte_sink", "wide_prefixes_left = WIDE_PREFIX_BUDGET", "wide_prefixes_left = u8::MAX", "byte_sink_uses_buffer"),
+            ("write_framed_child", "&mut self.wide_prefixes_left", "&mut 16", "prefix_reservation_binding"),
+            ("write_framed_child", "(buffer.len(), reserved)", "(buffer.len(), 1)", "prefix_reservation_binding"),
+            ("write_framed_child", "(buffer.len(), reserved)", "(buffer.capacity(), reserved)", "prefix_reservation_binding"),
+            ("reserve_prefix", "if !compact", "if compact", "prefix_reserves_actual_width"),
+            ("reserve_prefix", "[0; FIXED_PREFIX_LEN]", "[0; 1]", "prefix_reserves_actual_width"),
+            ("reserve_prefix", "*wide_left != 0", "true", "prefix_reserves_actual_width"),
+            ("reserve_prefix", "buffer.capacity() - buffer.len()", "buffer.capacity()", "prefix_reserves_actual_width"),
+            ("reserve_prefix", ">= WIDE_BODY_MIN + WIDE_PREFIX_LEN", ">= WIDE_BODY_MIN", "prefix_reserves_actual_width"),
+            ("reserve_prefix", "*wide_left -= 1;", "", "prefix_reserves_actual_width"),
+            ("reserve_prefix", "[0; WIDE_PREFIX_LEN]", "[0; 2]", "prefix_reserves_actual_width"),
+            ("reserve_prefix", "buffer.push(0);", "buffer.extend_from_slice(&[0; 2]);", "prefix_reserves_actual_width"),
+            ("begin_child", "measured.unwrap_or_default()", "measured.unwrap_or(1)", "scratch_prefix_width"),
+            ("begin_child", "to_le_bytes()", "to_be_bytes()", "scratch_prefix_width"),
+            ("begin_child", "len < 128", "len <= 128", "scratch_prefix_width"),
+            ("begin_child", "prefix[..width]", "prefix[..1]", "scratch_prefix_width"),
+            ("append", ".end_after(bytes.len())", ".end_after(0)", "scratch_prefix_capacity"),
+            ("append", "self.used = end;", "", "scratch_prefix_capacity"),
+            ("write_framed_child", "if measured.is_none()", "if measured.is_some()", "framed_child_patches_written_length"),
+            ("write_framed_child", "if compact { 1 } else { FIXED_PREFIX_LEN }", "1", "framed_child_patches_written_length"),
+            ("write_framed_child", "patch_prefix(body_at, reserved)", "patch_prefix(body_at, 1)", "framed_child_patches_written_length"),
+            ("write_framed_child", "tls.note_compact_len();", "", "framed_child_patches_written_length"),
+            ("patch_prefix", "field.bytes[..field.used]", "field.bytes[..]", "prefix_patch_uses_written_length"),
+            ("patch_prefix", "reserved == FIXED_PREFIX_LEN", "reserved == 3", "prefix_patch_dispatch"),
+            ("patch_prefix", "to_le_bytes()", "to_be_bytes()", "prefix_patch_dispatch"),
+            ("patch_prefix", "reserved == 1 && length < 128", "length < 128", "prefix_patch_dispatch"),
+            ("patch_prefix", "length < 128", "length <= 128", "prefix_patch_dispatch"),
+            ("patch_prefix", "patch_varint(body_at, length, reserved)", "patch_varint(body_at, length, 1)", "prefix_patch_dispatch"),
+            ("patch_varint", "encode_varint(length as u64", "encode_varint(reserved as u64", "prefix_move_extent"),
+            ("patch_varint", "body_at - reserved", "body_at - 1", "prefix_move_extent"),
+            ("patch_varint", "body_at + length", "body_at + reserved", "prefix_move_extent"),
+            ("patch_varint", "start + width", "start + reserved", "prefix_move_extent"),
+            ("patch_varint", "new_start + length", "body_at + length", "prefix_move_extent"),
+            ("patch_varint", "width > reserved", "width < reserved", "prefix_move_buffer"),
+            ("patch_varint", "buffer.resize(new_end, 0);", "", "prefix_move_buffer"),
+            ("patch_varint", "width != reserved", "width > reserved", "prefix_move_buffer"),
+            ("patch_varint", "body_at..body_end, new_start", "body_at..body_end, start", "prefix_move_buffer"),
+            ("patch_varint", "buffer.truncate(new_end);", "", "prefix_move_buffer"),
+            ("patch_varint", "field.end_after(width - 1)?", "field.end_after(width)?", "prefix_move_scratch"),
+            ("patch_varint", "field.bytes.copy_within(body_at..body_end, new_start);", "", "prefix_move_scratch"),
+            ("patch_varint", "field.bytes[..field.used]", "field.bytes[..]", "prefix_move_scratch"),
+            ("patch_varint", "bytes[start..new_start]", "bytes[start..body_at]", "prefix_move_commit"),
+            ("patch_varint", "&varint[..width]", "&varint[..reserved]", "prefix_move_commit"),
+        )
+        for owner, old, new, diagnostic in cases:
+            with self.subTest(owner=owner, old=old, diagnostic=diagnostic):
+                self.assert_rejected(GATE.validate_encoding, self.mutated(GATE.ENCODER, old, new, owner), "encoding." + diagnostic)
+
+    def test_prefix_encoding_and_layout_are_bound_to_the_actual_helpers(self) -> None:
+        for owner, old, new, diagnostic in (
+            ("encode_varint", "value >>= 7;", "value >>= 8;", "prefix_canonical_varint"),
+            ("encode_varint", "byte | 0x80", "byte", "prefix_canonical_varint"),
+            ("note_compact_len", "state.active && !state.compact_len_used", "false", "prefix_layout_marker"),
+            ("note_compact_len", "state.compact_len_used = true;", "", "prefix_layout_marker"),
+        ):
+            with self.subTest(owner=owner, old=old):
+                self.assert_rejected(GATE.validate_encoding, self.mutated(GATE.CORE, old, new, owner), "encoding." + diagnostic)
 
     def test_scoped_runtime_contract_cannot_be_ignored(self) -> None:
         for name in GATE.RUNTIME_CONTRACTS[GATE.ENCODER_TESTS]:

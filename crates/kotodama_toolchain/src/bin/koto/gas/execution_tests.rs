@@ -35,12 +35,10 @@ impl IVMHost for PreparedHost {
 fn run(source: &str, arguments: Option<Json>) -> (IVM, u64) {
     let image = Compiler::new().compile_source(source).unwrap();
     let entries = bounds(&image, Scope::Execution).unwrap();
-    let bound = entries
-        .iter()
-        .find(|e| e.name == "run")
-        .unwrap()
-        .bound
-        .unwrap_or_else(|e| panic!("{source}: {e}"));
+    let entry = entries.iter().find(|e| e.name == "run").unwrap();
+    let preparation = entry.argument_record_upper_bound;
+    assert_eq!(preparation > 0, arguments.is_some());
+    let bound = entry.bound.unwrap_or_else(|e| panic!("{source}: {e}"));
     let mut vm = IVM::new(u64::MAX);
     vm.load_program(&image).unwrap();
     vm.select_entrypoint("run").unwrap();
@@ -61,6 +59,7 @@ fn run(source: &str, arguments: Option<Json>) -> (IVM, u64) {
             ivm::prepare_argument_record_with_gas_limit(schema, canonical.into(), u64::MAX)
                 .unwrap();
         arguments.precharge_vm(&mut vm).unwrap();
+        assert!((1..=preparation).contains(&(u64::MAX - vm.remaining_gas())));
         vm.set_host(PreparedHost {
             arguments,
             host: DefaultHost::new(),
@@ -69,11 +68,138 @@ fn run(source: &str, arguments: Option<Json>) -> (IVM, u64) {
     let before = vm.remaining_gas();
     vm.run().unwrap_or_else(|e| panic!("{source}: {e:?}"));
     let actual = before - vm.remaining_gas();
+    assert!(u64::MAX - vm.remaining_gas() <= preparation.checked_add(bound).unwrap());
     assert!(
         actual > 0 && actual <= bound,
         "{source}: {actual} spent, {bound} proved"
     );
     (vm, bound)
+}
+
+#[test]
+fn record_decoding_prices_reservations_but_value_helpers_require_a_refund() {
+    use ivm::syscalls::*;
+    let quote = |number, scope| {
+        charges::quote(
+            number,
+            0,
+            &[],
+            &[],
+            Pricing {
+                scope,
+                ..Pricing::default()
+            },
+        )
+    };
+    for scope in [Scope::Execution, Scope::Returned] {
+        assert_eq!(quote(SYSCALL_DECODE_ARGUMENT_RECORD, scope), Ok(3_465_034));
+    }
+    for (number, maximum) in [
+        (SYSCALL_BLOB_CONCAT, 32 + 2 * 1_048_537),
+        (SYSCALL_UTF8_VALIDATE, 32 + 1_048_537),
+        (SYSCALL_ZK_ROOTS_GET, 16 + 2 * maximum_envelope()),
+        (SYSCALL_ZK_VOTE_GET_TALLY, 16 + 2 * maximum_envelope()),
+    ] {
+        assert!(quote(number, Scope::Execution).is_err());
+        assert_eq!(quote(number, Scope::Returned), Ok(maximum));
+    }
+}
+
+#[test]
+fn forwarded_byte_prices_cover_all_operands_and_aliases() {
+    use ivm::syscalls::*;
+    let quote = |n| charges::quote(n, 0, &[], &[], Pricing::default()).unwrap();
+    let bytes = maximum_envelope() * gas::SYSCALL_GAS_PER_BYTE;
+    for number in [
+        SYSCALL_SHA256_HASH,
+        SYSCALL_SHA3_HASH,
+        SYSCALL_BLAKE2B256_HASH,
+        SYSCALL_KECCAK256_HASH,
+        SYSCALL_IROHA_HASH,
+        SYSCALL_SM3_HASH,
+        SYSCALL_NORMALIZE_NORITO_BYTES,
+    ] {
+        assert_eq!(quote(number), gas::HOST_BYTE_GAS_BASE + bytes);
+    }
+    for (number, operands) in [
+        (SYSCALL_VERIFY_SIGNATURE, 3),
+        (SYSCALL_SM2_VERIFY, 4),
+        (SYSCALL_SM4_GCM_SEAL, 2),
+        (SYSCALL_SM4_GCM_OPEN, 2),
+        (SYSCALL_SM4_CCM_SEAL, 2),
+        (SYSCALL_SM4_CCM_OPEN, 2),
+    ] {
+        assert_eq!(quote(number), gas::HOST_VERIFY_GAS_BASE + operands * bytes);
+    }
+    assert_eq!(
+        quote(SYSCALL_COMMIT_OUTPUT),
+        gas::commit_output_gas(Memory::OUTPUT_SIZE)
+    );
+    assert_eq!(quote(SYSCALL_VRF_VERIFY), gas::vrf_verify_gas(1, 65536));
+    assert_eq!(
+        quote(SYSCALL_VRF_VERIFY_BATCH),
+        gas::vrf_verify_gas(16, 65536)
+    );
+    run(
+        r#"seiyaku Fingerprint {
+        view fn run() authorize(anyone) -> bytes {
+            crypto::iroha_hash(crypto::sha256(b"gas"))
+        }
+    }"#,
+        None,
+    );
+}
+
+#[test]
+fn heap_bounds_distinguish_request_from_successful_extent() {
+    use ivm::{encoding::wide::encode_ri, syscalls::*};
+    let returned = Pricing {
+        scope: Scope::Returned,
+        ..Pricing::default()
+    };
+    for (number, base, unit, rate) in [
+        (
+            SYSCALL_ALLOC,
+            gas::ALLOCATION_GAS_BASE,
+            gas::ALLOCATION_GAS_WORD_BYTES,
+            1,
+        ),
+        (
+            SYSCALL_GROW_HEAP,
+            gas::GROW_HEAP_GAS_BASE,
+            gas::GROW_HEAP_PAGE_BYTES,
+            gas::GROW_HEAP_GAS_PER_PAGE,
+        ),
+    ] {
+        let unknown = |pricing| charges::quote(number, 0, &[], &[], pricing);
+        assert!(unknown(Pricing::default()).is_err());
+        assert_eq!(
+            unknown(returned),
+            Ok(base + rate * Memory::HEAP_MAX_SIZE.div_ceil(unit))
+        );
+        for extent in [0, 1, 8, 9, 4096, 4097] {
+            let word = encode_ri(wide::arithmetic::ADDI, 10, 0, extent).to_le_bytes();
+            let expected = base + rate * u64::try_from(extent).unwrap().div_ceil(unit);
+            assert_eq!(
+                charges::quote(number, 1, &[word], &[true, false], Pricing::default()),
+                Ok(expected)
+            );
+            let mut vm = IVM::new(u64::MAX);
+            vm.set_register(10, u64::try_from(extent).unwrap());
+            assert_eq!(
+                DefaultHost::new()
+                    .prepare_syscall(number, vm.syscall_quote())
+                    .unwrap(),
+                expected
+            );
+        }
+        // The VM quotes the entire request even if memory admission will trap.
+        let word = encode_ri(wide::arithmetic::ADDI, 10, 0, -1).to_le_bytes();
+        assert!(
+            charges::quote(number, 1, &[word], &[true, false], Pricing::default()).unwrap()
+                > unknown(returned).unwrap()
+        );
+    }
 }
 
 #[test]
@@ -217,6 +343,16 @@ fn returned_gas_requires_refunds_and_covers_state_replay_and_err() {
         Some("normal_return_including_err")
     );
     assert_eq!(checker["state_value_codec_base"].as_u64(), Some(32));
+    assert_eq!(checker["max_argument_record_gas"].as_u64(), Some(3_465_034));
+    assert_eq!(checker["value_utility_base"].as_u64(), Some(32));
+    assert_eq!(checker["max_return_record_bytes"].as_u64(), Some(1_048_537));
+    for entry in checker["entries"].as_array().unwrap() {
+        assert_eq!(entry["argument_record_upper_bound"].as_u64(), Some(0));
+    }
+    assert_eq!(
+        checker["pricing_hash"].as_str(),
+        Some("be85b8efaba8661ebf0443ffe2e8e941d21fa6a56fb9fe966fc974e55f9f9159")
+    );
     let mut vm = IVM::new(u64::MAX);
     vm.load_program(&image).unwrap();
     for entry in ["hajimari", "current", "tick", "tick", "current"] {
@@ -247,6 +383,183 @@ fn returned_gas_requires_refunds_and_covers_state_replay_and_err() {
     missing.select_entrypoint("tick").unwrap();
     missing.run().expect_err("uninitialized state must trap");
     assert_eq!(missing.remaining_gas(), 0);
+}
+
+#[test]
+fn bounded_pages_and_sysvars_require_the_right_refund_scope() {
+    use ivm::syscalls::*;
+    let returned = Pricing {
+        scope: Scope::Returned,
+        ..Pricing::default()
+    };
+    let quote = |number, pricing| charges::quote(number, 0, &[], &[], pricing);
+    for number in [
+        SYSCALL_GET_AUTHORITY,
+        SYSCALL_SYSVAR_AUTHORITY,
+        SYSCALL_SYSVAR_CONTRACT_SUBJECT,
+        SYSCALL_SYSVAR_CHAIN_ID,
+        SYSCALL_SYSVAR_CONTRACT_ADDRESS,
+        SYSCALL_SYSVAR_ENTRYPOINT,
+        SYSCALL_STATE_SCAN,
+    ] {
+        assert!(quote(number, Pricing::default()).is_err());
+        assert!(quote(number, returned).unwrap() >= gas::HOST_BYTE_GAS_BASE);
+    }
+    assert!(quote(SYSCALL_STATE_COUNT, returned).is_err());
+    assert_eq!(
+        quote(SYSCALL_STATE_MAP_KEY_AT, Pricing::default()),
+        Ok(ivm::host::state_value_gas(
+            STATE_MAP_MAX_PAGE_BYTES + STATE_MAP_MAX_BASE_FRAME_BYTES,
+            STATE_MAP_MAX_KEY_BYTES
+        ))
+    );
+    for found in [false, true] {
+        assert!(
+            quote(SYSCALL_VRF_EPOCH_SEED, Pricing::default()).unwrap()
+                >= ivm::vrf::epoch_seed_gas(found)
+        );
+    }
+    for source in [
+        "seiyaku Caller { view fn who() authorize(anyone) -> AccountId { context::authority() } }",
+        "seiyaku Events {
+            event Batch { List<int, 3> items; int total; }
+            kotoage fn announce(List<int, 3> items, int total) authorize(anyone) {
+                emit Batch { items: items, total: total };
+            }
+        }",
+        "seiyaku Ledger {
+            state StateMap<AccountId, int> points;
+            hajimari() {}
+            view fn full() authorize(anyone) -> bool {
+                let page = points.page(after: Option::none, limit: 1);
+                page.next.is_some()
+            }
+        }",
+    ] {
+        let image = Compiler::new().compile_source(source).unwrap();
+        assert!(!GasReport::check(Some(&image), u64::MAX).passed());
+        let report = GasReport::check_returned(Some(&image), u64::MAX);
+        assert!(report.passed(), "{report}");
+        let maximum = report
+            .entries
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|e| e.bound.unwrap())
+            .max()
+            .unwrap();
+        assert!(GasReport::check_returned(Some(&image), maximum).passed());
+        assert!(!GasReport::check_returned(Some(&image), maximum - 1).passed());
+        if source.contains("limit: 1") {
+            let larger = Compiler::new()
+                .compile_source(&source.replace("limit: 1", "limit: 2"))
+                .unwrap();
+            let larger_report = GasReport::check_returned(Some(&larger), u64::MAX);
+            assert!(larger_report.passed(), "{larger_report}");
+            assert!(!GasReport::check_returned(Some(&larger), maximum).passed());
+        }
+    }
+}
+
+#[test]
+fn every_emission_uses_the_largest_authenticated_declaration() {
+    let small = "event Changed { bool flag; }";
+    let large = "event Batch { List<int, 3> items; int total; }";
+    let bound = |declarations: &str| {
+        let source = format!(
+            "seiyaku Events {{ {declarations}
+                kotoage fn change(bool flag) authorize(anyone) {{
+                    emit Changed {{ flag: flag }};
+                }}
+            }}"
+        );
+        let image = Compiler::new().compile_source(&source).unwrap();
+        bounds(&image, Scope::Returned).unwrap()[0].bound.unwrap()
+    };
+    let mixed = bound(&format!("{small} {large}"));
+    assert_eq!(bound(&format!("{large} {small}")), mixed);
+    assert!(mixed > bound(small));
+}
+
+#[test]
+fn public_value_prices_include_capture_and_the_encoded_output() {
+    use ivm::syscalls::*;
+    use ivm_abi::{
+        encoding::wide::{encode_literal, encode_ri, encode_scall},
+        entrypoint::{
+            EntrypointValueKindV1 as Kind, EntrypointValueTypeNodeV1 as Node,
+            EntrypointValueTypeV1 as Schema,
+        },
+    };
+    let schema = Schema {
+        nodes: vec![Node::Leaf(Kind::Bool)],
+    };
+    let bytes = norito::encode_canonical(&schema).unwrap();
+    let expected = 32 + 2 * bytes.len() as u64 + 2 * gas::HOST_SCHEMA_GAS_BASE + 1_048_537;
+    let prices = [charges::value_codec_price(&bytes)];
+    assert_eq!(prices, [Some(expected)]);
+    assert!(charges::value_codec_price(&[0]).is_none());
+    assert!(charges::value_codec_price(&vec![0; 65_537]).is_none());
+    let returned = Pricing {
+        scope: Scope::Returned,
+        value_prices: &prices,
+        ..Pricing::default()
+    };
+    for number in [SYSCALL_VALUE_ENCODE, SYSCALL_VALUE_TO_STRING] {
+        let literal = encode_literal(wide::memory::LDLIT, 10, 0);
+        let quote = |register, joined, pricing| {
+            let words = [
+                literal,
+                encode_ri(wide::arithmetic::ADDI, register, 0, 1),
+                encode_scall(number),
+            ];
+            charges::quote(
+                number,
+                2,
+                &words.map(u32::to_le_bytes),
+                &[false, joined, false],
+                pricing,
+            )
+        };
+        assert_eq!(quote(12, false, returned), Ok(expected));
+        assert!(quote(12, true, returned).is_err());
+        assert!(quote(10, false, returned).is_err());
+        assert!(
+            quote(
+                12,
+                false,
+                Pricing {
+                    scope: Scope::Execution,
+                    ..returned
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            quote(
+                12,
+                false,
+                Pricing {
+                    codec_prices: &prices,
+                    value_prices: &[],
+                    ..returned
+                }
+            )
+            .is_err()
+        );
+        let mut vm = IVM::new(expected);
+        let tlv = ivm_abi::pointer_abi::encode_tlv(ivm::PointerType::NoritoBytes, &bytes).unwrap();
+        let pointer = vm.alloc_host_tlv(&tlv).unwrap();
+        let table = vm.alloc_heap(8).unwrap();
+        vm.store_u64(table, 1).unwrap();
+        vm.set_register(10, pointer);
+        vm.set_register(11, table);
+        vm.set_register(12, 1);
+        let actual = ivm::value_utilities::execute(number, &mut vm).unwrap();
+        let output = vm.memory.validate_tlv(vm.register(10)).unwrap().payload;
+        assert_eq!(actual, expected - 1_048_537 + output.len() as u64);
+        assert!(actual <= expected);
+    }
 }
 
 #[test]

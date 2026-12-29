@@ -8,7 +8,7 @@ lowering has a cleartext definition and an affine RNS-BGV evaluator under a
 fixed padded 64-output arithmetic schedule with public noise planning. The
 [experimental affine verifier](#private-affine-projections) links [client encryption](#private-affine-input),
 the hidden program, the output ciphertext and [single-key opening](#experimental-affine-identifier-derivation).
-A claim requires 498 proofs totaling 4.74 GB before framing and commitments.
+A claim requires 498 proofs totaling 3.14 GB before framing and commitments.
 The randomized checks and VOLE backend remain experimental.
 Circuit privacy, authenticated key generation and honest sampling remain open. One generic nonlinear
 evaluator implements the fixed bounded and Refresh-class arithmetic schedules;
@@ -202,7 +202,7 @@ consumer inventory, with every importer and every SDK file, is the
 C.1. Its own checker, `scripts/check_fhe_ownership_map.py`, compares it with
 the source.
 
-The experimental affine relation uses the extended FAEST-256f VOLE
+The experimental affine relation uses the extended FAEST-256s VOLE
 backend. No proof engine is selected for production. The BFV full-bootstrap
 verifier requires full execution material and its public-padding-only verifier
 rejects. Arithmetic correctness alone cannot establish encryption security
@@ -1376,6 +1376,15 @@ commitments, derives the 32 lanes from the BLAKE3 output, enforces operand
 ranges and register and memory transitions, and requires 1 through 64 writes
 to the ordered output. Unused slots are zero.
 
+The [frame circuit](../crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs)
+places the tape at the longest frame's offsets. The machine constrains
+inactive rows to zero. Only one- and two-instruction frames move the tape
+when the length prefix shrinks. The circuit binds the two displaced rows
+once and uses each selected bit at both its old and new offset. Together
+with the 64 checksum bits, this takes 832 auxiliary bits per projection.
+The private last-row flags still select the exact header, CRC, SHA3 padding
+and final digest. All 256 lengths use the same number of permutations.
+
 The [encrypted execution verifier](../crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs)
 reconstructs `RamLfeBgvAffinePlanV1::for_proof` on the affine F257 review
 profile. It checks the policy, request, key and ciphertext commitments and
@@ -1558,14 +1567,20 @@ high 49 bits, which are below every admitted 50-bit prime.
 
 | Relation | Proofs | Witness bits per proof | Emitted constraints per proof | Bytes per proof |
 | --- | ---: | ---: | ---: | ---: |
-| Client encryption | 128 | 2,190,792 | 2,186,940 | 9,049,325 |
-| Projection | 65 | 3,226,448 | 3,237,204 | 13,321,406 |
-| Encrypted product | 48 | 1,809,784 | 1,809,735 | 7,477,667 |
-| Key and decryption | 256 | 2,224,136 | 2,214,017 | 9,186,869 |
-| Identifier | 1 | 357,872 | 358,450 | 1,488,530 |
+| Client encryption | 128 | 2,190,792 | 2,186,940 | 6,035,616 |
+| Projection | 65 | 3,127,440 | 3,138,196 | 8,611,398 |
+| Encrypted product | 48 | 1,809,784 | 1,809,735 | 4,987,844 |
+| Key and decryption | 256 | 2,224,136 | 2,214,017 | 6,127,312 |
+| Identifier | 1 | 357,872 | 358,450 | 995,086 |
 
-One claim requires 4,736,460,000 proof bytes before framing and
-commitments. The [full-degree tests](../crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs)
+One claim requires 3,141,303,188 proof bytes before framing and
+commitments. The extended FAEST-256s row uses 21 correction strings and
+one masked witness. The other fields add 10,938 bytes per proof. This
+choice reduces transmitted bytes at the cost of expanding 61,440 leaves
+per proof. The relation descriptor and every transcript bind the selected
+row. No decoder accepts a second profile.
+
+The [full-degree tests](../crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs)
 compare the full ciphertext against independent integer arithmetic, check
 the projection chains, exercise client, product and decryption proofs and
 reject incomplete streams. The opt-in `complete_affine_claim_stream`
@@ -1583,11 +1598,42 @@ cargo test --locked -p iroha_core_zk -p iroha_zkp_vole --features iroha_zkp_vole
   --lib complete_affine_claim_stream -- --ignored --nocapture
 ```
 
+For the identifier proof, the [independent Python replay](../scripts/check_ram_lfe_derivation.py)
+builds the 288-byte statement and 357,872-bit witness from the public
+test inputs. It checks the [derivation circuit](../scripts/ram_lfe_derivation_relation.py)
+against native SHA3, HMAC, Norito framing and direct interpolation. The
+replay verifies the archived Python reference checksums, batches the AES
+counter blocks, reproduces the complete proof with the public test tape
+and reconstructs the verifier transcript from the statement and proof.
+Rust checks the same SHA3-384 proof digest and rejects changes to all ten
+proof fields. To run both implementations with the script dependencies
+installed, use
+
+```sh
+python3 -B scripts/ram_lfe_derivation_packing.py
+python3 -B scripts/check_ram_lfe_derivation.py
+cargo test --locked -p iroha_core_zk --lib ram_lfe_proof::backend::tests::
+cargo test --locked -p iroha_core_zk -p iroha_zkp_vole --features iroha_zkp_vole/accel \
+  --lib ram_lfe_proof::backend::tests::
+```
+
 All five relations exceed the
 [backend's published hash ranges](../crates/iroha_zkp_vole/src/params.rs).
 Even the identifier row has hash input lengths of 357,878 and 716,323
-against limits of 4,096 and 8,192. Independent backend qualification and
-a practical aggregate remain open. The phone-control relation separately
+against limits of 4,096 and 8,192. The backend test
+`extended_hash_terms_cover_all_five_actual_relation_lengths` evaluates the
+length-dependent formulas documented by `ProofParams::new`. For one fixed
+comparison per proof with uniform hash seeds, let `l` be the witness bit
+count, `C` the total constraints including Booleanity and `n` the row count.
+Summing over the five rows gives
+
+- VOLEHash, `sum(n * (2^64 + (l + 5)^5)) / 2^1088 < 2^-973`
+- ZKHash, `sum(n * (2^64 + (C + 1)^2)) / 2^320 < 2^-247`
+
+These terms cover only the stated fixed comparisons. They leave adaptive
+queries, transcript security, hiding and composition with the randomized
+projection checks outside the calculation. Independent backend qualification
+and a practical aggregate remain open. The phone-control relation separately
 requires the canonical unpadded number and provider credential. No Core
 admission path uses these streams.
 

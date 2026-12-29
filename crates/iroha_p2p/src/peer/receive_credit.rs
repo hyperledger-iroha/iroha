@@ -330,11 +330,7 @@ impl BoundSource {
         }
         let charge = size.checked_add(ENVELOPE_BYTES)?;
         let total = charge.checked_mul(record::GOSSIP_RUN - 1)?;
-        let credits = [
-            self.credits.try_receive_count(class)?,
-            self.credits.try_receive_count(class)?,
-            self.credits.try_receive_count(class)?,
-        ];
+        let credits = self.credits.try_low_successors()?;
         let mut counts = self.partition.counts[i].try_reserve(credits.len(), false)?;
         let mut class_bytes = self.pool.class_bytes[i].try_reserve(total, false)?;
         let mut source = self.pool.frames.low.try_reserve(total, false)?;
@@ -354,24 +350,42 @@ impl BoundSource {
                 safety: lease.safety,
             }
         };
-        Some(credits.map(|credit| Reservation {
+        let make = |credit, count, class_bytes, source, scratch, dispatch| Reservation {
             class,
             plaintext: size,
             scope: GrantScope::Run,
             wire_buffer: Vec::new(),
             decode_buffer: Vec::new(),
-            scratch: split(&mut scratch, charge),
+            scratch,
             retention: GrantRetention {
                 class,
                 _credit: credit,
-                _count: split(&mut counts, 1),
-                class_bytes: Some(split(&mut class_bytes, charge)),
-                _source: split(&mut source, charge),
+                _count: count,
+                class_bytes: Some(class_bytes),
+                _source: source,
                 _private: None,
-                _dispatch: split(&mut dispatch, charge),
+                _dispatch: dispatch,
                 _released: ReleaseNotify(Arc::clone(&self.pool)),
             },
-        }))
+        };
+        // The last successor takes the original five leases, each reduced to
+        // one charge. Avoid cloning and dropping their budget owners again.
+        let mut split_one = |credit| {
+            make(
+                credit,
+                split(&mut counts, 1),
+                split(&mut class_bytes, charge),
+                split(&mut source, charge),
+                split(&mut scratch, charge),
+                split(&mut dispatch, charge),
+            )
+        };
+        let [first, second, last] = credits;
+        Some([
+            split_one(first),
+            split_one(second),
+            make(last, counts, class_bytes, source, scratch, dispatch),
+        ])
     }
     fn reserve(&self, class: Class, plaintext: usize) -> Option<Reservation> {
         let i = class.index();

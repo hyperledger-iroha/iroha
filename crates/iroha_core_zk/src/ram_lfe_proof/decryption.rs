@@ -26,7 +26,7 @@ mod relation;
 #[cfg(test)]
 pub(super) mod tests;
 
-pub(super) const BLOCK_PROOF_BYTES: usize = 9_186_869;
+pub(super) const BLOCK_PROOF_BYTES: usize = 6_127_312;
 pub(super) const WITNESS_BITS: usize = Block::<Weights>::WITNESS_BITS;
 pub(super) const EMITTED: usize = Block::<Weights>::EMITTED;
 const N: usize = 32_768;
@@ -489,20 +489,6 @@ impl OpeningContext<'_> {
             identifier: header.identifier,
             parts,
         })
-    }
-
-    /// Return the identifier only after verifying every transition, both
-    /// endpoints and exact stream termination. Execution is a separate relation.
-    ///
-    /// # Errors
-    /// Rejects incorrect authority, keys, profile, output or expiry and any
-    /// missing, reordered, extra or inconsistent proof.
-    pub fn verify_opening(
-        &self,
-        material: OpeningMaterial<'_>,
-        parts: impl IntoIterator<Item = OpeningPart>,
-    ) -> Result<[u8; 48], Error> {
-        self.begin_opening(material, parts)?.finish()
     }
 }
 

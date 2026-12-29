@@ -987,7 +987,7 @@ RNS-BGV evaluators consume the normal forms. The experimental
 checks the private length-prefixed byte encoding and BGV encryption under
 the registered public key for the same request as the committed tape,
 broadcast schedule, single-key decryption and identifier derivation.
-The full-degree test verified 498 proofs totaling 4,736,460,000 bytes before framing
+The full-degree test verified 498 proofs totaling 3,141,303,188 bytes before framing
 and commitments. It does not prove key generation, honest sampling or
 circuit privacy. Bounded and refresh proofs, usable
 proof sizes and independent qualification remain open under the
@@ -1504,8 +1504,11 @@ Dedicated independent source reads, derivations and adversarial controls are
 recorded against exact protocol artifacts. Their scope is explicit: component
 arithmetic, conditional soundness/hiding bounds and authentic native verification
 do not establish complete soundness, zero-knowledge, transcript security,
-side-channel resistance or release qualification. The experimental RAM-LFE relations exceed
-the VOLE backend's reviewed hash ranges. Production RAM-LFE qualification
+side-channel resistance or release qualification. An independent
+[Python implementation](../scripts/check_ram_lfe_derivation.py) reproduces the
+995,086-byte RAM-LFE identifier proof on a fixed public tape and verifies it
+using only the statement and proof. All five experimental RAM-LFE relations
+exceed the VOLE backend's reviewed hash ranges. Production RAM-LFE qualification
 and full IVM semantics remain open. X509 now has a verified joint maximum proof, but
 complete relation/transcript/hiding review and time compliance remain open.
 The current nonce-bearing maximum and conservative resource observer have actual

@@ -51,11 +51,10 @@ BFV scheme in the same file is FHE and is mapped by
 `zk-ams-rns-qpcs` runs FRI over the RNS-native field, not Goldilocks. It
 migrates only if C.5 selects the FASTPQ backend as its PCS.
 
-RAM-LFE has no FASTPQ engine row. The experimental
-[affine execution and opening proofs](../ram_lfe_execution_proof.md#private-affine-projections)
-use `iroha_zkp_vole`. The separate `ram_lfe_byte`, `ram_lfe_word` and
-`ram_lfe_poseidon` modules are test-only Halo2 experiments.
-Core refuses RAM-LFE proof mode (`PROOF_RELATION_UNAVAILABLE`).
+The experimental [RAM-LFE affine claim](../ram_lfe_execution_proof.md#private-affine-projections)
+uses `iroha_zkp_vole` to check client encryption, execution, decryption and
+identifier derivation. It has no FASTPQ engine row. Core refuses RAM-LFE
+proof mode (`PROOF_RELATION_UNAVAILABLE`).
 
 ## Canonical replacement path
 

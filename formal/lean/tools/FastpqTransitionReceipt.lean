@@ -1,4 +1,5 @@
 import FastpqTransitionMaterial
+import FastpqTransitionSerial
 
 /-! Close the producer side of a selected transfer. Leave the offered
 statement bytes, compact context, signed input and candidate alone. The
@@ -49,8 +50,10 @@ theorem selected {σ : Type} {f : VerifierReport.Event → σ}
   have gate := verified.batch.admitted
   unfold IteratorBatch.payment at gate
   have pass := ((BundleAdmission.exact_gate _ _ _ _ _ _ _ _ _ _ _ _ _ a.input.mapped d).mp gate).1
-  have seen : Ports a.input.ctx a.input.candidate.source.fixed.statement := ports pass
-  rw [verified.candidate,verified.ctx] at seen
+  have seen := ports pass
+  simp only [Ports,EffectSelection.chain,ManifestEvidence.install,BundleSelection.canonical,
+    IteratorAdmission.context,LedgerReplay.install,IteratorAdmission.submission,
+    BundleSelection.source,verified.candidate,verified.ctx] at seen
   exact seen
 
 def batch (q : Request) (d : Data) (p : Product) :=
@@ -64,7 +67,20 @@ structure Exact (q : Request) (d : Data) (p : Product) : Prop where
     i = q.ctx.ordinal ∧ b = batch q d p ∧
       TransitionStatement.read (EffectFrame.payload b.payload) = some (build q.offered d p)
 
-theorem exact_payload {q d p files lim}
+private theorem reassemble (x y : EffectFrame.Payload) (inputs : x.inputs = y.inputs)
+    (order : x.ordering = y.ordering) (rows : x.rows = y.rows) (inner : x.tape = y.tape) :
+    x = y := by
+  cases x;cases y
+  simp only [EffectFrame.Payload.mk.injEq]
+  exact ⟨inputs,order,rows,inner⟩
+
+private theorem restored (rs : List Hash) :
+    (rs.map limbs).map EffectSelection.rootBytes = rs := by
+  induction rs with
+  | nil => rfl
+  | cons r rs ih => rw [List.map_cons,List.map_cons,EffectPublic.roundtrip,ih]
+
+theorem exact_payload {q : Request} {d : Data} {p : Product} {files lim}
     (read : EffectTape.read q.data.tape = some d)
     (ok : ArchiveBinding.Submitted (ArchiveJournal.specialize (origin q d p) files lim)) :
     q.data = payload (build q.offered d p) ∧
@@ -74,7 +90,7 @@ theorem exact_payload {q d p files lim}
     congrArg (fun b : EffectFrame.Batch => b.payload.inputs) same
   rw [← EffectPublic.encoded,EffectPublic.ofOrigin] at inputs
   change q.data.inputs = EffectPublic.body
-    ⟨_,EffectSelection.rootBytes (limbs p.roots.oldRoot),
+    ⟨SourceAdmission.expected q.offered,EffectSelection.rootBytes (limbs p.roots.oldRoot),
       EffectSelection.rootBytes (limbs p.roots.newRoot)⟩ at inputs
   rw [EffectPublic.roundtrip,EffectPublic.roundtrip] at inputs
   have order : q.data.ordering = (build q.offered d p).ordering :=
@@ -83,11 +99,10 @@ theorem exact_payload {q d p files lim}
     congrArg (fun b : EffectFrame.Batch => b.payload.rows) same
   have inner : q.data.tape = EffectTape.body d := (EffectTape.read_iff.mp read).2
   have eq : q.data = payload (build q.offered d p) :=
-    (show q.data = ⟨q.data.inputs,q.data.ordering,q.data.rows,q.data.tape⟩ from rfl).trans
-      (by rw [inputs,order,rows,inner];rfl)
+    reassemble q.data (payload (build q.offered d p)) inputs order rows inner
   have rs : roots = (p.roots.intermediate.map limbs).map EffectSelection.rootBytes :=
     congrArg EffectFrame.Batch.roots same
-  simp only [List.map_map,Function.comp_def,EffectPublic.roundtrip,List.map_id_fun] at rs
+  rw [restored] at rs
   have ctx : q.ctx.request.context =
       EffectFrame.segment (BundleSelection.batch q.offered q.data roots) q.ctx.ordinal :=
     captured.2.2.2.2.2.2.trans (congrArg (fun b => EffectFrame.segment b q.ctx.ordinal) same.symm)
@@ -104,34 +119,46 @@ theorem exact_segment {q : Request} {d p files lim l updates}
   have parsed := TransitionStatement.read_iff.mpr ⟨valid,rfl⟩
   refine ⟨eq,by rw [eq];exact parsed,ctx,?_⟩
   intro b i same
-  obtain ⟨rfl,rfl⟩ := EffectFrame.segment_eq (same.symm.trans ctx)
-  exact ⟨rfl,rfl,parsed⟩
+  obtain ⟨he,hi⟩ := EffectFrame.segment_eq (same.symm.trans ctx)
+  exact ⟨hi,he,by rw [he];exact parsed⟩
 
 def Selected (q : Request) (d : Data) (p : Product) (b : FundedOrigin.Choice) :=
   let s := q.candidate.source.fixed.statement
   let xs := (build q.offered d p).transitions
-  p.out = b.tape ∧ (chain p)[q.ctx.ordinal.toNat]? = some s.roots.oldRoot ∧
+  p.out = b.tape ∧
+    (∀ initial : EffectExecution.State, TransitionSerial.Bound p.out p.roots
+      (FundedHistory.initial (FundedTrace.trace p.out) initial)
+      (FundedHistory.finish b.history initial)) ∧
+    (chain p)[q.ctx.ordinal.toNat]? = some s.roots.oldRoot ∧
     (chain p)[q.ctx.ordinal.toNat+1]? = some s.roots.newRoot ∧
     ∀ leg : Fin 2, let j := TransitionRows.position d.effects b.effect.ordinal.toNat leg
       j < xs.length ∧ xs[j]? = some (TransitionRows.transition b.effect b.entry leg) ∧
       xs[j]?.map (fun x => TransitionRows.update x (TransitionRows.side b.entry leg).path) =
         some (s.updates leg)
 
-theorem updates {q : Request} {d p lim l max b}
+theorem updates {q : Request} {d : Data} {p lim l max} {b : FundedOrigin.Choice}
     (made : Made q.offered d lim l max p)
-    (checked : FundedBinding.Checked (origin q d p) d.effects lim b)
+    (full : FundedTape.prepare d.effects lim = some b.tape)
+    (chron : FundedHistory.chronology (FundedTrace.trace b.tape) = some b.history)
+    (effect : d.effects[q.ctx.ordinal.toNat]? = some b.effect)
+    (entry : b.tape.rows[q.ctx.ordinal.toNat]? = some b.entry)
     (seen : Ports (FundedBinding.install (origin q d p) d.effects lim b).ctx
       q.candidate.source.fixed.statement) : Selected q d p b := by
-  have eq := Option.some.inj (made.prepared.symm.trans checked.full)
-  refine ⟨eq,seen.1,seen.2.1,?_⟩
-  intro leg
-  have found := TransitionRows.at_ordinal checked.full checked.effect checked.entry leg
-  change _ < (TransitionRows.rows d.effects p.out).length ∧
-    (TransitionRows.rows d.effects p.out)[_]? = _ ∧
-    Option.map _ (TransitionRows.rows d.effects p.out)[_]? =
-      some (q.candidate.source.fixed.statement.updates leg)
-  rw [eq,seen.2.2]
-  exact found
+  have eq := Option.some.inj (made.prepared.symm.trans full)
+  refine ⟨eq,?_,seen.1,seen.2.1,?_⟩
+  · intro initial
+    have nz : d.effects ≠ [] := by
+      intro h
+      rw [h] at effect
+      simp at effect
+    rw [← eq] at chron
+    obtain ⟨r,tree,rep⟩ := TransitionSerial.serial made.prepared nz chron initial
+    rw [Option.some.inj (made.derived.symm.trans tree)]
+    exact rep
+  · intro leg
+    have found := TransitionRows.at_ordinal full effect entry leg
+    simp only [build,eq,seen.2.2]
+    exact found
 
 end
 end Fastpq.Security.TransitionReceipt

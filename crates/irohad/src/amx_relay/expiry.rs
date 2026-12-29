@@ -150,7 +150,11 @@ pub(super) async fn recover_carrier(
             .find_map(|attempt| attempt.identity.as_ref())
     }) {
         match ledger.committed_outcome(identity).await {
-            CommittedOutcome::Applied { .. } | CommittedOutcome::Rejected { .. } => {}
+            // The production ledger returns Expired only after a certified
+            // negative prefix. The separate business Decision is still required.
+            CommittedOutcome::Applied { .. }
+            | CommittedOutcome::Rejected { .. }
+            | CommittedOutcome::Expired => {}
             _ => {
                 return Err(eyre!(
                     "AMX business decision is verified; exact expiry carrier remains unresolved"

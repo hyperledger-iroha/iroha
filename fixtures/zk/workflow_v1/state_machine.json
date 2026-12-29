@@ -288,7 +288,8 @@
     "identities_remaining",
     "retransmission_authorized_after_exact_absence",
     "no_possible_admission",
-    "possible_admission"
+    "possible_admission",
+    "undispatched_amx"
   ],
   "transaction_states": [
     {
@@ -490,6 +491,12 @@
       "event": "reconciled_expired",
       "from": "pending",
       "guard": "always",
+      "to": "rejected"
+    },
+    {
+      "event": "reconciled_expired",
+      "from": "signed",
+      "guard": "undispatched_amx",
       "to": "rejected"
     },
     {

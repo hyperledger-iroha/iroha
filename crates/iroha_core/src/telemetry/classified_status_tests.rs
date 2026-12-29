@@ -148,7 +148,7 @@ async fn already_queued_status_reads_share_only_their_original_classification() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn warm_status_samples_fresh_mode_without_opening_unrelated_world_tables() {
+async fn status_samples_fresh_mode_without_opening_unrelated_world_tables() {
     let sut = SystemUnderTest::new_native();
     let accounts = &sut.state.world.accounts;
     let cold = accounts.observe_reader_release();
@@ -159,9 +159,9 @@ async fn warm_status_samples_fresh_mode_without_opening_unrelated_world_tables()
         .unwrap()
         .into_parts();
     let warm = accounts.observe_reader_release();
-    assert_ne!(
+    assert_eq!(
         warm, cold,
-        "initial classification must open the full World"
+        "initial classification does not consume unrelated tables"
     );
     sut.telemetry.metrics.set_sumeragi_mode_tag("stale");
     let (second, current) = sut
@@ -177,12 +177,25 @@ async fn warm_status_samples_fresh_mode_without_opening_unrelated_world_tables()
     );
     assert_eq!(warm, accounts.observe_reader_release());
 
+    // Publishing a successor legitimately opens the accounts table. Neither
+    // the next classification nor its final State check needs the table.
+    sut.commit_block(sut.create_block());
+    let published = accounts.observe_reader_release();
+    let (next, classified) = sut
+        .telemetry
+        .status_snapshot(&BuildStatus::default())
+        .await
+        .unwrap()
+        .into_parts();
+    assert_eq!((next.blocks, classified), (height + 1, height + 1));
+    assert_eq!(published, accounts.observe_reader_release());
+
     // A scrape still needs the full World for domain and execution gauges.
     let slots = &sut.telemetry.metrics.sumeragi_global_work_input_slots;
     slots.set(u64::MAX);
     sut.telemetry.synchronize_metrics().await.unwrap();
     assert_ne!(slots.get(), u64::MAX);
-    assert_ne!(warm, accounts.observe_reader_release());
+    assert_ne!(published, accounts.observe_reader_release());
 }
 
 #[tokio::test(start_paused = true)]
@@ -331,7 +344,8 @@ async fn expired_active_status_finishes_its_finite_target_and_keeps_chunk_progre
     sut.mock_time_handle.advance(Duration::from_millis(1));
     let extra = sut.commit_block(sut.create_block());
     let extra_count = u64::try_from(extra.block().external_transactions().len()).unwrap();
-    assert_eq!(sut.state.telemetry_status_target().unwrap().height, 66);
+    let (latest, ()) = sut.state.try_status_prelude(|_, _, _| ()).unwrap();
+    assert_eq!(latest.height, 66);
     tokio::time::advance(METRICS_SYNC_TIMEOUT).await;
     resume.send(()).unwrap();
     assert!(matches!(
@@ -593,6 +607,50 @@ async fn cold_status_history_refusal_retains_original_pool_and_unpublished_count
             .get(),
         total
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_status_uses_verified_genesis_time_without_a_second_history_read() {
+    let _fixture_retirement = crossbeam_epoch::pin();
+    let sut = SystemUnderTest::new_native();
+    sut.commit_block(sut.create_block());
+    let timestamp = sut
+        .native_chain
+        .lock()
+        .expect("native chain mutex")
+        .as_ref()
+        .unwrap()
+        .genesis()
+        .header()
+        .creation_time();
+    sut.mock_time_handle
+        .set(timestamp + Duration::from_millis(1_500));
+    let (entered, ready) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    sut.telemetry
+        .actor
+        .try_send(Message::TestChunkBarrier {
+            entered,
+            resume: wait,
+        })
+        .unwrap_or_else(|_| panic!("classification barrier"));
+    let response = request(&sut);
+    assert_eq!(ready.await.unwrap(), 2);
+    // Make a redundant genesis read fail after its containing chunk has
+    // been validated. The first reply needs only its verified timestamp.
+    sut.kura
+        .forget_cached_block_for_testing(NonZeroUsize::MIN)
+        .unwrap();
+    let budget = sut.state.ivm_execution_budget();
+    let occupied = budget
+        .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+        .unwrap();
+    resume.send(()).unwrap();
+    let (status, height) = response.await.unwrap().unwrap().into_parts();
+    assert_eq!((status.blocks, height), (2, 2));
+    assert_eq!(sut.telemetry.metrics.uptime_since_genesis_ms.get(), 1_500);
+    inspect_retained_status_refusal(&sut, |owner| assert!(owner.is_none())).await;
+    drop(occupied);
 }
 
 #[tokio::test(start_paused = true)]

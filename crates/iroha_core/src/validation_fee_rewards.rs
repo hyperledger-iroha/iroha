@@ -1266,11 +1266,12 @@ pub(crate) fn unsettled_reward_lane(
 }
 
 /// Preserve the sum of fee proceeds, funded rewards and stake before any debit.
+/// The returned balance is arithmetic only and can become stale during settlement.
 pub(crate) fn ensure_reward_custody_debit(
     stx: &StateTransaction<'_, '_>,
     asset: &AssetId,
     amount: &Quantity,
-) -> Result<(), Error> {
+) -> Result<Quantity, Error> {
     let after = match stx.world.assets.get(asset) {
         Some(balance) => balance.as_ref().checked_sub(amount),
         None => Quantity::zero().checked_sub(amount),
@@ -1279,7 +1280,8 @@ pub(crate) fn ensure_reward_custody_debit(
     crate::smartcontracts::isi::staking::ensure_public_lane_reserves_after_debit(
         &stx.world, asset, &after,
     )
-    .map_err(|error| stx.world.attempt_error_to_instruction_error(error))
+    .map_err(|error| stx.world.attempt_error_to_instruction_error(error))?;
+    Ok(after)
 }
 /// Replay protection follows the original beneficiary through account recovery.
 /// Only the compacted count survives in the absence of hot claim receipts.

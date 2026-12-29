@@ -4,6 +4,16 @@ use iroha_zkp_vole::quicksilver::Relation;
 
 use super::*;
 
+// Only the combined claim verifier can return an identifier to callers.
+// Exercise partial opening streams directly without exposing a second API.
+fn check_prefix(
+    context: &OpeningContext<'_>,
+    material: OpeningMaterial<'_>,
+    parts: impl IntoIterator<Item = OpeningPart>,
+) -> Result<(), Error> {
+    context.begin_opening(material, parts)?.finish().map(drop)
+}
+
 pub(in crate::ram_lfe_proof) fn check_real_opening(
     context: &OpeningContext<'_>,
     key: &IdentifierKey,
@@ -74,21 +84,21 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
     );
 
     assert!(matches!(
-        context.verify_opening(material, []),
+        check_prefix(context, material, []),
         Err(Error::Incomplete)
     ));
     assert!(matches!(
-        context.verify_opening(material, [start()]),
+        check_prefix(context, material, [start()]),
         Err(Error::Incomplete)
     ));
     assert!(matches!(
-        context.verify_opening(material, [start(), start()]),
+        check_prefix(context, material, [start(), start()]),
         Err(Error::Rejected)
     ));
     for count in [0, BLOCKS - 1, BLOCKS + 1] {
         let wrong = OpeningPart::Derivation(Box::new(header.clone()), vec![[0; 48]; count]);
         assert!(matches!(
-            context.verify_opening(material, [wrong]),
+            check_prefix(context, material, [wrong]),
             Err(Error::Rejected)
         ));
     }
@@ -99,11 +109,11 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
         })
     };
     assert!(matches!(
-        context.verify_opening(material, [malformed()]),
+        check_prefix(context, material, [malformed()]),
         Err(Error::Rejected)
     ));
     assert!(matches!(
-        context.verify_opening(material, [start(), malformed()]),
+        check_prefix(context, material, [start(), malformed()]),
         Err(Error::Rejected)
     ));
     let duplicate = DecryptionBlock {
@@ -111,7 +121,8 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
         proof: part.proof.clone(),
     };
     assert!(matches!(
-        context.verify_opening(
+        check_prefix(
+            context,
             material,
             [
                 start(),
@@ -125,7 +136,7 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
         Err(Error::Rejected)
     ));
     assert!(matches!(
-        context.verify_opening(material, [start(), OpeningPart::Block(part)]),
+        check_prefix(context, material, [start(), OpeningPart::Block(part)]),
         Err(Error::Incomplete)
     ));
     header
