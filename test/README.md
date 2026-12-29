@@ -1,5 +1,33 @@
 # Tests
 
+## Dynamic validator membership (Linux)
+
+For [#3320](https://github.com/hyperledger-iroha/iroha/issues/3320), build
+with `TESTING=ON` and RocksDB. From the repository root, using Bash, jq,
+GNU coreutils and Docker:
+
+```sh
+cmake --build build --target irohad iroha-cli upgrade_probe
+docker pull ubuntu:26.04  # or set RUNTIME_IMAGE to match the build ABI
+docker build -t iroha-locust-test:latest test/load  # pinned public Python SDK
+timeout 240 test/system/peer-membership/run.sh build
+```
+
+The test generates keys and signs a one-validator genesis. It commits `1.00`
+coin on that validator, submits `AddPeer`, then starts the joiner with the
+same genesis, an empty store, and both addresses in `initial_peers`. Before
+any further submission, the joiner must serve the same height-3 tip, balance
+and `COMMITTED` status for `AddPeer`. A signed `CreateAsset` must then reach
+`COMMITTED`, with `GetAssetInfo` returning `joined#test` on both peers. The
+shared upgrade probe compares the full height-4 block payload hash and
+requires a height-overflow error at 5, not just a matching earlier block.
+
+Each run uses an internal Docker network without host ports. Logs, public
+configs, binary and ledger evidence remain under `build/iroha-membership-*/evidence`;
+the exit trap removes containers, network, keys and stores. `SDK_IMAGE` and
+`RUNTIME_IMAGE` may be set to prebuilt image digests; the test never pulls.
+This qualifies Linux containers, not the historical Windows/WSL environment.
+
 ## Linux release packages
 
 After the Release build and `cpack` have produced the three component `.deb`
