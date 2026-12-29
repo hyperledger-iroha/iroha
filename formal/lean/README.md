@@ -228,8 +228,12 @@ a changed head and a missing validator. Separate ISI models cover proposal creat
 Parliament instructions, child-root administrator thresholds and nonces, and permanent retirement.
 The SORA Parliament bootstrap schedule has its own one-use certificate and handler in the ISI catalog.
 The deployment check for this schedule includes the Taira ledger beginning with `2536`.
-For that ledger the certificate predicate assumes the exact chain, decision digest, predecessor,
-notice and proposer digest checked by Rust. The other Taira schedules have their own narrower
+For that ledger the certificate predicate assumes the exact chain, predecessor and proposer
+digest and either the published authorization and notice or the historical authorization
+and exact plan. For the historical schedule, `bootstrap_original_history` also requires the
+original plan identity, height 2,282 and the original parent, block, transaction intent and
+sole instruction digests. The host supplies these digests. Later reads of the activated receipt
+require no original transaction context. The other Taira schedules have their own narrower
 deployment checks. Neither public genesis contains a candidate testing grant.
 An ordinary runtime proposer needs the explicit permission. The bootstrap exception admits only
 the operator named by a retained certificate whose exact change and notice match the activated
