@@ -287,6 +287,41 @@ owner seals. Current tombstone inventory is 28 reads/nine guards plus two typed
 assignments. Exact preimages, semantic controls and unchanged runtime hashes are
 retained in `ingress-effects-review/`; the full source gate remains open.
 
+### 2026-09-08 merged-candidate validation remains open
+
+The pre-merge copied Core run completed **74 pass/17 fail** across all 91 selected
+tests with stable source/binary hashes; SDK status passed 24. Incoming source
+repairs the fixture causes and retains both reachable Commit/live and
+post-tombstone recovery cuts. Exact assertion and relocation reviews are retained
+under `apply-14-private-review/`, `autonomous-restart-fixture-review/` and
+`formal/incoming-merge-review-20260908/`. They are source reviews, not runtime
+passes. The successor V6 manifest captures 51 files, including 45 Rust sources.
+The sixth combined build passes, and its copied Core binary completes all 96
+exact tests at `2026-09-08T02:05:28.643058Z`, with zero failures or ignored tests.
+The repaired historical READY-authority fixture, both cleanup crash cuts and
+all five additional witness/context cases pass. The CLI collector's 17 tests
+also pass after the virtual clock correction; all original 93 assertions remain.
+SDK status retains 24 passing tests on the exact unchanged binary and sources
+revalidated by the sixth build. All selected source and binary hashes remain
+unchanged. Results are retained under `core-direct-96-retry6/`,
+`cli-load-direct-17-retry6/` and `sdk-status-direct-24-retry5/` in the durable
+ignored validation directory; build receipts are under
+`core-sdk-cli-retry6-provenance-review/`. Follow the
+[current goals](sumeragi_v2_multilane_completion_goals.md) for source hashes and
+the formal sequence. Resource accounting, full source/proof qualification and
+live release gates remain open; no milestone or gate closes from this selection.
+
+The eighth combined build adds five passing actual-writer regressions for the
+scoped disk-byte correction: ten redundant total-cache updates are removed,
+with total-only DA accounting preserved. The retained seventh run had three
+passes and two fixture failures; the reviewed corrections bind final configured
+markers/incarnations before lifecycle authority and retain all 228 assertions.
+The same five cases now pass with all 60 selected source files and the copied
+binary unchanged, finishing `2026-09-08T02:37:33.901919Z`. Exact receipts are in
+`core-total-delta-retry8-provenance-review/` and
+`core-kura-total-delta-direct-5-retry8/`. Complete physical/resident resource
+accounting remains uncompiled private work, and every release gate stays open.
+
 ## 2026-08-19 mutable-development closure snapshot
 
 - The checkout remains an unsigned, dirty mutable-development tree. Its

@@ -4326,7 +4326,6 @@ impl Kura {
         }
         let after = Self::file_len_or_zero(&path)?;
         self.update_disk_usage_delta(before, after);
-        self.update_total_disk_usage_delta(before, after);
         accounting_mutation.finish();
         Ok(())
     }
@@ -4342,7 +4341,6 @@ impl Kura {
             sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
         }
         self.update_disk_usage_delta(before, 0);
-        self.update_total_disk_usage_delta(before, 0);
         accounting_mutation.finish();
         Ok(())
     }
@@ -27339,7 +27337,6 @@ impl Kura {
             ));
         }
         self.update_disk_usage_delta(previous_len, next_len);
-        self.update_total_disk_usage_delta(previous_len, next_len);
         accounting_mutation.finish();
         let claim = AutonomousLifecycleProcessGenerationClaim {
             store_root: self.store_root.clone(),
@@ -29186,7 +29183,6 @@ impl Kura {
             ));
         }
         self.update_disk_usage_delta(0, next_len);
-        self.update_total_disk_usage_delta(0, next_len);
         accounting_mutation.finish();
         let readback = self
             .read_regular_sidecar_bytes(&path, parent, AUTONOMOUS_LIFECYCLE_BOOTSTRAP_MAX_BYTES)?
@@ -29458,7 +29454,6 @@ impl Kura {
             .map_err(|error| Error::IO(error, authority.path.clone()))?;
         sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
         self.update_disk_usage_delta(previous_len, 0);
-        self.update_total_disk_usage_delta(previous_len, 0);
         accounting_mutation.finish();
         if self
             .regular_sidecar_metadata(&authority.path, parent)?
@@ -30039,7 +30034,6 @@ impl Kura {
             ));
         }
         self.update_disk_usage_delta(previous_len, next_len);
-        self.update_total_disk_usage_delta(previous_len, next_len);
         accounting_mutation.finish();
         let next_hash = Hash::new(&next_bytes);
         let next_sequence = next.sequence();
