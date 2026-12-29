@@ -16,9 +16,9 @@ The purpose of this documentation is to convey design and architecture aspects o
 
 ### Prerequisites
 
- * Python 2.7 or Python 3.3+, and pip installed
- * Installed [sphinx](http://www.sphinx-doc.org/en/stable/install.html)
- * Run `pip install -r requirements.txt` in docs/source
+ * Use Python 3.13 for the documentation build, as on CI and Read the Docs.
+ * From the repository root, install into a virtual environment with `python -m pip install --require-hashes -r docs/requirements-hashes.txt`.
+ * After changing `docs/source/requirements.txt`, regenerate the CI lock with `uv pip compile docs/source/requirements.txt --generate-hashes --python-version 3.13 -o docs/requirements-hashes.txt`.
 
 ### Build steps
 

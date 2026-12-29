@@ -113,8 +113,7 @@ temsil edebilir.
 Eş
 ==
 
-Iroha ağının bir parçası olan düğüm. `Konsensüs
-<Konsensüs_>`_ sürecine katılır.
+Iroha ağının bir parçası olan düğüm. `Konsensüs`_ sürecine katılır.
 
 Bir eş ayrıca **senkronize eş** olarak da kaydedilebilir
 — yalnızca defteri izleyen (örn. yedekleme veya denetim
