@@ -625,8 +625,7 @@ fn matches_native_queue(
         })
 }
 
-#[test]
-fn oracle_native_reservations_cover_metered_queues_and_refund_the_difference() {
+fn native_queue_fixture() -> (ContractAddress, AssetDefinitionId, State) {
     let address = ContractAddress::derive(
         &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
             .parse()
@@ -646,6 +645,12 @@ fn oracle_native_reservations_cover_metered_queues_and_refund_the_difference() {
         AssetBalancePolicy::Global,
         Some(fixture_domain_id()),
     );
+    (address, definition, state)
+}
+
+#[test]
+fn oracle_native_reservations_cover_metered_queues_and_refund_the_difference() {
+    let (address, definition, state) = native_queue_fixture();
     let view = state.view();
     let mut baseline = probe(None);
     baseline.run().unwrap();
@@ -775,25 +780,7 @@ fn oracle_native_reservations_cover_metered_queues_and_refund_the_difference() {
 /// Include the argument moves and the protected Unit result checks.
 #[test]
 fn oracle_ordered_queue_matches_the_lean_threshold_and_net_charge() {
-    let address = ContractAddress::derive(
-        &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-            .parse()
-            .unwrap(),
-        &ALICE_ID,
-        222,
-        DataSpaceId::UNIVERSAL,
-    )
-    .unwrap();
-    let definition =
-        AssetDefinitionId::derive_from_components(fixture_domain_id(), "rose".parse().unwrap());
-    let state = scoped_transfer_state(
-        &ALICE_ID,
-        &BOB_ID,
-        definition.clone(),
-        "rose",
-        AssetBalancePolicy::Global,
-        Some(fixture_domain_id()),
-    );
+    let (address, definition, state) = native_queue_fixture();
     let view = state.view();
     let mut baseline = probe(None);
     baseline.run().unwrap();
@@ -917,6 +904,114 @@ fn oracle_ordered_queue_matches_the_lean_threshold_and_net_charge() {
             assert!(
                 matches_native_queue(&host.queued, &expected[..completed], &address),
                 "first={first:#x}, available={available}, extra={extra}"
+            );
+        }
+    }
+}
+
+/// Replay Kotodama.OracleTrace.Mixed.mixed_boundaries through authenticated
+/// dispatch. The batch reserves the remaining balance. The mint for the
+/// current owner refunds 180 before the next instruction can run.
+#[test]
+fn oracle_mixed_queue_matches_lean_at_both_funding_boundaries() {
+    let (address, definition, state) = native_queue_fixture();
+    let view = state.view();
+    let mint = SYSCALL_NFT_MINT_ASSET;
+    let apply = SYSCALL_TRANSFER_V1_BATCH_APPLY;
+    let entry =
+        TransferAssetBatchEntry::new(ALICE_ID.clone(), BOB_ID.clone(), definition.clone(), 4_u64);
+    let batch = TransferAssetBatch::new(vec![entry]);
+    let payload = norito_blob(&batch);
+    let transfer = InstructionBox::from(batch);
+    let mint_effects = expected_native_queue(mint, &address, &definition, true, None);
+    assert_eq!(mint_effects.len(), 1);
+    assert_eq!(
+        crate::gas::meter_instruction(&transfer, &crate::gas::DEFAULT_ZK_GAS).unwrap(),
+        180
+    );
+    let setup = authenticated_test_probe_setup_gas();
+    assert_eq!(setup, 21);
+    // Opening balance after setup, remaining gas, completed queues, success.
+    // At 392 both calls fit but the protected return still needs 24. At
+    // 415 the final word is one gas short, leaving seven units untouched.
+    for (first, second, cases) in [
+        (
+            mint,
+            apply,
+            &[
+                (384, 379, 0, false),
+                (391, 0, 1, false),
+                (392, 0, 2, false),
+                (415, 7, 2, false),
+                (416, 0, 2, true),
+                (572, 156, 2, true),
+            ][..],
+        ),
+        (
+            apply,
+            mint,
+            &[
+                (20, 15, 0, false),
+                (21, 0, 0, false),
+                (184, 0, 0, false),
+                (185, 0, 1, false),
+                (571, 379, 1, false),
+                (572, 156, 2, true),
+            ][..],
+        ),
+    ] {
+        let body = [
+            encoding::wide::encode_scall(first),
+            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 10, 19, 0),
+            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 11, 20, 0),
+            encoding::wide::encode_scall(second),
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        let mut expected = [mint_effects[0].clone(), transfer.clone()];
+        if first == apply {
+            expected.reverse();
+        }
+        for &(opening, left, completed, success) in cases {
+            let mut vm = oracle_program(&body);
+            let mut host = CoreHostImpl::new(ALICE_ID.clone());
+            host.set_query_state(&view);
+            host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
+                contract_address: address.clone(),
+                contract_subject: address.subject_id(),
+                contract_alias: None,
+                entrypoint: "main".to_owned(),
+            }));
+            let (args, quote, price) =
+                arguments(&mut vm, mint, &address, &definition, true, &mut None);
+            assert_eq!((quote, price), (380, 200));
+            let pointer = store_tlv(&mut vm, PointerType::NoritoBytes, &payload);
+            let (mint_base, batch_base) = if first == mint { (14, 19) } else { (19, 14) };
+            vm.set_register(mint_base, args[0]);
+            vm.set_register(mint_base + 1, args[1]);
+            vm.set_register(batch_base, pointer);
+            vm.set_register(batch_base + 1, 0);
+            vm.set_gas_limit(setup + opening);
+            let result = vm.run_with_host(&mut host);
+            if success {
+                result.unwrap();
+                assert_eq!(vm.call_result_word_count().unwrap(), 1);
+                assert_eq!(vm.public_call_result_word(0).unwrap(), 0);
+            } else {
+                assert!(
+                    matches!(result, Err(ivm::VMError::Trap(VmTrap::OutOfGas))),
+                    "first={first:#x}, opening={opening}: {result:?}"
+                );
+            }
+            assert_eq!(
+                vm.remaining_gas(),
+                left,
+                "first={first:#x}, opening={opening}"
+            );
+            assert_eq!(vm.syscall_reserved_gas(), 0);
+            assert!(
+                matches_native_queue(&host.queued, &expected[..completed], &address),
+                "first={first:#x}, opening={opening}"
             );
         }
     }

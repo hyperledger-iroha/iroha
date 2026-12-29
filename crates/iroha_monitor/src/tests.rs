@@ -109,6 +109,18 @@ fn cli_separates_live_demo_and_opt_in_intro() {
         normalize_endpoint("torii.local:8080/").unwrap(),
         "http://torii.local:8080"
     );
+    assert!(
+        normalize_endpoints(&["torii.local".into(), "http://TORII.local:80/".into()])
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
+    );
+    assert_eq!(
+        normalize_endpoints(&["torii.local/a".into(), "torii.local/b".into()])
+            .unwrap()
+            .len(),
+        2
+    );
     for url in [
         "ssh://bad",
         "",
@@ -249,7 +261,327 @@ fn signed_reads_report_empty_lane_lists_and_compare_fresh_rounds() {
         index: 1,
         snapshot: other,
     });
-    assert!(!format_headless_line(&app).contains("signers observed"));
+    assert!(!format_headless_line(&app).contains(" observed /"));
+}
+
+fn signed_sample(index: usize, height: u64, ms: u64) -> PeerUpdate {
+    let mut snapshot = sample(height, ms);
+    snapshot.details = consensus::demo(index + 1, 4, snapshot.status.as_ref().unwrap());
+    snapshot.details.signed = true;
+    snapshot.details.responded = true;
+    PeerUpdate { index, snapshot }
+}
+
+fn signed_outage(index: usize) -> PeerUpdate {
+    let mut snapshot = PeerSnapshot::default();
+    snapshot.details.signed = true;
+    snapshot.details.global_error = Some("connection failed".into());
+    snapshot.details.lanes_error = Some("connection failed".into());
+    snapshot.notices.push(PeerNotice {
+        kind: NoticeKind::StatusFetchFailed,
+        level: NoticeLevel::Critical,
+        message: "connection failed".into(),
+    });
+    PeerUpdate { index, snapshot }
+}
+
+#[test]
+fn signed_peer_outage_excludes_stale_lanes_and_recovers_at_the_new_tip() {
+    let mut app = live(4);
+    app.committee_size = Some(4);
+    app.focus = Some(3);
+    let start = app.started;
+    for index in 0..4 {
+        app.record(signed_sample(index, 5, 1000), start);
+    }
+    app.record(signed_outage(3), start + Duration::from_secs(1));
+    for index in 0..3 {
+        app.record(
+            signed_sample(index, 7, 9000),
+            start + Duration::from_secs(8),
+        );
+    }
+    let line = format_headless_line(&app);
+    assert!(line.contains("Fresh 3/4   At tip 3/4   Attention 1"));
+    assert!(line.contains("3 signers observed / 3 needed"));
+    assert!(line.contains("DOWN height — lag —"));
+    assert!(line.contains("no status for 7s last height 5"));
+    assert_eq!(line.matches("Sumeragi lanes 1").count(), 3);
+    assert!(!line.contains("merged 2 at global 4"));
+    app.page = Page::DataSpaces;
+    let page = screen(&app, 96, 20).0;
+    assert!(
+        page.contains("Last height 5") && page.contains("No status for 7s"),
+        "{page}"
+    );
+    assert!(page.contains("Lane certificates unavailable"));
+    assert!(!page.contains("No data space routes") && !page.contains("Lane 1"));
+
+    app.record(signed_sample(3, 7, 10000), start + Duration::from_secs(9));
+    let line = format_headless_line(&app);
+    assert!(line.contains("Fresh 4/4   At tip 4/4   Attention 0"));
+    assert!(line.contains("4 signers observed / 3 needed"));
+    assert_eq!(line.matches("Sumeragi lanes 1").count(), 4);
+    assert!(!line.contains("last height"));
+    assert!(app.peers[3].assessment.tps.is_none());
+    app.record(signed_sample(3, 7, 11000), start + Duration::from_secs(10));
+    assert_eq!(app.peers[3].assessment.tps, Some(0.0));
+    assert_eq!(
+        app.events
+            .iter()
+            .filter(|event| event.message.contains("telemetry restored after 8s"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn two_peer_outage_separates_running_lanes_from_observed_quorum() {
+    let mut app = live(4);
+    app.committee_size = Some(4);
+    app.page = Page::DataSpaces;
+    let start = app.started;
+    let signed = |index, ms, pending| {
+        let mut update = signed_sample(index, 7, ms);
+        update.snapshot.status.as_mut().unwrap().queue_size = u64::from(pending);
+        update
+    };
+    for index in 0..4 {
+        app.record(signed(index, 0, false), start);
+    }
+    for index in 2..4 {
+        app.record(signed_outage(index), start + Duration::from_secs(1));
+    }
+    for second in [2, 17] {
+        for index in 0..2 {
+            app.record(
+                signed(index, second * 1000, true),
+                start + Duration::from_secs(second),
+            );
+        }
+    }
+    let line = format_headless_line(&app);
+    assert_eq!(line.matches("DOWN height").count(), 2);
+    assert_eq!(line.matches("STALLED height").count(), 2);
+    let short = "2 signers observed / 3 needed · below threshold";
+    // Global and one lane on each live peer. No stale reports from either outage.
+    assert_eq!(line.matches(short).count(), 3, "{line}");
+    let page = screen(&app, 126, 24).0;
+    assert!(
+        page.contains("Lane 1  Running") && page.matches(short).count() == 2,
+        "{page}"
+    );
+    assert!(screen(&app, 80, 24).0.contains("Below threshold"));
+    app.committee_size = None;
+    let line = format_headless_line(&app);
+    let (global, peers) = line.split_once(" | ").unwrap();
+    assert!(global.contains("threshold unknown"));
+    assert_eq!(peers.matches(short).count(), 2);
+    app.committee_size = Some(4);
+
+    // The first returning peer has the current global round but a different
+    // lane view. Its key counts only in the comparison across views.
+    let mut returning = signed(2, 18000, false);
+    returning.snapshot.details.lanes.as_mut().unwrap()[0]
+        .instance
+        .as_mut()
+        .unwrap()
+        .view += 1;
+    app.record(returning, start + Duration::from_secs(18));
+    let line = format_headless_line(&app);
+    assert!(line.contains("3 signers observed / 3 needed"));
+    assert!(line.contains("2 signers observed / 3 needed · rounds differ"));
+    assert!(!line.contains("below threshold"));
+    for index in 0..4 {
+        app.record(signed(index, 19000, false), start + Duration::from_secs(19));
+    }
+    let line = format_headless_line(&app);
+    assert!(line.contains("At tip 4/4   Attention 0"));
+    assert_eq!(line.matches("4 signers observed / 3 needed").count(), 5);
+    assert!(!line.contains("rounds differ"));
+}
+
+#[test]
+fn full_outage_hides_current_quorum_and_restores_only_fresh_signers() {
+    let mut app = live(4);
+    app.committee_size = Some(4);
+    let start = app.started;
+    for index in 0..4 {
+        app.record(signed_sample(index, 7, 1), start);
+    }
+    for index in (0..4).rev() {
+        app.record(signed_outage(index), start + Duration::from_secs(1));
+        assert_eq!(
+            format_headless_line(&app).contains("All peers down"),
+            index == 0
+        );
+    }
+    let line = format_headless_line(&app);
+    assert!(
+        line.contains("Tip —   Fresh 0/4   At tip —   Attention 4"),
+        "{line}"
+    );
+    assert!(line.contains("All peers down · quorum unknown · lane reads unavailable"));
+    assert_eq!(line.matches("last height 7").count(), 4);
+    assert_eq!(line.matches("DOWN height — lag —").count(), 4);
+    for invalid in [" observed /", "Sumeragi lanes", "below threshold", "Round "] {
+        assert!(!line.contains(invalid), "{line}");
+    }
+    for page in Page::ALL {
+        app.page = page;
+        for width in [35, 60, 80, 126] {
+            let display = screen(&app, width, 12).0;
+            let tabs = display.lines().nth(1).unwrap();
+            assert!(
+                tabs.contains("[4]") && tabs.contains("All peers down"),
+                "{display}"
+            );
+        }
+    }
+    for index in 0..4 {
+        app.record(
+            signed_sample(index, 7, 9000),
+            start + Duration::from_secs(9),
+        );
+        let line = format_headless_line(&app);
+        assert!(!line.contains("All peers down"));
+        assert!(line.contains(&format!("Fresh {}/4", index + 1)));
+        assert_eq!(line.matches("Sumeragi lanes 1").count(), index + 1);
+        assert_eq!(line.matches("last height 7").count(), 3 - index);
+        assert_eq!(line.contains("below threshold"), index < 2);
+        assert!(app.peers[index].assessment.tps.is_none());
+    }
+
+    // An expired sample also has no current tip, but is not a transport failure.
+    app.now = start + Duration::from_secs(15);
+    app.refresh_health();
+    assert!(
+        app.peers
+            .iter()
+            .all(|peer| peer.health == PeerHealth::Stale)
+    );
+    assert!(!format_headless_line(&app).contains("All peers down"));
+}
+
+#[test]
+fn cold_start_requires_transport_failures_on_every_peer_to_report_an_outage() {
+    let mut cold = live(4);
+    for index in 0..3 {
+        cold.update_peer(signed_outage(index));
+    }
+    assert!(!format_headless_line(&cold).contains("All peers down"));
+    let mut reachable = signed_outage(3);
+    reachable.snapshot.details.responded = true;
+    cold.update_peer(reachable);
+    assert!(!format_headless_line(&cold).contains("All peers down"));
+    cold.update_peer(signed_outage(3));
+    let line = format_headless_line(&cold);
+    assert!(line.contains("All peers down") && !line.contains("last height"));
+}
+
+#[test]
+fn isolated_signer_remains_visible_on_every_page_during_recovery() {
+    let mut app = live(4);
+    for index in 0..4 {
+        app.update_peer(signed_sample(index, 7, 0));
+    }
+    // Leave the final endpoint up. The selected peer is offline.
+    for index in 0..3 {
+        app.update_peer(signed_outage(index));
+    }
+    let line = format_headless_line(&app);
+    assert!(
+        line.contains("1 signer observed / threshold unknown"),
+        "{line}"
+    );
+    let alone = "1 signer observed / 3 needed · below threshold";
+    assert_eq!(line.matches(alone).count(), 1);
+    assert!(screen(&app, 60, 12).0.contains("Fresh 1/4"));
+    app.committee_size = Some(4);
+    let line = format_headless_line(&app);
+    assert!(line.contains("Fresh 1/4   At tip 1/4"));
+    assert_eq!(line.matches("DOWN height").count(), 3);
+    assert_eq!(line.matches(alone).count(), 2);
+    for page in Page::ALL {
+        app.page = page;
+        for width in [35, 58, 60, 72, 79, 80] {
+            let display = screen(&app, width, 12).0;
+            assert!(
+                display.lines().next().unwrap().contains("Fresh 1/4"),
+                "{display}"
+            );
+            let tabs = display.lines().nth(1).unwrap();
+            assert!(
+                tabs.contains("[4]") && tabs.contains("Below threshold"),
+                "{display}"
+            );
+        }
+    }
+    for index in 0..3 {
+        app.update_peer(signed_sample(index, 7, 0));
+        let line = format_headless_line(&app);
+        assert_eq!(line.contains("below threshold"), index == 0, "{line}");
+        assert_eq!(
+            line.matches(&format!("{} signers observed / 3 needed", index + 2))
+                .count(),
+            index + 3
+        );
+    }
+}
+
+#[test]
+fn reconnect_waits_once_for_restored_lane_drivers_after_a_transport_outage() {
+    let mut app = live(1);
+    let start = app.started;
+    let mut observe = |mut snapshot: PeerSnapshot, ms| {
+        if let Some(status) = &mut snapshot.status {
+            status.observed_at_ms = ms;
+        }
+        app.record(
+            PeerUpdate { index: 0, snapshot },
+            start + Duration::from_millis(ms),
+        );
+        (app.peers[0].health, format_headless_line(&app))
+    };
+    let mut running = sample(5, 0);
+    running.details = consensus::demo(1, 4, running.status.as_ref().unwrap());
+    running.details.signed = true;
+    running.details.lanes.as_mut().unwrap()[0].active_from = 4;
+    assert_eq!(observe(running.clone(), 0).0, PeerHealth::Healthy);
+    let down = PeerSnapshot {
+        notices: vec![PeerNotice {
+            kind: NoticeKind::StatusFetchFailed,
+            level: NoticeLevel::Critical,
+            message: "connection failed".into(),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(observe(down.clone(), 1000).0, PeerHealth::Offline);
+    let mut partial = running.clone();
+    partial.details.lanes = None;
+    partial.details.lanes_error = Some("503 Service Unavailable".into());
+    assert_eq!(observe(partial.clone(), 95000).0, PeerHealth::Degraded);
+    let mut restored = running.clone();
+    restored.details.lanes.as_mut().unwrap()[0].instance = None;
+    restored.details.global.as_mut().unwrap().committed_height = 7;
+    let (health, line) = observe(restored.clone(), 96000);
+    assert_eq!(health, PeerHealth::Healthy);
+    assert!(line.contains("Waiting for instance") && !line.contains("No local instance"));
+    assert_eq!(observe(partial.clone(), 97000).0, PeerHealth::Degraded);
+    restored.details.global.as_mut().unwrap().applied_height = 7;
+    assert_eq!(observe(restored.clone(), 100999).0, PeerHealth::Healthy);
+    let (health, line) = observe(restored.clone(), 101000);
+    assert_eq!(health, PeerHealth::Degraded);
+    assert!(line.contains("No local instance"));
+    // A second real outage starts a new wait, independent of the old one.
+    assert_eq!(observe(down, 105000).0, PeerHealth::Offline);
+    assert_eq!(observe(restored.clone(), 120000).0, PeerHealth::Healthy);
+    assert_eq!(observe(restored.clone(), 124999).0, PeerHealth::Healthy);
+    assert_eq!(observe(restored.clone(), 125000).0, PeerHealth::Degraded);
+    assert_eq!(observe(running, 126000).0, PeerHealth::Healthy);
+    // A signed endpoint error without a transport outage grants no new window.
+    observe(partial, 127000);
+    assert_eq!(observe(restored, 128000).0, PeerHealth::Degraded);
 }
 
 #[test]
@@ -403,7 +735,9 @@ fn headless_signer_comparison_is_independent_of_peer_order() {
         });
         let line = format_headless_line(&app);
         assert!(line.contains("conflicting leaders"));
-        assert!(!line.contains("signers observed"));
+        let (global, peers) = line.split_once(" | ").unwrap();
+        assert!(!global.contains(" observed /"));
+        assert!(peers.contains("4 signers observed / 3 needed"));
     }
 }
 
@@ -474,6 +808,49 @@ fn replicated_observations_do_not_multiply_ledger_counters() {
 }
 
 #[test]
+fn simultaneous_restarts_emit_all_pending_events_once_after_a_successful_write() {
+    let mut app = live(4);
+    let start = app.started;
+    for index in 0..4 {
+        app.record(signed_sample(index, 7, 1), start);
+    }
+    write_headless_frame(&mut app, io::sink()).unwrap();
+    for index in 0..4 {
+        app.record(signed_outage(index), start + Duration::from_secs(1));
+    }
+    write_headless_frame(&mut app, io::sink()).unwrap();
+    let order = [2, 0, 3, 1];
+    for index in order {
+        app.record(
+            signed_sample(index, 7, 9000),
+            start + Duration::from_secs(9),
+        );
+    }
+    // Rendering the terminal or failing to write a complete frame must leave
+    // the four recovery notices available to the next successful write.
+    screen(&app, 126, 34);
+    assert!(write_headless_frame(&mut app, &mut [0_u8; 8][..]).is_err());
+    let mut output = Vec::new();
+    write_headless_frame(&mut app, &mut output).unwrap();
+    write_headless_frame(&mut app, &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let mut frames = text.lines();
+    let first = frames.next().unwrap();
+    let events: Vec<_> = first.split(" | ").skip(5).collect();
+    assert_eq!(events.len(), 4, "{text}");
+    for (event, index) in events.iter().zip(order) {
+        let peer = app.peers[index].display_name();
+        assert!(
+            event.ends_with(&format!("{peer}: telemetry restored after 8s")),
+            "{event}"
+        );
+    }
+    let quiet = frames.next().unwrap();
+    assert!(quiet.contains("Fresh 4/4") && !quiet.contains("telemetry restored"));
+    assert!(frames.next().is_none());
+}
+
+#[test]
 fn a_capability_notice_does_not_replace_headless_recovery() {
     let mut app = live(1);
     let start = app.started;
@@ -507,7 +884,14 @@ fn a_capability_notice_does_not_replace_headless_recovery() {
             },
             start + Duration::from_secs(seconds),
         );
-        assert!(format_headless_line(&app).contains("telemetry restored after 1s"));
+        let mut frame = Vec::new();
+        write_headless_frame(&mut app, &mut frame).unwrap();
+        let line = String::from_utf8(frame).unwrap();
+        assert_eq!(
+            line.contains("telemetry restored after 1s"),
+            seconds == 1,
+            "{line}"
+        );
     }
 }
 
@@ -706,7 +1090,7 @@ fn fee_scale_and_chart_tail_preserve_missing_data() {
     assert_eq!(app.peers[0].gas.len(), 180);
     let (text, _) = screen(&app, 80, 32);
     assert!(text.contains("now 500  min 1  max 500"), "{text}");
-    assert!(text.lines().any(|line| line.ends_with("·█│")), "{text}");
+    assert!(text.lines().any(|line| line.ends_with("·█║")), "{text}");
 }
 
 #[test]

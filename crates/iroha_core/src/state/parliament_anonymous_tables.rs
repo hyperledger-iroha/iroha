@@ -397,6 +397,19 @@ pub(crate) fn validate_cut(
         attempt
             .validate_restored_height_v1(height)
             .map_err(|error| Invalid(format!("anonymous Parliament attempt {id:?}: {error}")))?;
+        if let ProposalKind::EconomicMandate(proposal) = attempt.proposal() {
+            crate::governance::economic_authority::validate_retained(
+                cut, network_id, attempt, proposal,
+            )
+            .map_err(|error| match error {
+                crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                    AnonymousTablesRestoreError::Authority(original)
+                }
+                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                    Invalid(format!("economic attempt {id:?}: {error}"))
+                }
+            })?;
+        }
         if attempt.purpose().is_production() {
             if !crate::governance::parliament_anonymous::supports_production_effect(
                 attempt.proposal(),

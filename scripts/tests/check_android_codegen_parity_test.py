@@ -292,6 +292,56 @@ def test_isolated_replays_have_identical_logical_summaries(tmp_path: Path) -> No
     )
 
 
+@pytest.mark.parametrize("block", ["instruction_manifest", "builder_index"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("sha256", "omit"),
+        ("sha256", None),
+        ("entry_count", "omit"),
+        ("entry_count", None),
+        ("entry_count", True),
+        ("entry_count", 1.0),
+    ],
+)
+def test_incomplete_parity_expectations_never_pass(
+    tmp_path: Path, block: str, field: str, value: object
+) -> None:
+    """Both descriptors require a digest and an integer count, even for one entry."""
+    status, _, manifest, metadata = _run_isolated_replay(tmp_path)
+    assert status == 0
+    expected = json.loads(metadata.read_text(encoding="utf-8"))
+    if value == "omit":
+        del expected[block][field]
+    else:
+        expected[block][field] = value
+    metadata.write_text(json.dumps(expected), encoding="utf-8")
+
+    status, summary, _, _ = _run_recheck(manifest, metadata, tmp_path)
+    assert status == 1
+    assert summary["status"] == "error"
+    assert len(summary["errors"]) == 1
+    assert f"{block} {field} mismatch" in summary["errors"][0]
+
+
+@pytest.mark.parametrize("malformed", ["[]", "null", '{"entry_count": 1, "entry_count": 2}'])
+def test_parity_input_requires_one_unambiguous_object(tmp_path: Path, malformed: str) -> None:
+    path = tmp_path / "descriptor.json"
+    path.write_text(malformed, encoding="utf-8")
+    with pytest.raises(ValueError, match="descriptor.json"):
+        MODULE._load_json(path)
+
+
+@pytest.mark.parametrize("block", ["instruction_manifest", "builder_index"])
+def test_metadata_requires_object_blocks(tmp_path: Path, block: str) -> None:
+    path = tmp_path / "metadata.json"
+    payload = {"instruction_manifest": {}, "builder_index": {}}
+    payload[block] = None
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match=block):
+        MODULE._load_metadata(path)
+
+
 def _run_recheck(manifest: Path, metadata: Path, root: Path) -> tuple[int, dict, Path, Path]:
     summary_path = root / "stage" / "recheck.json"
     codegen_root = root / "stage" / "codegen"

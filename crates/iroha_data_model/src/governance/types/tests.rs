@@ -552,6 +552,7 @@ fn governance_types_encode() {
         ProposalKind::ContractEmergencyHold(_) => {
             panic!("unexpected contract emergency-hold proposal")
         }
+        ProposalKind::EconomicMandate(_) => panic!("unexpected economic proposal"),
         ProposalKind::GlobalDataTriggerPermissionGovernance(_) => {
             panic!("unexpected global data-trigger permission proposal")
         }
@@ -782,6 +783,7 @@ fn runtime_upgrade_proposal_roundtrip() {
         ProposalKind::ContractEmergencyHold(_) => {
             panic!("unexpected contract emergency-hold proposal")
         }
+        ProposalKind::EconomicMandate(_) => panic!("unexpected economic proposal"),
         ProposalKind::GlobalDataTriggerPermissionGovernance(_) => {
             panic!("unexpected global data-trigger permission proposal")
         }

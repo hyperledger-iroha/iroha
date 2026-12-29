@@ -37,7 +37,7 @@ const CREDIT_WINDOW: usize = 8;
 #[derive(Debug)]
 pub(super) struct SourcePartition {
     pub(super) geometry: [u8; 32],
-    counts: [Arc<SharedByteBudget>; CLASS_COUNT],
+    counts: [Arc<Partition>; CLASS_COUNT],
     control_cells: Arc<SharedByteBudget>,
     _cells: SharedByteLease,
     fallback: [Arc<SharedByteBudget>; CLASS_COUNT],
@@ -55,7 +55,7 @@ pub struct Pool {
     /// Combined optional Low charges per source. Even if all sources hold
     /// their full advances, a maximum ordinary Low frame still fits.
     advance_charge: usize,
-    class_bytes: [Arc<SharedByteBudget>; CLASS_COUNT],
+    class_bytes: [Arc<Partition>; CLASS_COUNT],
     counts: [usize; CLASS_COUNT],
     fallback: [usize; CLASS_COUNT],
     changed: Notify,
@@ -228,8 +228,7 @@ impl Pool {
             }
             return Ok(pool);
         }
-        let class_bytes =
-            byte_caps.map(|n| SharedByteBudget::new(n, 0).expect("validated nonzero sublimit"));
+        let class_bytes = byte_caps.map(Partition::new);
         let pool = Arc::new(Self {
             frames,
             dispatch,
@@ -278,9 +277,7 @@ impl Pool {
                 .ok_or(Error::Format)?;
             Ok(SourcePartition {
                 geometry: self.geometry,
-                counts: self
-                    .counts
-                    .map(|n| SharedByteBudget::new(n, 0).expect("nonzero count partition")),
+                counts: self.counts.map(Partition::new),
                 control_cells: SharedByteBudget::new(CONTROL_BYTES, 0)
                     .expect("fixed control partition"),
                 _cells: cells,
@@ -320,7 +317,7 @@ pub(super) struct BoundSource {
 
 impl BoundSource {
     /// All optional records in a complete four-record run have identical
-    /// charges. Take each shared budget lock once, then distribute ownership.
+    /// charges. Reserve each resource once, then distribute ownership.
     /// The mandatory head has already passed the frame and class checks.
     fn run_successors(&self, size: usize) -> Option<[Reservation; record::GOSSIP_RUN - 1]> {
         let class = Class::Low;
@@ -331,8 +328,8 @@ impl BoundSource {
         let charge = size.checked_add(ENVELOPE_BYTES)?;
         let total = charge.checked_mul(record::GOSSIP_RUN - 1)?;
         let credits = self.credits.try_low_successors()?;
-        let mut counts = self.partition.counts[i].try_reserve(credits.len(), false)?;
-        let mut class_bytes = self.pool.class_bytes[i].try_reserve(total, false)?;
+        let mut counts = self.partition.counts[i].try_reserve(credits.len())?;
+        let mut class_bytes = self.pool.class_bytes[i].try_reserve(total)?;
         let mut source = self.pool.frames.low.try_reserve(total, false)?;
         let mut scratch = self
             .pool
@@ -374,8 +371,8 @@ impl BoundSource {
         let mut split_one = |credit| {
             make(
                 credit,
-                split(&mut counts, 1),
-                split(&mut class_bytes, charge),
+                counts.split(1),
+                class_bytes.split(charge),
                 split(&mut source, charge),
                 split(&mut scratch, charge),
                 split(&mut dispatch, charge),
@@ -394,7 +391,7 @@ impl BoundSource {
             return None;
         }
         let bytes = plaintext.checked_add(ENVELOPE_BYTES)?;
-        let count = self.partition.counts[i].try_reserve(1, false)?;
+        let count = self.partition.counts[i].try_reserve(1)?;
         let credit = self.credits.try_receive_count(class)?;
         let high = !class.is_low();
         let (primary, scratch, dispatch) = if high {
@@ -414,7 +411,7 @@ impl BoundSource {
         // the separate PeerId corridor. No global class or scratch prerequisite
         // is retained by the fallback path.
         let primary = (|| {
-            let class_bytes = self.pool.class_bytes[i].try_reserve(bytes, false)?;
+            let class_bytes = self.pool.class_bytes[i].try_reserve(bytes)?;
             Some((
                 class_bytes,
                 primary.try_reserve(bytes, false)?,
@@ -475,7 +472,7 @@ pub(super) struct GrantRetention {
     // try_receive_count keeps the registry owner alive. That owner retains
     // the installed partition across tenures, including its control cells.
     _credit: AuthenticatedSourceCreditGuard,
-    _count: SharedByteLease,
+    _count: Charge,
     #[cfg_attr(
         not(test),
         expect(
@@ -483,7 +480,7 @@ pub(super) struct GrantRetention {
             reason = "class custody is released only when the retained grant drops"
         )
     )]
-    class_bytes: Option<SharedByteLease>,
+    class_bytes: Option<Charge>,
     _source: SharedByteLease,
     _private: Option<SharedByteLease>,
     _dispatch: SharedByteLease,

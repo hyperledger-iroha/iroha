@@ -27,6 +27,7 @@ use crate::execution_attempt::ExecutionAttemptError;
 use crate::governance::parliament_anonymous::supports_production_effect;
 use iroha_data_model::governance::types::ProposalKind;
 
+mod economics;
 mod sccp;
 
 /// The same eligibility for the keeper, the segment snapshot and the live recheck.
@@ -233,6 +234,7 @@ fn with_prepared<'state, R>(
     enum Effect<'a> {
         Runtime(&'a iroha_data_model::governance::types::RuntimeUpgradeProposal),
         Sccp(sccp::Authenticated<'a>),
+        Economic(economics::Authenticated<'a>),
     }
     let (head, effect) = match attempt.proposal() {
         ProposalKind::RuntimeUpgrade(proposal) => (
@@ -247,6 +249,16 @@ fn with_prepared<'state, R>(
                     &tx,
                 ),
                 Effect::Sccp(effect),
+            )
+        }
+        ProposalKind::EconomicMandate(_) => {
+            let effect = economics::authenticate(&tx, &attempt, id, at)?;
+            (
+                crate::smartcontracts::isi::world::isi::parliament_expected_head_v1(
+                    attempt.proposal(),
+                    &tx,
+                ),
+                Effect::Economic(effect),
             )
         }
         _ => return Err(PassError::World("no G3 owner for this proposal kind")),
@@ -265,6 +277,7 @@ fn with_prepared<'state, R>(
                 crate::runtime::change_set::anonymous::enact(&mut tx, proposal)
             }
             Effect::Sccp(approved) => approved.enact(&mut tx)?,
+            Effect::Economic(approved) => approved.enact(&mut tx)?,
         };
         match result {
             Ok(()) => attempt.mark_enacted(id, at)?,

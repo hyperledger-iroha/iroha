@@ -85,6 +85,13 @@ application delivery. Failed tags fence the reader; they cannot release an
 unspent grant early. Every transferred guard remains with subscriber and final
 consumer work, including retained gossip and supervised proxy work.
 
+The sender moves each payload with one admission lease through refusal,
+flush or cancellation. Synchronous limits on post bytes, writer bytes,
+source counts and receive class bytes use checked atomic reservations.
+Splitting a group transfers the charge without making capacity available.
+Physical byte pools retain their waiter queues and safety reserves. A grant
+release wakes blocked readers only after returning its count and byte charges.
+
 Each direction admits up to eight outstanding Requests per semantic class.
 Sequence numbers start at one, increase without gaps and stop before `u64::MAX`.
 At peer admission the sender counts the canonical payload once. For ordinary
@@ -164,9 +171,10 @@ The hint does not estimate available bandwidth. No extra probe is sent.
 The receiver checks the entire negotiated range independently.
 
 The sender samples four 1 KiB regions of the canonical frame. A 256-slot
-zero-initialized table counts repeats of 32-bit words. At least 32 matches
-trigger a compression attempt at the selected level. A failed estimate or insufficient
-savings leaves the original bytes intact. The estimate only saves CPU.
+zero-initialized table counts repeats of 32-bit words in order. The sender
+checks the count every eight words. Since the count only increases, the
+threshold stays at 32 matches for a compression attempt. A failed estimate
+or insufficient savings leaves the original bytes intact.
 Every receiver checks the actual bound independently.
 
 The Request, Grant, charged-byte window, Topic cap and all retention leases

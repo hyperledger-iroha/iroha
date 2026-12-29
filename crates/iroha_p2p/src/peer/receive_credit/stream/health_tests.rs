@@ -319,7 +319,7 @@ async fn one_writer_partition_serves_a_window_in_order_and_acks_only_after_flush
     let mut allocation = None;
     for (n, header) in requests.iter().enumerate() {
         let charge = 2 * usize::try_from(header.plaintext).unwrap() + ENVELOPE_BYTES;
-        assert_eq!(used(&f.stream.send_bytes[i]), charge);
+        assert_eq!(f.stream.send_bytes[i].retained_total(), charge);
         let Body::Prepared(record, _) = &f.stream.queued[i][0].body else {
             panic!("queue head should own the writer partition");
         };
@@ -354,7 +354,7 @@ async fn one_writer_partition_serves_a_window_in_order_and_acks_only_after_flush
             expected
         );
     }
-    assert_eq!(used(&f.stream.send_bytes[i]), 0);
+    assert_eq!(f.stream.send_bytes[i].retained_total(), 0);
     assert_eq!(used(&pool.frames.high), 0);
     assert!(f.stream.can_enqueue(class));
 }
@@ -839,13 +839,15 @@ async fn isolated_run_reuses_one_charged_raw_record_until_the_last_flush() {
         let mut link = GossipLink::started(grants).await;
         let storage = link.sender.advance_storage.as_ref().unwrap();
         let ptr = storage.record.as_ptr();
-        let charge = storage.lease.bytes;
+        let (next, _) = link.sender.advance.as_ref().unwrap();
+        let charge = 2 * usize::try_from(next.plaintext).unwrap() + ENVELOPE_BYTES;
+        assert!(storage.lease.matches(&link.sender.send_bytes[low], charge));
         for n in 1..grants {
             let idle = link.sender.advance_storage.as_ref().unwrap();
             assert_eq!(idle.record.as_ptr(), ptr);
             assert!(idle.record.is_empty());
             assert_eq!(idle.spare_raw.capacity(), 0);
-            assert_eq!(used(&link.sender.send_bytes[low]), charge);
+            assert_eq!(link.sender.send_bytes[low].retained_total(), charge);
             let value = Gossip::Public(3 + u8::try_from(n).unwrap());
             let ack = link.enqueue(value);
             assert!(link.sender.advance_storage.is_none());
@@ -853,12 +855,12 @@ async fn isolated_run_reuses_one_charged_raw_record_until_the_last_flush() {
                 panic!("an isolated successor must have a prepared record");
             };
             assert_eq!(record.bytes().as_ptr(), ptr);
-            assert_eq!(lease.bytes, charge);
-            assert_eq!(used(&link.sender.send_bytes[low]), charge);
+            assert!(lease.matches(&link.sender.send_bytes[low], charge));
+            assert_eq!(link.sender.send_bytes[low].retained_total(), charge);
             link.data(value, ack).await;
         }
         assert!(link.sender.advance_storage.is_none());
-        assert_eq!(used(&link.sender.send_bytes[low]), 0);
+        assert_eq!(link.sender.send_bytes[low].retained_total(), 0);
     }
 }
 
@@ -1039,7 +1041,7 @@ async fn unused_advance_returns_before_ping_without_spending_the_sequence() {
     link.sender.request_ping().unwrap();
     assert_eq!(step(&mut link.sender).await, None);
     assert!(link.sender.advance_storage.is_none());
-    assert_eq!(used(&link.sender.send_bytes[i]), 0);
+    assert_eq!(link.sender.send_bytes[i].retained_total(), 0);
     assert_eq!(step(&mut link.receiver).await, None);
     assert!(link.receiver.pong.is_none());
     assert_eq!(link.receiver.ledger.granted[i], 0);
@@ -1357,11 +1359,11 @@ async fn large_isolated_runs_bound_idle_storage_by_allocation_and_never_send_tai
                 assert!((1..=MEDIUM_LOW_MIN).contains(&storage.record.capacity()));
                 assert_eq!(storage.spare_raw.capacity(), 0);
                 assert_eq!(
-                    used(&link.sender.send_bytes[low]),
+                    link.sender.send_bytes[low].retained_total(),
                     2 * length + ENVELOPE_BYTES
                 );
             } else {
-                assert_eq!(used(&link.sender.send_bytes[low]), 0);
+                assert_eq!(link.sender.send_bytes[low].retained_total(), 0);
                 assert!(link.sender.advance_storage.is_none());
             }
             assert!(link.sender.pending_tail.is_none());
@@ -1407,11 +1409,11 @@ async fn a_funded_advance_reuses_only_the_bounded_compressed_wire_buffer() {
             panic!("a funded successor should be prepared");
         };
         assert_eq!(record.bytes().as_ptr(), ptr);
-        assert_eq!(lease.bytes, 2 * length + ENVELOPE_BYTES);
+        assert!(lease.matches(&link.sender.send_bytes[low], 2 * length + ENVELOPE_BYTES));
         link.data(value.clone(), ack).await;
     }
     assert!(link.sender.advance_storage.is_none());
-    assert_eq!(used(&link.sender.send_bytes[low]), 0);
+    assert_eq!(link.sender.send_bytes[low].retained_total(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1425,12 +1427,12 @@ async fn mismatched_post_releases_the_compressed_advance_charge() {
     let ack = link.request(value.clone(), Kind::Request).await;
     assert!(link.sender.advance_storage.is_none());
     assert_eq!(
-        used(&link.sender.send_bytes[low]),
+        link.sender.send_bytes[low].retained_total(),
         2 * shorter + ENVELOPE_BYTES
     );
     link.grant(1).await;
     link.data(value, ack).await;
-    assert_eq!(used(&link.sender.send_bytes[low]), 0);
+    assert_eq!(link.sender.send_bytes[low].retained_total(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1455,21 +1457,21 @@ async fn bulk_compression_keeps_both_buffers_for_a_successor_arriving_during_the
 
         let second = LargeGossip(vec![2; first.0.len()]);
         let next_ack = link.enqueue(second.clone());
-        assert_eq!(used(&link.sender.send_bytes[low]), charge);
+        assert_eq!(link.sender.send_bytes[low].retained_total(), charge);
         link.data(first, ack).await;
         let Body::Prepared(record, _) = &link.sender.queued[low][0].body else {
             panic!("the successor must be prepared only after flush");
         };
         assert_eq!(record.spare_raw.as_ptr(), raw);
         assert_eq!(record.bytes().as_ptr(), packed);
-        assert_eq!(used(&link.sender.send_bytes[low]), charge);
+        assert_eq!(link.sender.send_bytes[low].retained_total(), charge);
         assert_eq!(step(&mut link.sender).await, None);
         assert_eq!(step(&mut link.receiver).await, None);
         link.grant(1).await;
         link.data(second, next_ack).await;
         assert!(link.sender.writing.is_none());
         assert!(link.sender.advance_storage.is_none());
-        assert_eq!(used(&link.sender.send_bytes[low]), 0);
+        assert_eq!(link.sender.send_bytes[low].retained_total(), 0);
     }
 }
 
@@ -1552,14 +1554,14 @@ async fn compressed_successors_reuse_storage_only_with_the_matching_charge() {
     link.sender.cursor = REQUEST_RANKS[low].trailing_zeros() as usize + 1;
     link.data(second, next_ack).await;
     assert_eq!(
-        used(&link.sender.send_bytes[low]),
+        link.sender.send_bytes[low].retained_total(),
         2 * length + ENVELOPE_BYTES
     );
     assert_eq!(step(&mut link.sender).await, None);
     assert_eq!(step(&mut link.receiver).await, None);
     link.grant(1).await;
     link.data(third, last_ack).await;
-    assert_eq!(used(&link.sender.send_bytes[low]), 0);
+    assert_eq!(link.sender.send_bytes[low].retained_total(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1660,7 +1662,7 @@ async fn compressed_queue_reuses_both_buffers_until_raw_fallback_or_resize() {
         link.sender.schedule(false).unwrap();
         let write = link.sender.writing.as_ref().unwrap();
         let charge = 2 * length + ENVELOPE_BYTES;
-        assert_eq!(used(&link.sender.send_bytes[low]), charge);
+        assert_eq!(link.sender.send_bytes[low].retained_total(), charge);
         assert!(write.record.capacity() + write.spare_raw.capacity() <= charge);
         assert!(write.spare_raw.is_empty());
         if i < 3 {
@@ -1684,7 +1686,7 @@ async fn compressed_queue_reuses_both_buffers_until_raw_fallback_or_resize() {
         link.data(payload, ack).await;
     }
     assert!(link.sender.writing.is_none());
-    assert_eq!(used(&link.sender.send_bytes[low]), 0);
+    assert_eq!(link.sender.send_bytes[low].retained_total(), 0);
 }
 
 #[tokio::test(start_paused = true)]

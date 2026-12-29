@@ -658,4 +658,185 @@ theorem restaged_return (earlier body : List Event) (peak : Nat) (costs : List N
     have bill : limit - (v - 280 - paid.sum) = limit - v + 280 + paid.sum := by omega
     simp [TraceBudget.publish, stop, project, bill]
 
+/-! A single path may interleave ordinary debits, formula-18 rows and queues
+that reserve the remaining gas. Assume the same decoded requests, measured
+charges and healthy dispatch as above. Ordinary debits have no other effects.
+All arithmetic in the funding calculation is unbounded. A threshold above
+the machine ceiling cannot be reached by saturating a signed limit. -/
+namespace Mixed
+
+inductive Action where
+  | plain (amount : Nat)
+  | fixed (call : Call)
+  | dynamic (call : NativeGas.Dynamic)
+
+def encode : Action → Event
+  | .plain n => .debit n false
+  | .fixed c => event c
+  | .dynamic c => dynamicEvent c
+
+/-- The successful debit includes exactly one opcode for each dispatch. -/
+def charge : Action → Nat
+  | .plain n => n
+  | .fixed c => 5 + (prices c).sum
+  | .dynamic c => 5 + measured c
+
+/-- Gas needed at entry, including the opcode. A dynamic queue also has
+to pass the floor before it can test its measured price. -/
+def demand : Action → Nat
+  | .plain n => n
+  | .fixed c => 5 + quote c
+  | .dynamic c => 5 + max (minimum (dynamicFloor c)) (measured c)
+
+/-- No amount of gas can make a decoded empty batch succeed. -/
+def allowed : Action → Bool
+  | .dynamic c => !emptyBatch c
+  | _ => true
+
+/-- Balance left by a failed action. Before the preparation floor, only
+an affordable opcode is charged. An entered dynamic failure keeps it all. -/
+def unspent (v : Nat) : Action → Nat
+  | .plain _ => v
+  | .fixed _ => if v < 5 then v else v - 5
+  | .dynamic c =>
+    if v < 5 then v else if v - 5 < minimum (dynamicFloor c) then v - 5 else 0
+
+theorem covered (a : Action) : charge a ≤ demand a := by
+  cases a with
+  | plain n => exact Nat.le_refl _
+  | fixed c => exact Nat.add_le_add_left (covers c).1 _
+  | dynamic c => exact Nat.add_le_add_left (Nat.le_max_right _ _) _
+
+theorem step_exact (a : Action) (inside : v ≤ limit) (valid : limit ≤ ceiling) :
+    step limit v (encode a) = some (
+      if allowed a ∧ demand a ≤ v then ⟨v - charge a, .success⟩
+      else ⟨unspent v a, .trap⟩) := by
+  cases a with
+  | plain n =>
+    simp only [encode, step, allowed, demand, charge, unspent]
+    split <;> simp_all <;> omega
+  | fixed c =>
+    simp only [encode, allowed, demand, charge, unspent, true_and]
+    split
+    · rw [funded _ inside valid (by assumption), Nat.sub_add_eq]
+    · exact unfunded c _ (by omega)
+  | dynamic c =>
+    simp only [encode, dynamic_step c inside valid, allowed, demand, charge, unspent,
+      (preflight_exact c (show v - 5 ≤ limit by omega) valid).1, Nat.sub_add_eq]
+    by_cases low : v < 5
+    · simp [low, show ¬5 + max (minimum (dynamicFloor c)) (measured c) ≤ v by omega]
+    by_cases floor : v - 5 < minimum (dynamicFloor c)
+    · simp [low, floor, show ¬5 + max (minimum (dynamicFloor c)) (measured c) ≤ v by omega]
+    by_cases short : v - 5 < measured c
+    · simp [low, floor, short, show ¬5 + max (minimum (dynamicFloor c)) (measured c) ≤ v by omega,
+        Nat.sub_eq_zero_of_le (Nat.le_of_lt short)]
+    cases emptyBatch c <;>
+      simp [low, floor, short, show 5 + max (minimum (dynamicFloor c)) (measured c) ≤ v by omega]
+
+def peak : List Action → Nat
+  | [] => 0
+  | a :: as => max (demand a) (charge a + peak as)
+
+def debit (actions : List Action) : Nat := (actions.map charge).sum
+
+theorem debit_le (actions : List Action) : debit actions ≤ peak actions := by
+  induction actions with
+  | nil => simp [peak, debit]
+  | cons a as ih =>
+    simp only [debit, List.map_cons, List.sum_cons, peak] at *
+    omega
+
+/-- Success is equivalent to a well-formed path and sufficient initial
+funding. Only the actual charge carries to the next event. -/
+theorem success_iff (actions : List Action) (inside : v ≤ limit) (valid : limit ≤ ceiling) :
+    trace limit (actions.map encode) v = some ⟨rest, .success⟩ ↔
+      actions.all allowed ∧ peak actions ≤ v ∧ rest + debit actions = v := by
+  induction actions generalizing v with
+  | nil => simp [trace, peak, debit, eq_comm]
+  | cons a as ih =>
+    simp only [List.map_cons, trace, step_exact a inside valid, List.all_cons,
+      Bool.and_eq_true, peak, debit, List.sum_cons]
+    by_cases fits : allowed a ∧ demand a ≤ v
+    · have paid := covered a
+      rw [if_pos fits]
+      simp only [fits.1, true_and, ↓reduceIte]
+      rw [ih (by omega)]
+      apply and_congr_right
+      intro _
+      simp only [debit]
+      omega
+    rw [if_neg fits]
+    have impossible : ¬((allowed a ∧ as.all allowed) ∧
+        max (demand a) (charge a + peak as) ≤ v ∧
+        rest + (charge a + (as.map charge).sum) = v) := by
+      rintro ⟨⟨ok, _⟩, enough, _⟩
+      exact fits ⟨ok, by omega⟩
+    simp only [impossible]
+    simp
+
+/-- Any path rejected by the funding or request checks has a funded prefix
+and a first failing action at the exact post-refund balance. -/
+theorem first_failure (actions : List Action)
+    (fails : ¬(actions.all allowed ∧ peak actions ≤ v)) :
+    ∃ before a after, actions = before ++ a :: after ∧
+      before.all allowed ∧ peak before ≤ v ∧
+      ¬(allowed a ∧ demand a ≤ v - debit before) := by
+  induction actions generalizing v with
+  | nil => simp [peak] at fails
+  | cons a as ih =>
+    by_cases funded : allowed a ∧ demand a ≤ v
+    · have paid := covered a
+      simp only [List.all_cons, funded.1, Bool.true_and, peak] at fails
+      have tail : ¬(as.all allowed ∧ peak as ≤ v - charge a) := by
+        rintro ⟨ok, enough⟩
+        exact fails ⟨ok, by omega⟩
+      obtain ⟨before, b, after, split, ok, fits, low⟩ := ih tail
+      refine ⟨a :: before, b, after, by simp [split], by simp [funded.1, ok], ?_, ?_⟩
+      · rw [peak]
+        omega
+      · simpa [debit, Nat.sub_add_eq] using low
+    exact ⟨[], a, as, rfl, rfl, Nat.zero_le _, by simpa [debit] using funded⟩
+
+/-- At that first failure the unpaid suffix cannot affect the charge.
+An entered dynamic failure can therefore exhaust even a large balance. -/
+theorem rejection (before : List Action) (a : Action) (later : List Event)
+    (rate : Tariff) (recordGas : Nat) (fits : Bool) (tail : Tail) (valid : limit ≤ ceiling)
+    (ok : before.all allowed) (funded : peak before ≤ limit)
+    (fails : ¬(allowed a ∧ demand a ≤ limit - debit before)) :
+    TraceBudget.publish rate recordGas limit (before.map encode ++ encode a :: later)
+        false fits tail =
+      DirectBudget.rejected rate (limit - unspent (limit - debit before) a) recordGas tail := by
+  have paid := Nat.le_trans (debit_le before) funded
+  have done := (success_iff (rest := limit - debit before) before (Nat.le_refl _) valid).mpr
+    ⟨ok, funded, Nat.sub_add_cancel paid⟩
+  unfold TraceBudget.publish
+  rw [TraceBudget.append, done]
+  simp [trace, step_exact a (Nat.sub_le limit (debit before)) valid, fails, project]
+
+/-- A direct successful charge includes controller work once, after all
+native reserves have been released. -/
+theorem receipt (actions : List Action) (rate : Tariff) (recordGas : Nat) (tail : Tail)
+    (valid : limit ≤ ceiling) (ok : actions.all allowed) (fits : peak actions ≤ limit) :
+    TraceBudget.publish rate recordGas limit (actions.map encode) false true tail =
+      some (applied rate (debit actions + recordGas)) := by
+  have paid := Nat.le_trans (debit_le actions) fits
+  have done := (success_iff (rest := limit - debit actions) actions (Nat.le_refl _) valid).mpr
+    ⟨ok, fits, Nat.sub_add_cancel paid⟩
+  simp [TraceBudget.publish, done, project, Nat.sub_sub_self paid]
+
+/-- The two orders have the same net charge. After a mint for the
+current owner, its refund is available for the batch. In reverse order
+the full mint quote must still be affordable after the batch and move. -/
+theorem mixed_boundaries :
+    let mint := Action.fixed (.mintNft false)
+    let batch := Action.dynamic (.batch 1)
+    let forward := [mint, .plain 2, batch]
+    let reverse := [batch, .plain 2, mint]
+    (peak forward, debit forward, peak reverse, debit reverse,
+      allowed (.dynamic (.batch 0)), unspent 20 batch, unspent 184 batch, unspent 384 mint) =
+    (392, 392, 572, 392, false, 15, 0, 379) := by
+  rfl
+
+end Mixed
+
 end Kotodama.OracleTrace

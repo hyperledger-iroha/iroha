@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 474,
-  "covered": 474
+  "registered": 475,
+  "covered": 475
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3984,
+  "proved": 3989,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -19235,6 +19235,89 @@
    ]
   },
   {
+   "name": "iroha.governance.economics.execute.v1",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Anonymous.Economic.exec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn installed(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn current(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn validate(",
+    "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::pub(crate) fn create_economic_attempt(",
+    "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
+    "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::pub(crate) fn anonymous_pipeline_v1(",
+    "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn parliament_attempt_policy_v1(",
+    "crates/iroha_core/src/governance/parliament.rs::const MONETARY_REQUIRED_BODIES_V1:",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.Economic.ok_iff",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (env : Iroha.Isi.Governance.Anonymous.Env) (who : Iroha.AccountId) (i : Iroha.Isi.Governance.Anonymous.Economic.Input)\n  (w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State),\n  (Iroha.Isi.Governance.Anonymous.Economic.exec env who i).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Anonymous.Economic.checks env who i w → g.fst = true) ∧\n      w' =\n        { ledger := w.ledger, authz := w.authz,\n          fam := Iroha.Isi.Governance.Anonymous.created env i.request i.sequence w.fam }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.Economic.within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (env : Iroha.Isi.Governance.Anonymous.Env) (who : Iroha.AccountId)\n  (i : Iroha.Isi.Governance.Anonymous.Economic.Input),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Governance.Anonymous.Economic.exec env who i)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.Economic.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {i : Iroha.Isi.Governance.Anonymous.Economic.Input}\n  {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.Economic.exec env who i).run w = Except.ok ((), w') →\n    i.selected = true ∧\n      i.protocol who = false ∧ who ∈ i.recusals ∧ w.fam.globalRoot = true ∧ w.fam.production = true ∧ i.qualified = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.Economic.bound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {i : Iroha.Isi.Governance.Anonymous.Economic.Input}\n  {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.Economic.exec env who i).run w = Except.ok ((), w') →\n    i.createAttempt = true ∧\n      i.revision i.facility = some i.prior ∧\n        i.motionFacility = i.facility ∧\n          i.motionHash = i.mandate ∧\n            i.request.isEconomic = true ∧\n              i.request.risk = 2 ∧ i.request.pipeline = Iroha.Isi.Governance.Anonymous.Economic.pipeline",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.Anon.economic_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Anonymous.Economic.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 14)\n        Iroha.Isi.Witness.Anon.economicInput).succeeds\n    Iroha.Isi.Witness.Anon.economicWorld =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
    "name": "iroha.governance.parliament.anonymous.attempt.create.v1",
    "kind": "Governance",
    "model": "Iroha.Isi.Governance.Anonymous.CreateAttempt.exec",
@@ -19508,7 +19591,7 @@
      "id": "Iroha.Isi.Witness.Anon.runtime_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.exec Iroha.Isi.Witness.Anon.env\n        (Iroha.Isi.Witness.Anon.m 11) 77 true\n        (Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.Input.initial 9 true\n          { content := 66, operator := some (Iroha.Isi.Witness.Anon.m 11), isRuntime := true, isSccp := false,\n            jsonSafe := true, risk := 0,\n            pipeline :=\n              [Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Governance.Parliament.Body.policy] })).succeeds\n    (Iroha.Isi.Witness.Anon.mk Iroha.Isi.Witness.Anon.a0) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.exec Iroha.Isi.Witness.Anon.env\n        (Iroha.Isi.Witness.Anon.m 11) 77 true\n        (Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.Input.initial 9 true\n          { content := 66, operator := some (Iroha.Isi.Witness.Anon.m 11), isRuntime := true, isSccp := false,\n            isEconomic := false, jsonSafe := true, risk := 0,\n            pipeline :=\n              [Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Governance.Parliament.Body.policy] })).succeeds\n    (Iroha.Isi.Witness.Anon.mk Iroha.Isi.Witness.Anon.a0) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -19742,7 +19825,7 @@
      "id": "Iroha.Isi.Witness.Anon.closePhase_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.ClosePhaseEarly.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 500 0 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.rulesBody)],\n        proposalBytes := __src.proposalBytes })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.ClosePhaseEarly.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 500 0 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.rulesBody)],\n        proposalBytes := __src.proposalBytes, isEconomic := __src.isEconomic })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -19816,7 +19899,7 @@
      "id": "Iroha.Isi.Witness.Anon.closeQualification_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.CloseQualificationEarly.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := 0,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := __src.bodies, proposalBytes := __src.proposalBytes })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.CloseQualificationEarly.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := 0,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := __src.bodies, proposalBytes := __src.proposalBytes, isEconomic := __src.isEconomic })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -19890,7 +19973,7 @@
      "id": "Iroha.Isi.Witness.Anon.endorse_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.EndorsePublicFinding.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 12)\n        Iroha.Isi.Witness.Anon.aid 500 42 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.findingBody)],\n        proposalBytes := __src.proposalBytes })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.EndorsePublicFinding.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 12)\n        Iroha.Isi.Witness.Anon.aid 500 42 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.findingBody)],\n        proposalBytes := __src.proposalBytes, isEconomic := __src.isEconomic })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -20038,7 +20121,7 @@
      "id": "Iroha.Isi.Witness.Anon.absence_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.RecordAttemptAbsence.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 13)\n        Iroha.Isi.Witness.Anon.aid 500 13 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.findingBody)],\n        proposalBytes := __src.proposalBytes })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.RecordAttemptAbsence.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 13)\n        Iroha.Isi.Witness.Anon.aid 500 13 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.findingBody)],\n        proposalBytes := __src.proposalBytes, isEconomic := __src.isEconomic })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -20112,7 +20195,7 @@
      "id": "Iroha.Isi.Witness.Anon.respond_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.RecordInvitationResponse.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 7001 Iroha.Isi.Governance.Parliament.Body.rules true true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early,\n        generations := [Iroha.Isi.Witness.Anon.drawn], bodies := __src.bodies,\n        proposalBytes := __src.proposalBytes })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.RecordInvitationResponse.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 7001 Iroha.Isi.Governance.Parliament.Body.rules true true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early,\n        generations := [Iroha.Isi.Witness.Anon.drawn], bodies := __src.bodies, proposalBytes := __src.proposalBytes,\n        isEconomic := __src.isEconomic })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -20261,7 +20344,7 @@
      "id": "Iroha.Isi.Witness.Anon.retry_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "∀ (b : Iroha.AccountId),\n  (Iroha.Isi.Governance.Anonymous.RegisterSortitionRetry.exec Iroha.Isi.Witness.Anon.env b Iroha.Isi.Witness.Anon.aid\n          true).succeeds\n      (Iroha.Isi.Witness.Anon.mk\n        (have __src := Iroha.Isi.Witness.Anon.a0;\n        { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n          isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n          status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n          createdAt := __src.createdAt, started := __src.started, early := __src.early,\n          generations := [Iroha.Isi.Witness.Anon.failedGen], bodies := __src.bodies,\n          proposalBytes := __src.proposalBytes })) =\n    true",
+     "title": "∀ (b : Iroha.AccountId),\n  (Iroha.Isi.Governance.Anonymous.RegisterSortitionRetry.exec Iroha.Isi.Witness.Anon.env b Iroha.Isi.Witness.Anon.aid\n          true).succeeds\n      (Iroha.Isi.Witness.Anon.mk\n        (have __src := Iroha.Isi.Witness.Anon.a0;\n        { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n          isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n          status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n          createdAt := __src.createdAt, started := __src.started, early := __src.early,\n          generations := [Iroha.Isi.Witness.Anon.failedGen], bodies := __src.bodies,\n          proposalBytes := __src.proposalBytes, isEconomic := __src.isEconomic })) =\n    true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -20428,7 +20511,7 @@
      "id": "Iroha.Isi.Witness.Anon.credential_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.RegisterCredential.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 7002 99).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early,\n        generations := [Iroha.Isi.Witness.Anon.drawn], bodies := __src.bodies,\n        proposalBytes := __src.proposalBytes })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.RegisterCredential.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 7002 99).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early,\n        generations := [Iroha.Isi.Witness.Anon.drawn], bodies := __src.bodies, proposalBytes := __src.proposalBytes,\n        isEconomic := __src.isEconomic })) =\n  true",
      "location": null,
      "axioms": [
       "propext"

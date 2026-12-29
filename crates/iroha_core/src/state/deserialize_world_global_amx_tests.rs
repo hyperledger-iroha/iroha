@@ -140,10 +140,6 @@ fn global_amx_snapshot_requires_original_canonical_bytes_and_complete_cell_frami
     for bad in [
         field.replacen('{', "{ ", 1),
         field.replace("\"revert\":null,", ""),
-        field.replace(
-            "\"transactions\":[]",
-            "\"transactions\":[],\"transactions\":[]",
-        ),
     ] {
         assert_ne!(bad, field);
         let raw = format!("{{\"sumeragi_amx\":{bad}}}");
@@ -155,6 +151,21 @@ fn global_amx_snapshot_requires_original_canonical_bytes_and_complete_cell_frami
         assert!(map.get("sumeragi_amx").is_some());
         assert_eq!(pool.reserved_bytes(), 0);
     }
+    // Duplicate keys are refused when indexing the world, before AMX takes custody.
+    let duplicate = field.replacen(
+        "\"transactions\":[]",
+        "\"transactions\":[],\"transactions\":[]",
+        1,
+    );
+    assert_ne!(duplicate, field);
+    let raw = format!("{{\"sumeragi_amx\":{duplicate}}}");
+    assert!(matches!(
+        SnapshotJsonMap::parse(&raw, "world"),
+        Err(json::Error::InvalidField { field, message })
+            if field == "world" && message == "JSON error: duplicate field `transactions`"
+    ));
+    assert_eq!(pool.reserved_bytes(), 0);
+
     let raw = format!("{{\"sumeragi_amx\":{field}}}");
     let mut map = SnapshotJsonMap::parse_world_fixture(&raw).unwrap();
     let restored = take_global_amx(&mut map, &pool).unwrap();

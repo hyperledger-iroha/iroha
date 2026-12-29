@@ -143,6 +143,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::SORAFS_AUTHORITY.module
         || through == catalog::additions::RESTRICTED_DATASPACE_READ.module
         || through == catalog::additions::PARLIAMENT_ANONYMOUS.module
+        || through == catalog::additions::PARLIAMENT_ECONOMICS.module
         || through == catalog::additions::RUNTIME_LIFECYCLE.module
         || through == catalog::additions::DEFERRED_CONSENT.module
         || through == catalog::additions::NATIVE_ESCROW_CAPTURE.module

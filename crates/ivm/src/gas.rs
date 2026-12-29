@@ -13,6 +13,14 @@ pub mod prepared;
 use iroha_crypto::Hash;
 /// Default byte multiplier for syscall host-work gas families.
 pub const SYSCALL_GAS_PER_BYTE: u64 = 1;
+const EXECUTION_SUMMARY_BASE: u64 = 128;
+const EXECUTION_SUMMARY_PER_EVENT: u64 = 2;
+/// Price the same six trace and log counts at preparation and publication.
+pub(crate) fn execution_summary_gas(events: u64, bytes: usize) -> u64 {
+    let base =
+        EXECUTION_SUMMARY_BASE.saturating_add(EXECUTION_SUMMARY_PER_EVENT.saturating_mul(events));
+    syscall_byte_gas(base, 0, bytes)
+}
 /// Fixed gas for `transfer_v1` FastPQ batch begin/end scope operations.
 pub const G_FASTPQ_BATCH: u64 = 16;
 /// Fixed gas for governance/admin contract-management bridge syscalls.
@@ -910,7 +918,7 @@ pub fn schedule_hash_for_policy(policy: crate::SyscallPolicy) -> Option<Hash> {
 
 // Independent execution rates and resource limits outside the common
 // descriptor and prepared-call inputs. This order is part of the policy.
-const ORACLE_EXTRA_INPUTS: [(&str, u64); 7] = [
+const ORACLE_EXTRA_INPUTS: [(&str, u64); 9] = [
     ("json_build_base", crate::json::JSON_BUILD_GAS_BASE),
     (
         "json_typed_getter_base",
@@ -933,6 +941,8 @@ const ORACLE_EXTRA_INPUTS: [(&str, u64); 7] = [
         "host_tlv_envelope_overhead",
         crate::host::TLV_ENVELOPE_OVERHEAD as u64,
     ),
+    ("execution_summary_base", EXECUTION_SUMMARY_BASE),
+    ("execution_summary_per_event", EXECUTION_SUMMARY_PER_EVENT),
 ];
 
 fn oracle_metering_hash(tariff: Hash, prices: Hash, extras: &[(&str, u64)]) -> Hash {
@@ -998,6 +1008,10 @@ mod tests {
     fn oracle_schedule_binds_prepared_and_measured_inputs() {
         // Independently reconstruct the policy preimage from the published
         // tariff, prepared-call report and measured JSON pricing functions.
+        assert_eq!(execution_summary_gas(0, 467), 595);
+        assert_eq!(execution_summary_gas(7, 467), 609);
+        assert_eq!(execution_summary_gas(u64::MAX, 467), u64::MAX);
+        assert_eq!(execution_summary_gas((u64::MAX - 128) / 2, 2), u64::MAX);
         let tariff = descriptor_hash(&oracle_gas_schedule_descriptor().unwrap());
         assert_eq!(
             tariff.to_string(),
@@ -1022,6 +1036,11 @@ mod tests {
             (
                 "host_tlv_envelope_overhead",
                 7 + iroha_crypto::Hash::LENGTH as u64,
+            ),
+            ("execution_summary_base", execution_summary_gas(0, 0)),
+            (
+                "execution_summary_per_event",
+                execution_summary_gas(1, 0) - execution_summary_gas(0, 0),
             ),
         ] {
             bytes.extend_from_slice(key.as_bytes());
