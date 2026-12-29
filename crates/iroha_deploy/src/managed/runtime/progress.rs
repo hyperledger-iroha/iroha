@@ -30,6 +30,8 @@ pub(super) enum Phase {
     ProviderObservation,
     AggregateObservation,
     FinalValidation,
+    ValidatorStart,
+    ValidatorListeners,
 }
 impl Phase {
     fn description(self) -> &'static str {
@@ -39,6 +41,10 @@ impl Phase {
             }
             Self::Selection => "retaining the original generated service selection",
             Self::InitialReadiness => "proving the original readiness transaction",
+            Self::ValidatorStart => "starting the four owned validator processes",
+            Self::ValidatorListeners => {
+                "waiting for all four validators to adopt their reserved listeners"
+            }
             Self::Bootstrap => "recovering and advancing the original native service bootstrap",
             Self::CustodyMaterial => "retaining current native custody material",
             Self::StreamTokenRevision => "preparing the current stream-token runtime revision",
@@ -84,7 +90,7 @@ impl Progress {
             .store(self.phase.load(Ordering::Acquire), Ordering::Release);
         forked
     }
-    fn phase(&self) -> Phase {
+    pub(super) fn phase(&self) -> Phase {
         match self.phase.load(Ordering::Acquire) {
             1 => Phase::InitialReadiness,
             2 => Phase::Bootstrap,
@@ -108,10 +114,19 @@ impl Progress {
             20 => Phase::ProviderObservation,
             21 => Phase::AggregateObservation,
             22 => Phase::FinalValidation,
+            23 => Phase::ValidatorStart,
+            24 => Phase::ValidatorListeners,
             _ => Phase::Selection,
         }
     }
     pub(super) fn deadline(&self) -> Failure {
+        // The owner can observe expiry before the bounded proof worker returns its
+        // own error. Preserve the actual proof phase on both paths.
+        if self.phase() == Phase::InitialReadiness
+            && let Some(failure) = self.readiness.observed_deadline()
+        {
+            return Failure::Readiness(failure);
+        }
         self.failure(Cause::Deadline)
     }
     pub(super) fn unconfirmed(&self) -> Failure {

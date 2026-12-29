@@ -598,75 +598,89 @@ fn money_snapshot(height: u64, money: Option<&offline_money::fixture::World>) ->
 #[cfg(unix)]
 #[test]
 fn open_money_is_checked_before_the_archive_and_before_any_table() {
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    private(&root);
-    let snapshot = money_snapshot(22_508, None);
-    publish(&root.join(SNAPSHOT), &snapshot).unwrap();
-    let absent = root.join("absent");
-    let seat = Seat {
-        archive: &absent,
-        height: 22_508,
-        block: [1; 32],
-        result: [2; 32],
-        snapshot: &root,
-        local: &root,
-        release: &absent,
-    };
-    let source = reconstruct::parts(str::from_utf8(&snapshot).unwrap()).unwrap();
-    let world = reconstruct::parts(&source["world"]).unwrap();
-    let expected = offline_money::Tables::of(&world).err().unwrap().to_string();
-    let text = convert(&seat, Accepted::Nothing).err().unwrap().to_string();
-    assert_eq!(text, expected);
+    // Malformed account tables must not mask the same refusal as a complete World.
+    for snapshot in [
+        br#"{"world":{"accounts":{}}}"#.to_vec(),
+        money_snapshot(22_508, None),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        private(&root);
+        publish(&root.join(SNAPSHOT), &snapshot).unwrap();
+        let absent = root.join("absent");
+        let seat = Seat {
+            archive: &absent,
+            height: 22_508,
+            block: [1; 32],
+            result: [2; 32],
+            snapshot: &root,
+            local: &root,
+            release: &absent,
+        };
+        let source = reconstruct::parts(str::from_utf8(&snapshot).unwrap()).unwrap();
+        let world = reconstruct::parts(&source["world"]).unwrap();
+        let expected = offline_money::Tables::of(&world).err().unwrap().to_string();
+        let text = convert(&seat, Accepted::Nothing).err().unwrap().to_string();
+        assert_eq!(text, expected);
+    }
 }
 
 /// The real case: 52.12 and 1 are open. Without a list the text of the money check arrives here
-/// unchanged. With the exact amounts, from the file or signed, the conversion goes on to the
-/// archive, which does not exist.
+/// unchanged. Exact amounts from the file or signed let conversion reach the account check
+/// for a wallet-only snapshot and the missing archive for a complete snapshot.
 #[cfg(unix)]
 #[test]
 fn open_money_stops_the_conversion_unless_its_exact_amount_is_accepted() {
     use offline_money::fixture;
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    private(&root);
-    let snapshot = money_snapshot(7, Some(&fixture::open_world().0));
-    publish(&root.join(SNAPSHOT), &snapshot).unwrap();
-    let absent = root.join("absent");
-    let seat = Seat {
-        archive: &absent,
-        height: 7,
-        block: [1; 32],
-        result: [2; 32],
-        snapshot: &root,
-        local: &root,
-        release: &absent,
-    };
-    let open = "offline_money_refused=1711";
-    let first = || {
-        let list = accepted_on_file(&root).unwrap();
-        let refusal = convert(&seat, Accepted::Unsigned(&list)).err().unwrap();
-        refusal.to_string()
-    };
-    let text = first();
-    assert!(text.starts_with(open), "{text}");
-    assert!(text.contains("open_units=5212 accepted_units=0"), "{text}");
-    let rows = fixture::file(&fixture::exact());
-    publish(&root.join(offline_money::RECORD), rows.as_bytes()).unwrap();
-    let text = first();
-    assert!(!text.contains("offline_money"), "{text}");
-    assert!(text.contains(absent.to_str().unwrap()), "{text}");
+    let wallet = fixture::open_world().0;
+    for (snapshot, complete) in [
+        (wallet.snapshot(), false),
+        (money_snapshot(7, Some(&wallet)), true),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        private(&root);
+        publish(&root.join(SNAPSHOT), &snapshot).unwrap();
+        let absent = root.join("absent");
+        let seat = Seat {
+            archive: &absent,
+            height: 7,
+            block: [1; 32],
+            result: [2; 32],
+            snapshot: &root,
+            local: &root,
+            release: &absent,
+        };
+        let open = "offline_money_refused=1711";
+        let first = || {
+            let list = accepted_on_file(&root).unwrap();
+            let refusal = convert(&seat, Accepted::Unsigned(&list)).err().unwrap();
+            refusal.to_string()
+        };
+        let text = first();
+        assert!(text.starts_with(open), "{text}");
+        assert!(text.contains("open_units=5212 accepted_units=0"), "{text}");
+        let rows = fixture::file(&fixture::exact());
+        publish(&root.join(offline_money::RECORD), rows.as_bytes()).unwrap();
+        let check_next = |text: String| {
+            if complete {
+                assert!(!text.contains("offline_money"), "{text}");
+                assert!(text.contains(absent.to_str().unwrap()), "{text}");
+            } else {
+                assert_eq!(text, "source_state_refused=18");
+            }
+        };
+        check_next(first());
 
-    // The file still accepts both amounts. The signed list decides, and it is empty.
-    let again = |rows| {
-        let signed = fixture::signed(&snapshot, rows);
-        reproduce(&seat, &signed).err().unwrap().to_string()
-    };
-    let text = again(Vec::new());
-    assert!(text.starts_with(open), "{text}");
-    let text = again(fixture::exact());
-    assert!(!text.contains("offline_money"), "{text}");
-    assert!(text.contains(absent.to_str().unwrap()), "{text}");
+        // The file still accepts both amounts. The signed list decides, and it is empty.
+        let again = |rows| {
+            let signed = fixture::signed(&snapshot, rows);
+            reproduce(&seat, &signed).err().unwrap().to_string()
+        };
+        let text = again(Vec::new());
+        assert!(text.starts_with(open), "{text}");
+        check_next(again(fixture::exact()));
+    }
 }
 
 /// The seat of a rehearsal, from the environment. No path or height is in the code.

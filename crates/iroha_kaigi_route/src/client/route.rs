@@ -7,12 +7,12 @@ use super::{
 use crate::clock::Clock;
 use iroha_crypto::PrivateKey;
 use iroha_data_model::soranet::{
-    RelayId,
+    Digest32, RelayId,
     kaigi_route::{
-        KAIGI_ROUTE_RECORD_HEADER_BYTES_V1, KaigiCircuitBindingV1, KaigiHubFrameV1 as Frame,
-        KaigiRouteClassV1 as Class, KaigiRouteCloseV1 as Close, KaigiRouteError, KaigiRouteGrantV1,
-        KaigiRouteOpenV1, KaigiRouteRecordKindV1 as Kind, KaigiRouteRevocationV1,
-        KaigiRouteTicketBodyV1, KaigiRouteTicketV1, route_public_key,
+        KAIGI_ROUTE_RECORD_HEADER_BYTES_V1, KaigiCircuitBindingV1, KaigiHubCloseV1,
+        KaigiHubFrameV1 as Frame, KaigiRouteClassV1 as Class, KaigiRouteCloseV1 as Close,
+        KaigiRouteError, KaigiRouteGrantV1, KaigiRouteOpenV1, KaigiRouteRecordKindV1 as Kind,
+        KaigiRouteRevocationV1, KaigiRouteTicketBodyV1, KaigiRouteTicketV1, route_public_key,
     },
 };
 use std::{fmt, sync::OnceLock, time::Duration};
@@ -225,6 +225,21 @@ impl RelayCircuit {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    Local(Close),
+    Hub(Close),
+}
+
+impl From<Ending> for RouteError {
+    fn from(ending: Ending) -> Self {
+        match ending {
+            Ending::Local(code) => Self::Closed(code),
+            Ending::Hub(code) => Self::HubClosed(code),
+        }
+    }
+}
+
 /// One live session in a channel.
 ///
 /// Every method takes `&self`, so one task can receive while others send. Dropping the route ends
@@ -233,6 +248,8 @@ pub struct KaigiRoute {
     circuit: Circuit,
     binding: KaigiCircuitBindingV1,
     hub_public_key: [u8; 32],
+    opening: Digest32,
+    challenge: Digest32,
     grant: KaigiRouteGrantV1,
     holder: PrivateKey,
     label: u32,
@@ -242,7 +259,7 @@ pub struct KaigiRoute {
     // Taken by `close`.
     writer: parking_lot::Mutex<Option<JoinHandle<()>>>,
     reader: Mutex<Records>,
-    ended: OnceLock<Close>,
+    ended: OnceLock<Ending>,
     limits: RouteLimits,
 }
 
@@ -325,12 +342,15 @@ impl KaigiRoute {
         })
         .await
         .map_err(|_| RouteError::Timeout("joining the channel"))??;
+        let opening = ticket.digest()?;
         let (records, queue) = mpsc::channel(QUEUED_RECORDS);
         let writer = tokio::spawn(write(joined.writer, queue));
         Ok(Self {
             circuit,
             binding,
             hub_public_key: *hub_public_key,
+            opening,
+            challenge: joined.challenge,
             grant,
             holder,
             label: joined.label,
@@ -444,12 +464,16 @@ impl KaigiRoute {
         record: Vec<u8>,
         admit: impl FnOnce(&mut Lease) -> Result<(), RouteError> + Send,
     ) -> Result<(), RouteError> {
-        if let Some(code) = self.ended.get() {
-            return Err(RouteError::Closed(*code));
+        if let Some(ending) = self.ended.get() {
+            return Err((*ending).into());
         }
         let Ok(place) = self.records.reserve().await else {
-            let code = self.ended.get().copied().unwrap_or(Close::Unavailable);
-            return Err(RouteError::Closed(code));
+            let ending = self
+                .ended
+                .get()
+                .copied()
+                .unwrap_or(Ending::Local(Close::Unavailable));
+            return Err(ending.into());
         };
         let mut lease = self.lease.lock();
         admit(&mut lease)?;
@@ -466,13 +490,14 @@ impl KaigiRoute {
     /// Cancel-safe: a dropped future loses no event.
     ///
     /// # Errors
-    /// Returns [`RouteError::Closed`] once the route has ended, and again on every later call.
+    /// Returns [`RouteError::HubClosed`] for a verified hub ending and [`RouteError::Closed`] for
+    /// all other close codes. Later calls keep the same attribution.
     /// Returns [`RouteError::Timeout`] when the lease is over and the relay did not say so. A
     /// silent relay can therefore hold a member for one lease at most.
     pub async fn recv(&self) -> Result<RouteEvent, RouteError> {
         let mut reader = self.reader.lock().await;
-        if let Some(code) = self.ended.get() {
-            return Err(RouteError::Closed(*code));
+        if let Some(ending) = self.ended.get() {
+            return Err((*ending).into());
         }
         let over = self.lease.lock().over;
         let event = match timeout_at(over, reader.next()).await {
@@ -481,10 +506,11 @@ impl KaigiRoute {
             Err(_) => Err(RouteError::Timeout("waiting for the end of the lease")),
         };
         event.map_err(|error| match error {
-            RouteError::Closed(code) => RouteError::Closed(*self.ended.get_or_init(|| code)),
+            RouteError::Closed(code) => (*self.ended.get_or_init(|| Ending::Local(code))).into(),
+            RouteError::HubClosed(code) => (*self.ended.get_or_init(|| Ending::Hub(code))).into(),
             error => {
                 // Nothing after a protocol error or a silent end can be trusted.
-                let _ = self.ended.set(Close::Unavailable);
+                let _ = self.ended.set(Ending::Local(Close::Unavailable));
                 error
             }
         })
@@ -519,6 +545,14 @@ impl KaigiRoute {
                 }
             }
             Kind::Close => Err(closed(body)),
+            Kind::HubClose => {
+                let code = KaigiHubCloseV1::decode_wire(body)
+                    .and_then(|proof| {
+                        proof.verify(&self.hub_public_key, &self.opening, &self.challenge)
+                    })
+                    .map_err(|_| RouteError::Protocol("an unauthenticated hub close"))?;
+                Err(RouteError::HubClosed(code))
+            }
             _ => Err(RouteError::Protocol("a record is out of order")),
         }
     }
@@ -532,7 +566,7 @@ impl KaigiRoute {
         let Some(writer) = self.writer.lock().take() else {
             return;
         };
-        let _ = self.ended.set(Close::Left);
+        let _ = self.ended.set(Ending::Local(Close::Left));
         let write = async {
             if let Ok(left) = record(Kind::Close, &[Close::Left as u8])
                 && self.records.send(left).await.is_ok()
@@ -544,7 +578,10 @@ impl KaigiRoute {
         // before that, the relay could drop what it still holds.
         let answer = async {
             let mut reader = self.reader.lock().await;
-            while !matches!(reader.next().await, Ok((Kind::Close, _)) | Err(_)) {}
+            while !matches!(
+                reader.next().await,
+                Ok((Kind::Close | Kind::HubClose, _)) | Err(_)
+            ) {}
         };
         let _ = timeout(self.limits.close, async { tokio::join!(write, answer) }).await;
         self.circuit.close();
@@ -592,6 +629,7 @@ struct Opening<'a> {
 }
 
 struct Joined {
+    challenge: Digest32,
     reader: Records,
     writer: Writer,
     label: u32,
@@ -620,11 +658,18 @@ impl Opening<'_> {
         let answer = hello
             .answer(self.ticket, self.hub_public_key, self.holder)
             .map_err(|_| RouteError::Hub)?;
+        let Frame::Hello {
+            nonce: challenge, ..
+        } = hello
+        else {
+            return Err(RouteError::Hub);
+        };
         let _ = write_now(&mut writer, &record(Kind::Frame, &answer.encode_wire()?)?).await;
         let Frame::Joined { label, peers } = reader.expect_frame().await? else {
             return Err(RouteError::Protocol("a hub frame is out of order"));
         };
         Ok(Joined {
+            challenge,
             reader,
             writer,
             label,

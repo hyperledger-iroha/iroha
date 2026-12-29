@@ -268,6 +268,9 @@ impl ReleaseCatalog {
         }
         let mut projections = BTreeMap::new();
         let mut restricted_reads = BTreeMap::new();
+        // Every projection here declares the same extra storage. Equal predecessor
+        // lists therefore share one widened list, including across service profiles.
+        let mut widened = BTreeMap::<DefinitionIds, DefinitionIds>::new();
         for (profile, owners) in native {
             let Some(DefinitionDescriptorV1::ServicesProfile(services)) =
                 self.definitions.get(&profile)
@@ -293,10 +296,10 @@ impl ReleaseCatalog {
             services.services.push(service.clone());
             services.services.sort_by(|a, b| a.name.cmp(&b.name));
             let services = self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
-            let mut replacements = BTreeMap::new();
-            for id in owners {
+            let mut descriptors = Vec::with_capacity(owners.len());
+            for id in &owners {
                 let Some(DefinitionDescriptorV1::Implementation(mut implementation)) =
-                    self.definitions.get(&id).cloned()
+                    self.definitions.get(id).cloned()
                 else {
                     return Err(failure("missing native service implementation"));
                 };
@@ -307,14 +310,20 @@ impl ReleaseCatalog {
                         &mut implementation.writes,
                         &mut implementation.scans,
                     ] {
-                        declare(touched, base.storage.values().copied());
+                        let projected = widened.entry(touched.clone()).or_insert_with_key(|ids| {
+                            let mut ids = ids.clone();
+                            declare(&mut ids, base.storage.values().copied());
+                            ids
+                        });
+                        touched.clone_from(projected);
                     }
                 }
-                replacements.insert(
-                    id,
-                    self.publish(DefinitionDescriptorV1::Implementation(implementation))?,
-                );
+                descriptors.push(DefinitionDescriptorV1::Implementation(implementation));
             }
+            let replacements: BTreeMap<_, _> = owners
+                .into_iter()
+                .zip(self.publish_projections(descriptors)?)
+                .collect();
             // Keep each permission bundle paired with its exact restricted-read
             // successor through either service order. Delegation still requires
             // a separate governed rebind of all four permission and role wires.

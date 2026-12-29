@@ -2681,8 +2681,10 @@ seiyaku LifecycleTwo { permission CanRunLifecycleTwo;
                         &mut transaction,
                     )
                     .unwrap_err();
-                    let refused = format!("{refused:?}");
-                    assert!(refused.contains(&format.refusal()), "{held:?}: {refused}");
+                    let RegistryError::Instruction(error) = refused else {
+                        panic!("{held:?}: {refused:?}");
+                    };
+                    format.assert_activation_refusal(error);
                     assert_eq!(
                         transaction.world.contract_instances.get(&address),
                         Some(&bound)

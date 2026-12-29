@@ -95,16 +95,6 @@ struct Event {
     event: SorafsReserveLedgerEvent,
 }
 
-/// The private quota record stored by `iroha_core::da::quota`.
-#[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
-#[norito_schema(name = "iroha_core::da::quota::DaIngestQuotaUsageV1")]
-struct Quota {
-    version: u8,
-    window: u64,
-    count: u64,
-    bytes: u64,
-}
-
 /// How one of the two releases writes the two accounts of these rows.
 pub(super) struct Form {
     converted: bool,
@@ -198,7 +188,8 @@ impl Form {
         hex::encode(blake3_256(frame.unwrap()))
     }
 
-    /// A row without a frame.
+    /// A row without a frame. Direct fixed byte array fields are raw bytes here,
+    /// because the join writes their length just as the derived encoder does.
     fn bare<T>(&self, members: &[Vec<u8>]) -> Vec<u8>
     where
         T: norito::SerializePayload + for<'de> norito::DeserializePayload<'de>,
@@ -237,8 +228,6 @@ fn name(form: &Form) -> (String, Vec<u8>) {
     );
     let row = form.bare::<NameRecordV1>(&[
         selector.encode(),
-        // Derived struct fields of type [u8; 32] carry 32 raw bytes. A standalone
-        // array encoding would also prefix the length of each byte.
         hash.to_vec(),
         form.account(OWNER),
         4_u64.encode(),
@@ -506,7 +495,7 @@ fn reserves(form: &Form) -> Vec<(String, Vec<u8>)> {
         1_u64.encode(),
     ]);
     let movement = form.framed::<ReserveMovementRecordV1>(&[
-        vec![8_u8; 32],
+        vec![8; 32],
         provider.encode(),
         ReserveMovementKindV1::TopUp.encode(),
         nothing(),
@@ -520,7 +509,7 @@ fn reserves(form: &Form) -> Vec<(String, Vec<u8>)> {
         none(),
     ]);
     let appeal = form.framed::<ReserveAppealRecordV1>(&[
-        vec![9_u8; 32],
+        vec![9; 32],
         provider.encode(),
         form.account(OWNER),
         ReserveLifecycleStage::Active.encode(),
@@ -583,7 +572,7 @@ fn movement(form: &Form, purpose: RetailMonetaryPurposeV1, account: Vec<u8>) -> 
         purpose.encode(),
         account,
         Quantity::from(3_u32).encode(),
-        vec![1_u8; 32],
+        vec![1; 32],
     ]);
     (path, row)
 }
@@ -622,7 +611,7 @@ fn retail(form: &Form) -> [(String, Vec<u8>); 3] {
 
 fn admission(form: &Form) -> (String, Vec<u8>) {
     let row = form.framed::<AdmissionHistoryRecordV1>(&[
-        vec![2_u8; 32],
+        vec![2; 32],
         none(),
         1_u64.encode(),
         none(),
@@ -636,15 +625,25 @@ fn admission(form: &Form) -> (String, Vec<u8>) {
     (path, row)
 }
 
+/// The private usage record stored by `iroha_core::da::quota`.
+#[derive(norito::Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::da::quota::DaIngestQuotaUsageV1")]
+struct DaIngestQuotaUsageV1 {
+    version: u8,
+    window: u64,
+    count: u64,
+    bytes: u64,
+}
+
 /// Every row in the storage that names an account, and one that names none.
 fn storage(form: &Form) -> Vec<(String, Vec<u8>)> {
-    // Only the paths change. Keep each counter's complete compact record in both images.
+    // The number of pins and of uploads. The path has the digest of the framed account.
     let pins = norito::encode_canonical(&PinResourceUsage {
         manifest_count: 3,
         content_bytes: 1024,
     })
     .unwrap();
-    let uploads = norito::encode_canonical(&Quota {
+    let uploads = norito::encode_canonical(&DaIngestQuotaUsageV1 {
         version: 1,
         window: 1,
         count: 3,
@@ -735,18 +734,17 @@ fn tables(form: &Form) -> [(&'static str, String, String); 14] {
         guardian(&other),
         guardian(&owner)
     );
-    // The controller, generation and execution deadline stay the same. Only the
-    // accounts and the order of the approvals depend on the release.
-    let proposed = KeyPair::from_seed(vec![22; 32], Algorithm::Ed25519);
-    let recovery = AccountRecoveryRequest::new(
+    // The proposed controller is a new key, independent of the converted accounts.
+    let key = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
+    let request = AccountRecoveryRequest::new(
         label,
         std::num::NonZeroU64::MIN,
         form.accounts[OWNER].1.clone(),
-        AccountController::single(proposed.public_key().clone()),
+        AccountController::single(key.public_key().clone()),
         form.accounts[OTHER].1.clone(),
-        10,
+        9,
     );
-    let mut request = json::to_value(&recovery).unwrap();
+    let mut request = json::to_value(&request).unwrap();
     let fields = request.as_object_mut().unwrap();
     *fields.get_mut("active_account_id_at_proposal").unwrap() = json::Value::String(owner.clone());
     *fields.get_mut("proposed_by").unwrap() = json::Value::String(other.clone());

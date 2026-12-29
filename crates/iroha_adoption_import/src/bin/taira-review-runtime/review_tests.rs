@@ -43,7 +43,13 @@ fn selection(height: u64) -> RootSelectionV1 {
 
 /// A private folder with `local/source.snapshot`.
 fn workspace(snapshot: &str) -> (tempfile::TempDir, PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let tmp = builder.prefix("runtime-review-").tempdir().unwrap();
     let path = tmp.path().canonicalize().unwrap();
     PrivateDirectory::open(&path)
         .unwrap()
@@ -143,16 +149,21 @@ fn only_the_pinned_state_is_read() {
 
 #[test]
 fn a_runtime_that_nobody_reviewed_is_refused() {
-    // The complete runtime that this release compiles is well formed, but it is not the one of
-    // the pinned review. Before, a prepared inventory of it was refused.
+    // A newly founded World publishes exactly the baseline definitions. The catalog also
+    // compiles later activations that this World has never published.
     let catalog = release_catalog().unwrap();
-    let definitions: BTreeMap<String, _> = catalog
-        .definitions
+    let baseline: BTreeMap<_, _> = catalog
+        .baseline_definitions
         .iter()
+        .map(|id| (*id, catalog.definitions[id].clone()))
+        .collect();
+    catalog.baseline.check_closure(&baseline).unwrap();
+    let definitions: BTreeMap<String, _> = baseline
+        .into_iter()
         .map(|(id, descriptor)| {
             let mut key = String::new();
             id.encode_json_key(&mut key);
-            (json::from_str(&key).unwrap(), descriptor.clone())
+            (json::from_str(&key).unwrap(), descriptor)
         })
         .collect();
     let selection = json::to_json(&catalog.baseline).unwrap();

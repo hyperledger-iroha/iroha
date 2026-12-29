@@ -9,13 +9,14 @@ use crate::{
     state::world_projection::WorldStateAccumulator,
 };
 use iroha_data_model::{
-    IntoKeyValue,
+    IntoKeyValue, ValidationFail,
     events::{
         EventFilterBox,
         data::prelude::AccountEventFilter,
         pipeline::{BlockEventFilter, BlockStatus},
         time::{ExecutionTime, Schedule, TimeEventFilter},
     },
+    executor::{ArtifactAbiHashMismatchInfo, IvmAdmissionError},
     isi::{
         error::InstructionExecutionError,
         smart_contract_code::{
@@ -26,6 +27,7 @@ use iroha_data_model::{
     smart_contract::{ContractAddress, ContractArtifactId, manifest::ContractManifest},
     transaction::{
         IvmBytecode, SignedTransaction,
+        error::TransactionRejectionReason,
         executable::{ContractInvocation, ExecutableBatchItem},
     },
 };
@@ -98,10 +100,23 @@ struct Observed {
     rows: String,
     ok: bool,
     reason: String,
+    admission: Option<IvmAdmissionError>,
     events: usize,
     gas: u64,
     applied: Vec<(String, Vec<u8>)>,
     root: Hash,
+}
+
+/// Network admission and overlay preparation project the header failure onto the
+/// wire error. The 48-byte format reaches the ABI hash check.
+fn expected_admission(format: Format) -> IvmAdmissionError {
+    match format {
+        Format::Original | Format::Older => IvmAdmissionError::UnsupportedAbiVersion(0),
+        Format::Later => IvmAdmissionError::ArtifactAbiHashMismatch(ArtifactAbiHashMismatchInfo {
+            expected: Hash::prehashed(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)),
+            actual: Hash::prehashed(format.abi_hash()),
+        }),
+    }
 }
 
 fn compiled(source: &str) -> (Vec<u8>, ContractManifest) {
@@ -362,6 +377,15 @@ fn execute_once(state: &State, source: &SignedBlock) -> Observed {
     Observed {
         ok: failed.is_none(),
         reason: failed.map_or_else(String::new, |row| format!("{:?}", row.result())),
+        admission: match failed {
+            Some(ExecutionOutputV1::Network(row)) => match row.result.as_ref() {
+                Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
+                    error,
+                ))) => Some(error.clone()),
+                _ => None,
+            },
+            _ => None,
+        },
         events: rows
             .iter()
             .map(|row| row.result().contract_events().len())
@@ -376,19 +400,45 @@ fn execute_once(state: &State, source: &SignedBlock) -> Observed {
     }
 }
 
-/// Restore a State from its complete JSON snapshot over the same Kura.
-fn restore(state: &State) -> Result<Box<State>, crate::state::deserialize::StateRestoreError> {
-    crate::state::deserialize::KuraSeed {
+/// Authenticate the first ordinary snapshot against its certified successor and replay it.
+fn restore(chain: &mut crate::sumeragi::test_chain::CertifiedTestChain) -> std::sync::Arc<State> {
+    use std::sync::Arc;
+
+    chain.commit(Vec::new());
+    let snapshot = crate::snapshot::CapturedStateSnapshot::capture(chain.state()).unwrap();
+    chain.commit(Vec::new());
+    let state = chain.state();
+    let mut restored = crate::state::deserialize::KuraSeed {
         execution_budget: iroha_allocation::AllocationBudget::new(
             iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
         ),
         lane_manifests: state.lane_manifests.read().clone(),
-        kura: std::sync::Arc::clone(&state.kura),
+        kura: Arc::clone(chain.kura()),
         query_handle: LiveQueryStore::start_test(),
         #[cfg(feature = "telemetry")]
         telemetry: crate::telemetry::StateTelemetry::default(),
     }
-    .into_state_from_json(norito::json::to_value(state).expect("serialize fixture State"))
+    .into_state_from_json_str_with_configured_nexus(snapshot.as_json(), state.nexus_snapshot())
+    .expect("a retained original is valid stored state");
+    restored.set_gov(state.gov.clone());
+    restored.set_pipeline(state.pipeline.clone());
+    restored.install_node_fraud_monitoring(state.fraud_monitoring.clone());
+    let restored: Arc<State> = Arc::from(restored);
+    assert_eq!(restored.committed_height(), 2);
+    let _prepared = crate::sumeragi::node::prepare(crate::sumeragi::node::PrepareInputs {
+        state: Arc::clone(&restored),
+        events: tokio::sync::broadcast::channel(16).0,
+        genesis: None,
+        genesis_account: chain.genesis_account().clone(),
+        consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+    })
+    .expect("authenticate the keyed snapshot and replay the certified successor");
+    assert_eq!(restored.committed_height(), 3);
+    assert_eq!(
+        restored.verify_replayed_state_commitment().unwrap(),
+        state.verify_replayed_state_commitment().unwrap()
+    );
+    restored
 }
 
 /// Execute `instruction` as the owner and commit it.
@@ -427,7 +477,11 @@ fn every_dispatch_refuses_a_retained_original_and_leaves_its_state() {
             let cold = execute_once(&state, &source);
             let case = format!("{format:?} {caller:?}: {}", cold.reason);
             assert!(!cold.ok, "{case}");
-            assert!(cold.reason.contains(&format.refusal()), "{case}");
+            if matches!(caller, Caller::Network | Caller::ByValue) {
+                assert_eq!(cold.admission, Some(expected_admission(format)), "{case}");
+            } else {
+                assert!(cold.reason.contains(&format.refusal()), "{case}");
+            }
             assert_eq!((cold.events, &cold.applied), (0, &rows), "{case}");
             // Nothing prepared remains that a repeated or later run could use.
             assert_eq!(execute_once(&state, &source), cold, "{case}");
@@ -463,8 +517,10 @@ fn views_overlays_and_access_planning_find_no_program_in_a_retained_original() {
         let error = crate::pipeline::overlay::build_overlay_for_transaction(&queued, &view)
             .err()
             .expect("no overlay of a retained original");
-        let error = format!("{error:?} {error}");
-        assert!(error.contains(&format.refusal()), "{error}");
+        let crate::pipeline::overlay::OverlayBuildError::HeaderPolicy(reason) = error else {
+            panic!("expected a header policy refusal, got {error:?}");
+        };
+        assert_eq!(reason, expected_admission(format));
         // Everything but execution stays readable.
         assert_eq!(
             world.contract_instances().get(&invocation.contract_address),
@@ -484,12 +540,36 @@ fn views_overlays_and_access_planning_find_no_program_in_a_retained_original() {
 
 #[test]
 fn a_node_restored_from_a_snapshot_refuses_a_retained_original_alike() {
+    use crate::sumeragi::test_chain::CertifiedTestChain;
+
     for format in Format::ALL {
-        let (state, invocation, _) = retained(format);
-        let source = source(&state, &invocation, Caller::Network);
-        let expected = execute_once(&state, &source);
+        let (original, invocation, rows) = retained(format);
+        // Seed the carried contract before genesis so the authenticated keyed history
+        // includes its retired bytes, binding and the state of its earlier run.
+        let mut component = state(65_536);
+        let world = &mut component.world;
+        crate::runtime::keyed_state::install_for_test(world);
+        let address = &invocation.contract_address;
+        for id in [ALICE_ID.clone(), address.subject_id()] {
+            let account = original.world.accounts.view().get(&id).unwrap().clone();
+            world.accounts.insert(id, account);
+        }
+        world.contract_code = original.world.contract_code;
+        world.contract_manifests = original.world.contract_manifests;
+        world.contract_instances = original.world.contract_instances;
+        world.contract_subject_bindings = original.world.contract_subject_bindings;
+        world.contract_subject_addresses = original.world.contract_subject_addresses;
+        world.smart_contract_state = original.world.smart_contract_state;
+        let policy = *world.parameters.view().get().pipeline_policy();
+        let mut chain =
+            CertifiedTestChain::start(output_fixture_config(component, policy)).unwrap();
+        let restored = restore(&mut chain);
+        let tx = transaction(chain.state(), Executable::ContractCall(invocation));
+        let source = chain.proposal(None, vec![tx]);
+        let expected = execute_once(chain.state(), &source);
         assert!(!expected.ok);
-        let restored = restore(&state).expect("a retained original is valid stored state");
+        assert_eq!(expected.admission, Some(expected_admission(format)));
+        assert_eq!((expected.events, &expected.applied), (0, &rows));
         assert_eq!(execute_once(&restored, &source), expected);
     }
 }
@@ -579,10 +659,7 @@ fn the_owner_replaces_a_retained_original_and_the_new_code_reads_its_state() {
         // A call that still names the original is refused, and the original never returns.
         assert!(!execute_once(&state, &call(&state, &old)).ok);
         let error = apply(&state, activate(original, revision + 1)).unwrap_err();
-        assert!(
-            format!("{error:?}").contains(&format.refusal()),
-            "{error:?}"
-        );
+        format.assert_activation_refusal(error);
 
         apply(
             &state,
@@ -638,10 +715,7 @@ fn an_unbound_original_can_be_replaced_but_never_bound_again() {
             code_hash,
         };
         let error = apply(&state, activate(original)).unwrap_err();
-        assert!(
-            format!("{error:?}").contains(&format.refusal()),
-            "{error:?}"
-        );
+        format.assert_activation_refusal(error);
         let (code, manifest) = compiled(REPLACEMENT);
         let replacement = ivm::contract_code_hash(&code);
         {

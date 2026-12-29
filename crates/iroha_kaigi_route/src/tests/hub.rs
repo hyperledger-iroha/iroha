@@ -13,7 +13,7 @@ use iroha_crypto::PrivateKey;
 use iroha_data_model::soranet::{
     Digest32,
     kaigi_route::{
-        KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1, KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1,
+        KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1, KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1, KaigiHubCloseV1,
         KaigiHubFrameV1 as Frame, KaigiHubOpenV1, KaigiRouteClassV1 as Class,
         KaigiRouteCloseV1 as Close, KaigiRouteGrantV1, KaigiRouteRecordKindV1 as Kind,
         KaigiRouteRevocationV1, KaigiRouteTicketBodyV1, KaigiRouteTicketV1,
@@ -178,6 +178,7 @@ impl TestHub {
         let mut link = Link {
             socket: self.connect().await,
             nonce: [0; 32],
+            joined: None,
         };
         let (kind, body) = link.record().await;
         assert_eq!(kind, Kind::HubNonce);
@@ -239,6 +240,14 @@ impl TestHub {
         let Frame::Joined { label, peers } = link.next_frame().await else {
             panic!("expected the joined frame");
         };
+        let Frame::Hello { nonce, .. } = hello else {
+            panic!("expected the hub challenge");
+        };
+        link.joined = Some((
+            *self.identity.public_key(),
+            ticket.digest().expect("ticket"),
+            nonce,
+        ));
         Member {
             link,
             relay,
@@ -256,6 +265,7 @@ type Socket = WebSocketStream<TlsStream<TcpStream>>;
 pub(crate) struct Link {
     socket: Socket,
     pub(crate) nonce: Digest32,
+    joined: Option<(Digest32, Digest32, Digest32)>,
 }
 
 impl Link {
@@ -319,17 +329,28 @@ impl Link {
         self.next_frame().await
     }
 
+    pub(crate) fn close_code(&self, kind: Kind, body: &[u8]) -> Close {
+        if let Some((hub, opening, challenge)) = &self.joined {
+            assert_eq!(kind, Kind::HubClose);
+            return KaigiHubCloseV1::decode_wire(body)
+                .and_then(|proof| proof.verify(hub, opening, challenge))
+                .expect("authenticated close");
+        }
+        assert_eq!((kind, body.len()), (Kind::Close, 1));
+        Close::from_u8(body[0]).expect("close code")
+    }
+
     /// Take the close code, and see that nothing follows it.
     pub(crate) async fn closed(&mut self) -> Close {
         let (kind, body) = self.record().await;
-        assert_eq!(kind, Kind::Close, "{body:?}");
+        let code = self.close_code(kind, &body);
         while let Some(message) = soon(self.socket.next()).await {
             assert!(
                 matches!(message, Ok(Message::Close(_)) | Err(_)),
                 "a record after the close code"
             );
         }
-        Close::from_u8(body[0]).expect("close code")
+        code
     }
 
     async fn revoked(&mut self, revocation: &KaigiRouteRevocationV1) {
@@ -1181,8 +1202,8 @@ async fn a_renewal_does_not_escape_the_revocation_of_its_session() {
         tokio::join!(a.renew(&issuer, &renewal), host.revoke(&revocation));
         loop {
             match a.link.record().await {
-                (Kind::Close, body) => {
-                    assert_eq!(body, [Close::Revoked as u8]);
+                (kind @ Kind::HubClose, body) => {
+                    assert_eq!(a.link.close_code(kind, &body), Close::Revoked);
                     break;
                 }
                 (Kind::HubNonce | Kind::Accepted | Kind::Revocation, _) => {}
@@ -1404,11 +1425,11 @@ async fn a_shutdown_ends_every_session_as_unavailable() {
         loop {
             match link.record().await {
                 (Kind::Frame, _) => {}
-                (kind, body) => break (kind, body),
+                (kind, body) => break link.close_code(kind, &body),
             }
         }
     };
-    let unavailable = (Kind::Close, vec![Close::Unavailable as u8]);
+    let unavailable = Close::Unavailable;
     assert_eq!(last(&mut a.link).await, unavailable);
     assert_eq!(last(&mut b.link).await, unavailable);
     assert_eq!(last(&mut opening).await, unavailable);

@@ -1158,11 +1158,19 @@ Probe failures identify the validator, endpoint and native exit code. Process
 observations include PID, invocation and restart count so an unavailable listener
 can be distinguished from a restarted worker without exposing response bodies,
 configuration or native error output.
-Startup and unhealthy observations have a ten-minute limit. Each lagging peer
-gets another ten minutes only when healthy observations of the same candidate
-processes show that peer's committed height advancing. Another peer's progress
-cannot conceal a stalled validator, and a height regression is rejected.
-Catch-up has an absolute ninety-minute limit; the host adds a conservative
+Each validator has ten minutes to make progress. During the initial start,
+before its first public identity, a validator can renew its own deadline by
+advancing strict replay. The observer compares two native progress events
+from the same unit, main PID and invocation. Both must name the stopped Kura
+tip and the same restore height. The journal timestamp and replay height must
+both advance. A first event alone grants no extension. These events stay
+separate from the checkpoint journal and never count towards restoration,
+readiness or quorum.
+
+Once a validator serves its public identity, only an increase in its
+committed height while Ready extends its deadline. Another validator's
+progress cannot conceal a stall. Catch-up has an absolute ninety-minute
+limit. The host adds a conservative
 bounded allowance for staging, final checks and all sixteen possible ancestry
 records. The updater returns as soon as
 all four peers verify the existing common prefix and readiness. Waiting never

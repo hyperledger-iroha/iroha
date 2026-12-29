@@ -52,6 +52,28 @@ def test_kaigi_hub_keeps_its_declared_owner_behind_hub_cli() -> None:
     assert any("unreviewed binary owners are declared" in e and "unreviewed-hub" in e for e in errors)
 
 
+def test_kaigi_loopback_relay_requires_both_test_and_tool_features() -> None:
+    metadata = TARGET_INVENTORY.load_metadata(ROOT)
+    owner = ("soranet-relay", "soranet-relay-loopback")
+    package = next(p for p in metadata["packages"] if p["name"] == owner[0])
+    binary = next(t for t in package["targets"] if t["name"] == owner[1] and "bin" in t["kind"])
+    required = {"loopback-testing", "dev-tools"}
+    assert set(binary["required-features"]) == required
+    assert owner in TARGET_INVENTORY.EXPECTED_DECLARED_BINS
+    assert owner not in TARGET_INVENTORY.EXPECTED_DEFAULT_BINS
+
+    node = next(row for row in metadata["resolve"]["nodes"] if row["id"] == package["id"])
+    defaults = node["features"]
+    assert required.isdisjoint(defaults)
+    for feature in required:
+        node["features"] = [*defaults, feature]
+        assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
+    node["features"] = [*defaults, *sorted(required)]
+    assert owner in TARGET_INVENTORY.resolved_default_bins(metadata)
+    errors = TARGET_INVENTORY.check_metadata(metadata)
+    assert any("non-shipping binaries enabled by default" in e and repr(owner) in e for e in errors)
+
+
 def test_operator_and_adoption_tools_require_their_own_build_selection() -> None:
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
     defaults = TARGET_INVENTORY.resolved_default_bins(metadata)

@@ -486,7 +486,7 @@ fn pin(all: &Accounts) -> (String, Value) {
 
 fn program(all: &Accounts, name: &str, algorithm: Algorithm) -> (String, Value) {
     let resolver = KeyPair::from_seed(vec![9; 32], algorithm);
-    let mut row = RamLfeProgramPolicy::new(
+    let row = RamLfeProgramPolicy::new(
         name.parse().unwrap(),
         all.id(Who::Bob),
         RamLfeBackend::HkdfSha3_512PrfV1,
@@ -498,8 +498,6 @@ fn program(all: &Accounts, name: &str, algorithm: Algorithm) -> (String, Value) 
         },
         resolver.public_key().clone(),
     );
-    // Both programs were active. Only the attestation suite separates their outcomes.
-    row.active = true;
     (name.to_owned(), encode(&row))
 }
 

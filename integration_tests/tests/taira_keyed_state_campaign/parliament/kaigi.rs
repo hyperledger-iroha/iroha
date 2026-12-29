@@ -6,7 +6,8 @@
 //! only after it has checked the proof against a block it verified from the signed genesis, and
 //! against a State schema that this test computes from the enacted selection.
 //!
-//! Payloads between rooms travel in memory here. `iroha_kaigi_route` tests the SoraNet route.
+//! The host issues route tickets against its certified view. All room messages travel through
+//! real loopback SoraNet relay processes and a separate `kaigi-hub` process.
 //!
 //! This is a diagnostic of a disposable network. The daemon differs from the release in the
 //! genesis identity that the Taira certificates name, so it is no evidence for a signed release.
@@ -24,7 +25,6 @@ use iroha::{
     kaigi::{
         KaigiMediaError, KaigiMediaIdentity, KaigiMediaOffer, KaigiMediaView,
         certified::{CertifiedKaigiMediaRoster, CertifiedRosterError},
-        room::{KaigiHeard, KaigiRoom},
         usage::{KaigiUsagePayee, KaigiUsagePayer},
     },
 };
@@ -70,6 +70,10 @@ use iroha_test_network::NetworkBuilder;
 
 use super::{CITIZENS, CampaignCut, Fixture, bootstrap, decision, policy, settlement, upgrades};
 use crate::{fee, selection, tip, wait_until};
+
+#[path = "kaigi/media.rs"]
+mod media;
+use media::{Media, Programs, Seat};
 
 const SESSIONS: &str = "iroha.kaigi.sessions.v1";
 const CALLS: &str = "world.kaigi_calls";
@@ -291,6 +295,23 @@ impl<'a> Gate<'a> {
         Ok(())
     }
 
+    fn certified_end(&self, member: &mut Member) -> Result<()> {
+        wait_until("the certified end of a call", READ_TIME, || {
+            let block = self.block(&member.client)?;
+            let read = self
+                .f
+                .runtime
+                .block_on(member.reader.refresh(&block, &self.schema))
+                .map(|_| ());
+            match read {
+                Err(CertifiedRosterError::Media(KaigiMediaError::Inactive)) => Ok(true),
+                Ok(()) => Ok(false),
+                Err(error) if is_transient(&error) => Ok(false),
+                Err(error) => Err(error).wrap_err("a member reads the closed call"),
+            }
+        })
+    }
+
     /// Commit one transaction and wait until all running validators applied it.
     fn apply(&self, client: &Client, instructions: Vec<InstructionBox>) -> Result<u64> {
         let hash = client.submit_all(instructions, fee())?;
@@ -315,6 +336,50 @@ impl<'a> Gate<'a> {
         Ok(height)
     }
 
+    /// Quote and sign both joins before sending either, then dispatch on separate validators.
+    fn join_together(
+        &self,
+        first: (&Member, Vec<InstructionBox>),
+        second: (&Member, Vec<InstructionBox>),
+    ) -> Result<()> {
+        let (a, b) = (&first.0.client, &second.0.client);
+        let one = Self::signed(a, first.1)?;
+        let two = Self::signed(b, second.1)?;
+        let (left, right) = self.f.runtime.block_on(async {
+            tokio::join!(
+                a.account_client().submit_transaction_and_wait(&one),
+                b.account_client().submit_transaction_and_wait(&two),
+            )
+        });
+        let (left, right) = (left?, right?);
+        ensure!(
+            left == one.hash() && right == two.hash(),
+            "another join was accepted"
+        );
+        let h1 = self.settle(a, left)?;
+        let h2 = self.settle(b, right)?;
+        eprintln!("KAIGI_CONCURRENT_JOINS first_height={h1} second_height={h2}");
+        Ok(())
+    }
+
+    fn signed(client: &Client, instructions: Vec<InstructionBox>) -> Result<SignedTransaction> {
+        let account = client.account_client();
+        let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
+            instructions,
+            fee(),
+            Metadata::default(),
+        ))?;
+        let quote = client.quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })?;
+        ensure!(
+            payload
+                .fee_payment
+                .has_same_payer_and_gas_bound(&quote.intent),
+            "fee quote changed the payer or gas bound"
+        );
+        payload.fee_payment = quote.intent;
+        Ok(account.sign_transaction(payload)?)
+    }
+
     /// Require one exact native rejection.
     fn rejected(
         &self,
@@ -322,16 +387,7 @@ impl<'a> Gate<'a> {
         instruction: impl Into<InstructionBox>,
         expected: InstructionExecutionError,
     ) -> Result<()> {
-        let account = client.account_client();
-        let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
-            vec![instruction.into()],
-            fee(),
-            Metadata::default(),
-        ))?;
-        payload.fee_payment = client
-            .quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })?
-            .intent;
-        let transaction = account.sign_transaction(payload)?;
+        let transaction = Self::signed(client, vec![instruction.into()])?;
         let hash = client.submit_transaction(&transaction)?;
         ensure!(
             client
@@ -435,77 +491,6 @@ fn refusal(message: &str) -> InstructionExecutionError {
     InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
         message.into(),
     ))
-}
-
-/// Label of the room at `index` in the in-memory channel.
-fn label(index: usize) -> u32 {
-    u32::try_from(index).expect("few rooms") + 1
-}
-
-fn enter(rooms: &mut [KaigiRoom], views: &[KaigiMediaView<'_>]) -> Result<()> {
-    let count = rooms.len();
-    for (index, (room, view)) in rooms.iter_mut().zip(views).enumerate() {
-        let others: Vec<_> = (0..count)
-            .filter(|other| *other != index)
-            .map(label)
-            .collect();
-        room.joined(*view, label(index), &others)?;
-    }
-    Ok(())
-}
-
-/// Carry payloads until every room is quiet. Return what each room heard, and the raw payloads.
-fn carry(
-    rooms: &mut [KaigiRoom],
-    views: &[KaigiMediaView<'_>],
-) -> (Vec<(usize, KaigiHeard)>, Vec<(u32, Vec<u8>)>) {
-    let (mut heard, mut wire) = (Vec::new(), Vec::new());
-    for _ in 0..32 {
-        let mut sent = Vec::new();
-        for (from, room) in rooms.iter_mut().enumerate() {
-            while let Some(message) = room.next_outgoing() {
-                sent.push((from, message));
-            }
-        }
-        if sent.is_empty() {
-            break;
-        }
-        for (from, message) in sent {
-            for (to, room) in rooms.iter_mut().enumerate() {
-                if to != from
-                    && message.to.is_none_or(|only| only == label(to))
-                    && let Ok(Some(frame)) = room.receive(views[to], label(from), &message.payload)
-                {
-                    heard.push((to, frame));
-                }
-            }
-            wire.push((label(from), message.payload));
-        }
-    }
-    (heard, wire)
-}
-
-/// Let the first room speak one frame, and require that every other room hears it once. Returns
-/// all payloads that this took, key packages included.
-fn speak(
-    rooms: &mut [KaigiRoom],
-    views: &[KaigiMediaView<'_>],
-    speaker: &AccountId,
-    media: &[u8],
-) -> Result<Vec<(u32, Vec<u8>)>> {
-    rooms[0].start_speaking(views[0])?;
-    let (_, mut wire) = carry(rooms, views);
-    rooms[0].speak(views[0], media)?;
-    let (heard, frames) = carry(rooms, views);
-    wire.extend(frames);
-    ensure!(
-        heard.len() == rooms.len() - 1
-            && heard.iter().enumerate().all(|(index, (room, frame))| {
-                *room == index + 1 && frame.speaker == *speaker && frame.media == media
-            }),
-        "a frame did not reach every member exactly once: {heard:?}"
-    );
-    Ok(wire)
 }
 
 /// Every validator must prove the same call and roster to the host at its own tip.
@@ -686,23 +671,16 @@ fn auditor_reads_by_grant(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Resul
     gate.refused(&mut auditor)
 }
 
-/// Members of one call, and the rooms that follow their certified views.
+/// Members of one call and the routes bound to their certified views.
 struct Room {
     host: Member,
     bob: Member,
     carol: Member,
-    rooms: Vec<KaigiRoom>,
-}
-
-fn rooms(members: &[&Member]) -> Vec<KaigiRoom> {
-    members
-        .iter()
-        .map(|member| KaigiRoom::new(member.identity.clone()))
-        .collect()
+    media: Media,
 }
 
 /// Open a room, invite two members and let both join at once through different validators.
-fn open_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Result<Room> {
+fn open_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId, programs: &Programs) -> Result<Room> {
     let mut host = Member::new(gate, 0, &cast.host, call)?;
     let mut bob = Member::new(gate, 1, &cast.bob, call)?;
     let mut carol = Member::new(gate, ABSENT, &cast.carol, call)?;
@@ -742,23 +720,24 @@ fn open_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Result<Room> {
         bob.view()?.members().eq([&host.account]),
         "an invitation made a member"
     );
-    let first = bob.client.submit_all(bob.join(), fee())?;
-    let second = carol.client.submit_all(carol.join(), fee())?;
-    gate.settle(&bob.client, first)?;
-    gate.settle(&carol.client, second)?;
+    gate.join_together((&bob, bob.join()), (&carol, carol.join()))?;
     proven_everywhere(gate, &cast.host, call, 3)?;
+    // The negative controls deliberately invalidate the reader. Open the routes only
+    // after the host restored trust and all members verified their own current cut.
+    proofs_bind_block_schema_and_rows(gate, &mut host)?;
+    auditor_reads_by_grant(gate, cast, call)?;
     for member in [&mut host, &mut bob, &mut carol] {
         gate.refresh(member)?;
     }
-    let mut floor = rooms(&[&host, &bob, &carol]);
-    let views = [host.view()?, bob.view()?, carol.view()?];
-    enter(&mut floor, &views)?;
-    speak(&mut floor, &views, &host.account, b"three members")?;
+    let media = gate
+        .f
+        .runtime
+        .block_on(Media::open(programs, [&host, &bob, &carol].map(Seat::from)))?;
     Ok(Room {
         host,
         bob,
         carol,
-        rooms: floor,
+        media,
     })
 }
 
@@ -768,10 +747,16 @@ fn evict_across_a_restart(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Resu
         host,
         bob,
         carol,
-        rooms: floor,
+        media,
     } = room;
     let network = &gate.f.network;
     let peer = &network.peers()[ABSENT];
+    let before = gate
+        .f
+        .runtime
+        .block_on(peer.process_id())
+        .ok_or_else(|| eyre!("no running validator"))?;
+    let epoch = host.reader.call()?.epoch;
     gate.f.runtime.block_on(async {
         ensure!(peer.shutdown_if_started().await, "the validator was not up");
         Ok::<_, eyre::Report>(())
@@ -780,7 +765,8 @@ fn evict_across_a_restart(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Resu
     gate.refresh(host)?;
     gate.refresh(bob)?;
     ensure!(
-        host.view()?.members().len() == 2
+        host.reader.call()?.epoch > epoch
+            && host.view()?.members().len() == 2
             && bob.view()?.members().all(|member| member != &carol.account)
             && matches!(
                 KaigiMediaOffer::start(host.view()?, &host.identity, &carol.account),
@@ -788,24 +774,8 @@ fn evict_across_a_restart(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Resu
             ),
         "the eviction left the guest in the roster"
     );
-    // The guest keeps its room and its last view, as a dishonest client would.
-    let mut outside = floor.pop().ok_or_else(|| eyre!("missing guest room"))?;
-    for remaining in floor.iter_mut() {
-        remaining.peer_left(label(2));
-    }
-    let views = [host.view()?, bob.view()?];
-    for (remaining, view) in floor.iter_mut().zip(views) {
-        remaining.update(view)?;
-    }
-    let wire = speak(floor, &views, &host.account, b"after the eviction")?;
-    ensure!(!wire.is_empty(), "the new stream carried nothing");
-    let old = carol.view()?;
-    for (from, payload) in &wire {
-        ensure!(
-            !matches!(outside.receive(old, *from, payload), Ok(Some(_))),
-            "an evicted member opened the new stream"
-        );
-    }
+    // Leave the guest's reader on the earlier block until it sees the real revocation.
+    gate.f.runtime.block_on(media.remove_guest())?;
 
     // The validator starts from its store and catches up with the blocks it missed.
     let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
@@ -821,6 +791,12 @@ fn evict_across_a_restart(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Resu
                 .get_sumeragi_status()
                 .is_ok_and(|status| status.applied_height >= height))
     })?;
+    let after = gate
+        .f
+        .runtime
+        .block_on(peer.process_id())
+        .ok_or_else(|| eyre!("no restarted validator"))?;
+    ensure!(before != after, "validator did not restart");
     gate.refused(carol)?;
     proven_everywhere(gate, &cast.host, &host.call, 2)?;
 
@@ -831,15 +807,19 @@ fn evict_across_a_restart(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Resu
         refusal("Kaigi admission requires a fresh host invitation"),
     )?;
     gate.apply(&host.client, vec![admit(&host.call, &carol.account)])?;
+    let old_key = carol.identity.media_key().clone();
+    carol.identity = KaigiMediaIdentity::generate(carol.account.clone())?;
+    ensure!(
+        carol.identity.media_key() != &old_key,
+        "reused the guest's media identity"
+    );
     gate.apply(&carol.client, carol.join())?;
     for member in [&mut *host, &mut *bob, &mut *carol] {
         gate.refresh(member)?;
     }
-    *floor = rooms(&[host, bob, carol]);
-    let views = [host.view()?, bob.view()?, carol.view()?];
-    enter(floor, &views)?;
-    speak(floor, &views, &host.account, b"three members again")?;
-    Ok(())
+    proven_everywhere(gate, &cast.host, &host.call, 3)?;
+    gate.f.runtime.block_on(media.rejoin(Seat::from(&*carol)))?;
+    gate.f.runtime.block_on(media.interruptions())
 }
 
 /// Restart all four validators from their stores. The call goes on where it was.
@@ -850,18 +830,12 @@ fn restart_everything(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Result<(
         host,
         bob,
         carol,
-        rooms: floor,
+        media,
     } = room;
     for member in [&mut *host, &mut *bob, &mut *carol] {
         gate.refresh(member)?;
     }
-    let views = [host.view()?, bob.view()?, carol.view()?];
-    for (room, view) in floor.iter_mut().zip(views) {
-        room.update(view)?;
-    }
-    carry(floor, &views);
-    speak(floor, &views, &host.account, b"after the restart")?;
-    Ok(())
+    gate.f.runtime.block_on(media.resumed())
 }
 
 /// Pay for received service with the member's voucher, and for nothing else.
@@ -870,7 +844,7 @@ fn settle(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Result<()> {
         host,
         bob,
         carol,
-        rooms: floor,
+        media,
     } = room;
     let call = host.call.clone();
     gate.apply(
@@ -949,13 +923,9 @@ fn settle(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Result<()> {
     for member in [&mut *host, &mut *bob, &mut *carol] {
         gate.refresh(member)?;
     }
-    let views = [host.view()?, bob.view()?, carol.view()?];
-    for (room, view) in floor.iter_mut().zip(views) {
-        room.update(view)?;
-    }
-    carry(floor, &views);
-    for beat in 0_u8..6 {
-        speak(floor, &views, &host.account, &[b'f', beat])?;
+    for _ in 0..6 {
+        // Count only a frame the payer has opened and authenticated on the actual route.
+        gate.f.runtime.block_on(media.paid_frame())?;
         payer.frame_received();
         thread::sleep(Duration::from_millis(400));
     }
@@ -1016,7 +986,7 @@ fn bob_id(cast: &Cast) -> AccountId {
 
 /// End the paid call and return what is left of the deposit. The members learn of the end from
 /// certified State, and nobody can remove it from under them.
-fn close(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Result<()> {
+fn close(gate: &Gate<'_>, cast: &Cast, mut room: Room) -> Result<()> {
     let call = room.host.call.clone();
     let prune = || PruneKaigiV1 {
         call_id: call.clone(),
@@ -1052,23 +1022,10 @@ fn close(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Result<()> {
             && gate.balance(host.account.clone())? == earned,
         "closing the call changed what was earned"
     );
-    for member in [&mut *host, &mut room.bob] {
-        wait_until("the certified end of a call", READ_TIME, || {
-            let block = gate.block(&member.client)?;
-            let read = gate
-                .f
-                .runtime
-                .block_on(member.reader.refresh(&block, &gate.schema))
-                .map(|_| ());
-            match read {
-                Err(CertifiedRosterError::Media(KaigiMediaError::Inactive)) => Ok(true),
-                // This member's validator may not have applied the block yet.
-                Ok(()) => Ok(false),
-                Err(error) if is_transient(&error) => Ok(false),
-                Err(error) => Err(error).wrap_err("a member reads the closed call"),
-            }
-        })?;
+    for member in [&mut *host, &mut room.bob, &mut room.carol] {
+        gate.certified_end(member)?;
     }
+    gate.f.runtime.block_on(room.media.end())?;
     ensure!(
         gate.deposit(host, &bob_id(cast))?.is_none(),
         "a returned deposit is still open"
@@ -1089,7 +1046,7 @@ fn private_call_template(call: &KaigiId, host: &AccountId) -> NewKaigi {
 }
 
 /// A private call: every presence is proven, and members still find each other's media keys.
-fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Result<()> {
+fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId, programs: &Programs) -> Result<()> {
     let network = gate.network();
     let mut host = Member::new(gate, 0, &cast.host, call)?;
     let mut bob = Member::new(gate, 1, &cast.bob, call)?;
@@ -1125,21 +1082,20 @@ fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Result<()> {
         bob_joins.join(call, &carol.account),
         refusal("Kaigi authorization digest differs from authenticated participant standing"),
     )?;
-    let first = bob.client.submit_all(bob.join_with(&bob_joins), fee())?;
-    let second = carol
-        .client
-        .submit_all(carol.join_with(&carol_joins), fee())?;
-    gate.settle(&bob.client, first)?;
-    gate.settle(&carol.client, second)?;
+    gate.join_together(
+        (&bob, bob.join_with(&bob_joins)),
+        (&carol, carol.join_with(&carol_joins)),
+    )?;
     proven_everywhere(gate, &cast.host, call, 3)?;
     gate.refused(&mut auditor)?;
     for member in [&mut host, &mut bob, &mut carol] {
         gate.refresh(member)?;
     }
-    let mut floor = rooms(&[&host, &bob, &carol]);
-    let views = [host.view()?, bob.view()?, carol.view()?];
-    enter(&mut floor, &views)?;
-    speak(&mut floor, &views, &host_id, b"a private room")?;
+    // Bob is the last route and will leave voluntarily.
+    let mut media = gate
+        .f
+        .runtime
+        .block_on(Media::open(programs, [&host, &carol, &bob].map(Seat::from)))?;
 
     let leaves = prove(
         &bob.account,
@@ -1147,6 +1103,9 @@ fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Result<()> {
         KaigiAuthorizationStateV1::Leave(bob_joins.commitment.commitment),
     );
     gate.apply(&bob.client, vec![leaves.leave(call, &bob.account).into()])?;
+    gate.refresh(&mut host)?;
+    gate.refresh(&mut carol)?;
+    gate.f.runtime.block_on(media.remove_guest())?;
     gate.refused(&mut bob)?;
     // A new invitation does not bring an old proof back.
     gate.apply(&host.client, vec![admit(call, &bob.account)])?;
@@ -1156,11 +1115,16 @@ fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Result<()> {
         refusal("Kaigi authorization digest differs from authenticated participant standing"),
     )?;
     let returns = prove(&bob.account, 2, KaigiAuthorizationStateV1::Join);
+    bob.identity = KaigiMediaIdentity::generate(bob.account.clone())?;
     gate.apply(&bob.client, bob.join_with(&returns))?;
     proven_everywhere(gate, &cast.host, call, 3)?;
 
+    for member in [&mut host, &mut bob, &mut carol] {
+        gate.refresh(member)?;
+    }
+    gate.f.runtime.block_on(media.rejoin(Seat::from(&bob)))?;
+
     // A usage segment is proven once and in order. It moves no money.
-    gate.refresh(&mut host)?;
     let segment = |member: &Member| -> Result<RecordKaigiUsage> {
         let current = member.reader.call()?;
         let commitment = current
@@ -1194,7 +1158,10 @@ fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Result<()> {
         "certified usage differs from the two proven segments"
     );
     gate.apply(&host.client, vec![ended.end(call).into()])?;
-    Ok(())
+    for member in [&mut host, &mut bob, &mut carol] {
+        gate.certified_end(member)?;
+    }
+    gate.f.runtime.block_on(media.end())
 }
 
 #[test]
@@ -1226,6 +1193,7 @@ fn signed_genesis_with_kaigi_keys_fits_the_input_limit() -> Result<()> {
 #[test]
 #[ignore = "requires the isolated Parliament campaign daemon pair, four peers and a real voting window"]
 fn four_validators_enact_typed_calls_and_certify_membership_media_and_payment() -> Result<()> {
+    let programs = Programs::resolve()?;
     let cast = Cast::new();
     let f =
         super::campaign_with::<CITIZENS>(8, CampaignCut::CandidateKeyed, |builder, genesis| {
@@ -1256,27 +1224,35 @@ fn four_validators_enact_typed_calls_and_certify_membership_media_and_payment() 
         )?;
     }
 
-    let mut room = open_room(&gate, &cast, &KaigiId::new(domain()?, "standup".parse()?))?;
+    let mut room = open_room(
+        &gate,
+        &cast,
+        &KaigiId::new(domain()?, "standup".parse()?),
+        &programs,
+    )?;
     eprintln!("KAIGI_CERTIFIED validators=4 members=3");
-    proofs_bind_block_schema_and_rows(&gate, &mut room.host)?;
-    let call = room.host.call.clone();
-    auditor_reads_by_grant(&gate, &cast, &call)?;
     evict_across_a_restart(&gate, &cast, &mut room)?;
     eprintln!("KAIGI_EVICTED restarted_seat={ABSENT}");
     restart_everything(&gate, &cast, &mut room)?;
     settle(&gate, &cast, &mut room)?;
     eprintln!("KAIGI_SETTLED");
-    private_room(&gate, &cast, &KaigiId::new(domain()?, "board".parse()?))?;
+    private_room(
+        &gate,
+        &cast,
+        &KaigiId::new(domain()?, "board".parse()?),
+        &programs,
+    )?;
     eprintln!("KAIGI_PRIVATE segments=2 duration_ms=2400 billed_gas=690");
-    close(&gate, &cast, &mut room)?;
+    close(&gate, &cast, room)?;
     settlement::replay_upgrades(&f)?;
     let ended = decision::certified_cut(&f, tip(&f.network.client())?)?;
+    f.runtime.block_on(f.network.shutdown());
+    media::validators(&f.network, ended.height())?;
     eprintln!(
         "KAIGI_SESSIONS_FOUR_VALIDATOR_V1 passed height={} block={} world={}",
         ended.height(),
         ended.header().hash(),
         hex::encode(ended.execution().world_state_root.payload())
     );
-    f.runtime.block_on(f.network.shutdown());
     Ok(())
 }

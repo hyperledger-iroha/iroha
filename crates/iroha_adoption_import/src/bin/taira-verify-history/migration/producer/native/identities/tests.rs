@@ -595,15 +595,15 @@ fn controllers_survive_native_storage_order_for_single_and_weighted_keys() {
     }
 }
 
-/// The address handoff requires an owner-only output parent regardless of the test runner's umask.
+/// Both snapshot and handoff directories are owner-only from the start.
 fn address_folder() -> tempfile::TempDir {
-    let folder = tempfile::tempdir().unwrap();
+    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    folder
+    builder.prefix("address-table-").tempdir().unwrap()
 }
 
 #[test]

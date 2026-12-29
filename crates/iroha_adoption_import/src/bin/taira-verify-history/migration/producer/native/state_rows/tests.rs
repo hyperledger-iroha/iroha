@@ -597,7 +597,7 @@ fn an_appeal_of_a_provider_moves_with_both_of_its_accounts() {
     let addresses = table(&[&provider, &judge]);
     let row = |decided: Vec<u8>| {
         members::<ReserveAppealRecordV1>(&[
-            [7_u8; 32].to_vec(),
+            vec![7; 32],
             ProviderId::new([4; 32]).encode(),
             provider.encode(),
             ReserveLifecycleStage::Active.encode(),
@@ -703,7 +703,7 @@ fn the_reserves_of_a_provider_follow_the_new_digest_of_their_rules() {
         ])
     };
     let movement = members::<ReserveMovementRecordV1>(&[
-        [8_u8; 32].to_vec(),
+        vec![8; 32],
         provider.encode(),
         ReserveMovementKindV1::TopUp.encode(),
         xor(3),
@@ -775,7 +775,7 @@ fn an_admission_moves_its_signer_and_nothing_that_the_council_signed() {
     let addresses = table(&[&owner]);
     let row = |before: Vec<u8>, owner: Vec<u8>| {
         members::<AdmissionHistoryRecordV1>(&[
-            [2_u8; 32].to_vec(),
+            vec![2; 32],
             none(),
             1_u64.encode(),
             before,

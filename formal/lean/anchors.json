@@ -521,6 +521,7 @@
   "crates/iroha_core/src/runtime/state_scope_permission.rs::pub(crate) fn guard_role_grant(": "3b6f5a048bc7d881db79c79eaaef893b0510e75f45f88e71da8d15785d07822f",
   "crates/iroha_core/src/runtime/state_scope_permission.rs::pub(super) fn revocation_executable(": "0273e879ff609f6a4b0e6c3774efe60429b9438288e2cfe70b53cd8a72f3fa08",
   "crates/iroha_core/src/runtime/stock_replay.rs::pub fn selected(": "abffd0204c8c0123e16f1f6a7ddece570731bbcae77fd9f95841aff1455e3b9c",
+  "crates/iroha_core/src/runtime/taira_activation.rs::fn sole_instruction(": "e735207ae7b39e53fdc0a3128ab7ea991e132893ce761545e42e63b6f82be37f",
   "crates/iroha_core/src/runtime/taira_activation.rs::fn validate_context(": "e65a4d1a60ec4c6a736779028a1dabfffdb85d3b39e4736f760467f6e75924ea",
   "crates/iroha_core/src/runtime/taira_activation.rs::impl Execute for ScheduleTairaTimeIronwoodV1 {": "b6efd0f2b82a62b8df95dda9935bdf503273ed79edafaf81aa19ba7a5bcd0ac6",
   "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {": "77dfa012714d57173148575615b7cea2fdc930457312a09320ac002fa5711661",

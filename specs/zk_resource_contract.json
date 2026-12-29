@@ -36009,6 +36009,17 @@
           ]
         },
         {
+          "reason": "The Ironwood proposal must follow the signing-key activation at height 3720. This comparison enforces the order of governed selections and places no limit on work or payload size.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/ironwood/parliament.rs",
+              "sites": {
+                "height <= 3720": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "A voting upgrade selects an election at E, prepares at E+1 and activates at E+2. The checks prevent overlapping orders and premature activation. They govern election timing.",
           "files": [
             {
@@ -36205,12 +36216,24 @@
           ]
         },
         {
-          "reason": "The Ironwood Parliament proposal must follow the predecessor's account signing-key activation at height 3720. This comparison enforces the order of governed upgrades and bounds no size, count or work.",
+          "reason": "Kaigi route proofs bind the transport path to a valid QUIC stream ID. The comparison checks the 62-bit representation of one ID and places no limit on the number of streams or the work per route.",
           "files": [
             {
-              "path": "crates/iroha_core/src/runtime/ironwood/parliament.rs",
+              "path": "crates/iroha_data_model/src/soranet/kaigi_route.rs",
               "sites": {
-                "height <= 3720": 1
+                "id < (1 << 62)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The release catalog processes batches of fewer than eight descriptors serially and uses at most six local workers for larger batches. Both paths process the same descriptors and return identities or the first error in input order.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+              "sites": {
+                "descriptors.len() < 8": 1,
+                "std::thread::available_parallelism().ok()?.get().min(6)": 1
               }
             }
           ]

@@ -150,6 +150,7 @@ pub(in crate::runtime) fn authenticated_records(
     .unwrap();
     let client = client_handle_relay_hello(client_state, &response, &verifier, &params).unwrap();
     assert_eq!(client.transcript_hash, server.transcript_hash);
+    assert!(client.strict_constant_rate && server.strict_constant_rate);
     // Matching cryptographic capabilities still cannot activate production.
     assert!(matches!(
         preflight_client_hello(&request, &server_caps),
