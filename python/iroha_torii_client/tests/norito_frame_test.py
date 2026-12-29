@@ -2,16 +2,8 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import pytest
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-from iroha_torii_client.norito_frame import (  # noqa: E402
+from iroha_torii_client.norito_frame import (
     encode_norito_frame,
     validate_opaque_norito_frame,
 )

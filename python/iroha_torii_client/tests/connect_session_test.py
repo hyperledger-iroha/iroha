@@ -5,21 +5,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import sys
 from pathlib import Path
 from typing import Any, Dict
 from urllib.parse import quote
 
+import iroha_torii_client.client as client_module
 import pytest
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-import iroha_torii_client.client as client_module  # noqa: E402
-from iroha_torii_client import ToriiClient  # noqa: E402
-from iroha_torii_client.connect_session import normalize_connect_session_request  # noqa: E402
-from sumeragi_exact_json_test_support import RecordingSession, StubResponse  # noqa: E402
+from iroha_torii_client import ToriiClient
+from iroha_torii_client.connect_session import normalize_connect_session_request
+from sumeragi_exact_json_test_support import RecordingSession, StubResponse
 
 
 def _canonical_hash(seed: int) -> str:

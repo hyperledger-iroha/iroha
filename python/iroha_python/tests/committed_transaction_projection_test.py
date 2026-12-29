@@ -14,8 +14,14 @@ import pytest
 from iroha_torii_client.errors import ToriiUnavailableError
 
 from generic_transfer_escrow_contract_test import (
-    FakeSession, NETWORK_ID, PURE_PACKAGE, ToriiClient,
-    VerifiedCommittedTransaction, _norito_response, client_module, _route_projection,
+    NETWORK_ID,
+    PURE_PACKAGE,
+    FakeSession,
+    ToriiClient,
+    VerifiedCommittedTransaction,
+    _norito_response,
+    _route_projection,
+    client_module,
 )
 
 

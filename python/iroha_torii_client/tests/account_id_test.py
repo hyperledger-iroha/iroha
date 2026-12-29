@@ -15,11 +15,12 @@ import types
 from pathlib import Path
 
 import pytest
+from client_test_support import torii_package_root
 
 # Load the owner without the package's HTTP imports: a bare package module lets its
 # one relative import (the commitment codec) resolve. Identity operations still
 # require the real packaged native owner, with no codec substitute.
-MODULE_DIR = Path(__file__).resolve().parents[1]
+MODULE_DIR = torii_package_root()
 PACKAGE_NAME = "iroha_torii_client_account_id_test_package"
 PACKAGE = types.ModuleType(PACKAGE_NAME)
 PACKAGE.__path__ = [str(MODULE_DIR)]

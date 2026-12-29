@@ -639,7 +639,7 @@ struct TransactionFields<'a> {
     decoder: norito::core::SliceRecordDecoder<'a>,
 }
 impl TransactionFields<'_> {
-    fn read_aos_field<'a>(&'a mut self) -> Result<&'a [u8], norito::core::Error> {
+    fn read_aos_field(&mut self) -> Result<&[u8], norito::core::Error> {
         self.decoder.take_field(self.bytes, &mut self.offset)
     }
 

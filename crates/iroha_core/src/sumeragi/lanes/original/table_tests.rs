@@ -224,6 +224,10 @@ fn a_store_holds_exactly_the_frames_up_to_the_cursor() {
     }
     require_exact_heights(&folder, 3).unwrap();
     let refused = |tip| require_exact_heights(&folder, tip).unwrap_err();
+    let lookalike = folder.join("unrecognized.TMP");
+    std::fs::write(&lookalike, b"").unwrap();
+    assert!(refused(3).contains("unrecognized.TMP is no lane block"));
+    std::fs::remove_file(lookalike).unwrap();
     assert!(refused(2).contains("block 3 lies above the merge cursor 2"));
     assert!(refused(4).contains("block 4 is missing"));
     std::fs::remove_file(folder.join(frame_name(2))).unwrap();

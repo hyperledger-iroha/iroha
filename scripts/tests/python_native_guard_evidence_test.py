@@ -22,9 +22,12 @@ SPEC.loader.exec_module(OWNER)
 
 def xml(names=None, *, skip=False):
     root = ET.Element("testsuites")
-    suite = ET.SubElement(root, "testsuite")
-    for name in sorted(OWNER.EXPECTED if names is None else names):
-        case = ET.SubElement(suite, "testcase", classname="test.InstalledConfidentialWalletTests", name=name)
+    names = sorted(OWNER.EXPECTED if names is None else names)
+    suite = ET.SubElement(root, "testsuite", tests=str(len(names)), failures="0", errors="0",
+                          skipped=str(len(names)) if skip else "0")
+    classname = "python.iroha_python.tests.confidential_wallet_native_test.InstalledConfidentialWalletTests"
+    for name in names:
+        case = ET.SubElement(suite, "testcase", classname=classname, name=name)
         if skip:
             ET.SubElement(case, "skipped")
     return ET.tostring(root)
@@ -111,6 +114,47 @@ def test_incomplete_or_failed_native_inventory_is_never_passing(arguments, mutat
     if mutation == "unrelated": names = ["unrelated"] * 5
     arguments.tests.write_bytes(xml(names, skip=mutation == "skip"))
     if mutation == "exit": arguments.test_exit = 1
+    assert OWNER.retain(arguments)["passed"] is False
+    assert (arguments.output / "receipt.json").exists()
+
+
+def test_pytest_totals_include_passed_subtests():
+    tree = ET.fromstring(xml())
+    ET.SubElement(tree[0], "testcase", classname="tests.Extra", name="test_companion")
+    tree[0].set("tests", str(len(tree[0]) + 3))
+    assert OWNER.inspect_tests(ET.tostring(tree), 0)["passed"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "wrong-owner", "shadow-owner", "extra-suite", "foreign-root", "missing-count", "short-count",
+    "errors", "failures", "skipped", "nested-skip", "duplicate-companion",
+])
+def test_contradictory_native_junit_never_passes(arguments, mutation):
+    tree = ET.fromstring(xml())
+    suite = tree[0]
+    if mutation == "wrong-owner":
+        suite[0].set("classname", "other.InstalledConfidentialWalletTests")
+    elif mutation == "shadow-owner":
+        ET.SubElement(suite, "testcase", classname="other.InstalledConfidentialWalletTests",
+                      name=suite[0].get("name"))
+        suite.set("tests", str(len(suite)))
+    elif mutation == "extra-suite":
+        ET.SubElement(tree, "testsuite")
+    elif mutation == "foreign-root":
+        tree.tag = "other"
+    elif mutation == "missing-count":
+        del suite.attrib["tests"]
+    elif mutation == "short-count":
+        suite.set("tests", str(len(OWNER.EXPECTED) - 1))
+    elif mutation in {"errors", "failures", "skipped"}:
+        suite.set(mutation, "1")
+    elif mutation == "nested-skip":
+        ET.SubElement(ET.SubElement(suite[0], "properties"), "skipped")
+    elif mutation == "duplicate-companion":
+        for _ in range(2):
+            ET.SubElement(suite, "testcase", classname="tests.Extra", name="test_duplicate")
+        suite.set("tests", str(len(suite)))
+    arguments.tests.write_bytes(ET.tostring(tree))
     assert OWNER.retain(arguments)["passed"] is False
     assert (arguments.output / "receipt.json").exists()
 

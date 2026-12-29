@@ -11,6 +11,7 @@ import base64
 import json
 import re
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, Callable, Dict, Iterable, Literal, Mapping, Optional, Sequence, Tuple
 
 from ._account_id import decode_canonical_i105_account_id
@@ -594,7 +595,7 @@ def _strict_id_list(value: Any, context: str) -> Tuple[str, ...]:
     ):
         raise ValueError(f"{context} must contain one through 1000 identifiers")
     result = tuple(_id(item, f"{context}[{index}]") for index, item in enumerate(value))
-    if any(left >= right for left, right in zip(result, result[1:])):
+    if any(left >= right for left, right in pairwise(result)):
         raise TypeError(f"{context} must be strictly increasing and distinct")
     return result
 
@@ -1336,7 +1337,7 @@ def _parse_attempt_read(value: Any, expected_attempt_id: str) -> ParliamentAttem
             raise ValueError(
                 f"required_bodies[{index}].decision_mode differs from the body protocol"
             )
-    if any(left >= right for left, right in zip(body_indices, body_indices[1:])):
+    if any(left >= right for left, right in pairwise(body_indices)):
         raise TypeError("required_bodies must use strict canonical body order")
     body_states = _parse_body_states(record["body_states"], required)
     if record["terminal_height"] is not None:

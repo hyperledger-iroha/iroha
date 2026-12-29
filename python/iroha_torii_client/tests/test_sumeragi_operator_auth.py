@@ -3,24 +3,17 @@
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import iroha_torii_client.client as client_module
 import pytest
 from client_test_support import canonical_hash
-from sumeragi_exact_json_test_support import RecordingSession, StubResponse
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-import iroha_torii_client.client as client_module  # noqa: E402
-from iroha_torii_client import (  # noqa: E402
+from iroha_torii_client import (
     ToriiClient,
     ToriiOperatorSigningContext,
     operator_network_request_signature_message,
 )
+from sumeragi_exact_json_test_support import RecordingSession, StubResponse
 
 GOVERNANCE_NETWORK_ID = canonical_hash(0xA5)
 

@@ -621,6 +621,20 @@ fn portable_bootstrap_recheck_exact_window_retry_and_source_changes() {
         let sealed = recheck(&mut window).unwrap();
         assert_eq!(sealed.checkpoint().header().hash(), fixture.hashes[1]);
         assert_eq!(sealed.successor_header().height, 3);
+        let other_chain = ChainId::from("other-checkpoint-chain");
+        let other_network = NetworkId::from_genesis_hash(fixture.hashes[1]);
+        for (label, id, count) in [
+            (&other_chain, network, fixture.hashes.len()),
+            (chain, other_network, fixture.hashes.len()),
+            (chain, network, 1),
+        ] {
+            assert!(matches!(
+                window.recheck(&kura, label, id, count, &|index| {
+                    fixture.hashes.get(index).copied()
+                }),
+                Err(ExecutionAttemptError::Rejected(_))
+            ));
+        }
         assert!(matches!(
             window.recheck(&kura, chain, network, 2, &|_| Some(fixture.hashes[0])),
             Err(ExecutionAttemptError::Rejected(_))

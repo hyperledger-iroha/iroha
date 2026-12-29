@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::{
+    execution_attempt::ExecutionAttemptError,
     runtime::{catalog::additions, change_set::record_attestation},
     state::World,
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig, fixture_keys},
@@ -623,7 +624,7 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                     )
                     .unwrap();
                     let mut missing = None;
-                    let refusal = source_candidate::verify_source_candidate(
+                    let Err(refusal) = source_candidate::verify_source_candidate(
                         &sources,
                         &original,
                         &[],
@@ -636,9 +637,9 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                                 Ok(None)
                             }
                         },
-                    )
-                    .err()
-                    .expect("a missing alias receipt must block source removal");
+                    ) else {
+                        panic!("the missing native alias must prevent source removal");
+                    };
                     assert_eq!(
                         missing,
                         Some(missing_alias),
@@ -647,7 +648,7 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                     assert!(matches!(
                         refusal,
                         source_candidate::CandidateError::Evidence(
-                            crate::execution_attempt::ExecutionAttemptError::Rejected(
+                            ExecutionAttemptError::Rejected(
                                 crate::runtime::retirement::Error::Invalid(reason)
                             )
                         ) if reason == format!(

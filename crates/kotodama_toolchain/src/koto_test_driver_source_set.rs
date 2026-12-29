@@ -1,4 +1,4 @@
-//! Immutable, confined source-set discovery for authenticated Kotodama test callers.
+//! Confined Kotodama test discovery for filesystem scans and authenticated source sets.
 use super::{
     DiscoveredSuite, DiscoveredTestModule, KotoTestModuleGraphV1, KotoTestRunErrorV1,
     KotoTestRunPhaseV1, KotoTestRunReportV1, KotoTestRunRequestV1, MAX_LOGICAL_SOURCE_PATH_BYTES,
@@ -7,6 +7,95 @@ use super::{
     validate_standalone_test_items, validate_structured_request, validate_structured_source,
     validate_structured_source_request,
 };
+
+/// Source-unit errors found while scanning sibling test files. A bare
+/// declaration is valid only if the confined loader reaches it as a fragment.
+#[derive(Default)]
+pub(super) struct TestCandidates {
+    errors: std::collections::BTreeMap<PathBuf, super::DiagnosticBundle>,
+    siblings: Vec<(PathBuf, String)>,
+    error_bytes: usize,
+    sibling_bytes: usize,
+    overflow: bool,
+}
+
+impl TestCandidates {
+    pub(super) fn defer(
+        &mut self,
+        path: PathBuf,
+        error: super::DiagnosticBundle,
+    ) -> Result<(), SuiteError> {
+        let Some(file) = error
+            .diagnostics
+            .iter()
+            .find_map(|d| d.primary_source.as_ref())
+        else {
+            return Err(SuiteError::Diagnostics(error));
+        };
+        self.error_bytes = self.error_bytes.saturating_add(file.text().len());
+        if self.error_bytes > MAX_MODULE_GRAPH_SOURCE_BYTES
+            || self.errors.len() >= kotodama_lang::linker::MAX_MODULE_GRAPH_SOURCES
+        {
+            return Err(SuiteError::Diagnostics(error));
+        }
+        self.errors.insert(path, error);
+        Ok(())
+    }
+
+    pub(super) fn sibling(&mut self, path: PathBuf, source: String) {
+        self.sibling_bytes = self.sibling_bytes.saturating_add(source.len());
+        if self.sibling_bytes > MAX_MODULE_GRAPH_SOURCE_BYTES
+            || self.siblings.len() >= kotodama_lang::linker::MAX_MODULE_GRAPH_SOURCES
+        {
+            self.overflow = true;
+        } else {
+            self.siblings.push((path, source));
+        }
+    }
+
+    /// This path is exclusive to filesystem discovery. The source-set APIs
+    /// below operate solely on caller-supplied buffers.
+    pub(super) fn validate(
+        mut self,
+        root: Option<&Path>,
+        selected: &[SourceModuleUnit],
+    ) -> Result<(), SuiteError> {
+        if self.errors.is_empty() {
+            return Ok(());
+        }
+        let root = root.ok_or_else(|| SuiteError::Invalid("missing test source root".into()))?;
+        for unit in selected {
+            self.errors.remove(&root.join(&unit.source_name));
+        }
+        if !self.errors.is_empty() && !self.siblings.is_empty() && !self.overflow {
+            // Resolve the other owners in one bounded traversal. Never let
+            // their helpers, tests or artifacts enter the selected inventory.
+            let mut entries = Vec::with_capacity(self.siblings.len());
+            for (path, source) in self.siblings {
+                let source_name = kotodama_lang::driver::logical_source_name(&path, root)
+                    .map_err(super::suite_build_error)?;
+                entries.push(SourceModuleUnit {
+                    source_name,
+                    source,
+                });
+            }
+            let others = kotodama_lang::driver::load_source_inventory(
+                &entries,
+                root,
+                &std::collections::BTreeMap::new(),
+            )
+            .map_err(super::suite_build_error)?;
+            for unit in others.sources {
+                self.errors.remove(&root.join(unit.source_name));
+            }
+        }
+        if let Some((_, error)) = self.errors.pop_first() {
+            return Err(SuiteError::Diagnostics(error));
+        }
+        Ok(())
+    }
+}
+
 /// Run an authenticated test source with its explicitly supplied contract target, if indirect.
 ///
 /// Both immutable source units retain their logical identities. No path is opened, no sibling

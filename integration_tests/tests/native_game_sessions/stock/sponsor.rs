@@ -293,7 +293,7 @@ async fn race(
     ledger: &mut Ledger<'_>,
     name: &str,
     drivers: &[KeyPair; 2],
-    payment: &impl Fn() -> FeePaymentIntent,
+    payment: &(impl Fn() -> FeePaymentIntent + Sync),
 ) -> Result<ReplayGameSessionV1> {
     let host = client(&ledger.network.peers()[0], &drivers[0])?;
     let session_id = Hash::new(format!("stock-sponsor-{name}").as_bytes());

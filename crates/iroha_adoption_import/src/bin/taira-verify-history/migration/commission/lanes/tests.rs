@@ -21,7 +21,7 @@ pub(in super::super) fn example() -> Vec<Lane> {
             },
             state: LaneState::Active,
             frames: height,
-            tip: point.clone(),
+            tip: point,
             cursor: Some(point),
             last_merge: 0,
             unexecuted: Unexecuted {
@@ -62,7 +62,7 @@ fn every_defect_of_a_table_is_refused() {
     refused(&Vec::clear, "not bound yet");
     refused(&|rows| rows.swap(0, 1), "not sorted");
     refused(&|rows| rows.swap(1, 2), "not sorted");
-    refused(&|rows| rows[1] = rows[0].clone(), "not sorted");
+    refused(&|rows| rows[1] = rows[0], "not sorted");
     refused(&|rows| rows[0].instance = [0; 32], "identity is missing");
     refused(&|rows| rows[0].committee = [0; 32], "identity is missing");
     refused(
@@ -86,7 +86,7 @@ fn every_defect_of_a_table_is_refused() {
         "after the last old block",
     );
     let late = LaneState::Retired(6002);
-    refused(&|rows| rows[0].state = late.clone(), "after the last");
+    refused(&|rows| rows[0].state = late, "after the last");
     refused(&|rows| rows[0].unexecuted.count = 0, "disagree");
     refused(&|rows| rows[1].unexecuted.count = 1, "disagree");
     assert!(release::decode::<Vec<Lane>>(&[&bytes[..], &[0]].concat()).is_err());
@@ -158,7 +158,7 @@ fn the_rows_of_the_lane_reader_become_a_sorted_table() {
     let order: Vec<_> = rows.iter().map(|r| (r.lane, r.incarnation[0])).collect();
     assert_eq!(order, [(5, 33), (5, 34), (6, 33)]);
     assert_eq!(rows[2].state, LaneState::Retired(50));
-    assert_eq!(rows[0].tip, rows[0].cursor.clone().unwrap());
+    assert_eq!(rows[0].tip, rows[0].cursor.unwrap());
     let digest = Sha256::digest([[1; 32], [2; 32]].concat());
     assert_eq!(rows[0].unexecuted.count, 2);
     assert_eq!(rows[0].unexecuted.sha256, <[u8; 32]>::from(digest));

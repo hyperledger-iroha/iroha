@@ -1428,7 +1428,8 @@ mod registry_dispatch_tests {
 
         let (state, ds, _) = crate::executor::root_fees::private_sponsor_fixture();
         let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1, 0));
-        let mut tx = block.transaction();
+        let mut tx = block
+            .transaction_for_fastpq_testing(iroha_crypto::Hash::new(b"private sponsor dispatch"));
         tx.current_dataspace_id = Some(ds);
         tx.world.current_dataspace_id = Some(ds);
         let id = FeeSponsorProgramId::new(ALICE_ID.clone(), "local".parse().unwrap());
@@ -1436,24 +1437,30 @@ mod registry_dispatch_tests {
             program: FeeSponsorProgram::new(id.clone(), ALICE_ID.clone()),
         });
         let wire = iroha_data_model::isi::instruction_wire_id(&create).unwrap();
-        let (guard, _) = crate::runtime::release_catalog()
+        let (guard, definitions) = crate::runtime::release_catalog()
             .unwrap()
             .signed_child_foundation(
                 crate::runtime::guarded_child_foundation_selection_id().unwrap(),
             )
             .unwrap();
         let guarded = guard.bindings.iter().find(|b| b.wire_id == wire).unwrap();
-        // A previously resolved custody handler still refuses on a program-enabled root.
         let refuse = native_handler(Some(guarded.implementation), &create).unwrap();
-        let error = refuse(&create, &ALICE_ID, &mut tx).unwrap().unwrap_err();
-        assert!(matches!(
-            error,
-            Error::InvalidParameter(error::InvalidParameterError::SmartContract(reason))
-                if reason == "reserved private custody does not enable sponsor programs"
-        ));
-        assert!(tx.world.fee_sponsor_programs.get(&id).is_none());
-
         let complete = tx.world.runtime_selection().clone();
+        for (key, descriptor) in definitions {
+            tx.world.runtime_definitions.insert(key, descriptor);
+        }
+        // The custody handler must refuse both before and after sponsorship is selected.
+        for selection in [guard, complete.clone()] {
+            *tx.world.runtime_selection.get_mut() = selection;
+            let error = refuse(&create, &ALICE_ID, &mut tx).unwrap().unwrap_err();
+            assert!(matches!(
+                error,
+                Error::InvalidParameter(error::InvalidParameterError::SmartContract(reason))
+                    if reason == "reserved private custody does not enable sponsor programs"
+            ));
+            assert!(tx.world.fee_sponsor_programs.get(&id).is_none());
+        }
+
         let binding = complete
             .bindings
             .iter()
@@ -1492,11 +1499,11 @@ mod registry_dispatch_tests {
             ),
         });
         let catalog = crate::runtime::release_catalog().expect("release catalog");
-        let cases: [(_, InstructionHandler); 2] = [
+        let handlers: [(_, InstructionHandler); 2] = [
             (PRIVATE_SPONSORSHIP, dispatch_private_sponsorship),
             (PRIVATE_FEE_CUSTODY, refuse_private_fee_program),
         ];
-        for (addition, expected) in cases {
+        for (addition, expected) in handlers {
             let selected = catalog
                 .additions
                 .iter()

@@ -1217,12 +1217,12 @@ def test_feature_graph_queries_all_targets(monkeypatch, tmp_path: Path) -> None:
             "capture_output": True,
             "text": True,
         }
-        return subprocess.CompletedProcess(command, 0, "reviewed graph\n", "")
+        return subprocess.CompletedProcess(command, 0, "demo v1.0.0|safe\n", "")
 
     monkeypatch.setattr(checker.subprocess, "run", fake_run)
     assert (
         checker.feature_graph(tmp_path, "demo", ("safe",), False)
-        == "reviewed graph\n"
+        == "demo v1.0.0|safe\n"
     )
     assert commands == [
         [
@@ -1237,6 +1237,8 @@ def test_feature_graph_queries_all_targets(monkeypatch, tmp_path: Path) -> None:
             "normal,build,features",
             "--prefix",
             "none",
+            "--format",
+            "{p}|{f}",
             "--no-default-features",
             "--features",
             "safe",
@@ -2266,12 +2268,97 @@ def test_mobile_test_tool_classification_does_not_exempt_other_builds(
         ),))
 
 
+@pytest.mark.parametrize(
+    "owner,feature",
+    (
+        ("iroha_core", "taira-cut"),
+        ("iroha_core", "iroha-core-tests"),
+        ("iroha_data_model", "test-fixtures"),
+    ),
+)
+def test_resolved_forward_without_feature_edge_is_rejected(owner: str, feature: str) -> None:
+    checker = load_checker()
+    # Cargo can omit the edge marker when another feature forwards this one.
+    graph = (
+        "irohad v2.0.0 (/example/daemon)|daemon,default\n"
+        f"{owner} v2.0.0 (/example/with spaces)|default\n"
+        f"{owner} v2.0.0 (/example/with spaces)|default,{feature} (*)\n"
+    )
+    marker = f'{owner} feature "{feature}"'
+    assert marker not in graph
+    assert checker.forbidden_features_in_graph(graph) == (marker,)
+    assert checker.forbidden_features_in_graph(graph.replace(f",{feature}", "")) == ()
+
+
+def test_resolved_root_features_require_their_own_shipping_policy() -> None:
+    checker = load_checker()
+    inspect = checker.unauthorized_root_features_in_graph
+    assert inspect("irohad v2.0.0|daemon,pq-launcher-bin\n", "irohad") == ("pq-launcher-bin",)
+    assert inspect("iroha_cli v2.0.0|cli,stock-operator-bin\n", "iroha_cli") == (
+        "stock-operator-bin",
+    )
+    graph = "iroha_torii v2.0.0|iroha_schema,iroha_schema_gen,iroha_telemetry,schema,telemetry\n"
+    assert inspect(graph, "iroha_torii") == ()
+    assert inspect(graph.replace(",schema,telemetry", ""), "iroha_torii") == (
+        "iroha_schema", "iroha_schema_gen", "iroha_telemetry",
+    )
+    # The implicit dependency names do not become valid explicit root selections.
+    assert inspect(graph + 'iroha_torii feature "iroha_schema"\n', "iroha_torii") == (
+        "iroha_schema",
+    )
+
+
+@pytest.mark.parametrize("output", ("", 'demo feature "safe"\n', "other v1.0.0|safe\n",
+                                    "demo v1.0.0|safe\nother v1.0.0\n"))
+def test_graph_requires_resolved_rows_for_the_selected_package(
+    monkeypatch, tmp_path: Path, output: str
+) -> None:
+    checker = load_checker()
+    monkeypatch.setattr(
+        checker.subprocess, "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, output, ""),
+    )
+    with pytest.raises(RuntimeError, match="resolved Cargo"):
+        checker.feature_graph(tmp_path, "demo", ("safe",), False)
+
+
 def test_forbidden_feature_detection_rejects_core_test_surface() -> None:
     checker = load_checker()
     graph = 'iroha_core feature "iroha-core-tests"\n'
     assert checker.forbidden_features_in_graph(graph) == (
         'iroha_core feature "iroha-core-tests"',
     )
+
+
+@pytest.mark.parametrize(
+    "marker",
+    (
+        None,
+        'iroha_core feature "taira-cut"',
+        'iroha_core feature "iroha-core-tests"',
+        'iroha_data_model feature "test-fixtures"',
+    ),
+)
+def test_daemon_rejects_transitive_adoption_or_fixture_features(
+    monkeypatch, capsys, marker: str | None
+) -> None:
+    checker = load_checker()
+    profile = checker.ShippingProfile("irohad", ("daemon",))
+    lines = ['irohad feature "daemon"', *checker.REQUIRED_FEATURES[profile.package]]
+    if marker:
+        lines.append(f"{marker} (*)")
+    graph = "\n".join(lines)
+    assert not checker.unauthorized_root_features_in_graph(graph, profile.package)
+    monkeypatch.setattr(checker.sys, "argv", [str(SCRIPT)])
+    monkeypatch.setattr(checker, "shipping_profiles", lambda _repo: (profile,))
+    monkeypatch.setattr(checker, "feature_graph", lambda *_args: graph)
+
+    assert checker.main() == int(marker is not None)
+    result = capsys.readouterr()
+    if marker:
+        assert f"enabled {marker}" in result.err
+    else:
+        assert result.err == ""
 
 
 @pytest.mark.parametrize("diagnostic_enabled", (False, True))

@@ -24,7 +24,7 @@ use iroha_core::{
         crypto::BlsCrypto,
         lanes::{
             LaneBatch, evidence::verify_lane_certificate, lane_genesis_hash, lane_genesis_result,
-            lane_height_config, lane_instance, store::LaneFrameRead,
+            lane_height_config, lane_instance, original::LaneCutTip, store::LaneFrameRead,
         },
     },
 };
@@ -69,17 +69,16 @@ impl AvailabilitySchedule for PinnedLane {
         self.instance
     }
 
-    fn lane_cut_tip(&self) -> Option<iroha_core::sumeragi::lanes::original::LaneCutTip> {
-        // This test creates the whole incarnation from fresh genesis. Frame one
-        // already uses the current encoding and has no archived Taira predecessor.
-        None
-    }
-
     fn height_config(
         &self,
         _height: u64,
     ) -> Result<Option<SourceConfig>, ExecutionAttemptError<io::Error>> {
         Ok(Some(self.config.clone().into()))
+    }
+
+    fn lane_cut_tip(&self) -> Option<LaneCutTip> {
+        // The fixture starts at signed genesis and holds current frames from height one.
+        None
     }
 }
 

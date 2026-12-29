@@ -74,11 +74,12 @@ fn validate_pending(row: &ReplayGameSessionV1, pending: &GameCommitmentSetV1) ->
         .ok_or_else(|| eyre!("missing Stock checkpoint"))?
         .checkpoint;
     let players = row.participants.len();
+    // The certified tick count is also the first tick of the next input batch.
+    let at_frontier = pending.start_tick == certificate.tick && pending.start_tick == row.next_tick;
     ensure!(
         pending.session_id == row.session_id
             && pending.epoch == row.epoch
-            && pending.start_tick == certificate.tick
-            && pending.start_tick == row.next_tick
+            && at_frontier
             && pending.parent_transcript_root == certificate.transcript_root
             && !certificate.terminal
             && pending.commitments.len() == players
@@ -997,6 +998,14 @@ mod tests {
                 .successor(&playing, block(9), false)
                 .unwrap(),
         );
+        let pending = body.frontier.as_ref().unwrap();
+        validate_pending(&selecting, pending).unwrap();
+        let mut advanced = selecting.clone();
+        advanced.next_tick += 1;
+        assert!(validate_pending(&advanced, pending).is_err());
+        let mut stale = selecting.clone();
+        stale.checkpoint.as_mut().unwrap().checkpoint.tick -= 1;
+        assert!(validate_pending(&stale, pending).is_err());
         type Change = fn(&mut GameCommitmentSetV1);
         // A full signature set cannot repair a wrong scope.
         let scopes: [Change; 5] = [

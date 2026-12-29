@@ -1130,8 +1130,7 @@ impl Execute for CommitGameInputsV1 {
         check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::ForcedCommit
             || deadline_passed(&session, st)
-            || input.epoch != session.epoch
-            || input.start_tick != session.next_tick
+            || (input.epoch, input.start_tick) != (session.epoch, session.next_tick)
         {
             return Err(invalid(
                 "session input commitment is stale or outside its phase",
@@ -1177,8 +1176,7 @@ impl Execute for RevealGameInputsV1 {
         check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::ForcedReveal
             || deadline_passed(&session, st)
-            || input.epoch != session.epoch
-            || input.start_tick != session.next_tick
+            || (input.epoch, input.start_tick) != (session.epoch, session.next_tick)
             || input.payload.len() > usize::from(session.manifest.max_input_bytes)
         {
             return Err(invalid(
@@ -2809,6 +2807,25 @@ mod tests {
             commitment: Hash::new(b"forced controls"),
             signature: Signature::from_bytes(&[]),
         };
+        for (epoch, start_tick) in [
+            (input.epoch + 1, input.start_tick),
+            (input.epoch, input.start_tick + 1),
+        ] {
+            let mut future = GameInputCommitmentV1 {
+                epoch,
+                start_tick,
+                ..input.clone()
+            };
+            future.signature = Signature::new(
+                stock_key(0).private_key(),
+                game_input_message_hash_v1(&session.network_id, &future).as_ref(),
+            );
+            assert!(
+                CommitGameInputsV1::new(future)
+                    .execute(&relayer, &mut st)
+                    .is_err()
+            );
+        }
         let message = game_input_message_hash_v1(&session.network_id, &input);
         for wrong in [key(0), stock_key(1), stock_key(32)] {
             input.signature = Signature::new(wrong.private_key(), message.as_ref());
@@ -3357,8 +3374,7 @@ mod tests {
             drivers
                 .iter()
                 .chain([&relayer])
-                .map(|id| Account::new(id.clone()).build(owner))
-                .collect::<Vec<_>>(),
+                .map(|id| Account::new(id.clone()).build(owner)),
             [AssetDefinition::numeric(
                 asset.clone(),
                 "Stock stake".to_owned(),
@@ -3368,8 +3384,7 @@ mod tests {
             .build(owner)],
             drivers
                 .iter()
-                .map(|id| Asset::new(AssetId::of(asset.clone(), id.clone()), 5_u32))
-                .collect::<Vec<_>>(),
+                .map(|id| Asset::new(AssetId::of(asset.clone(), id.clone()), 5_u32)),
             [],
         );
         crate::runtime::stock_replay::install_for_test(&mut world);
@@ -4784,9 +4799,26 @@ mod tests {
             payload: [1_u8, 0].repeat(6),
             salt: Hash::new(b"input-salt"),
         };
+        let relayer = AccountId::new(key(20).public_key().clone());
+        // A matching commitment alone cannot authorize a different batch.
+        for (epoch, start_tick) in [(1, 0), (0, 1)] {
+            let future = GameInputRevealV1 {
+                epoch,
+                start_tick,
+                ..reveal.clone()
+            };
+            session.input_commitments[0] =
+                Some(game_input_commitment_v1(&session.network_id, &future));
+            seed_session(&mut st, session.clone());
+            assert!(
+                RevealGameInputsV1 { reveal: future }
+                    .execute(&relayer, &mut st)
+                    .is_err()
+            );
+            assert_eq!(get(&st, &session.session_id).unwrap(), session);
+        }
         session.input_commitments[0] = Some(game_input_commitment_v1(&session.network_id, &reveal));
         seed_session(&mut st, session.clone());
-        let relayer = AccountId::new(key(20).public_key().clone());
         let mut substituted = reveal.clone();
         substituted.payload[0] = 2;
         assert!(

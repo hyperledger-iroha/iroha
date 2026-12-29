@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from account_id_owner_test import CORPUS
 from iroha_torii_client import client as client_module
 from iroha_torii_client._account_id import ACCOUNT_CURVE_WIRE_TAGS

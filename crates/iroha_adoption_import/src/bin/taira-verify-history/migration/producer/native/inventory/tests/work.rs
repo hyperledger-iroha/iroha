@@ -73,6 +73,24 @@ fn a_trigger_goes_on_and_the_other_work_is_in_the_list() {
     }
 }
 
+/// A trigger first registered in A has an explicit null undo row in both stores.
+/// Omitting that row would make the trigger appear to exist before A as well.
+#[test]
+fn a_new_trigger_requires_its_null_undo_row() {
+    let mut pair = filled(false);
+    let added = |state: &str| {
+        let rows =
+            ["data_triggers", "ids"].map(|store| (store, "zz_goes", None, Some("null".to_owned())));
+        with_triggers(&table_of(state, TRIGGERS), &rows, true)
+    };
+    let source = added(&pair.source);
+    pair.source = with(&pair.source, TRIGGERS, Some(&source));
+    assert_eq!(refused(&pair), Some((OPEN, TRIGGERS)));
+    let target = added(&pair.target);
+    pair.target = with(&pair.target, TRIGGERS, Some(&target));
+    run(&pair).unwrap();
+}
+
 /// Each place of an account in the selector, in the instruction and in the metadata.
 #[test]
 fn another_account_in_a_trigger_is_refused() {
