@@ -1,4 +1,5 @@
 import Iroha.Isi.Nexus.FeeState
+import Iroha.Isi.Runtime.ObligationTypes
 
 /-! Additional guards for the independently signed private root selection. The
 Global catalog's lease, self-funding and stranded-program examples use its own
@@ -7,6 +8,33 @@ maintenance. They assume an authenticated immutable root, checked authorization
 and a successful kernel movement. They do not establish those assumptions. -/
 
 namespace Iroha.Isi.Nexus.Fee.Private
+
+open Iroha.Isi.Runtime.Obligation in
+/-- The handler comes from the resolved implementation. The current selection is
+read again before entering any typed handler. `program` is the release lookup
+for the sponsorship module and `wires` includes the forbidden relay allocation. -/
+def dispatch (programHandler : Bool) (program : Nat → Bool) (s : Selection)
+    (wires : List Nat) : Bool :=
+  match programHandler, wires with
+  | true, first :: rest =>
+    (bindingOf s first).any fun owner =>
+      program owner.implementation && s.active.contains owner.implementation &&
+      (first :: rest).all fun wire =>
+        (bindingOf s wire).any fun b =>
+          b.implementation == owner.implementation && s.active.contains b.interface
+  | _, _ => false
+
+open Iroha.Isi.Runtime.Obligation in
+theorem dispatch_complete {handler program s wires}
+    (pass : dispatch handler program s wires = true) :
+    handler = true ∧ ∃ id, program id = true ∧ id ∈ s.active ∧
+      ∀ wire ∈ wires, ∃ b, bindingOf s wire = some b ∧
+        b.implementation = id ∧ b.interface ∈ s.active := by
+  have any {α : Type} (x : Option α) (p : α → Bool) :
+      x.any p = true ↔ ∃ a, x = some a ∧ p a = true := by cases x <;> simp
+  cases handler <;> cases wires <;> simp [dispatch, any, List.all_eq_true] at pass
+  obtain ⟨owner, _, ⟨hp, ha⟩, first, rest⟩ := pass
+  exact ⟨rfl, owner.implementation, hp, ha, by simpa using And.intro first rest⟩
 
 structure Root where
   space : DataSpaceId

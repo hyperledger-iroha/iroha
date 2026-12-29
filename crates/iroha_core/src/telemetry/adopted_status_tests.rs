@@ -298,8 +298,8 @@ async fn an_ordinary_network_still_reads_and_counts_every_block_from_genesis() {
     assert_eq!(status.blocks_non_empty, 3);
     assert_eq!(status.txs_approved + status.txs_rejected, transactions);
     assert_eq!(status.uptime.0, Duration::from_millis(1_500));
-    // The walk reads blocks 1, 2 and 3. Then the genesis time comes from the body of block 1.
-    assert_eq!(reads(&sut.telemetry).await, [1, 2, 3, 1]);
+    // Classification keeps the genesis timestamp without reading the body twice.
+    assert_eq!(reads(&sut.telemetry).await, [1, 2, 3]);
 }
 
 #[tokio::test(start_paused = true)]

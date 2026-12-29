@@ -5,704 +5,270 @@
 
 use super::*;
 
-fn trigger_data_family_name(family: TriggerDataFamily) -> &'static str {
-    match family {
-        TriggerDataFamily::Peer => "peer",
-        TriggerDataFamily::Domain => "domain",
-        TriggerDataFamily::Account => "account",
-        TriggerDataFamily::Asset => "asset",
-        TriggerDataFamily::AssetDefinition => "asset_definition",
-        TriggerDataFamily::Nft => "nft",
-        TriggerDataFamily::Rwa => "rwa",
-        TriggerDataFamily::Trigger => "trigger",
-        TriggerDataFamily::Role => "role",
-        TriggerDataFamily::Configuration => "configuration",
-        TriggerDataFamily::Executor => "executor",
-    }
-}
-fn named_data_event_kind(event: &TriggerDataEventKind) -> Option<&str> {
-    match event {
+/// Validate the event before any matcher, even when both are malformed.
+fn lower_data_events(
+    trigger_name: &str,
+    filter: &TriggerStructuredDataFilter,
+) -> Result<DataEventFilter, SemanticError> {
+    let event = match &filter.event {
         TriggerDataEventKind::Any => None,
         TriggerDataEventKind::Named(kind) => Some(kind.as_str()),
-    }
-}
-fn duplicate_data_matcher_error(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    key: &str,
-) -> SemanticError {
-    SemanticError {
-        code: "E_TRIGGER_FILTER_DUPLICATE_MATCHER",
-        message: format!(
-            "trigger `{trigger_name}` has duplicate `{key}` matcher in `{}` data filter",
-            trigger_data_family_name(family)
-        ),
-    }
-}
-fn invalid_data_matcher_literal<E>(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    key: &str,
-    raw: &str,
-    err: E,
-) -> SemanticError
-where
-    E: std::fmt::Display,
-{
-    SemanticError {
-        code: "E_TRIGGER_FILTER_INVALID_LITERAL",
-        message: format!(
-            "trigger `{trigger_name}` has invalid `{key}` matcher literal `{raw}` in `{}` data filter: {err}",
-            trigger_data_family_name(family)
-        ),
-    }
-}
-fn unsupported_data_matcher_error(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    key: &str,
-) -> SemanticError {
-    SemanticError {
-        code: "E_TRIGGER_FILTER_UNSUPPORTED_MATCHER",
-        message: format!(
-            "trigger `{trigger_name}` does not support `{key}` matcher in `{}` data filter",
-            trigger_data_family_name(family)
-        ),
-    }
-}
-fn unsupported_data_event_kind_error(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    kind: &str,
-) -> SemanticError {
-    SemanticError {
-        code: "E_TRIGGER_FILTER_UNSUPPORTED_EVENT",
-        message: format!(
-            "trigger `{trigger_name}` does not support `{kind}` event kind for `{}` data filter",
-            trigger_data_family_name(family)
-        ),
-    }
-}
-fn parse_peer_matcher(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    raw: &str,
-) -> Result<PeerId, SemanticError> {
-    raw.parse()
-        .map_err(|err| invalid_data_matcher_literal(trigger_name, family, "peer", raw, err))
-}
-fn parse_domain_matcher(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    raw: &str,
-) -> Result<DomainId, SemanticError> {
-    DomainId::parse_fully_qualified(raw)
-        .map_err(|err| invalid_data_matcher_literal(trigger_name, family, "domain", raw, err))
-}
-fn parse_account_matcher(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    raw: &str,
-) -> Result<AccountId, SemanticError> {
-    AccountId::parse_encoded(raw)
-        .map_err(|err| invalid_data_matcher_literal(trigger_name, family, "account", raw, err))
-}
-fn parse_asset_matcher(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    raw: &str,
-) -> Result<AssetId, SemanticError> {
-    raw.parse()
-        .map_err(|err| invalid_data_matcher_literal(trigger_name, family, "asset", raw, err))
-}
-fn parse_asset_definition_matcher(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    raw: &str,
-) -> Result<AssetDefinitionId, SemanticError> {
-    raw.parse().map_err(|err| {
-        invalid_data_matcher_literal(trigger_name, family, "asset_definition", raw, err)
+    };
+    let unsupported = |kind: &str| {
+        sem_err(
+            "E_TRIGGER_FILTER_UNSUPPORTED_EVENT",
+            format!(
+                "trigger `{trigger_name}` does not support `{kind}` event kind for `{}` data filter",
+                filter.family.source_name()
+            ),
+        )
+    };
+    Ok(match filter.family {
+        TriggerDataFamily::Peer => {
+            let events = match event {
+                None => PeerEventSet::all(),
+                Some("added") => PeerEventSet::Added,
+                Some("removed") => PeerEventSet::Removed,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::Peer(PeerEventFilter::new().for_events(events))
+        }
+        TriggerDataFamily::Domain => {
+            let events = match event {
+                None => DomainEventSet::all(),
+                Some("created") => DomainEventSet::Created,
+                Some("deleted") => DomainEventSet::Deleted,
+                Some("asset_definition") => DomainEventSet::AssetDefinition,
+                Some("asset") => DomainEventSet::Asset,
+                Some("nft") => DomainEventSet::AnyNft,
+                Some("account") => DomainEventSet::Account,
+                Some("account_linked") => DomainEventSet::AccountLinked,
+                Some("account_unlinked") => DomainEventSet::AccountUnlinked,
+                Some("metadata_inserted") => DomainEventSet::MetadataInserted,
+                Some("metadata_removed") => DomainEventSet::MetadataRemoved,
+                Some("owner_changed") => DomainEventSet::OwnerChanged,
+                Some("kaigi_roster_summary") => DomainEventSet::KaigiRosterSummary,
+                Some("kaigi_relay_registered") => DomainEventSet::KaigiRelayRegistered,
+                Some("kaigi_relay_manifest_updated") => DomainEventSet::KaigiRelayManifestUpdated,
+                Some("kaigi_usage_summary") => DomainEventSet::KaigiUsageSummary,
+                Some("kaigi_relay_health_updated") => DomainEventSet::KaigiRelayHealthUpdated,
+                Some("streaming_ticket_ready") => DomainEventSet::StreamingTicketReady,
+                Some("streaming_ticket_revoked") => DomainEventSet::StreamingTicketRevoked,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::Domain(DomainEventFilter::new().for_events(events))
+        }
+        TriggerDataFamily::Account => {
+            let events = match event {
+                None => AccountEventSet::all(),
+                Some("created") => AccountEventSet::Created,
+                Some("deleted") => AccountEventSet::Deleted,
+                Some("permission_added") => AccountEventSet::PermissionAdded,
+                Some("permission_removed") => AccountEventSet::PermissionRemoved,
+                Some("role_granted") => AccountEventSet::RoleGranted,
+                Some("role_revoked") => AccountEventSet::RoleRevoked,
+                Some("metadata_inserted") => AccountEventSet::MetadataInserted,
+                Some("metadata_removed") => AccountEventSet::MetadataRemoved,
+                Some("repo") => AccountEventSet::AnyRepo,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::Account(AccountEventFilter::new().for_events(events))
+        }
+        TriggerDataFamily::Asset => {
+            let events = match event {
+                None => AssetEventSet::all(),
+                Some("created") => AssetEventSet::Created,
+                Some("deleted") => AssetEventSet::Deleted,
+                Some("added") => AssetEventSet::Added,
+                Some("removed") => AssetEventSet::Removed,
+                Some("transferred") => AssetEventSet::Transferred,
+                Some("metadata_inserted") => AssetEventSet::MetadataInserted,
+                Some("metadata_removed") => AssetEventSet::MetadataRemoved,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::Asset(AssetEventFilter::new().for_events(events))
+        }
+        TriggerDataFamily::AssetDefinition => {
+            let events = match event {
+                None => AssetDefinitionEventSet::all(),
+                Some("created") => AssetDefinitionEventSet::Created,
+                Some("deleted") => AssetDefinitionEventSet::Deleted,
+                Some("metadata_inserted") => AssetDefinitionEventSet::MetadataInserted,
+                Some("metadata_removed") => AssetDefinitionEventSet::MetadataRemoved,
+                Some("mintability_changed") => AssetDefinitionEventSet::MintabilityChanged,
+                Some("mintability_changed_detailed") => {
+                    AssetDefinitionEventSet::MintabilityChangedDetailed
+                }
+                Some("total_quantity_changed") => AssetDefinitionEventSet::TotalQuantityChanged,
+                Some("owner_changed") => AssetDefinitionEventSet::OwnerChanged,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::AssetDefinition(AssetDefinitionEventFilter::new().for_events(events))
+        }
+        TriggerDataFamily::Nft => {
+            let events = match event {
+                None => NftEventSet::all(),
+                Some("created") => NftEventSet::Created,
+                Some("deleted") => NftEventSet::Deleted,
+                Some("metadata_inserted") => NftEventSet::MetadataInserted,
+                Some("metadata_removed") => NftEventSet::MetadataRemoved,
+                Some("owner_changed") => NftEventSet::OwnerChanged,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::Nft(NftEventFilter::new().for_events(events))
+        }
+        TriggerDataFamily::Rwa => {
+            let events = match event {
+                None => RwaEventSet::all(),
+                Some("created") => RwaEventSet::Created,
+                Some("metadata_inserted") => RwaEventSet::MetadataInserted,
+                Some("metadata_removed") => RwaEventSet::MetadataRemoved,
+                Some("owner_changed") => RwaEventSet::OwnerChanged,
+                Some("split") => RwaEventSet::Split,
+                Some("merged") => RwaEventSet::Merged,
+                Some("redeemed") => RwaEventSet::Redeemed,
+                Some("frozen") => RwaEventSet::Frozen,
+                Some("unfrozen") => RwaEventSet::Unfrozen,
+                Some("held") => RwaEventSet::Held,
+                Some("released") => RwaEventSet::Released,
+                Some("force_transferred") => RwaEventSet::ForceTransferred,
+                Some("controls_changed") => RwaEventSet::ControlsChanged,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::Rwa(RwaEventFilter::new().for_events(events))
+        }
+        TriggerDataFamily::Trigger => {
+            let events = match event {
+                None => TriggerEventSet::all(),
+                Some("created") => TriggerEventSet::Created,
+                Some("deleted") => TriggerEventSet::Deleted,
+                Some("extended") => TriggerEventSet::Extended,
+                Some("shortened") => TriggerEventSet::Shortened,
+                Some("metadata_inserted") => TriggerEventSet::MetadataInserted,
+                Some("metadata_removed") => TriggerEventSet::MetadataRemoved,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::Trigger(TriggerEventFilter::new().for_events(events))
+        }
+        TriggerDataFamily::Role => {
+            let events = match event {
+                None => RoleEventSet::all(),
+                Some("created") => RoleEventSet::Created,
+                Some("deleted") => RoleEventSet::Deleted,
+                Some("permission_added") => RoleEventSet::PermissionAdded,
+                Some("permission_removed") => RoleEventSet::PermissionRemoved,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::Role(RoleEventFilter::new().for_events(events))
+        }
+        TriggerDataFamily::Configuration => {
+            let events = match event {
+                None => ConfigurationEventSet::all(),
+                Some("changed") => ConfigurationEventSet::Changed,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::Configuration(ConfigurationEventFilter::new().for_events(events))
+        }
+        TriggerDataFamily::Executor => {
+            let events = match event {
+                None => ExecutorEventSet::all(),
+                Some("upgraded") => ExecutorEventSet::Upgraded,
+                Some(kind) => return Err(unsupported(kind)),
+            };
+            DataEventFilter::Executor(ExecutorEventFilter::new().for_events(events))
+        }
     })
 }
-fn parse_nft_matcher(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    raw: &str,
-) -> Result<NftId, SemanticError> {
-    raw.parse()
-        .map_err(|err| invalid_data_matcher_literal(trigger_name, family, "nft", raw, err))
-}
-fn parse_rwa_matcher(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    raw: &str,
-) -> Result<RwaId, SemanticError> {
-    raw.parse()
-        .map_err(|err| invalid_data_matcher_literal(trigger_name, family, "rwa", raw, err))
-}
-fn parse_trigger_matcher(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    raw: &str,
-) -> Result<TriggerId, SemanticError> {
-    raw.parse()
-        .map_err(|err| invalid_data_matcher_literal(trigger_name, family, "trigger", raw, err))
-}
-fn parse_role_matcher(
-    trigger_name: &str,
-    family: TriggerDataFamily,
-    raw: &str,
-) -> Result<RoleId, SemanticError> {
-    raw.parse()
-        .map_err(|err| invalid_data_matcher_literal(trigger_name, family, "role", raw, err))
-}
+
 fn lower_structured_data_filter(
     trigger_name: &str,
     filter: &TriggerStructuredDataFilter,
 ) -> Result<DataEventFilter, SemanticError> {
-    match filter.family {
-        TriggerDataFamily::Peer => {
-            let mut peer =
-                PeerEventFilter::new().for_events(match named_data_event_kind(&filter.event) {
-                    None => PeerEventSet::all(),
-                    Some("added") => PeerEventSet::Added,
-                    Some("removed") => PeerEventSet::Removed,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                });
-            let mut seen_peer = false;
-            for matcher in &filter.matchers {
-                match matcher.key.as_str() {
-                    "peer" => {
-                        if seen_peer {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "peer",
-                            ));
-                        }
-                        peer = peer.for_peer(parse_peer_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_peer = true;
-                    }
-                    key => {
-                        return Err(unsupported_data_matcher_error(
-                            trigger_name,
-                            filter.family,
-                            key,
-                        ));
-                    }
-                }
-            }
-            Ok(DataEventFilter::Peer(peer))
+    use DataEventFilter as Filter;
+
+    let mut result = lower_data_events(trigger_name, filter)?;
+    let family = filter.family.source_name();
+    for (index, matcher) in filter.matchers.iter().enumerate() {
+        let key = matcher.key.as_str();
+        // At most four distinct keys are accepted. Check only earlier keys
+        // so an invalid first value takes precedence over a later duplicate.
+        if filter.matchers[..index]
+            .iter()
+            .any(|prior| prior.key == key)
+        {
+            return Err(sem_err(
+                "E_TRIGGER_FILTER_DUPLICATE_MATCHER",
+                format!(
+                    "trigger `{trigger_name}` has duplicate `{key}` matcher in `{family}` data filter"
+                ),
+            ));
         }
-        TriggerDataFamily::Domain => {
-            let mut domain =
-                DomainEventFilter::new().for_events(match named_data_event_kind(&filter.event) {
-                    None => DomainEventSet::all(),
-                    Some("created") => DomainEventSet::Created,
-                    Some("deleted") => DomainEventSet::Deleted,
-                    Some("asset_definition") => DomainEventSet::AssetDefinition,
-                    Some("asset") => DomainEventSet::Asset,
-                    Some("nft") => DomainEventSet::AnyNft,
-                    Some("account") => DomainEventSet::Account,
-                    Some("account_linked") => DomainEventSet::AccountLinked,
-                    Some("account_unlinked") => DomainEventSet::AccountUnlinked,
-                    Some("metadata_inserted") => DomainEventSet::MetadataInserted,
-                    Some("metadata_removed") => DomainEventSet::MetadataRemoved,
-                    Some("owner_changed") => DomainEventSet::OwnerChanged,
-                    Some("kaigi_roster_summary") => DomainEventSet::KaigiRosterSummary,
-                    Some("kaigi_relay_registered") => DomainEventSet::KaigiRelayRegistered,
-                    Some("kaigi_relay_manifest_updated") => {
-                        DomainEventSet::KaigiRelayManifestUpdated
-                    }
-                    Some("kaigi_usage_summary") => DomainEventSet::KaigiUsageSummary,
-                    Some("kaigi_relay_health_updated") => DomainEventSet::KaigiRelayHealthUpdated,
-                    Some("streaming_ticket_ready") => DomainEventSet::StreamingTicketReady,
-                    Some("streaming_ticket_revoked") => DomainEventSet::StreamingTicketRevoked,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                });
-            let mut seen_domain = false;
-            for matcher in &filter.matchers {
-                match matcher.key.as_str() {
-                    "domain" => {
-                        if seen_domain {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "domain",
-                            ));
-                        }
-                        domain = domain.for_domain(parse_domain_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_domain = true;
-                    }
-                    key => {
-                        return Err(unsupported_data_matcher_error(
-                            trigger_name,
-                            filter.family,
-                            key,
-                        ));
-                    }
-                }
+        let raw = matcher.value.as_str();
+        let invalid = |err: &dyn std::fmt::Display| {
+            // Transfer roles have distinct keys but share the account literal syntax.
+            let literal = match key {
+                "source_account" | "destination_account" => "account",
+                _ => key,
+            };
+            sem_err(
+                "E_TRIGGER_FILTER_INVALID_LITERAL",
+                format!(
+                    "trigger `{trigger_name}` has invalid `{literal}` matcher literal `{raw}` in `{family}` data filter: {err}"
+                ),
+            )
+        };
+        let account = || AccountId::parse_encoded(raw).map_err(|e| invalid(&e));
+        result = match (result, key) {
+            (Filter::Peer(f), "peer") => {
+                Filter::Peer(f.for_peer(raw.parse::<PeerId>().map_err(|e| invalid(&e))?))
             }
-            Ok(DataEventFilter::Domain(domain))
-        }
-        TriggerDataFamily::Account => {
-            let mut account =
-                AccountEventFilter::new().for_events(match named_data_event_kind(&filter.event) {
-                    None => AccountEventSet::all(),
-                    Some("created") => AccountEventSet::Created,
-                    Some("deleted") => AccountEventSet::Deleted,
-                    Some("permission_added") => AccountEventSet::PermissionAdded,
-                    Some("permission_removed") => AccountEventSet::PermissionRemoved,
-                    Some("role_granted") => AccountEventSet::RoleGranted,
-                    Some("role_revoked") => AccountEventSet::RoleRevoked,
-                    Some("metadata_inserted") => AccountEventSet::MetadataInserted,
-                    Some("metadata_removed") => AccountEventSet::MetadataRemoved,
-                    Some("repo") => AccountEventSet::AnyRepo,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                });
-            let mut seen_account = false;
-            for matcher in &filter.matchers {
-                match matcher.key.as_str() {
-                    "account" => {
-                        if seen_account {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "account",
-                            ));
-                        }
-                        account = account.for_account(parse_account_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_account = true;
-                    }
-                    key => {
-                        return Err(unsupported_data_matcher_error(
-                            trigger_name,
-                            filter.family,
-                            key,
-                        ));
-                    }
-                }
+            (Filter::Domain(f), "domain") => {
+                let id = DomainId::parse_fully_qualified(raw).map_err(|e| invalid(&e))?;
+                Filter::Domain(f.for_domain(id))
             }
-            Ok(DataEventFilter::Account(account))
-        }
-        TriggerDataFamily::Asset => {
-            let mut asset =
-                AssetEventFilter::new().for_events(match named_data_event_kind(&filter.event) {
-                    None => AssetEventSet::all(),
-                    Some("created") => AssetEventSet::Created,
-                    Some("deleted") => AssetEventSet::Deleted,
-                    Some("added") => AssetEventSet::Added,
-                    Some("removed") => AssetEventSet::Removed,
-                    Some("transferred") => AssetEventSet::Transferred,
-                    Some("metadata_inserted") => AssetEventSet::MetadataInserted,
-                    Some("metadata_removed") => AssetEventSet::MetadataRemoved,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                });
-            let mut seen_asset = false;
-            let mut seen_asset_definition = false;
-            let mut seen_source_account = false;
-            let mut seen_destination_account = false;
-            for matcher in &filter.matchers {
-                match matcher.key.as_str() {
-                    "asset" => {
-                        if seen_asset {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "asset",
-                            ));
-                        }
-                        asset = asset.for_asset(parse_asset_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_asset = true;
-                    }
-                    "asset_definition" => {
-                        if seen_asset_definition {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "asset_definition",
-                            ));
-                        }
-                        asset = asset.for_asset_definition(parse_asset_definition_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_asset_definition = true;
-                    }
-                    "source_account" => {
-                        if seen_source_account {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "source_account",
-                            ));
-                        }
-                        asset = asset.for_transfer_source_account(parse_account_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_source_account = true;
-                    }
-                    "destination_account" => {
-                        if seen_destination_account {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "destination_account",
-                            ));
-                        }
-                        asset = asset.for_transfer_destination_account(parse_account_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_destination_account = true;
-                    }
-                    key => {
-                        return Err(unsupported_data_matcher_error(
-                            trigger_name,
-                            filter.family,
-                            key,
-                        ));
-                    }
-                }
+            (Filter::Account(f), "account") => Filter::Account(f.for_account(account()?)),
+            (Filter::Asset(f), "asset") => {
+                Filter::Asset(f.for_asset(raw.parse::<AssetId>().map_err(|e| invalid(&e))?))
             }
-            Ok(DataEventFilter::Asset(asset))
-        }
-        TriggerDataFamily::AssetDefinition => {
-            let mut asset_definition = AssetDefinitionEventFilter::new().for_events(
-                match named_data_event_kind(&filter.event) {
-                    None => AssetDefinitionEventSet::all(),
-                    Some("created") => AssetDefinitionEventSet::Created,
-                    Some("deleted") => AssetDefinitionEventSet::Deleted,
-                    Some("metadata_inserted") => AssetDefinitionEventSet::MetadataInserted,
-                    Some("metadata_removed") => AssetDefinitionEventSet::MetadataRemoved,
-                    Some("mintability_changed") => AssetDefinitionEventSet::MintabilityChanged,
-                    Some("mintability_changed_detailed") => {
-                        AssetDefinitionEventSet::MintabilityChangedDetailed
-                    }
-                    Some("total_quantity_changed") => AssetDefinitionEventSet::TotalQuantityChanged,
-                    Some("owner_changed") => AssetDefinitionEventSet::OwnerChanged,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                },
-            );
-            let mut seen_asset_definition = false;
-            for matcher in &filter.matchers {
-                match matcher.key.as_str() {
-                    "asset_definition" => {
-                        if seen_asset_definition {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "asset_definition",
-                            ));
-                        }
-                        asset_definition =
-                            asset_definition.for_asset_definition(parse_asset_definition_matcher(
-                                trigger_name,
-                                filter.family,
-                                &matcher.value,
-                            )?);
-                        seen_asset_definition = true;
-                    }
-                    key => {
-                        return Err(unsupported_data_matcher_error(
-                            trigger_name,
-                            filter.family,
-                            key,
-                        ));
-                    }
-                }
+            (Filter::Asset(f), "asset_definition") => {
+                let id = raw.parse::<AssetDefinitionId>().map_err(|e| invalid(&e))?;
+                Filter::Asset(f.for_asset_definition(id))
             }
-            Ok(DataEventFilter::AssetDefinition(asset_definition))
-        }
-        TriggerDataFamily::Nft => {
-            let mut nft =
-                NftEventFilter::new().for_events(match named_data_event_kind(&filter.event) {
-                    None => NftEventSet::all(),
-                    Some("created") => NftEventSet::Created,
-                    Some("deleted") => NftEventSet::Deleted,
-                    Some("metadata_inserted") => NftEventSet::MetadataInserted,
-                    Some("metadata_removed") => NftEventSet::MetadataRemoved,
-                    Some("owner_changed") => NftEventSet::OwnerChanged,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                });
-            let mut seen_nft = false;
-            for matcher in &filter.matchers {
-                match matcher.key.as_str() {
-                    "nft" => {
-                        if seen_nft {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "nft",
-                            ));
-                        }
-                        nft = nft.for_nft(parse_nft_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_nft = true;
-                    }
-                    key => {
-                        return Err(unsupported_data_matcher_error(
-                            trigger_name,
-                            filter.family,
-                            key,
-                        ));
-                    }
-                }
+            (Filter::Asset(f), "source_account") => {
+                Filter::Asset(f.for_transfer_source_account(account()?))
             }
-            Ok(DataEventFilter::Nft(nft))
-        }
-        TriggerDataFamily::Rwa => {
-            let mut rwa =
-                RwaEventFilter::new().for_events(match named_data_event_kind(&filter.event) {
-                    None => RwaEventSet::all(),
-                    Some("created") => RwaEventSet::Created,
-                    Some("metadata_inserted") => RwaEventSet::MetadataInserted,
-                    Some("metadata_removed") => RwaEventSet::MetadataRemoved,
-                    Some("owner_changed") => RwaEventSet::OwnerChanged,
-                    Some("split") => RwaEventSet::Split,
-                    Some("merged") => RwaEventSet::Merged,
-                    Some("redeemed") => RwaEventSet::Redeemed,
-                    Some("frozen") => RwaEventSet::Frozen,
-                    Some("unfrozen") => RwaEventSet::Unfrozen,
-                    Some("held") => RwaEventSet::Held,
-                    Some("released") => RwaEventSet::Released,
-                    Some("force_transferred") => RwaEventSet::ForceTransferred,
-                    Some("controls_changed") => RwaEventSet::ControlsChanged,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                });
-            let mut seen_rwa = false;
-            for matcher in &filter.matchers {
-                match matcher.key.as_str() {
-                    "rwa" => {
-                        if seen_rwa {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "rwa",
-                            ));
-                        }
-                        rwa = rwa.for_rwa(parse_rwa_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_rwa = true;
-                    }
-                    key => {
-                        return Err(unsupported_data_matcher_error(
-                            trigger_name,
-                            filter.family,
-                            key,
-                        ));
-                    }
-                }
+            (Filter::Asset(f), "destination_account") => {
+                Filter::Asset(f.for_transfer_destination_account(account()?))
             }
-            Ok(DataEventFilter::Rwa(rwa))
-        }
-        TriggerDataFamily::Trigger => {
-            let mut trigger =
-                TriggerEventFilter::new().for_events(match named_data_event_kind(&filter.event) {
-                    None => TriggerEventSet::all(),
-                    Some("created") => TriggerEventSet::Created,
-                    Some("deleted") => TriggerEventSet::Deleted,
-                    Some("extended") => TriggerEventSet::Extended,
-                    Some("shortened") => TriggerEventSet::Shortened,
-                    Some("metadata_inserted") => TriggerEventSet::MetadataInserted,
-                    Some("metadata_removed") => TriggerEventSet::MetadataRemoved,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                });
-            let mut seen_trigger = false;
-            for matcher in &filter.matchers {
-                match matcher.key.as_str() {
-                    "trigger" => {
-                        if seen_trigger {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "trigger",
-                            ));
-                        }
-                        trigger = trigger.for_trigger(parse_trigger_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_trigger = true;
-                    }
-                    key => {
-                        return Err(unsupported_data_matcher_error(
-                            trigger_name,
-                            filter.family,
-                            key,
-                        ));
-                    }
-                }
+            (Filter::AssetDefinition(f), "asset_definition") => {
+                let id = raw.parse::<AssetDefinitionId>().map_err(|e| invalid(&e))?;
+                Filter::AssetDefinition(f.for_asset_definition(id))
             }
-            Ok(DataEventFilter::Trigger(trigger))
-        }
-        TriggerDataFamily::Role => {
-            let mut role =
-                RoleEventFilter::new().for_events(match named_data_event_kind(&filter.event) {
-                    None => RoleEventSet::all(),
-                    Some("created") => RoleEventSet::Created,
-                    Some("deleted") => RoleEventSet::Deleted,
-                    Some("permission_added") => RoleEventSet::PermissionAdded,
-                    Some("permission_removed") => RoleEventSet::PermissionRemoved,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                });
-            let mut seen_role = false;
-            for matcher in &filter.matchers {
-                match matcher.key.as_str() {
-                    "role" => {
-                        if seen_role {
-                            return Err(duplicate_data_matcher_error(
-                                trigger_name,
-                                filter.family,
-                                "role",
-                            ));
-                        }
-                        role = role.for_role(parse_role_matcher(
-                            trigger_name,
-                            filter.family,
-                            &matcher.value,
-                        )?);
-                        seen_role = true;
-                    }
-                    key => {
-                        return Err(unsupported_data_matcher_error(
-                            trigger_name,
-                            filter.family,
-                            key,
-                        ));
-                    }
-                }
+            (Filter::Nft(f), "nft") => {
+                Filter::Nft(f.for_nft(raw.parse::<NftId>().map_err(|e| invalid(&e))?))
             }
-            Ok(DataEventFilter::Role(role))
-        }
-        TriggerDataFamily::Configuration => {
-            let configuration = ConfigurationEventFilter::new().for_events(
-                match named_data_event_kind(&filter.event) {
-                    None => ConfigurationEventSet::all(),
-                    Some("changed") => ConfigurationEventSet::Changed,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                },
-            );
-            if let Some(matcher) = filter.matchers.first() {
-                return Err(unsupported_data_matcher_error(
-                    trigger_name,
-                    filter.family,
-                    &matcher.key,
+            (Filter::Rwa(f), "rwa") => {
+                Filter::Rwa(f.for_rwa(raw.parse::<RwaId>().map_err(|e| invalid(&e))?))
+            }
+            (Filter::Trigger(f), "trigger") => {
+                Filter::Trigger(f.for_trigger(raw.parse::<TriggerId>().map_err(|e| invalid(&e))?))
+            }
+            (Filter::Role(f), "role") => {
+                Filter::Role(f.for_role(raw.parse::<RoleId>().map_err(|e| invalid(&e))?))
+            }
+            _ => {
+                return Err(sem_err(
+                    "E_TRIGGER_FILTER_UNSUPPORTED_MATCHER",
+                    format!(
+                        "trigger `{trigger_name}` does not support `{key}` matcher in `{family}` data filter"
+                    ),
                 ));
             }
-            Ok(DataEventFilter::Configuration(configuration))
-        }
-        TriggerDataFamily::Executor => {
-            let executor =
-                ExecutorEventFilter::new().for_events(match named_data_event_kind(&filter.event) {
-                    None => ExecutorEventSet::all(),
-                    Some("upgraded") => ExecutorEventSet::Upgraded,
-                    Some(kind) => {
-                        return Err(unsupported_data_event_kind_error(
-                            trigger_name,
-                            filter.family,
-                            kind,
-                        ));
-                    }
-                });
-            if let Some(matcher) = filter.matchers.first() {
-                return Err(unsupported_data_matcher_error(
-                    trigger_name,
-                    filter.family,
-                    &matcher.key,
-                ));
-            }
-            Ok(DataEventFilter::Executor(executor))
-        }
+        };
     }
+    Ok(result)
 }
+
 pub(super) fn analyze_trigger(
     context: &SemanticContext,
     trigger: &TriggerDecl,

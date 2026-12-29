@@ -1271,3 +1271,54 @@ async fn canceled_panicking_native_job_retains_original_observation_until_tls_ex
         .acquire_observation(key.source_plan, key.instruction, None)
         .unwrap();
 }
+
+#[test]
+fn carrier_cannot_skip_a_height_or_import_a_standalone_expiry_certificate() {
+    let root = tempfile::tempdir().unwrap();
+    let mut native = NativeFinalityFixture::start("carrier-gap");
+    let path = root.path().join("pending");
+    let owner = open(&path, &native, 1);
+    let key = carrier(101);
+    let slot = Slot::Pending(key.clone());
+    let identity = TransactionIdentityV1 {
+        signed_transaction_hash: [42; 32],
+        entrypoint_hash: [42; 32],
+    };
+    let progress = Progress::Carrier {
+        identity,
+        target_height: 3,
+    };
+    let expired = Progress::ExpiredCarrier {
+        identity,
+        expires_at_ms: 1,
+    };
+    let saved = publish(&owner, &slot, None, progress, &native).unwrap();
+    let second = native.block_with_submitted_work(native.next_header());
+    native.certify(second);
+    let h2 = native.clone();
+    let third = native.block_with_submitted_work(native.next_header());
+    native.certify(third);
+    // H3 is a valid native certificate for this route. It says nothing
+    // about absence of the signed input in the uninspected H2.
+    for proposed in [progress, expired] {
+        assert!(matches!(
+            publish(&owner, &slot, Some(&saved), proposed, &native),
+            Err(CustodyError::Binding)
+        ));
+        assert_eq!(owner.load(&slot).unwrap().unwrap().digest, saved);
+    }
+    let checked = publish(&owner, &slot, Some(&saved), progress, &h2).unwrap();
+    // A certificate and a claimed deadline without the verified wire do
+    // not entitle even an active observer to write an expiry checkpoint.
+    let _lease = owner
+        .acquire_observation(key.source_plan, key.instruction, None)
+        .unwrap();
+    assert!(matches!(
+        publish(&owner, &slot, Some(&checked), expired, &native),
+        Err(CustodyError::Binding)
+    ));
+    let restored = owner.load(&slot).unwrap().unwrap();
+    assert_eq!(restored.digest, checked);
+    assert_eq!(restored.progress, progress);
+    assert_eq!(restored.tip.unwrap().height(), 2);
+}

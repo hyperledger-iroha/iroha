@@ -8833,6 +8833,84 @@ fn take_native_beacon_sessions(
     Ok(Storage::from_snapshot_parts(current, undo))
 }
 
+#[cfg(test)]
+#[path = "deserialize_world_global_amx_tests.rs"]
+mod global_amx_tests;
+
+/// Preserve the canonical cell layout. Validate both cuts and reacquire each
+/// graph under this State's execution pool before installing either generation.
+fn take_global_amx(
+    map: &mut SnapshotJsonMap<'_>,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<
+    Cell<crate::sumeragi::amx::RetainedGlobalAmx, iroha_allocation::AllocationCharge>,
+    StateRestoreError,
+> {
+    use crate::sumeragi::amx::RetainedGlobalAmx;
+    // The sole Cell grammar includes the explicit present-undo wrapper. Retain the
+    // signed source through both admissions and the streamed canonical comparison.
+    #[derive(norito::json::JsonSerialize)]
+    struct Snapshot {
+        #[norito(required)]
+        revert: Option<mv::json::SnapshotUndoValue<RetainedGlobalAmx>>,
+        blocks: RetainedGlobalAmx,
+    }
+
+    let field = map
+        .get("sumeragi_amx")
+        .ok_or_else(|| json::Error::missing_field("sumeragi_amx"))?;
+    #[cfg(test)]
+    let authored;
+    let (raw, canonical) = match field {
+        SnapshotJsonField::Borrowed { raw } => (raw, true),
+        #[cfg(test)]
+        SnapshotJsonField::Owned(value) => {
+            // Test DOM fixtures have already lost object member order.
+            authored = json::to_json(&value)?;
+            (authored.as_str(), false)
+        }
+    };
+    let initial = mv::cell::CellInitialization::try_reserve(budget)
+        .map_err(crate::state::scalar_cell_custody::admission_error)?;
+    let parse = || -> Result<Snapshot, StateRestoreError> {
+        let mut parser = json::Parser::new(raw);
+        parser.preflight_document()?;
+        let (blocks, previous) = mv::json::parse_cell_values_with(
+            &mut parser,
+            |parser| RetainedGlobalAmx::decode_snapshot(parser, budget),
+            |_| -> Result<[u8; 0], StateRestoreError> {
+                Err(json::Error::Message("noncanonical Global AMX Cell key".into()).into())
+            },
+        )?;
+        parser.finish_document()?;
+        Ok(Snapshot {
+            revert: previous.map(|value| mv::json::SnapshotUndoValue { value }),
+            blocks,
+        })
+    };
+    let snapshot = parse().map_err(|error| match error {
+        StateRestoreError::Serialization(error) => StateRestoreError::from(
+            crate::execution_attempt::json_decode_attempt_error(error, std::convert::identity),
+        ),
+        local => local,
+    })?;
+    if canonical
+        && !snapshot_json_matches(&snapshot, raw).map_err(|error| {
+            crate::execution_attempt::norito_decode_attempt_error(
+                error.into_core_error(),
+                |error| json::Error::Message(error.to_string()),
+            )
+        })?
+    {
+        return Err(json::Error::Message(
+            "Global AMX snapshot field is not canonically encoded".into(),
+        )
+        .into());
+    }
+    map.remove("sumeragi_amx");
+    Ok(initial.initialize(snapshot.blocks, snapshot.revert.map(|undo| undo.value)))
+}
+
 /// Decode explicit current/undo claims, then admit both original graph and Cell generations.
 fn take_native_amx_participant(
     map: &mut SnapshotJsonMap<'_>,
@@ -9305,16 +9383,7 @@ fn decode_world_fields_for_chain(
     let consensus_keys = take_required_table(&mut map, "consensus_keys")?;
     let consensus_keys_by_pk = take_required_table(&mut map, "consensus_keys_by_pk")?;
     let sumeragi_lanes = take_native_lane_custody(&mut map, execution_budget)?;
-    let sumeragi_amx: Cell<iroha_data_model::sumeragi_amx::SumeragiAmxState> =
-        take_required(&mut map, "sumeragi_amx")?;
-    sumeragi_amx
-        .view()
-        .get()
-        .validate()
-        .map_err(|error| json::Error::InvalidField {
-            field: "world.sumeragi_amx".to_owned(),
-            message: error.to_string(),
-        })?;
+    let sumeragi_amx = take_global_amx(&mut map, execution_budget)?;
     let sumeragi_amx_participant = take_native_amx_participant(&mut map, execution_budget)?;
     let private_dataspaces: Cell<iroha_data_model::private_dataspace::PrivateDataspaceRegistry> =
         take_required(&mut map, "private_dataspaces")?;

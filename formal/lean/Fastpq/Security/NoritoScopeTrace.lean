@@ -10,6 +10,7 @@ register sizes depend on Rust's target layout. -/
 -- Rust: crates/norito/src/core.rs::fn read_seq_len_slice(
 -- Rust: crates/norito/src/core.rs::fn plan(&self)
 -- Rust: crates/norito/src/core.rs::fn read_len_from_slice_with_flags(
+-- Rust: crates/norito/src/core.rs::fn read_charged_field_len(
 -- Rust: crates/norito/src/core.rs::fn decode_sequence_values<
 -- Rust: crates/norito/src/core.rs::fn reserve_decode_sequence_storage<
 -- Rust: crates/norito/src/core.rs::fn visit_sequence_plan<

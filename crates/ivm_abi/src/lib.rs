@@ -44,7 +44,7 @@ pub enum SyscallPolicy {
     /// This closed surface is never an ordinary raw-program or deployed-contract interface.
     AbiV1GenericCarrier,
     /// Candidate for authenticated block time and the latest Soracles event.
-    /// Excluded from artifact admission until the full profile is qualified.
+    /// Explicit artifact verification is available. Execution roots cannot select it yet.
     AbiV1Oracle,
 }
 

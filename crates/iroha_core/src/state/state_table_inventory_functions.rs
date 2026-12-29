@@ -304,15 +304,6 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/runtime/native_amx_capture.rs",
-        "operation_members",
-        1,
-        UseOwner::Other(
-            Use::Record,
-            "Lists original unsettled AMX transaction identities for completion and shared-tracker membership checks; computes no digest",
-        ),
-    ),
-    function(
-        "crates/iroha_core/src/runtime/native_amx_capture.rs",
         "participant_live",
         1,
         UseOwner::Other(

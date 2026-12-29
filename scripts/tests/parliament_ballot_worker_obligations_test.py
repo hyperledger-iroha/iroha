@@ -155,6 +155,7 @@ def test_reuse_and_fragmentation_are_distinct_from_live_and_cumulative_bytes():
     probe.validate_journal(report, raw)
     for field, value in (("arena_max_block_end", 192), ("arena_live_exit_block_bytes", False),
                          ("stack_observed_bytes", 0), ("native_storage_enforced", True),
+                         ("native_allowance_bytes", float(22 << 20)),
                          ("native_mapping_bytes", 22 << 20 | 1), ("cold_verification_ns", 1)):
         with pytest.raises(ValueError):
             probe.validate_journal({**report, field: value}, raw)
@@ -243,6 +244,11 @@ def test_thread_entry_must_reach_only_pthread_create():
         sites = [counts.Site(image.at["verify"], "verify", 0, {"proof_verifications": 1})]
         return ledger.single_entry(image, sites)
     assert check(program)["thread_entry"] == "entry"
+    assert check({**program, "main": [*program["main"], "ret"]}, {"main": [3]})["landing_pads"] == 1
+    with pytest.raises(ValueError, match="landing pad.*launch"):
+        check(program, {"main": [0]})
+    with pytest.raises(ValueError, match="landing pad.*launch"):
+        check({**program, "spawn": program["main"], "main": ["bl {spawn}", "ret"]}, {"main": [0]})
     for instructions in (["adr x1, {entry}"], ["adr x2, {entry}", "mov x2, x0"],
                          ["adr x2, {entry}", "str x2, [sp]"], ["adr x2, {entry}", "blr x4"],
                          ["adr x2, {entry}", "cbz x0, {main+2}"]):
@@ -273,6 +279,10 @@ def test_stack_cycles_and_postindexed_decrement_are_visible():
                    "b": ["sub sp, sp, #16", "ret"], "c": ["bl {d}", "ret"],
                    "d": ["bl {c}", "ret"]})
     graph = ledger.stack_graph(image)
+    assert graph["maximum_acyclic_direct_bytes"] == 48 and graph["recursive_components"] == 1
+    mixed = Image({"a": ["sub sp, sp, #32", "bl {b}", "bl {c}", "ret"],
+                   "b": ["sub sp, sp, #16", "ret"], "c": ["bl {c}", "ret"]})
+    graph = ledger.stack_graph(mixed)
     assert graph["maximum_acyclic_direct_bytes"] == 48 and graph["recursive_components"] == 1
     with pytest.raises(ValueError, match="inside a loop"):
         Image({"loop": ["sub sp, sp, #16", "cbnz x3, {loop}", "ret"]})
@@ -309,11 +319,15 @@ def test_finite_native_stack_and_refusal_evidence_retains_open_rows():
     with pytest.raises(ValueError, match="missing native observations in stamp sweep"):
         ledger.native_storage(evidence)
     sweep["stamp_native_observations"] = 1
+    report["native_allowance_bytes"] = float(22 << 20)
+    with pytest.raises(ValueError, match="native allowance"):
+        ledger.native_storage(evidence)
+    report["native_allowance_bytes"] = 22 << 20
     image.thread_storage = {"template_bytes": (22 << 20) + 1}
     with pytest.raises(ValueError, match="TLS template"):
         ledger.native_storage(evidence)
     report["native_storage_enforced"] = True
-    with pytest.raises(ValueError, match="native observation"):
+    with pytest.raises(ValueError, match="pre-admission"):
         ledger.native_storage(evidence)
 
 

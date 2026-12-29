@@ -1,8 +1,9 @@
 //! Offline comparison of signed ordinary transfers against the Rust data model.
 //!
-//! Pass the published transfer_asset signed wire file. Each output line has six
+//! Pass the published transfer_asset signed wire file. Each output line has seven
 //! tab-separated columns in this order: label, signed V1 wire hex, bare payload
-//! hex, canonical frame length, signing digest hex, external execution hash hex.
+//! hex, canonical frame length, fee-metered bytes, signing digest hex and execution hash hex.
+//! Pass --limbs after the path to include zero and the signed 64-bit boundary.
 //! Generated cases use an intentionally public test seed and never leave this process
 //! except as signed fixture bytes. No live state or clock input determines the output.
 
@@ -62,10 +63,11 @@ fn inspect(label: &str, bytes: &[u8]) -> SignedTransaction {
     assert_ne!(wrong_network.try_hash_as_entrypoint().unwrap(), entrypoint);
     assert!(wrong_network.verify_signature().is_err());
     println!(
-        "{label}\t{}\t{}\t{}\t{}\t{}",
+        "{label}\t{}\t{}\t{}\t{}\t{}\t{}",
         hex(bytes),
         hex(&payload),
         tx.canonical_frame_len().unwrap(),
+        iroha_data_model::transaction::fee_metered_bytes(&tx).unwrap(),
         hex(identities.payload_hash.as_ref()),
         hex(entrypoint.as_ref()),
     );
@@ -146,6 +148,26 @@ fn main() {
         b"iroha:fastpq:payload-oracle:test-only:v1".to_vec(),
         Algorithm::Ed25519,
     );
+    if env::args_os().nth(2).is_some_and(|arg| arg == "--limbs") {
+        for (label, amount) in [
+            ("zero", "0"),
+            ("narrow", "9223372036854775807"),
+            ("signpad", "9223372036854775808"),
+        ] {
+            generate(
+                &original,
+                &key,
+                Case {
+                    label,
+                    amount,
+                    nonce: None,
+                    replay: None,
+                    fees: false,
+                    scope: AssetBalanceScope::Global,
+                },
+            );
+        }
+    }
     let cases = [
         Case {
             label: "minimal",

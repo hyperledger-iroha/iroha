@@ -392,7 +392,7 @@ pub(in crate::state) fn inspect_fields(
         axt_asset_incarnations, asset_definition_direct_homes, axt_replay_ledger,
         axt_spend_nonce_ledger, axt_source_transfer_replay_ledger, axt_handle_budget_ledger,
         tx_sequences, executor, executor_data_model, external_event_buf, verifying_keys,
-        verifying_keys_by_circuit, consensus_keys, consensus_keys_by_pk, sumeragi_amx,
+        verifying_keys_by_circuit, consensus_keys, consensus_keys_by_pk,
         private_dataspaces, pedersen_params, poseidon_params, runtime_change_sets,
         runtime_containments, runtime_definitions, runtime_selection, runtime_child_admin_state,
         privacy_consensus_policy, privacy_protocol_policies, kagemusha_wallet_ledger,
@@ -464,6 +464,7 @@ pub(in crate::state) fn inspect_fields(
         "sumeragi_lanes",
         take_native_lane_custody(&mut world, budget)
     );
+    check!("sumeragi_amx", take_global_amx(&mut world, budget));
     check!(
         "sumeragi_amx_participant",
         take_native_amx_participant(&mut world, budget)

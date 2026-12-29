@@ -129,6 +129,10 @@ fn original_refund_control_preserves_funded_retry_until_all_cleanup_retires() {
 
 #[test]
 fn detached_world_activates_original_prepaid_control_on_publication_thread() {
+    // Keep retired fixture versions charged for the entire comparison.
+    // An epoch advance on a sibling thread could otherwise refund them
+    // between the baseline and the zero-capacity publication attempt.
+    let _epoch = crossbeam_epoch::pin();
     let world = fixture();
     let direct = fixture();
     // Even an unchanged ordinary block advances the undo cut. Compare detached

@@ -54,13 +54,13 @@ pub(super) enum QuantityWritePlanError {
 }
 
 // An ordinary transfer or supply change has at most two physical ports.
-// Keep the expected writes and both indexes next to the cursor. Retain the
-// same three layout charges through any partial construction failure. Larger
-// operations still install the original prepaid vectors.
+// The writes and both indexes live and retire together. Inline rows have no
+// separate backing allocation, so keep the sum of their exact layouts in the
+// plan's original reservation. Each heap buffer still owns its own charge.
 enum PortRows<T> {
     Inline {
         rows: arrayvec::ArrayVec<T, 2>,
-        charge: AllocationCharge,
+        limit: usize,
     },
     Many(ChargedBuffer<T>),
 }
@@ -69,6 +69,7 @@ impl<T> PortRows<T> {
     fn reserve(
         count: usize,
         reservation: &mut AllocationReservation,
+        inline_bytes: &mut usize,
     ) -> Result<Self, QuantityWritePlanError> {
         if count > 2 {
             return ChargedBuffer::from_reservation(count, reservation)
@@ -76,18 +77,20 @@ impl<T> PortRows<T> {
                 .map_err(prepaid_refusal);
         }
         let layout = Layout::array::<T>(count).map_err(|_| QuantityWritePlanError::Capacity)?;
+        *inline_bytes = inline_bytes
+            .checked_add(layout.size())
+            .filter(|&bytes| bytes <= reservation.remaining_bytes())
+            .ok_or(QuantityWritePlanError::Capacity)?;
         Ok(Self::Inline {
             rows: arrayvec::ArrayVec::new(),
-            charge: reservation
-                .try_split(layout)
-                .map_err(|_| QuantityWritePlanError::Capacity)?,
+            limit: count,
         })
     }
 
     fn try_push(&mut self, item: T) -> Result<(), T> {
         match self {
-            Self::Inline { rows, charge } => {
-                if rows.len() * size_of::<T>() >= charge.layout().size() {
+            Self::Inline { rows, limit } => {
+                if rows.len() >= *limit {
                     return Err(item);
                 }
                 rows.push(item);
@@ -126,8 +129,9 @@ pub(super) struct QuantityWritePlan<K, Q> {
             iroha_data_model::nexus::AxtAssetIncarnationV1,
         )>,
     >,
-    // Declared after payload: cloned nested storage drops before original credits.
-    _nested_charges: ChargedBuffer<AllocationCharge>,
+    // Declared after payload so all rows drop before the original credits.
+    _inline: Option<AllocationReservation>,
+    _nested_charges: Option<ChargedBuffer<AllocationCharge>>,
     consumed: usize,
     failed: bool,
 }
@@ -214,8 +218,8 @@ impl<K: Ord, Q: Eq> QuantityWritePlan<K, Q> {
             writes: PortRows::Many(owned),
             key_order: PortRows::Many(key_order),
             lifecycles: None,
-            _nested_charges: ChargedBuffer::new(0, &budget)
-                .map_err(|_| QuantityWritePlanError::Capacity)?,
+            _inline: None,
+            _nested_charges: None,
             consumed: 0,
             failed: false,
         })
@@ -549,16 +553,29 @@ impl QuantityWritePlan<QuantityWriteKey, Quantity> {
             .try_reserve_bytes(bytes)
             .map_err(|error| QuantityWritePlanError::Deferred(error.into()))?;
         // Local declaration order retains charges until every partially constructed port drops.
-        let mut charges = ChargedBuffer::from_reservation(nested_count, &mut reservation)
+        let mut charges = (nested_count != 0)
+            .then(|| ChargedBuffer::from_reservation(nested_count, &mut reservation))
+            .transpose()
             .map_err(prepaid_refusal)?;
-        let mut writes = PortRows::reserve(ports, &mut reservation)?;
-        let mut key_order = PortRows::reserve(ports, &mut reservation)?;
-        let mut lifecycles = PortRows::reserve(ports, &mut reservation)?;
+        let mut inline_bytes = 0;
+        let mut writes = PortRows::reserve(ports, &mut reservation, &mut inline_bytes)?;
+        let mut key_order = PortRows::reserve(ports, &mut reservation, &mut inline_bytes)?;
+        let mut lifecycles = PortRows::reserve(ports, &mut reservation, &mut inline_bytes)?;
         fn retain(
             reservation: &mut AllocationReservation,
-            charges: &mut ChargedBuffer<AllocationCharge>,
+            charges: &mut Option<ChargedBuffer<AllocationCharge>>,
+            inline_bytes: usize,
             layout: Layout,
         ) -> Result<(), QuantityWritePlanError> {
+            let charges = charges.as_mut().ok_or(QuantityWritePlanError::Capacity)?;
+            // A different second pass must never spend the inline rows' credit.
+            if reservation
+                .remaining_bytes()
+                .checked_sub(layout.size())
+                .is_none_or(|remaining| remaining < inline_bytes)
+            {
+                return Err(QuantityWritePlanError::Capacity);
+            }
             let charge = reservation
                 .try_split(layout)
                 .map_err(|_| QuantityWritePlanError::Capacity)?;
@@ -580,7 +597,8 @@ impl QuantityWritePlan<QuantityWriteKey, Quantity> {
                     balance
                         .account
                         .for_each_admission_clone_layout(|layout| {
-                            if retain(&mut reservation, &mut charges, layout).is_err() {
+                            if retain(&mut reservation, &mut charges, inline_bytes, layout).is_err()
+                            {
                                 failed = true;
                             }
                         })
@@ -617,6 +635,7 @@ impl QuantityWritePlan<QuantityWriteKey, Quantity> {
                 retain(
                     &mut reservation,
                     &mut charges,
+                    inline_bytes,
                     value.admission_clone_layout().map_err(|_| {
                         QuantityWritePlanError::Deferred(
                             iroha_allocation::AllocationRefusal::DemandOverflow.into(),
@@ -638,22 +657,31 @@ impl QuantityWritePlan<QuantityWriteKey, Quantity> {
                     QuantityWritePlanError::Capacity
                 })
         })?;
-        for index in 0..ports {
-            key_order.push_reserved(index);
-        }
-        key_order.as_mut_slice().sort_unstable_by(|left, right| {
-            writes.as_slice()[*left]
-                .key
-                .cmp(&writes.as_slice()[*right].key)
-                .then(left.cmp(right))
-        });
-        if reservation.remaining_bytes() != 0 {
+        if writes.as_slice().len() != ports || reservation.remaining_bytes() != inline_bytes {
             return Err(QuantityWritePlanError::Capacity);
+        }
+        let rows = writes.as_slice();
+        if let [first, second] = rows {
+            // Keep the consume cursor in business order. Equal keys must stay
+            // in occurrence order when projected, including repeated burns.
+            let reversed = first.key > second.key;
+            key_order.push_reserved(usize::from(reversed));
+            key_order.push_reserved(usize::from(!reversed));
+        } else {
+            for index in 0..ports {
+                key_order.push_reserved(index);
+            }
+            if ports > 2 {
+                key_order.as_mut_slice().sort_unstable_by(|left, right| {
+                    rows[*left].key.cmp(&rows[*right].key).then(left.cmp(right))
+                });
+            }
         }
         Ok(Self {
             writes,
             key_order,
             lifecycles: Some(lifecycles),
+            _inline: (inline_bytes != 0).then_some(reservation),
             _nested_charges: charges,
             consumed: 0,
             failed: false,
@@ -719,8 +747,11 @@ mod tests {
             let bytes = size_of::<usize>() * count;
             let budget = AllocationBudget::new(bytes.max(1));
             let mut reservation = budget.try_reserve_bytes(bytes).unwrap();
-            let mut index = PortRows::<usize>::reserve(count, &mut reservation).unwrap();
-            assert_eq!(reservation.remaining_bytes(), 0);
+            let mut inline_bytes = 0;
+            let mut index =
+                PortRows::<usize>::reserve(count, &mut reservation, &mut inline_bytes).unwrap();
+            assert_eq!(inline_bytes, if count <= 2 { bytes } else { 0 });
+            assert_eq!(reservation.remaining_bytes(), inline_bytes);
             assert_eq!(matches!(index, PortRows::Inline { .. }), count <= 2);
             for i in 0..count {
                 index.push_reserved(i);
@@ -730,10 +761,14 @@ mod tests {
             assert!(index.as_slice().iter().copied().eq((0..count).rev()));
             assert_eq!(budget.reserved_bytes(), bytes);
             drop(index);
+            assert_eq!(budget.reserved_bytes(), inline_bytes);
+            drop(reservation);
             assert_eq!(budget.reserved_bytes(), 0);
             if count != 0 {
                 let mut short = budget.try_reserve_bytes(bytes - 1).unwrap();
-                assert!(PortRows::<usize>::reserve(count, &mut short).is_err());
+                let mut held = 0;
+                assert!(PortRows::<usize>::reserve(count, &mut short, &mut held).is_err());
+                assert_eq!(held, 0);
                 assert_eq!(short.remaining_bytes(), bytes - 1);
             }
         }
@@ -888,6 +923,104 @@ mod tests {
         )
         .unwrap();
         (plan, id)
+    }
+
+    #[test]
+    fn inline_transfer_and_fee_retain_exact_joint_credit_until_rollback_or_finish() {
+        use super::super::fastpq_quantity_archive::{QuantitySupplyInput, QuantityTransferInput};
+        use iroha_data_model::nexus::AxtAssetIncarnationV1;
+
+        let (_, bob) = removal_plan(1);
+        let alice = AssetId::of(
+            bob.definition().clone(),
+            iroha_test_samples::ALICE_ID.clone(),
+        );
+        let incarnation =
+            AxtAssetIncarnationV1::try_from_bytes(iroha_crypto::Hash::new([1]).into()).unwrap();
+        fn balance(id: &AssetId, incarnation: AxtAssetIncarnationV1) -> QuantityBalanceInput<'_> {
+            QuantityBalanceInput {
+                definition: id.definition(),
+                incarnation,
+                account: id.account(),
+                scope: *id.scope(),
+            }
+        }
+        let zero = Quantity::zero();
+        let one = Quantity::one();
+        let two = Quantity::from(2_u32);
+        let row = size_of::<ExpectedQuantityWrite<QuantityWriteKey, Quantity>>()
+            + size_of::<usize>()
+            + size_of::<(AssetDefinitionId, AxtAssetIncarnationV1)>();
+        for (payer, destination) in [(&bob, &alice), (&alice, &bob), (&bob, &bob)] {
+            let same = payer == destination;
+            let pay = QuantityKindInput::Transfer(QuantityTransferInput {
+                source: balance(payer, incarnation),
+                destination: balance(destination, incarnation),
+                amount: &one,
+                source_before: &two,
+                source_after: &one,
+                destination_before: if same { &one } else { &zero },
+                destination_after: if same { &two } else { &one },
+            });
+            let burn = QuantityKindInput::Burn(QuantitySupplyInput {
+                balance: balance(payer, incarnation),
+                amount: &one,
+                balance_before: if same { &two } else { &one },
+                balance_after: if same { &one } else { &zero },
+                supply_before: &two,
+                supply_after: &one,
+            });
+            for (kind, ports) in [(pay, if same { 1 } else { 2 }), (burn, 2)] {
+                let bytes = ports * row;
+                let prepare = |budget: &AllocationBudget| {
+                    QuantityWritePlan::from_inputs(std::iter::once(Ok(kind)), 2, budget)
+                };
+                let short = AllocationBudget::new(bytes - 1);
+                assert!(matches!(
+                    prepare(&short),
+                    Err(QuantityWritePlanError::Deferred(_))
+                ));
+                assert_eq!(short.reserved_bytes(), 0);
+                let budget = AllocationBudget::new(bytes);
+                let plan = prepare(&budget).unwrap();
+                assert_eq!(plan._inline.as_ref().unwrap().remaining_bytes(), bytes);
+                assert!(plan._nested_charges.is_none());
+                assert_eq!(plan.lifecycles().len(), ports);
+                assert!(
+                    plan.ordered_projections()
+                        .map(|(key, _, _)| key)
+                        .is_sorted()
+                );
+                assert_eq!(budget.reserved_bytes(), bytes);
+                drop(plan);
+                assert_eq!(budget.reserved_bytes(), 0);
+                let mut plan = prepare(&budget).unwrap();
+                if let QuantityKindInput::Transfer(t) = kind {
+                    plan.consume_balance(payer, &two, if same { &two } else { &one })
+                        .unwrap()
+                        .applied();
+                    if !same {
+                        plan.consume_balance(
+                            destination,
+                            t.destination_before,
+                            t.destination_after,
+                        )
+                        .unwrap()
+                        .applied();
+                    }
+                } else if let QuantityKindInput::Burn(b) = kind {
+                    plan.consume_balance(payer, b.balance_before, b.balance_after)
+                        .unwrap()
+                        .applied();
+                    plan.consume_supply(payer.definition(), &two, &one)
+                        .unwrap()
+                        .applied();
+                }
+                assert_eq!(budget.reserved_bytes(), bytes);
+                plan.finish().unwrap();
+                assert_eq!(budget.reserved_bytes(), 0);
+            }
+        }
     }
 
     #[test]

@@ -77,7 +77,7 @@ pub(crate) fn portable_proof_source(sealed: &VerifiedPortableCheckpointV1) -> Ha
 }
 
 impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
-    fn portable_checkpoint(
+    pub(super) fn portable_checkpoint(
         &self,
         target: u64,
     ) -> Result<Option<VerifiedPortableCheckpointV1>, ExecutionAttemptError<ChainReadError>> {
@@ -127,7 +127,7 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
 }
 
 /// Only a verified transferred parent can lend this transient predecessor.
-fn portable_parent(
+pub(super) fn portable_parent(
     sealed: &VerifiedPortableCheckpointV1,
     instance: Hash32,
     scope: SumeragiRootScope,
@@ -255,6 +255,7 @@ impl PrefixVerifierContext {
         &self,
         prefix: &mut VerifiedPrefix,
         offered: &CommittedBlock,
+        funded: Option<(PrefixArtifacts, &iroha_allocation::AllocationBudget)>,
     ) -> Result<CertificateVerdict, ExecutionAttemptError<ChainReadError>> {
         let height = offered.height();
         if height != prefix.tip.height()
@@ -272,7 +273,8 @@ impl PrefixVerifierContext {
                 height,
                 reason: error.to_string(),
             })?;
-        self.prepare_certificate(offered, &prefix.authority, Some(&config), None, None)
+        let (artifacts, budget) = funded.unzip();
+        self.prepare_certificate(offered, &prefix.authority, Some(&config), artifacts, budget)
     }
 }
 

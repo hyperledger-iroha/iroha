@@ -75,16 +75,23 @@ on which its account pays for a carrier.
 An empty route list starts no signing workers. Each data space also needs its
 authenticated parent registration and its own registration on Global.
 
-The current debit-approval proof carries the complete World hash inventory. Its Torii
-transport requires an independently granted `CanReadAllLedgerData` permission, checked
-before projection and again after projection/egress awaits. An exact `CanPrepareAmx`
-debit permission, account read or dataspace read does not authorize this full snapshot.
+The current debit-approval proof carries the complete World hash inventory and
+the relay's full direct permission set. Torii requires an independently granted
+`CanReadAllLedgerData` permission, checked before projection and again after
+projection and egress waits. An exact `CanPrepareAmx`
+debit permission, account read or data space read does not authorize this full snapshot.
 The service does not grant broader access automatically. Prepare still independently
-checks the exact current debit permission; broad read access grants no monetary authority.
-Revocation withholds a buffered response, and local capacity refusal remains unavailable
-rather than evidence of missing consent. TODO: replace this complete-snapshot transport
-with a genuinely scoped authenticated State proof under G3; this containment does not
-establish selective disclosure.
+checks the exact current debit permission. Broad read access grants no monetary authority.
+Revocation withholds a buffered response. A local capacity refusal leaves consent unknown.
+
+TODO: replace this complete-snapshot transport with a scoped authenticated State proof
+under G3. The accumulator needs every element preimage. The keyed row reader currently
+requires Global, and `world.account_permissions` commits one `Permissions` set per
+account. Selective disclosure needs a governed commitment to each direct grant or
+a membership proof within that set, even when several grants coexist. Bind the grant,
+both account keys and the asset definition to the same certified private data space
+cut and independently pinned schema. Retain separate read authorization and revocation
+checks through egress.
 
 The owner grants `CanPrepareAmx` over the transaction ID containing the full
 `AmxTransferLegV1`. Its required `retail_assessment` is the exact reviewed
@@ -169,24 +176,43 @@ delivery. A decoded completed journal is checked against fresh authenticated
 execution before the service reports successful delivery. Transport rejection,
 read failure, local limits and elapsed time never close a transaction identity.
 Canonical absence permits only a retry of the identical persisted signed bytes.
-An authenticated rejected execution permits up to three total carrier identities.
-Every replacement requires another opaque, freshly authenticated source intent;
-fee replenishment can therefore resume the obligation. Exhaustion remains an
-operator-actionable unresolved obligation and never counts as delivery.
-Before calling the signer, retained custody must be identity-free or authenticate
-the exact prior carrier's rejection. Resetting a decoded journal cannot obtain a
-new signature for an unknown or successful original. Retransmission continues to
-use the existing signed bytes; current source, fees and debit consent still apply.
-If an outage outlasts the signed carrier's transaction lifetime before inclusion,
-admission can refuse those bytes without a certified execution. The journal then
-remains unresolved. Elapsed time cannot authorize a replacement signature or
-release a bank's escrow. This carrier lifetime is distinct from the signed AMX
-deadline that authorizes Global expiry work.
+A certified rejected execution or certified carrier expiry permits replacement
+within the existing limit of three total identities. Each signature requires
+a freshly authenticated original source intent, current fees and any required
+debit consent. Retained custody must be identity-free or authenticate closure
+of the exact prior carrier. A journal reset cannot authorize another signature
+for an unknown or successful original. Exhaustion leaves the obligation unresolved.
+
+The relay derives the carrier deadline from the authenticated transaction's
+creation time and signed lifetime. On every visit it matches the exact instruction,
+network, authority and both hashes before using that deadline. An unrepresentable
+deadline supplies no expiry evidence. The original destination walk checks every
+non-genesis block in sequence, including the target, within its existing proof
+allowance. It stops at the first matching input even when the locator points
+higher. A sealed reveal of the signed transaction also prevents a negative result.
+Only a verified external execution proves delivery or rejection.
+
+To close an unconfirmed identity the original walk must exclude it through a
+certified block strictly later than the signed deadline. Equality is admissible.
+Successive certified block times increase, and admission checks the lifetime
+against the block's own time, including on re-proposal. The local signed record
+binds the inspected prefix, deadline and identity to the original route and plan.
+Recovery reimports its native checkpoint and rechecks the final exclusion before
+the journal can discard the wire or rebind the slot. A handoff visit that inspected
+the prefix before the wire was available may finish this check on reload without
+a successor. A stale locator, incomplete prefix, status expiration or local clock
+cannot close the carrier. An idle root at or before the deadline must retain it.
+This proof neither decides the transfer nor releases escrow. Only the distinct
+signed AMX deadline can authorize funded Global expiry work.
 
 The SDK's validated queue backpressure releases the current dispatch ordinal
 only when no earlier dispatch may have been admitted. The signed bytes and
 native custody remain unchanged. A malformed response or a lost reply leaves
 the submission ambiguous. A later capacity refusal cannot erase that ambiguity.
+Reopening a signed AMX carrier with zero counted dispatches checks for certified
+expiry before fee or grant preflight, including in read-only recovery. Expiry in
+this state records zero dispatches and zero possible admissions. No send or fee
+is inferred from the observation.
 When a reopened Settle's first lookup leaves the same ambiguous identity and
 dispatch ordinal, the relay can use the remaining poll interval for one more
 lookup under the same proof budget and observation lease. Only fresh canonical
@@ -266,6 +292,39 @@ Refusal after instruction admission retains that exact graph for retry. The read
 does not depend on a current unpruned transaction entry or a later Global block.
 A successful Settle can retain a Decision before Prepare, so authenticated delivery
 is not by itself a receipt for completed participant monetary effects.
+
+## Allocation and publication
+
+The Global coordinator charges each proposed generation to the original State
+execution pool while the current and undo generations remain readable. Register,
+handoff, Begin, vote, expiry and pruning use the same immutable representation.
+The canonical State value excludes allocation ownership. The recorder reserves the
+exact canonical AMX frame, key and index node together. Deadline processing stages
+every required Abort in a private batch before publishing the pruned generation.
+A failed reservation leaves the original generation in place. A successful overlay
+moves its admitted writes into the parent. State witness capture takes the original
+AMX buffers and their charges into its sorted output.
+
+Snapshot restore decodes current and undo generations from the borrowed cell.
+The original State pool funds the row tables, participant and vote arrays, both
+committee arrays, proof bytes, validator text and compact keys, per-row
+allocation records, final ledger and shared header. The decoder checks array
+counts before reserving backing and retains Norito's cumulative logical
+allowance. A failed restore releases the partial generation and leaves the
+original field available for retry. The complete value still has to validate
+and match the canonical cell bytes.
+
+The participant authenticates signed Global genesis and its actual H2 execution
+anchor with the funded prefix reader. Terminal archive selection charges original
+headers, certificate metadata and tables, payload availability, authority and
+schedule storage. A portable checkpoint resumes at its exact authenticated native
+successor. A refused read retains the original source for retry. The returned
+receipt retains its own schedule coverage after the borrowed walk retires.
+
+TODO: cover the remaining bounded model decoder scratch for fixed-size fields,
+generic runtime selection and the independent Kura portable proof walk in
+physical accounting. Measure peak allocation through combined startup and
+recovery, including overlapping generations and execution proof decoding.
 
 ## Current delivery boundary
 

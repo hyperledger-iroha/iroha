@@ -100,6 +100,19 @@ def test_materialized_addresses_and_function_lookup():
         image.function_at(TEXT - 4)
 
 
+def test_page_addresses_survive_joins_and_backward_edges():
+    image = Image({"one": ["adrp x0, {target:page}", "cbz x1, {one+3}", "adrp x0, 0x100008000",
+                           "add x0, x0, {target:low}", "ret"],
+                   "two": ["b {two+3}", "add x0, x0, {target:low}", "ret",
+                           "adrp x0, {target:page}", "b {two+1}"],
+                   "overwritten": ["adrp x0, {target:page}", "adrp x0, 0x100008000",
+                                   "add x0, x0, {target:low}", "ret"], "target": ["ret"]})
+    target = image.at["target"]
+    assert target in image.taken and target not in image.objects
+    assert [(f.name, site) for f, site in image.materialized(target)] == [("one", at(3)), ("two", at(6))]
+    assert 0x100008000 + (target & 0xfff) in image.references
+
+
 def test_components_are_returned_callees_first():
     graph = {1: {2}, 2: {3, 1}, 3: {4}, 4: set(), 5: {5}}
     assert [sorted(group) for group in model.components(graph)] == [[4], [3], [1, 2], [5]]

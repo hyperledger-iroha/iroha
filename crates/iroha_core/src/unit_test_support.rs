@@ -271,8 +271,11 @@ pub fn prove_axt_bound_batch_when_available(
     binding: &iroha_data_model::nexus::AxtFastpqBinding,
 ) -> Vec<u8> {
     let limits = fastpq_prover::offline_compact::ProvingLimits::default().private_smt;
+    // Each transition updates one participant. Fund even the all-distinct
+    // tree for this batch, and reuse that same finite pool on contention.
+    let updates = batch.transitions.len();
     let tree_bytes = limits
-        .allocation_bytes(limits.max_updates, limits.max_unique_keys)
+        .allocation_bytes(updates, updates)
         .expect("the maintained fixture tree policy fits");
     prove_axt_bound_batch_with_tree_bytes(batch, binding, tree_bytes)
 }

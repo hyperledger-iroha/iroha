@@ -537,6 +537,13 @@ fn delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding
 
 #[test]
 fn parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_read() {
+    // Concurrent genesis fixtures can replace the process-wide instruction
+    // registry. That correctly invalidates the structure witness mid-append.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "sumeragi::certified_chain::native_acquisition::tests::parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_read",
+    ) {
+        return;
+    }
     use crate::kura::INDEX_STRUCTURE_REUSES;
     use crate::sumeragi::test_chain::native_payment::{
         PaymentKind, asset, fee_asset, payment_chain, recipient,

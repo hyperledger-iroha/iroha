@@ -1,8 +1,10 @@
 //! AMX two-phase commit on the global chain (`specs/sumeragi.md` §11).
 //!
 //! The global chain `G` keeps its AMX state in the World cell `sumeragi_amx`
-//! ([`iroha_data_model::sumeragi_amx::SumeragiAmxState`]) and changes it only through the pure, deterministic transitions of that
-//! state. The executor requires the authenticated global root for all five coordinator
+//! ([`iroha_data_model::sumeragi_amx::SumeragiAmxState`]). Each edit prepares a complete immutable
+//! successor under the original execution pool before publishing it. Overlay, undo and reader
+//! copies share the old generation until its last owner retires.
+//! The executor requires the authenticated global root for all five coordinator
 //! instructions, including genesis; a private dataspace bootstrap cannot install this role:
 //!
 //! - `RegisterAmxDataspaceV1` registers a participant dataspace with a foreign-committee tracker
@@ -66,7 +68,10 @@ use iroha_data_model::{
     },
     permission::Permission,
     sumeragi::epoch::ValidatorEpochContextV1,
-    sumeragi_amx::{AmxError, AmxForeignInstanceV1, AmxRecordV1, AmxRelayOutcome},
+    sumeragi_amx::{
+        AmxDataspaceV1, AmxDecisionV1, AmxError, AmxForeignInstanceV1, AmxOutcomeV1, AmxRecordV1,
+        MAX_AMX_DATASPACES,
+    },
     sumeragi_finality::MAX_RESULT_PREIMAGE_BYTES,
 };
 use mv::storage::StorageReadOnly;
@@ -102,9 +107,50 @@ pub(crate) fn classified_decode_refusal(
         .cloned()
 }
 
+/// Preserve the original refusal across coordinator, participant and finalizer boundaries.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AmxWriteError {
+    /// Protocol validation or a refusal carrying its original Norito scope.
+    #[error(transparent)]
+    Record(#[from] AmxError),
+    /// The execution pool or allocator refused a candidate or witness allocation.
+    #[error(transparent)]
+    Graph(#[from] NativeAmxAdmissionError),
+}
+
+impl From<crate::runtime::native_amx_capture::Error> for AmxWriteError {
+    fn from(error: crate::runtime::native_amx_capture::Error) -> Self {
+        Self::Record(error.into_amx())
+    }
+}
+
+impl AmxWriteError {
+    fn into_instruction(self, tx: &mut StateTransaction<'_, '_>) -> Error {
+        match self {
+            Self::Record(error) => amx_error(&error, tx),
+            Self::Graph(error) => native::graph_error(&error, tx),
+        }
+    }
+}
+
 /// Record `record` as a World write of the executing block.
-fn write(record: &AmxRecordV1) -> Result<(), AmxError> {
-    crate::exec_witness::record_write_amx_record(record)
+fn write(
+    record: &AmxRecordV1,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<(), AmxWriteError> {
+    crate::exec_witness::record_write_amx_record(record, budget)
+}
+
+fn project(
+    tx: &mut StateTransaction<'_, '_>,
+    edit: native::Edit<'_>,
+) -> Result<RetainedGlobalAmx, Error> {
+    RetainedGlobalAmx::project(
+        tx.world.sumeragi_amx(),
+        edit,
+        tx.pipeline_ivm_prepared_cache.execution_budget(),
+    )
+    .map_err(|error| native::graph_error(&error, tx))
 }
 
 /// Borrow the exact canonical `CanSetParameters` grant, directly or through a role.
@@ -173,12 +219,28 @@ impl Execute for RegisterAmxDataspaceV1 {
             iroha_data_model::sumeragi_finality::CertifiedResultScope::NonGlobal,
         )
         .map_err(|error| amx_error(&error, state_transaction))?;
-        state_transaction
-            .world
-            .sumeragi_amx
-            .get_mut()
-            .register_dataspace(self.dataspace, tracker)
-            .map_err(|error| amx_error(&error, state_transaction))
+        // The constructor above validated the tracker and fixed its non-global scope.
+        let entries = &state_transaction.world.sumeragi_amx().dataspaces;
+        let Err(slot) = entries.binary_search_by_key(&self.dataspace, |entry| entry.dataspace)
+        else {
+            return Err(amx_error(
+                &AmxError::State("the dataspace is already registered"),
+                state_transaction,
+            ));
+        };
+        if entries.len() >= MAX_AMX_DATASPACES {
+            return Err(amx_error(
+                &AmxError::State("the dataspace registry is full"),
+                state_transaction,
+            ));
+        }
+        let entry = AmxDataspaceV1 {
+            dataspace: self.dataspace,
+            tracker,
+        };
+        let next = project(state_transaction, native::Edit::Register(slot, &entry))?;
+        *state_transaction.world.sumeragi_amx.get_mut() = next;
+        Ok(())
     }
 }
 
@@ -206,26 +268,13 @@ impl Execute for BeginAmxV1 {
             .sumeragi()
             .block_cadence_ms
             .get();
-        if crate::runtime::native_amx_capture::enabled(
-            state_transaction.world.runtime_selection.canonical(),
+        captured::begin(
+            state_transaction,
+            &self.transaction,
+            height,
+            block_time_ms,
+            cadence_ms,
         )
-        .map_err(|reason| Error::InvariantViolation(reason.into()))?
-        {
-            return captured::begin(
-                state_transaction,
-                &self.transaction,
-                height,
-                block_time_ms,
-                cadence_ms,
-            );
-        }
-        let record = state_transaction
-            .world
-            .sumeragi_amx
-            .get_mut()
-            .begin(height, block_time_ms, cadence_ms, &self.transaction)
-            .map_err(|error| amx_error(&error, state_transaction))?;
-        write(&record).map_err(|error| amx_error(&error, state_transaction))
     }
 }
 
@@ -247,21 +296,7 @@ impl Execute for ExpireAmxV1 {
                     state_transaction,
                 )
             })?;
-        if crate::runtime::native_amx_capture::enabled(
-            state_transaction.world.runtime_selection.canonical(),
-        )
-        .map_err(|reason| Error::InvariantViolation(reason.into()))?
-        {
-            return captured::expire(state_transaction, self.tx, height, block_time_ms);
-        }
-        let decision = state_transaction
-            .world
-            .sumeragi_amx
-            .get_mut()
-            .expire_one(height, block_time_ms, &self.tx)
-            .map_err(|error| amx_error(&error, state_transaction))?;
-        write(&AmxRecordV1::Decision(decision))
-            .map_err(|error| amx_error(&error, state_transaction))
+        captured::expire(state_transaction, self.tx, height, block_time_ms)
     }
 }
 
@@ -302,24 +337,7 @@ pub(crate) fn execute_relay_prepared_original(
     if !known {
         return Ok(());
     }
-    if crate::runtime::native_amx_capture::enabled(
-        state_transaction.world.runtime_selection.canonical(),
-    )
-    .map_err(|reason| Error::InvariantViolation(reason.into()))?
-    {
-        return captured::relay(state_transaction, &instruction.proof, height, block_time_ms);
-    }
-    let outcome = state_transaction
-        .world
-        .sumeragi_amx
-        .get_mut()
-        .relay_prepared(height, block_time_ms, &instruction.proof)
-        .map_err(|error| amx_error(&error, state_transaction))?;
-    if let AmxRelayOutcome::Decided(decision) = outcome {
-        write(&AmxRecordV1::Decision(decision))
-            .map_err(|error| amx_error(&error, state_transaction))?;
-    }
-    Ok(())
+    captured::relay(state_transaction, &instruction.proof, height, block_time_ms)
 }
 
 impl Execute for RelayAmxHandoffV1 {
@@ -332,13 +350,24 @@ impl Execute for RelayAmxHandoffV1 {
             state_transaction,
             self.dataspace,
         )?;
-        state_transaction
-            .world
-            .sumeragi_amx
-            .get_mut()
-            .relay_handoff(self.dataspace, &self.proof)
-            .map(|_| ())
-            .map_err(|error| amx_error(&error, state_transaction))
+        let entries = &state_transaction.world.sumeragi_amx().dataspaces;
+        let Ok(slot) = entries.binary_search_by_key(&self.dataspace, |entry| entry.dataspace)
+        else {
+            return Err(amx_error(
+                &AmxError::State("the dataspace is not registered"),
+                state_transaction,
+            ));
+        };
+        let Some(context) = entries[slot]
+            .tracker
+            .verify_handoff(&self.proof)
+            .map_err(|error| amx_error(&error, state_transaction))?
+        else {
+            return Ok(());
+        };
+        let next = project(state_transaction, native::Edit::Handoff(slot, &context))?;
+        *state_transaction.world.sumeragi_amx.get_mut() = next;
+        Ok(())
     }
 }
 
@@ -351,17 +380,26 @@ impl StateBlock<'_> {
     ///
     /// # Errors
     /// Preserve the original record/allocator refusal. No pending entry is removed before
-    /// every decision write completes; provisional witness writes retry under the same keys.
-    pub(crate) fn advance_sumeragi_amx(&mut self) -> Result<usize, AmxError> {
-        self.advance_sumeragi_amx_with(write)
+    /// every decision write completes. The whole batch stays private until then.
+    pub(crate) fn advance_sumeragi_amx(&mut self) -> Result<usize, AmxWriteError> {
+        let budget = self.pipeline_ivm_prepared_cache.execution_budget().clone();
+        let mut batch = crate::exec_witness::AmxWrites::default();
+        let outcome = self.advance_sumeragi_amx_with(|record| batch.record(record, &budget));
+        match &outcome {
+            Ok(_) => batch.publish(),
+            Err(AmxWriteError::Graph(error)) => self.arm_local_storage_refusal(
+                crate::state::StateStorageAdmissionError::NativeAmx(error.clone()),
+            ),
+            Err(AmxWriteError::Record(_)) => {}
+        }
+        outcome
     }
 
     /// The same deadline owner accepts an injected record writer in unit controls.
-    /// TODO: fund the existing global cell graph and witness encoding/storage independently.
     fn advance_sumeragi_amx_with(
         &mut self,
-        mut record: impl FnMut(&AmxRecordV1) -> Result<(), AmxError>,
-    ) -> Result<usize, AmxError> {
+        mut record: impl FnMut(&AmxRecordV1) -> Result<(), AmxWriteError>,
+    ) -> Result<usize, AmxWriteError> {
         let height = self._curr_block.height().get();
         let block_time_ms = self
             ._curr_block
@@ -380,22 +418,31 @@ impl StateBlock<'_> {
             return Ok(0);
         }
         let captures =
-            crate::runtime::native_amx_capture::prepare_deadline(self, height, block_time_ms)
-                .map_err(crate::runtime::native_amx_capture::Error::into_amx)?;
-        let outcome = self
-            .world
-            .sumeragi_amx
-            .get_mut()
-            .expire(height, block_time_ms, |decision| {
-                record(&AmxRecordV1::Decision(decision))
-            });
-        let outcome = outcome.map(|decisions| {
+            crate::runtime::native_amx_capture::prepare_deadline(self, height, block_time_ms)?;
+        let outcome = (|| {
+            let original = self.world.sumeragi_amx.get();
+            let next = RetainedGlobalAmx::project(
+                original,
+                native::Edit::Prune(height, block_time_ms),
+                self.pipeline_ivm_prepared_cache.execution_budget(),
+            )?;
+            let mut decisions = 0;
+            for entry in &original.transactions {
+                if entry.decided.is_none() && entry.begin.is_due(height, block_time_ms) {
+                    record(&AmxRecordV1::Decision(AmxDecisionV1 {
+                        tx: entry.begin.tx,
+                        outcome: AmxOutcomeV1::Abort,
+                    }))?;
+                    decisions += 1;
+                }
+            }
+            *self.world.sumeragi_amx.get_mut() = next;
             captures.publish(self);
-            decisions
-        });
+            Ok::<_, AmxWriteError>(decisions)
+        })();
         #[cfg(all(test, sumeragi_core_mutation = "HC161"))]
         {
-            outcome.map_err(|error| AmxError::Encoding(error.to_string()))
+            outcome.map_err(|error| AmxError::Encoding(error.to_string()).into())
         }
         #[cfg(not(all(test, sumeragi_core_mutation = "HC161")))]
         {
@@ -415,7 +462,7 @@ pub(crate) use native::VerifiedAmxMovement;
 pub(crate) use native::admit_world_state;
 pub(crate) use native::authenticate_game_peer;
 pub(crate) use native::empty_participant_cell;
-pub use native::{NativeAmxAdmissionError, RetainedNativeAmx};
+pub use native::{NativeAmxAdmissionError, RetainedGlobalAmx, RetainedNativeAmx};
 pub(crate) use native::{NativeAmxLegExecution, NativeAmxLegPreparations};
 pub(crate) use native::{ensure_retained_definitions, retained_account};
 pub(crate) use native::{execute_prepare_original, execute_settle_original};

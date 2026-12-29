@@ -790,10 +790,30 @@ mod block {
         }
 
         /// Apply aggregated changes of [`Transaction`] to the [`Block`]
+        #[inline(always)]
         pub fn apply(mut self) {
-            if let Some(prev_value) = core::mem::take(&mut self.revert) {
-                self.block.writers.as_mut().revert.get_or_insert(prev_value);
+            // Keep the inline undo at its original address, including on
+            // the edited path. A World child normally reads most cells.
+            if self.revert.is_some() {
+                self.apply_edited();
             }
+            // Only the borrow and flags remain. Until the handoff above
+            // returns, the ordinary rollback destructor is still armed.
+            let Self {
+                applied: _,
+                dirty_before: _,
+                revert,
+                block: _,
+            } = &self;
+            debug_assert!(revert.is_none());
+            core::mem::forget(self);
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn apply_edited(&mut self) {
+            let previous = self.revert.take().expect("edited cell holds its preimage");
+            self.block.writers.as_mut().revert.get_or_insert(previous);
             self.applied = true;
         }
         /// Replace the current value, moving its original into the transaction journal.
@@ -854,6 +874,47 @@ pub use block::{Block, Transaction};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wide_cell_siblings_keep_the_first_undo_through_read_edit_and_rollback() {
+        let cell = Cell::new([3_u64; 256]);
+        let mut block = cell.block();
+        for i in 4..=6 {
+            let mut write = block.transaction();
+            write.replace([i; 256]);
+            crate::allocation_test_support::without_allocations(|| write.apply());
+            let read = block.transaction();
+            assert_eq!(read.get_before_block(), &[3; 256]);
+            assert_eq!(read.get_before_transaction(), &[i; 256]);
+            crate::allocation_test_support::without_allocations(|| read.apply());
+            block.transaction().replace([99; 256]);
+            assert_eq!(block.get(), &[i; 256]);
+            assert_eq!(block.original_undo(), &Some([3; 256]));
+            assert!(block.is_dirty());
+        }
+    }
+
+    #[test]
+    fn read_only_siblings_preserve_dirty_and_the_oldest_cell_preimage() {
+        let cell = Cell::new(vec![1_u8; 16]);
+        let mut block = cell.block();
+        for version in 1..=3 {
+            let child = block.transaction();
+            assert_eq!(child.get(), &[version; 16]);
+            assert!(child.touched_value().is_none());
+            crate::allocation_test_support::without_allocations(|| child.apply());
+            assert_eq!(block.is_dirty(), version != 1);
+            assert_eq!(
+                block.original_undo().as_deref(),
+                (version != 1).then_some(&[1; 16][..])
+            );
+            let mut edit = block.transaction();
+            edit.replace(vec![version + 1; 16]);
+            edit.apply();
+        }
+        assert_eq!(block.get(), &[4; 16]);
+        assert_eq!(block.original_undo().as_deref(), Some(&[1; 16][..]));
+    }
+
     #[test]
     fn transaction_replace_moves_preimage_and_keeps_original_across_repeated_writes() {
         let cell = Cell::new(vec![0_u8; 17]);

@@ -123,6 +123,29 @@ fn public_reserve_asset_digest_is_every_lookup_protocol_key_digest() {
 }
 
 #[test]
+fn public_reserve_lookup_observes_first_insert_and_last_remove_in_one_child() {
+    let fixture = orchard_persisted_fixture();
+    let asset = reserve_lookup_fixture_asset_id(&fixture.state());
+    let owner = PrivacyPublicReserveOwnerV1::Orchard {
+        namespace: fixture.namespace,
+        bootstrap_digest: fixture.bootstrap_digest,
+    };
+    let key = PrivacyCommitmentKeyV1::public_reserve_custody(owner.protocol_id(), &asset).unwrap();
+    let record = PrivacyStateItemRecordV1::public_reserve_custody(asset.clone(), owner).unwrap();
+    let storage = Storage::new();
+    let mut block = storage.block();
+    let mut child = block.deferred_transaction();
+    assert_eq!(privacy_public_reserve_owner_v1(&child, &asset), Ok(None));
+    assert!(child.insert(key, record).is_none());
+    assert_eq!(
+        privacy_public_reserve_owner_v1(&child, &asset),
+        Ok(Some(owner))
+    );
+    assert!(child.remove(key).is_some());
+    assert_eq!(privacy_public_reserve_owner_v1(&child, &asset), Ok(None));
+}
+
+#[test]
 fn public_reserve_owner_lookup_charges_bounded_scopes_three_original_encodes() {
     use norito::core::{
         BoundedEncodeWorkError, EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work,
@@ -167,7 +190,19 @@ fn public_reserve_owner_lookup_charges_bounded_scopes_three_original_encodes() {
             result,
         )
     };
+    let empty = Storage::new();
+    let empty_view = empty.view();
+    let lookup_empty = || {
+        privacy_public_reserve_owner_v1(&empty_view, &asset_id)
+            .map_err(|_| norito::Error::LengthMismatch)
+    };
     let (direct_bytes, direct_operations, _) = consumed(&direct);
+    let (empty_bytes, empty_operations, absent) = consumed(&lookup_empty);
+    assert_eq!(
+        (empty_bytes, empty_operations),
+        (direct_bytes, direct_operations)
+    );
+    assert_eq!(absent, None);
     let (lookup_bytes, lookup_operations, bounded) = consumed(&lookup);
     assert!(direct_bytes > 0 && direct_operations > 0);
     assert_eq!(
@@ -193,6 +228,7 @@ fn public_reserve_owner_lookup_charges_bounded_scopes_three_original_encodes() {
         (direct_bytes, direct_operations - 1),
     ] {
         let reason = refusal(&lookup, bytes, operations).expect_err("one unit short refuses");
+        assert_eq!(refusal(&lookup_empty, bytes, operations), Err(reason));
         assert_eq!(refusal(&direct, bytes, operations), Err(reason));
     }
 }

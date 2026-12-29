@@ -23,21 +23,14 @@ use norito::codec::Encode as _;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
-/// The public staking terms that the original network's configuration still carries.
-const CUSTODY: &str = "testQﾌDﾇSfWﾁrgｵNhﾌWqTtSGﾂﾋﾓﾛXﾋjｸ7ﾆm8Sd5ｵﾘfz1otRRｦxﾊﾄAﾂﾁﾄZBZNEﾜhG8R2K6";
-const STAKE_ASSET: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
-
 /// The chain discriminant of the original network.
 const DISCRIMINANT: u16 = 369;
 
 /// What identifies the second data space of [`NETWORK_TABLES`].
 const DATASPACE: [u8; 32] = [4; 32];
 
-/// The tables that a seat of the original network has beside those of [`Seat::new`]: crypto
-/// terms, and a second lane in a data space of its own that a module governs.
+/// Add a second data space and a governed lane in it to [`Seat::new`].
 const NETWORK_TABLES: &str = r#"
-[crypto]
-allowed_signing = ["ed25519", "secp256k1", "bls_normal"]
 [nexus.governance]
 default_module = "parliament"
 [nexus.governance.modules.parliament]
@@ -220,15 +213,6 @@ policy_dir = '{}'
                 format!(
                     "[nexus.registry]\ncache_directory = '{}'\n",
                     cache.display()
-                ),
-            ),
-            (
-                "[nexus.staking]\n",
-                format!(
-                    "[nexus.staking]\nunbonding_delay_ms = 1814400000\n\
-                     stake_asset_id = \"{STAKE_ASSET}\"\n\
-                     stake_escrow_account_id = \"{CUSTODY}\"\n\
-                     slash_sink_account_id = \"{CUSTODY}\"\n"
                 ),
             ),
         ] {
@@ -414,7 +398,15 @@ fn both_forms(number: u8) -> [Seat; 2] {
     let custody = template::account(template::CUSTODY);
     [0, 1].map(|form| {
         let mut seat = Seat::network(number);
-        seat.text = seat.text.replace(CUSTODY, &custody[form]);
+        let account = &custody[form];
+        seat.text = template::replace_once(
+            &seat.text,
+            "[gov]\n",
+            &format!(
+                "[gov]\nbond_escrow_account = \"{account}\"\n\
+                 citizenship_escrow_account = \"{account}\"\n"
+            ),
+        );
         seat.write(&seat.text);
         let folder = seat.home.path().join(format!("manifests-{number}"));
         for file in fs::read_dir(folder).unwrap() {
@@ -526,9 +518,8 @@ fn one_changed_number_names_exactly_its_section_and_no_value() {
     }
 }
 
-/// Each row changes one setting of a seat of the original network. The command must name the
-/// expected digests and no other, and it must name one exactly if the node's own digest moves.
-/// So a digest that loses one of these fields fails here.
+/// Each row changes one setting. The node's execution digest follows the State sections.
+/// The command also reports local crypto defaults separately.
 #[test]
 fn the_names_follow_the_node_s_own_digest_setting_by_setting() {
     const ORACLE: &[&str] = &["state.oracle"];
@@ -537,7 +528,7 @@ fn the_names_follow_the_node_s_own_digest_setting_by_setting() {
     const NEXUS_AND_COMPLIANCE: &[&str] = &["state.nexus", "state.lane_compliance"];
     const CRYPTO: &[&str] = &["config.crypto"];
     const LOCAL: &[&str] = &[];
-    let account = format!("\"{CUSTODY}\"");
+    let account = format!("\"{}\"", validator(65).0);
     let account = account.as_str();
     let rows = [
         ("oracle.history_depth", "65", ORACLE),
@@ -595,8 +586,11 @@ fn the_names_follow_the_node_s_own_digest_setting_by_setting() {
             "\"admin_managed\"",
             NEXUS,
         ),
-        ("nexus.staking.unbonding_delay_ms", "1814400001", NEXUS),
-        ("nexus.staking.max_slash_bps", "9999", NEXUS),
+        (
+            "nexus.staking.restricted_validator_mode",
+            "\"stake_elected\"",
+            NEXUS,
+        ),
         ("nexus.hf_shared_leases.drain_grace_ms", "5001", NEXUS),
         ("nexus.axt.slot_length_ms", "2", NEXUS),
         ("nexus.axt.replay_retention_slots", "129", NEXUS),
@@ -608,11 +602,7 @@ fn the_names_follow_the_node_s_own_digest_setting_by_setting() {
         ("nexus.da.rotation.latency_decay", "0.5", NEXUS),
         ("nexus.compliance.audit_only", "false", NEXUS_AND_COMPLIANCE),
         ("nexus.compliance.enabled", "false", NEXUS_AND_COMPLIANCE),
-        (
-            "crypto.allowed_signing",
-            "[\"ed25519\", \"bls_normal\"]",
-            CRYPTO,
-        ),
+        ("crypto.default_hash", "\"sm3-256\"", CRYPTO),
         ("crypto.sm2_distid_default", "\"other\"", CRYPTO),
         // No node commits to these, so the seats may differ in them.
         ("crypto.sm_intrinsics", "\"force-disable\"", LOCAL),
@@ -637,7 +627,11 @@ fn the_names_follow_the_node_s_own_digest_setting_by_setting() {
         let names = differing(&[output.clone(), seat.output()]).unwrap();
         assert_eq!(names, expected, "{path}");
         let moved = seat.node_digest(&mut state) != node;
-        assert_eq!(moved, !expected.is_empty(), "{path}");
+        assert_eq!(
+            moved,
+            expected.iter().any(|name| name.starts_with("state.")),
+            "{path}"
+        );
     }
 }
 
@@ -715,11 +709,8 @@ fn four_seats_of_the_network_agree_until_one_has_another_chain_or_other_crypto_t
             "\"00000000-0000-0000-0000-000000000000\"",
             "config.chain\n",
         ),
-        (
-            "crypto.allowed_signing",
-            "[\"ed25519\", \"bls_normal\"]",
-            "config.crypto\n",
-        ),
+        ("crypto.default_hash", "\"sm3-256\"", "config.crypto\n"),
+        ("crypto.sm2_distid_default", "\"other\"", "config.crypto\n"),
     ] {
         last.set(path, value);
         outputs[3] = last.output();
@@ -727,19 +718,15 @@ fn four_seats_of_the_network_agree_until_one_has_another_chain_or_other_crypto_t
         assert_eq!(compare(&outputs).unwrap(), (expected.to_owned(), false));
     }
 
-    // A file with address literals cannot have another discriminant, and the retired terms allow
-    // no other default hash. So a seat without both shows that these are compared too.
+    // A seat without address literals can use a different discriminant.
     let mut outputs = four(SHARED);
     let last = Seat::new(4, SHARED);
-    for (path, value, expected) in [
-        ("chain_discriminant", "368", "config.chain\n"),
-        ("crypto.default_hash", "\"other\"", "config.crypto\n"),
-        ("crypto.sm2_distid_default", "\"other\"", "config.crypto\n"),
-    ] {
-        last.set(path, value);
-        outputs[3] = last.output();
-        assert_eq!(compare(&outputs).unwrap(), (expected.to_owned(), false));
-    }
+    last.set("chain_discriminant", "368");
+    outputs[3] = last.output();
+    assert_eq!(
+        compare(&outputs).unwrap(),
+        ("config.chain\n".to_owned(), false)
+    );
 }
 
 #[test]
@@ -1085,37 +1072,28 @@ fn an_omitted_setting_counts_as_its_default() {
 }
 
 #[test]
-fn the_retired_staking_terms_of_the_original_network_are_compared() {
-    let output = |delay: u32| {
-        let seat = Seat::new(1, SHARED);
-        let text = seat
-            .text
-            .replace(
-                "[network]",
-                &format!("chain_discriminant = {DISCRIMINANT}\n[network]"),
-            )
-            .replace(
-                "[nexus.staking]\n",
-                &format!(
-                    "[nexus.staking]\nunbonding_delay_ms = {delay}\n\
-                     stake_asset_id = \"{STAKE_ASSET}\"\n\
-                     stake_escrow_account_id = \"{CUSTODY}\"\n\
-                     slash_sink_account_id = \"{CUSTODY}\"\n"
-                ),
-            );
-        seat.write(&(text + "[crypto]\nallowed_signing = [\"ed25519\"]\n"));
-        seat.output()
-    };
-    let delay = 1_814_400_000;
-    assert!(
-        differing(&[output(delay), output(delay)])
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        differing(&[output(delay), output(delay + 1)]).unwrap(),
-        ["state.nexus"]
-    );
+fn retired_signing_and_monetary_staking_settings_are_refused() {
+    let seat = Seat::network(1);
+    seat.describe(None).expect("current settings are accepted");
+    let account = format!("\"{}\"", validator(65).0);
+    for (path, value) in [
+        ("crypto.allowed_signing", "[\"ed25519\"]"),
+        ("nexus.staking.unbonding_delay_ms", "1814400000"),
+        ("nexus.staking.max_slash_bps", "9999"),
+        (
+            "nexus.staking.stake_asset_id",
+            "\"6TEAJqbb8oEPmLncoNiMRbLEK6tw\"",
+        ),
+        ("nexus.staking.stake_escrow_account_id", account.as_str()),
+        ("nexus.staking.slash_sink_account_id", account.as_str()),
+    ] {
+        seat.set(path, value);
+        assert_eq!(
+            text_of(seat.describe(None)),
+            "the node refuses a policy setting; its --check-config says which",
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -1226,7 +1204,7 @@ fn the_old_files_with_the_table_give_the_outputs_of_the_new_ones() {
     let mut rows = validators();
     rows.push(template::account(template::CUSTODY));
     fs::write(&table, address_table(&rows)).unwrap();
-    let staking = "nexus.staking.slash_sink_account_id, nexus.staking.stake_escrow_account_id";
+    let escrow = "gov.bond_escrow_account, gov.citizenship_escrow_account";
     let refusal = |request: &Request| {
         let text = text_of(run(request, "test build"));
         for literal in rows.concat() {
@@ -1239,7 +1217,7 @@ fn the_old_files_with_the_table_give_the_outputs_of_the_new_ones() {
     assert_eq!(
         refusal(&request),
         format!(
-            "accounts are in the form of the old release; name the converter's table with --addresses: {staking}"
+            "accounts are in the form of the old release; name the converter's table with --addresses: {escrow}"
         )
     );
     request.addresses = Some(table.clone());
@@ -1282,7 +1260,7 @@ fn the_old_files_with_the_table_give_the_outputs_of_the_new_ones() {
     fs::write(&table, address_table(&rows[..4])).unwrap();
     assert_eq!(
         refusal(&request),
-        format!("the address table does not have the account in this setting: {staking}")
+        format!("the address table does not have the account in this setting: {escrow}")
     );
     assert!(!old.home.path().join("other").exists());
 }
@@ -1571,8 +1549,8 @@ fn the_account_settings_are_named_without_a_value_and_listed_for_the_converter()
     let (text, _) = run(&request, "test build").unwrap();
     let expected = |form: &str| {
         format!(
-            "account-settings v1\n{form} nexus.staking.slash_sink_account_id\n\
-             {form} nexus.staking.stake_escrow_account_id\n\
+            "account-settings v1\n{form} gov.bond_escrow_account\n\
+             {form} gov.citizenship_escrow_account\n\
              other nexus.routing_policy.rules[].matcher.account\n"
         )
     };

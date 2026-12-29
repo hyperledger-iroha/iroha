@@ -34,7 +34,7 @@ including 0x000C, are invalid.
 Notes
 - ABI v1 now includes the Soracloud and AXT pointer types shown above; further additions require a deliberate ABI surface change rather than an in-place runtime upgrade.
 - TLV structure is enforced regardless of policy; type IDs gate which categories are accepted for host syscalls.
-- `DataSpaceId`, `AxtDescriptor`, `ProofBlob`, and `AxtAnchoredSpendV1` form the AXT pointer surface. B5 stages one canonical issuer-signed anchored spend. A handle is an internal field of that signed data-model value and has no standalone TLV type or reusable-handle syscall. Production State admission still rejects nonempty spends until finalized source authority and exact transfer occurrence are authenticated.
+- `DataSpaceId`, `AxtDescriptor`, `ProofBlob`, and `AxtAnchoredSpendV1` form the AXT pointer surface. B5 stages one canonical issuer-signed anchored spend. A handle is an internal field of that signed data-model value and has no standalone TLV type or reusable-handle syscall. Kotodama's `AxtAnchoredSpendV1::parse(bytes)` takes a complete type `0x0013` TLV containing the canonical Norito spend. Core authenticates the finalized receipt, exact transfer occurrence, proof and current caller and issuer permissions before publishing any use.
 - `SoracloudRequest` and `SoracloudResponse` carry Norito envelopes for the Soracloud runtime host ABI. They are only meaningful on the dedicated Soracloud syscall block and remain part of ABI v1.
 - `Int`, `Decimal`, and `Quantity` are distinct canonical numeric pointer
   domains. `Quantity` is the nonnegative nominal ledger domain used for source

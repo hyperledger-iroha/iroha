@@ -291,7 +291,9 @@ fn fee_sponsor_activation_index_rebuild_keeps_both_schedule_cuts() {
     use iroha_data_model::nexus::FeeSponsorProgramActivation;
     let sponsor = fee_sponsor_activation_account(b"fee-sponsor-index-cut");
     let id = FeeSponsorProgramId::new(sponsor.clone(), "index".parse().unwrap());
-    let mut program = FeeSponsorProgram::new(id.clone(), sponsor);
+    let stable = FeeSponsorProgramId::new(sponsor.clone(), "stable".parse().unwrap());
+    let cancelled = FeeSponsorProgramId::new(sponsor.clone(), "cancelled".parse().unwrap());
+    let mut program = FeeSponsorProgram::new(id.clone(), sponsor.clone());
     program.staged_revision = Some(1);
     let rows = Storage::default();
     for height in [8, 12] {
@@ -301,6 +303,18 @@ fn fee_sponsor_activation_index_rebuild_keeps_both_schedule_cuts() {
             activate_at_height: height,
         });
         block.insert(id.clone(), program.clone());
+        if height == 8 {
+            let mut unchanged = FeeSponsorProgram::new(stable.clone(), sponsor.clone());
+            unchanged.staged_revision = Some(1);
+            unchanged.scheduled_activation = program.scheduled_activation;
+            block.insert(stable.clone(), unchanged);
+        }
+        let mut other = FeeSponsorProgram::new(cancelled.clone(), sponsor.clone());
+        other.staged_revision = Some(1);
+        if height == 8 {
+            other.scheduled_activation = program.scheduled_activation;
+        }
+        block.insert(cancelled.clone(), other);
         block.commit();
     }
     let index = fee_sponsor_activation_index_storage(&rows);
@@ -308,10 +322,16 @@ fn fee_sponsor_activation_index_rebuild_keeps_both_schedule_cuts() {
         let now = index.view();
         assert_eq!(now.get(&(12, id.clone())), Some(&()));
         assert_eq!(now.get(&(8, id.clone())), None);
+        assert_eq!(now.get(&(8, stable.clone())), Some(&()));
+        assert_eq!(now.get(&(8, cancelled.clone())), None);
+        assert_eq!(now.iter().count(), 2);
     }
     let previous = index.block_and_revert();
     assert_eq!(previous.get(&(12, id.clone())), None);
     assert_eq!(previous.get(&(8, id)), Some(&()));
+    assert_eq!(previous.get(&(8, stable)), Some(&()));
+    assert_eq!(previous.get(&(8, cancelled)), Some(&()));
+    assert_eq!(previous.iter().count(), 3);
 }
 
 #[test]

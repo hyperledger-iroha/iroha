@@ -63,6 +63,7 @@ impl SealedParent {
         .map_err(|error| committee(error.to_string()))?;
         let mut validation = EpochValidationScope::new();
         let authority = if let AuthorityOwner::Funded(budget) = owner {
+            schedule_custody::check_prefix(&schedule)?;
             let incumbent = schedule
                 .ready(height)
                 .map_err(|error| committee(error.to_string()))?;

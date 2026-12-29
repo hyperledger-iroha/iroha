@@ -3317,41 +3317,27 @@ impl<'a> CstAstLowerer<'a> {
     }
     fn parse_trigger_data_filter(&mut self) -> ParseResult<TriggerDataFilter> {
         let kind = self.expect_trigger_context_ident()?;
-        match kind.as_str() {
-            "any" => Ok(TriggerDataFilter::Any),
-            _ => {
-                let family = self.parse_trigger_data_family_keyword(&kind)?;
-                let event = match self.expect_ident()?.as_str() {
-                    "any" => TriggerDataEventKind::Any,
-                    other => TriggerDataEventKind::Named(other.to_string()),
-                };
-                let matchers = self.parse_trigger_data_matcher_block()?;
-                Ok(TriggerDataFilter::Structured(TriggerStructuredDataFilter {
-                    family,
-                    event,
-                    matchers,
-                }))
-            }
+        if kind == "any" {
+            return Ok(TriggerDataFilter::Any);
         }
-    }
-    fn parse_trigger_data_family_keyword(&self, family: &str) -> ParseResult<TriggerDataFamily> {
-        match family {
-            "peer" => Ok(TriggerDataFamily::Peer),
-            "domain" => Ok(TriggerDataFamily::Domain),
-            "account" => Ok(TriggerDataFamily::Account),
-            "asset" => Ok(TriggerDataFamily::Asset),
-            "asset_definition" => Ok(TriggerDataFamily::AssetDefinition),
-            "nft" => Ok(TriggerDataFamily::Nft),
-            "rwa" => Ok(TriggerDataFamily::Rwa),
-            "trigger" => Ok(TriggerDataFamily::Trigger),
-            "role" => Ok(TriggerDataFamily::Role),
-            "configuration" => Ok(TriggerDataFamily::Configuration),
-            "executor" => Ok(TriggerDataFamily::Executor),
-            _ => Err(self.expected_error(
+        let family = TriggerDataFamily::from_source_name(&kind).ok_or_else(|| {
+            self.expected_error(
                 self.tokens[self.pos.saturating_sub(1)].clone(),
                 "a data family (`any`, `peer`, `domain`, `account`, `asset`, `asset_definition`, `nft`, `rwa`, `trigger`, `role`, `configuration` or `executor`)",
-            )),
-        }
+            )
+        })?;
+        let event = self.expect_ident()?;
+        let event = if event == "any" {
+            TriggerDataEventKind::Any
+        } else {
+            TriggerDataEventKind::Named(event)
+        };
+        let matchers = self.parse_trigger_data_matcher_block()?;
+        Ok(TriggerDataFilter::Structured(TriggerStructuredDataFilter {
+            family,
+            event,
+            matchers,
+        }))
     }
     fn parse_trigger_data_matcher_block(&mut self) -> ParseResult<Vec<TriggerDataMatcher>> {
         self.expect(TokenKind::LBrace)?;
@@ -8420,31 +8406,33 @@ mod tests {
             );
         }
     }
+    fn parse_trigger_body(body: &str) -> Result<TriggerDecl, String> {
+        let program = parse(&format!(
+            "seiyaku C {{ permission Run;
+                kotoage fn run() authorize(Run) {{}}
+                trigger wake -> run {{ {body} }}
+            }}"
+        ))?;
+        Ok(program
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                Item::Trigger(trigger) => Some(trigger),
+                _ => None,
+            })
+            .expect("trigger present"))
+    }
+
     #[test]
     fn parse_trigger_decl() {
         let authority = sample_account_literal();
-        let src = format!(
-            r#"
-        seiyaku C {{ permission Run;
-            kotoage fn run() authorize(Run) {{}}
-            trigger wake -> run {{
-                on time pre_commit;
-                repeats 3;
-                authority "{authority}";
-                metadata {{ tag: "alpha"; count: 1; enabled: true; }}
-            }}
-        }}
-        "#
-        );
-        let prog = parse(&src).expect("parse trigger decl");
-        let trigger = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Trigger(t) => Some(t),
-                _ => None,
-            })
-            .expect("trigger present");
+        let trigger = parse_trigger_body(&format!(
+            r#"on time pre_commit;
+               repeats 3;
+               authority "{authority}";
+               metadata {{ tag: "alpha"; count: 1; enabled: true; }}"#
+        ))
+        .expect("parse trigger decl");
         assert_eq!(trigger.name, "wake");
         assert_eq!(trigger.call.entrypoint, "run");
         assert!(matches!(trigger.filter, TriggerFilter::Time(_)));
@@ -8528,20 +8516,10 @@ mod tests {
                 "trigger field `authority` is declared more than once",
             ),
         ] {
-            let src = format!(
-                r#"
-            seiyaku C {{ permission Run;
-                kotoage fn run() authorize(Run) {{}}
-                trigger wake -> run {{
-                    on time pre_commit;
-                    repeats 1;
-                    authority "bob";
-                    {duplicate_line}
-                }}
-            }}
-            "#
-            );
-            let err = parse(&src).unwrap_err();
+            let err = parse_trigger_body(&format!(
+                r#"on time pre_commit; repeats 1; authority "bob"; {duplicate_line}"#
+            ))
+            .unwrap_err();
             assert!(err.contains(expected), "{field}: unexpected error: {err}");
         }
     }
@@ -8554,41 +8532,22 @@ mod tests {
             ),
             ("4294967296", "repeats integer literal out of range"),
         ] {
-            let src = format!(
-                r#"
-            seiyaku C {{ permission Run;
-                kotoage fn run() authorize(Run) {{}}
-                trigger wake -> run {{
-                    on time pre_commit;
-                    repeats {repeats};
-                }}
-            }}
-            "#
-            );
-            let err = parse(&src).unwrap_err();
+            let err =
+                parse_trigger_body(&format!("on time pre_commit; repeats {repeats};")).unwrap_err();
             assert!(err.contains(expected), "unexpected error: {err}");
         }
     }
     #[test]
     fn parse_trigger_decl_with_data_filter() {
-        let src = r#"
-        seiyaku C { permission Run;
-            kotoage fn run() authorize(Run) {}
-            trigger wake -> run {
-                on data any;
-            }
+        let trigger = parse_trigger_body("on data any;").expect("parse trigger decl");
+        assert_eq!(trigger.filter, TriggerFilter::Data(TriggerDataFilter::Any));
+    }
+    #[test]
+    fn parse_trigger_decl_rejects_unknown_data_family() {
+        for family in ["Account", "unrecognized"] {
+            let err = parse_trigger_body(&format!("on data {family} created {{}}")).unwrap_err();
+            assert!(err.contains("a data family"), "{family}: {err}");
         }
-        "#;
-        let prog = parse(src).expect("parse trigger decl");
-        let trigger = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Trigger(t) => Some(t),
-                _ => None,
-            })
-            .expect("trigger present");
-        assert!(matches!(trigger.filter, TriggerFilter::Data(_)));
     }
     fn sample_asset_definition_literal() -> String {
         iroha_data_model::asset::AssetDefinitionId::derive_from_components(
@@ -8600,27 +8559,10 @@ mod tests {
     #[test]
     fn parse_trigger_decl_with_structured_data_filter() {
         let asset_definition = sample_asset_definition_literal();
-        let src = format!(
-            r#"
-        seiyaku C {{ permission Run;
-            kotoage fn run() authorize(Run) {{}}
-            trigger wake -> run {{
-                on data asset added {{
-                    asset_definition "{asset_definition}";
-                }}
-            }}
-        }}
-        "#
-        );
-        let prog = parse(&src).expect("parse trigger decl");
-        let trigger = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Trigger(t) => Some(t),
-                _ => None,
-            })
-            .expect("trigger present");
+        let trigger = parse_trigger_body(&format!(
+            r#"on data asset added {{ asset_definition "{asset_definition}"; }}"#
+        ))
+        .expect("parse trigger decl");
         let TriggerFilter::Data(TriggerDataFilter::Structured(filter)) = &trigger.filter else {
             panic!("expected structured data filter");
         };
@@ -8636,15 +8578,8 @@ mod tests {
     include!("parser/tests/trigger_filter_core_families.rs");
     #[test]
     fn parse_trigger_decl_rejects_nondeterministic_pipeline_filter() {
-        let src = r#"
-        seiyaku C { permission Run;
-            kotoage fn run() authorize(Run) {}
-            trigger wake -> run {
-                on pipeline merge;
-            }
-        }
-        "#;
-        let err = parse(src).expect_err("parse should reject unsupported pipeline filter");
+        let err =
+            parse_trigger_body("on pipeline merge;").expect_err("unsupported pipeline filter");
         assert!(err.contains("transaction [approved]"));
     }
     include!("parser/tests/tail_fixtures.rs");

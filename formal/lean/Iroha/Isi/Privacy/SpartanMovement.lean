@@ -43,7 +43,7 @@ def prepare (a : AccountId) (release : Bool) (leg : Leg) : Prog Numeric.State Nu
   let _ ← Numeric.read fun w => do
     let s ← Routing.resolve w.fam.routing w.ledger src
     if !release then check (Numeric.sourceAuthority w a s) .unauthorized
-  let control ← Numeric.read fun w => Numeric.preAdmission w a src q false
+  let control ← Numeric.read fun w => Numeric.preAdmission w a src q (!release)
   Numeric.existing dst.account
   let (s,t) ← Numeric.read fun w => policies w src dst q release
   Numeric.settle s

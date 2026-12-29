@@ -17,6 +17,7 @@ use iroha_data_model::{
 use norito::core::{self as ncore, PreparedDecodeWorkspace};
 use std::sync::Arc;
 
+mod axt;
 mod decode;
 use decode::{FundedRecord, SourceDestination};
 

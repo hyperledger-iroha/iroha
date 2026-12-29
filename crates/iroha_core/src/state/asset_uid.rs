@@ -756,7 +756,7 @@ pub fn prepare_movements(
     movements: &[Movement<'_>],
     now_ms: u64,
 ) -> Result<Vec<(StatePath, Vec<u8>)>, Error> {
-    check_movements(world, movements, now_ms)?
+    check_movements(world, movements, now_ms, None)?
         .as_slice()
         .iter()
         .map(|row| row.encode(world))
@@ -769,7 +769,36 @@ pub fn precheck_movements(
     movements: &[Movement<'_>],
     now_ms: u64,
 ) -> Result<(), Error> {
-    check_movements(transaction.world(), movements, now_ms).map(drop)
+    check_movements(transaction.world(), movements, now_ms, None).map(drop)
+}
+
+/// Preflight one transfer immediately after its checked debit and credit on
+/// this same World view. The transcript is only used for the holding override.
+/// Consumption always reads live balances again through `prepare_movements`.
+pub(crate) fn precheck_transfer(
+    transaction: &StateTransaction<'_, '_>,
+    source: &AssetId,
+    destination: &AssetId,
+    activity: MovementActivity,
+    delta: &TransferDeltaTranscript,
+) -> Result<(), Error> {
+    debug_assert_eq!(source.account(), &delta.from_account);
+    debug_assert_eq!(destination.account(), &delta.to_account);
+    debug_assert_eq!(source.definition(), &delta.asset_definition);
+    debug_assert_eq!(destination.definition(), &delta.asset_definition);
+    let movement = Movement {
+        source,
+        destination,
+        amount: &delta.amount,
+        activity,
+    };
+    check_movements(
+        transaction.world(),
+        &[movement],
+        transaction.block_unix_timestamp_ms(),
+        Some(delta),
+    )
+    .map(drop)
 }
 
 fn allocation_error(world: &WorldTransaction<'_, '_>, error: ChargedBufferError) -> Error {
@@ -913,6 +942,7 @@ fn check_movements(
     world: &WorldTransaction<'_, '_>,
     movements: &[Movement<'_>],
     now_ms: u64,
+    checked_transfer: Option<&TransferDeltaTranscript>,
 ) -> Result<Activities, Error> {
     let pool = world.sccp_committee_generations.allocation_budget();
     // At most two touched balances and one calendar row per leg. Keep original
@@ -921,7 +951,16 @@ fn check_movements(
         .map_err(|error| allocation_error(world, error))?;
     let mut activities =
         Activities::new(movements.len(), pool).map_err(|error| allocation_error(world, error))?;
-    for movement in movements {
+    // The just-checked single transfer has no preceding legs. Its initial
+    // holdings can be read directly from World. Keep both original scratch
+    // charges live across every policy read, including absent bindings.
+    let replay = if checked_transfer.is_some() {
+        debug_assert_eq!(movements.len(), 1);
+        &[][..]
+    } else {
+        movements
+    };
+    for movement in replay {
         for id in [movement.source, movement.destination] {
             balances.insert_reserved(
                 balances.as_slice().len(),
@@ -940,7 +979,7 @@ fn check_movements(
     // One comparison orders both live balances and resolves both ports.
     // Keep the sorted, distinct view for policy and escrow lookups. An
     // alias must credit the slot just debited, even at the numeric limit.
-    let single = if let [movement] = movements {
+    let single = if let [movement] = replay {
         Some(match movement.source.cmp(movement.destination) {
             std::cmp::Ordering::Less => [0, 1],
             std::cmp::Ordering::Equal => {
@@ -996,26 +1035,51 @@ fn check_movements(
         } else {
             None
         };
-        // Debit first so a self-transfer credits the same updated balance.
-        for (id, debit) in [(movement.source, true), (movement.destination, false)] {
-            let index = single.map_or_else(
-                || {
-                    balances
-                        .as_slice()
-                        .binary_search_by(|(candidate, _)| (*candidate).cmp(id))
-                        .expect("both movement keys were collected")
-                },
-                |slots| slots[usize::from(!debit)],
-            );
-            let value = &mut balances.as_mut_slice()[index].1;
-            if debit {
-                value
-                    .try_sub(movement.amount)
-                    .map_err(|_| MathError::NotEnoughQuantity)?;
-            } else {
-                value
-                    .try_add(movement.amount)
-                    .map_err(|_| MathError::Overflow)?;
+        if let Some(delta) = checked_transfer {
+            // Only a holding cap needs the checked post-state. A self-transfer
+            // leaves the credit as its sole final balance. Exact IDs preserve
+            // the sorted override view for sibling and escrow lookups.
+            if ceiling.is_some() {
+                balances.insert_reserved(
+                    0,
+                    (
+                        movement.destination,
+                        QuantityAccumulator::from_quantity(&delta.to_balance_after),
+                    ),
+                );
+                let order = movement.source.cmp(movement.destination);
+                if !order.is_eq() {
+                    balances.insert_reserved(
+                        usize::from(order.is_gt()),
+                        (
+                            movement.source,
+                            QuantityAccumulator::from_quantity(&delta.from_balance_after),
+                        ),
+                    );
+                }
+            }
+        } else {
+            // Debit first so a self-transfer credits the same updated balance.
+            for (id, debit) in [(movement.source, true), (movement.destination, false)] {
+                let index = single.map_or_else(
+                    || {
+                        balances
+                            .as_slice()
+                            .binary_search_by(|(candidate, _)| (*candidate).cmp(id))
+                            .expect("both movement keys were collected")
+                    },
+                    |slots| slots[usize::from(!debit)],
+                );
+                let value = &mut balances.as_mut_slice()[index].1;
+                if debit {
+                    value
+                        .try_sub(movement.amount)
+                        .map_err(|_| MathError::NotEnoughQuantity)?;
+                } else {
+                    value
+                        .try_add(movement.amount)
+                        .map_err(|_| MathError::Overflow)?;
+                }
             }
         }
         if let (Some(policy), Some(ceiling)) = (&destination_policy, ceiling)

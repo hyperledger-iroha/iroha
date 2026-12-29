@@ -925,7 +925,7 @@ pub(super) fn capture_payload_with(
         })
 }
 
-fn byte_refusal(
+pub(super) fn byte_refusal(
     error: iroha_sumeragi::message::ByteAdmissionError,
 ) -> ExecutionAttemptError<ChainReadError> {
     use iroha_sumeragi::message::ByteAdmissionError;

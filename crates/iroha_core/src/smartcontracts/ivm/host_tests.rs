@@ -1174,8 +1174,29 @@ fn check_subscription_scall<QS: QueryStateAccess + Default>(
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn subscription_bill_fixed_plan_transfers_and_reschedules() {
+    check_fixed_subscription_bill(BTreeMap::new());
+}
+
+#[test]
+fn subscription_bill_short_reserve_rolls_back_all_five_priced_instructions() {
+    // Existing counters survive a fixed-price renewal. The state write alone
+    // must exceed the minimum reserve to test failure after staging the bill.
+    check_fixed_subscription_bill(
+        (0..192)
+            .map(|i| {
+                (
+                    format!("previous_period_usage_{i}").parse().unwrap(),
+                    Quantity::one(),
+                )
+            })
+            .collect(),
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn check_fixed_subscription_bill(usage_accumulated: BTreeMap<Name, Quantity>) {
+    let large_bill = !usage_accumulated.is_empty();
     let provider = fixture_account_in_domain("acme", "commerce");
     let subscriber = fixture_account_in_domain("alice", "users");
     let plan_id: AssetDefinitionId =
@@ -1237,7 +1258,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
         cancel_at_period_end: false,
         cancel_at_ms: None,
         failure_count: 0,
-        usage_accumulated: BTreeMap::new(),
+        usage_accumulated,
         billing_trigger_id: trigger_id.clone(),
     };
     let mut nft_meta = Metadata::default();
@@ -1376,16 +1397,14 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
     .with_metadata(renewal_metadata);
     let expected_trigger = Trigger::new(trigger_id.clone(), expected_action);
     let expected_register = InstructionBox::from(Register::trigger(expected_trigger));
-    assert_eq!(
-        host.queued,
-        vec![
-            expected_transfer.clone(),
-            expected_set.clone(),
-            expected_invoice_set.clone(),
-            expected_unregister.clone(),
-            expected_register.clone()
-        ]
-    );
+    let expected = vec![
+        expected_transfer.clone(),
+        expected_set.clone(),
+        expected_invoice_set.clone(),
+        expected_unregister.clone(),
+        expected_register.clone(),
+    ];
+    assert_eq!(host.queued, expected);
     let expected_gas =
         crate::gas::meter_instruction(&expected_transfer, &crate::gas::DEFAULT_ZK_GAS)
             .expect("completed fixture gas quote")
@@ -1406,6 +1425,46 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
                     .expect("completed fixture gas quote"),
             );
     assert_eq!(gas, expected_gas);
+    // A refusal at preparation spends only the opcode. A short reserve after
+    // staging consumes the reserve and must discard all five effects.
+    let bill = ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_SUBSCRIPTION_BILL);
+    let halt = ivm::encoding::wide::encode_halt();
+    let program = iroha_torii_shared::subscriptions::SUBSCRIPTION_BILLING_PROGRAM;
+    let minimum = ivm::host::require_host_syscall_metering_spec(
+        vm.syscall_policy(),
+        ivm_sys::SYSCALL_SUBSCRIPTION_BILL,
+    )
+    .unwrap()
+    .minimum_gas;
+    assert_eq!(expected_gas > minimum, large_bill);
+    let reserve = minimum.max(expected_gas);
+    for short in [true, false] {
+        let mut probe = CoreHostImpl::new(subscriber.clone());
+        probe.set_query_state(&view);
+        probe.set_trigger_id(trigger_id.clone());
+        probe.set_block_time_ms(deferred_at_ms + 1);
+        let available = if short {
+            reserve - 1
+        } else {
+            reserve + ivm::gas::cost_of(halt).unwrap()
+        };
+        let mut vm = IVM::new(ivm::gas::cost_of(bill).unwrap() + available);
+        vm.load_program(program).unwrap();
+        let result = vm.run_with_host(&mut probe);
+        if short {
+            assert!(matches!(result, Err(ivm::VMError::Trap(VmTrap::OutOfGas))));
+            assert!(probe.queued.is_empty());
+            assert_eq!(probe.retained_output_items(), 0);
+            assert_eq!(probe.retained_output_bytes(), 0);
+            assert_eq!(vm.remaining_gas(), if large_bill { 0 } else { available });
+        } else {
+            result.unwrap();
+            assert_eq!(probe.retained_output_items(), 5);
+            assert_eq!(probe.retained_output_bytes(), host.retained_output_bytes());
+            assert_eq!(probe.queued, expected);
+            assert_eq!(vm.remaining_gas(), reserve - expected_gas);
+        }
+    }
     #[cfg(feature = "telemetry")]
     {
         assert_eq!(

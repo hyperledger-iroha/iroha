@@ -24,8 +24,6 @@ removed network.max_frame_bytes
 removed network.max_frame_bytes_block_sync
 removed network.max_frame_bytes_tx_gossip
 changed network.soranet_vpn.operator_account_id
-changed nexus.staking.slash_sink_account_id
-changed nexus.staking.stake_escrow_account_id
 changed soracloud_runtime.submission.fee_program_id
 changed soracloud_runtime.submission.signer.authority
 changed torii.account_onboarding.authority

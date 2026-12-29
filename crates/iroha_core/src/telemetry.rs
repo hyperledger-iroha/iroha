@@ -77,8 +77,8 @@ pub use iroha_telemetry::metrics::musubi::{
 };
 pub use iroha_telemetry::metrics::{
     GOVERNANCE_MANIFEST_RECENT_CAP, Metrics, SorafsGatewayRequestMetricLabels,
-    SorafsGatewayResponseMetricLabels, SorafsReserveFinalizedProjection, ToriiWebSocketGuard,
-    ToriiWebSocketStream,
+    SorafsGatewayResponseMetricLabels, SorafsReserveFinalizedProjection, ToriiActiveConnection,
+    ToriiWebSocketGuard, ToriiWebSocketStream,
 };
 use iroha_telemetry::privacy::{
     PrivacyBucketConfig, PrivacyEventError, PrivacyShareError, SoranetSecureAggregator,
@@ -4888,6 +4888,13 @@ impl Telemetry {
         self.enabled
             .then(|| self.metrics.track_torii_websocket(stream))
     }
+
+    /// Track an admitted connection without requesting an actor refresh or
+    /// retaining the entire telemetry handle until the response body drops.
+    pub fn track_torii_active_conn(&self, scheme: &'static str) -> Option<ToriiActiveConnection> {
+        self.enabled
+            .then(|| self.metrics.track_torii_active_conn(scheme))
+    }
     telemetry_enabled_metric_methods! {
     /// Increment Torii active connection gauge for the provided scheme label.
     [inc_torii_active_conn(scheme: &'static str) =>
@@ -5498,8 +5505,7 @@ struct Actor {
     last_sync_hash: Option<HashOf<BlockHeader>>,
     /// Original local history refusal retained independently of an HTTP waiter's lifetime.
     status_read_refusal: Option<(NonZeroUsize, crate::execution_attempt::ExecutionDeferred)>,
-    /// Creation time of the committed genesis block. Genesis never changes, so
-    /// its body is read from Kura once instead of on every sync.
+    /// Genesis time from the first verified journal chunk or the signed archive origin.
     genesis_creation_time: Option<Duration>,
     #[cfg(test)]
     status_chunk_barrier: Option<(oneshot::Sender<usize>, oneshot::Receiver<()>)>,
@@ -5608,21 +5614,15 @@ impl Actor {
         if !self.enabled {
             return Err(StatusSnapshotError::Disabled);
         }
-        // Bracket the original nonblocking capture. A hot read can validate
-        // the same publication at the end without acquiring every table twice.
+        // Classification uses the applied journal and Kura, including on cold
+        // starts. Opening unrelated tables here would contend with the active
+        // reader mutex of every concurrent World capture on startup.
         let generation = self.state.state_view_generation();
-        // Release this exact sample before any actor await or history read.
-        let local_removed = with_status_world(&self.state, |height, world| {
-            refresh_sumeragi_mode(&self.metrics, height, world);
-            if include_export_gauges {
-                refresh_global_input_slots(&self.metrics, world);
-                refresh_ivm_execution_budget_metrics(
-                    &self.metrics,
-                    &self.state.ivm_execution_budget(),
-                );
-            }
-            !world.peers().iter().any(|peer| peer == &self.local_peer_id)
-        })?;
+        let (target, local_removed) =
+            with_status_inputs(&self.state, |height, schedule, peers| {
+                refresh_sumeragi_mode(&self.metrics, height, schedule);
+                !peers.iter().any(|peer| peer == &self.local_peer_id)
+            })?;
         if crate::status::local_peer_removed() != local_removed {
             crate::status::set_local_removed_from_world(local_removed);
         }
@@ -5709,67 +5709,43 @@ impl Actor {
         if include_export_gauges {
             self.refresh_network_counters();
         }
-        // Capture routing and applied journal together; no State guard survives.
-        let target = self
-            .state
-            .telemetry_status_target()
-            .map_err(StatusSnapshotError::from)?;
+        // The narrow capture already bound routing and the applied journal.
+        // Still check its exact tip and the published counters below.
         let already_classified =
-            target.height == self.last_sync_block && self.genesis_creation_time.is_some();
+            self.genesis_creation_time.is_some() && self.last_sync_block == target.height;
         self.classify_status_target(&target).await?;
-        #[allow(clippy::cast_possible_truncation)]
-        if self.state.committed_height() > 0 {
-            let index = NonZeroUsize::MIN;
-            let genesis_timestamp = if self.genesis_creation_time.is_some()
-                || self.kura.is_canonical_body_missing(index)
-            {
-                self.genesis_creation_time
-            } else {
-                // Taira's archived genesis has no readable body. Use the signed
-                // origin header that startup authenticated against the archive.
-                let timestamp = if let Some(origin) = self.kura.taira_origin() {
-                    Some(origin.header().creation_time())
-                } else {
-                    self.read_status_block(index)?
-                        .map(|genesis_block| genesis_block.header().creation_time())
-                };
-                self.genesis_creation_time = timestamp;
-                timestamp
-            };
-            if let Some(timestamp) = genesis_timestamp {
-                let curr_time = self.time_source.get_unix_time();
-                // this will overflow in 584,942,417 years
-                let uptime = curr_time.checked_sub(timestamp).unwrap_or(Duration::ZERO);
-                self.metrics.uptime_since_genesis_ms.set(
-                    uptime
-                        .as_millis()
-                        .try_into()
-                        .expect("Timestamp should fit into u64"),
-                );
-            } else if !self.kura.is_canonical_body_missing(
-                NonZeroUsize::new(1).expect("genesis height is non-zero"),
-            ) {
-                iroha_logger::error!("Failed to get genesis block from Kura.");
-            }
+        if target.height > 0 {
+            // Classification already captured the genesis timestamp from
+            // the verified prefix or its authenticated archive origin.
+            let timestamp = self
+                .genesis_creation_time
+                .ok_or(StatusSnapshotError::MissingBlock)?;
+            let uptime = self.time_source.get_unix_time().saturating_sub(timestamp);
+            self.metrics.uptime_since_genesis_ms.set(
+                uptime
+                    .as_millis()
+                    .try_into()
+                    .expect("Timestamp should fit into u64"),
+            );
         }
-        // No guard crosses classification. For a fully classified prefix with
-        // cached genesis, the actor did no history work or suspension. If the
-        // original publication is still stable, the prelude validated this
-        // exact World. After catch-up, a publication change or a cold read,
-        // reacquire it with the original fail-fast refusal semantics.
-        if !include_export_gauges
-            && already_classified
-            && crate::state::is_stable_state_view_generation(
-                generation,
-                self.state.state_view_generation(),
-            )
-        {
+        if !include_export_gauges {
+            // No guard crosses classification. After history work or a changed
+            // publication, revalidate the original reader fences and runtime
+            // without extending the finite target to any later publication.
+            if !already_classified
+                || !crate::state::is_stable_state_view_generation(
+                    generation,
+                    self.state.state_view_generation(),
+                )
+            {
+                with_status_inputs(&self.state, |_, _, _| ())?;
+            }
             return Ok(target);
         }
         with_status_world(&self.state, |_, world_view| {
-            if !include_export_gauges {
-                return;
-            }
+            // Sample export-only gauges together on the final full World.
+            refresh_global_input_slots(&self.metrics, world_view);
+            refresh_ivm_execution_budget_metrics(&self.metrics, &self.state.ivm_execution_budget());
             // These metrics may briefly lead "latest block" when the world snapshot is ahead;
             // that observation window should remain very narrow.
             self.metrics.domains.set(world_view.domains().len() as u64);
@@ -6284,23 +6260,31 @@ pub fn start(
         ),
     ))
 }
-/// Sample one original World without waiting on its publishing writer.
+/// Capture and validate the status inputs without waiting on a publishing writer.
+fn with_status_inputs<R>(
+    state: &State,
+    sample: impl FnOnce(
+        usize,
+        &crate::sumeragi::schedule::RetainedConsensusSchedule,
+        &crate::Peers,
+    ) -> R,
+) -> Result<(crate::state::TelemetryStatusTarget, R), StatusSnapshotError> {
+    #[cfg(all(test, sumeragi_core_mutation = "HC203"))]
+    // Deliberate mutant: restore the actor's unbounded publication wait.
+    drop(state.view());
+    state
+        .try_status_prelude(sample)
+        .map_err(StatusSnapshotError::from)
+}
+
+/// Sample the complete World for exported gauges without waiting on its writer.
 fn with_status_world<R>(
     state: &State,
     sample: impl FnOnce(usize, &crate::state::WorldView<'_>) -> R,
 ) -> Result<R, StatusSnapshotError> {
-    #[cfg(all(test, sumeragi_core_mutation = "HC203"))]
-    {
-        // Deliberate mutant: restore the actor's unbounded publication wait.
-        let view = state.view();
-        Ok(sample(view.height(), view.world()))
-    }
-    #[cfg(not(all(test, sumeragi_core_mutation = "HC203")))]
-    {
-        state
-            .try_status_world_once(sample)
-            .map_err(StatusSnapshotError::from)
-    }
+    state
+        .try_status_world_once(sample)
+        .map_err(StatusSnapshotError::from)
 }
 
 /// Sample the committed global block capacity even when no new block has been classified.
@@ -6333,9 +6317,12 @@ pub(crate) fn record_global_work(
 
 /// Project the next height's authenticated mode from the status sample's admitted view.
 /// Missing, pending or malformed authority clears a stale mode instead of using configuration.
-fn refresh_sumeragi_mode(metrics: &Metrics, height: usize, world: &impl WorldReadOnly) {
+fn refresh_sumeragi_mode(
+    metrics: &Metrics,
+    height: usize,
+    schedule: &crate::sumeragi::schedule::RetainedConsensusSchedule,
+) {
     use iroha_data_model::parameter::system::ConsensusMode;
-    let schedule = world.consensus_schedule();
     let mode_tag = u64::try_from(height)
         .ok()
         .and_then(|height| schedule.ready_after_tip(height))
@@ -8667,7 +8654,7 @@ mod tests {
             LiveQueryStore::start_test(),
         );
         with_status_world(&unstarted, |height, world| {
-            refresh_sumeragi_mode(&metrics, height, world)
+            refresh_sumeragi_mode(&metrics, height, world.consensus_schedule())
         })
         .unwrap();
         assert_eq!(exported_mode(), "", "pre-genesis state has no authority");
@@ -8690,13 +8677,13 @@ mod tests {
             }
             let chain = CertifiedTestChain::start(config).expect("authenticated signed genesis");
             with_status_world(chain.state(), |height, world| {
-                refresh_sumeragi_mode(&metrics, height, world)
+                refresh_sumeragi_mode(&metrics, height, world.consensus_schedule())
             })
             .unwrap();
             assert_eq!(exported_mode(), expected);
         }
         with_status_world(&unstarted, |height, world| {
-            refresh_sumeragi_mode(&metrics, height, world)
+            refresh_sumeragi_mode(&metrics, height, world.consensus_schedule())
         })
         .unwrap();
         assert_eq!(
@@ -9797,6 +9784,7 @@ mod tests {
         // Attempt to change metrics via Telemetry API
         tel.inc_torii_pre_auth_reject("rate");
         tel.inc_torii_active_conn("http");
+        assert!(tel.track_torii_active_conn("http").is_none());
         // Force a sync; actor should no-op when disabled
         let m = tel.metrics();
         assert_eq!(
@@ -10613,6 +10601,15 @@ mod tests {
             1
         );
         telemetry.inc_torii_active_conn("http");
+        let active = telemetry.track_torii_active_conn("http").unwrap();
+        assert_eq!(
+            metrics
+                .torii_active_connections_total
+                .with_label_values(&["http"])
+                .get(),
+            2
+        );
+        drop(active);
         assert_eq!(
             metrics
                 .torii_active_connections_total

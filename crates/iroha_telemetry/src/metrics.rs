@@ -39,6 +39,7 @@ use std::{
 };
 /// Type of the view of the global Sumeragi instance's current round (`view_changes`).
 pub type ViewChangesGauge = GenericGauge<AtomicU64>;
+
 /// Torii's two ledger WebSocket streams. Request paths never enter metric labels.
 #[derive(Clone, Copy)]
 pub enum ToriiWebSocketStream {
@@ -62,6 +63,17 @@ impl ToriiWebSocketStream {
 pub struct ToriiWebSocketGuard(GenericGauge<AtomicU64>);
 
 impl Drop for ToriiWebSocketGuard {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
+}
+
+/// One active Torii request or upgraded connection. Retain the original
+/// gauge through body cancellation and transport shutdown.
+#[must_use = "dropping the guard ends active connection accounting"]
+pub struct ToriiActiveConnection(GenericGauge<AtomicU64>);
+
+impl Drop for ToriiActiveConnection {
     fn drop(&mut self) {
         self.0.dec();
     }
@@ -4726,6 +4738,16 @@ impl Metrics {
         gauge.inc();
         ToriiWebSocketGuard(gauge)
     }
+
+    /// Charge and retain the same gauge for the lifetime of the connection.
+    pub fn track_torii_active_conn(&self, scheme: &'static str) -> ToriiActiveConnection {
+        let gauge = self
+            .torii_active_connections_total
+            .with_label_values(&[scheme]);
+        gauge.inc();
+        ToriiActiveConnection(gauge)
+    }
+
     fn lock_sorafs_orderbook_projection_exposition(&self) -> std::sync::MutexGuard<'_, ()> {
         match self.sorafs_orderbook_projection_exposition_lock.lock() {
             Ok(guard) => guard,

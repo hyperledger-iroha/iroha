@@ -3239,6 +3239,31 @@ fn bare_network() -> Option<NetworkBase<DummyMsg, ChaCha20Poly1305>> {
     bare_network_with::<DummyMsg>()
 }
 #[tokio::test]
+async fn reaping_completed_dials_keeps_live_tasks_owned_until_shutdown() {
+    let Some(mut network) = bare_network() else {
+        return;
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let live = tokio::spawn(async move {
+        let _ = rx.await;
+    });
+    let finished = tokio::spawn(async {});
+    while !finished.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    network.peer_tasks.push(AbortOnDropTask::new(finished));
+    network.peer_tasks.push(AbortOnDropTask::new(live));
+
+    network.reap_peer_tasks();
+    assert_eq!(network.peer_tasks.len(), 1);
+    assert!(!tx.is_closed());
+    let task = network.peer_tasks.pop().unwrap();
+    task.abort();
+    task.join().await;
+    assert!(tx.is_closed());
+}
+
+#[tokio::test]
 async fn handshake_actor_ack_preserves_policy_on_rejection() {
     let Some(mut network) = bare_network() else {
         return;
@@ -5737,6 +5762,33 @@ fn empty_topology_does_not_add_trusted_observers() {
         network.current_topology.is_empty(),
         "empty topology updates should remain empty even with trusted observers"
     );
+}
+#[tokio::test(start_paused = true)]
+async fn pending_connects_after_idle_honor_each_deadline() {
+    let_test_network!(network);
+    // The first tick after an idle queue can already be due. Only the
+    // elapsed attempt should be revalidated against the empty topology.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let now = tokio::time::Instant::now();
+    let future = now + Duration::from_millis(50);
+    network
+        .pending_connects
+        .push((now, test_peer(socket_addr!(127.0.0.1:45678))));
+    network
+        .pending_connects
+        .push((future, test_peer(socket_addr!(127.0.0.1:45679))));
+    let original = network.pending_connects.as_ptr();
+    network.process_pending_connects();
+    assert_eq!(network.pending_connects.as_ptr(), original);
+    assert_eq!(network.pending_connects.len(), 1);
+    assert_eq!(network.pending_connects[0].0, future);
+    network.process_pending_connects();
+    assert_eq!(network.pending_connects.as_ptr(), original);
+    assert_eq!(network.pending_connects.len(), 1);
+    tokio::time::advance(future - now).await;
+    network.process_pending_connects();
+    assert!(network.pending_connects.is_empty());
+    assert!(network.connecting_peers.is_empty());
 }
 #[test]
 fn process_pending_connects_respects_startup_delay() {
@@ -8619,6 +8671,85 @@ fn distinct_broadcast_residual_is_target_isolated_and_its_rank_decreases() {
         .broadcast_recoverable(broadcast(2), Some(second_ticket))
         .expect("second exact target copy eventually acquires the lane");
     assert!(progress_rx.try_recv().is_ok());
+}
+#[test]
+fn same_peer_set_checks_membership_and_count_independent_of_order() {
+    let a = random_peer_id();
+    let b = random_peer_id();
+    let c = random_peer_id();
+    let contains = |id: &PeerId| id == &a || id == &b;
+    assert!(same_peer_set([&b, &a].into_iter(), 2, contains));
+    assert!(!same_peer_set([&b].into_iter(), 2, contains));
+    assert!(!same_peer_set([&a, &c].into_iter(), 2, contains));
+    assert!(!same_peer_set([&a, &b, &c].into_iter(), 2, contains));
+    assert!(same_peer_set(std::iter::empty(), 0, contains));
+}
+#[test]
+fn reliable_reconciliation_preserves_overlapping_targets_and_detects_equal_size_swap() {
+    let_test_network!(network);
+    let retained = random_peer_id();
+    let replaced = random_peer_id();
+    let added = random_peer_id();
+    let observer = random_peer_id();
+    let (retained_handle, _retained_receivers) = test_wire_peer_handle::<DummyMsg>(1);
+    insert_dummy_ref_peer(
+        &mut network,
+        retained.clone(),
+        socket_addr!(127.0.0.1:12889),
+        8_889,
+        retained_handle,
+    );
+    let (observer_handle, _observer_receivers) = test_wire_peer_handle::<DummyMsg>(1);
+    insert_dummy_ref_peer(
+        &mut network,
+        observer.clone(),
+        socket_addr!(127.0.0.1:12890),
+        8_890,
+        observer_handle,
+    );
+    network.requested_topology =
+        HashSet::from([network.self_id.clone(), retained.clone(), replaced.clone()]);
+    network.current_topology = network.requested_topology.clone();
+    assert_eq!(network.reconcile_reliable_progress_topologies(), (0, 0));
+    let (original, removed) = {
+        let direct = network.reliable_direct_topology.lock().unwrap();
+        assert_eq!(direct.members.len(), 3);
+        assert!(direct.member(&observer).is_some());
+        assert!(direct.member(&network.self_id).is_none());
+        (
+            direct.member(&retained).unwrap(),
+            direct.member(&replaced).unwrap(),
+        )
+    };
+    assert_eq!(network.reconcile_reliable_progress_topologies(), (0, 0));
+    assert_eq!(network.configured_peer_ids.lock().unwrap().generation, 1);
+    assert_eq!(
+        network.reliable_direct_topology.lock().unwrap().generation,
+        1
+    );
+    assert_eq!(
+        network
+            .reliable_broadcast_topology
+            .lock()
+            .unwrap()
+            .generation,
+        1
+    );
+    network.requested_topology.remove(&replaced);
+    network.requested_topology.insert(added.clone());
+    network.current_topology = network.requested_topology.clone();
+    assert_eq!(network.reconcile_reliable_progress_topologies(), (2, 0));
+    assert!(!removed.is_active());
+    assert!(original.is_active());
+    let direct = network.reliable_direct_topology.lock().unwrap();
+    assert!(Arc::ptr_eq(&original, &direct.member(&retained).unwrap()));
+    assert_eq!(direct.member(&added).unwrap().generation, 2);
+    drop(direct);
+    let configured = network.configured_peer_ids.lock().unwrap();
+    assert_eq!(configured.generation, 2);
+    assert_eq!(configured.peer_ids.len(), 2);
+    assert!(configured.peer_ids.contains(&retained));
+    assert!(configured.peer_ids.contains(&added));
 }
 #[test]
 fn configured_peer_snapshot_keeps_spoke_targets_and_excludes_observers() {

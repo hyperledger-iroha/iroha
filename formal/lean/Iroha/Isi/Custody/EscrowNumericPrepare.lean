@@ -53,6 +53,7 @@ def pre (w : W) (m : Mode) (a : AccountId) (s t : AssetKey) (q : Nat) :
   let hint ← Routing.sourceHint w.fam.routing w.ledger s
   let canonical ← Routing.resolve w.fam.routing w.ledger s hint
   noPrivate w canonical
+  if m == .funding then check (sourceAuthority w a canonical) .unauthorized
   let before ← activeRecord w.fam.maintenance w.ledger s
   let after ← outbound w.fam.maintenance.controls.now q before
   return (before,after)

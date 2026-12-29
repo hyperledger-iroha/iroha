@@ -510,6 +510,11 @@ use one run. State applies balances, fees and triggers in the original order. Ex
 compare the complete packed preimage before using the prepared digest. A miss
 takes the ordinary CPU path. Sealing also compares the supplied digest against
 the computed value and rejects a mismatch.
+For at least 256 transcript bundles and two pipeline workers, the seal can
+verify prepared singletons in batches of up to 64 under an unmetered compact
+codec. Each worker checks the call, live delta and supplied digest. Any miss
+returns the entire map to ordered validation, preserving the first error and
+the original handling of missing digests.
 
 For a recurring payer the charged account row can retain one compact Norito
 prefix up to the call hash, including the partial last word. Reuse requires
@@ -716,6 +721,11 @@ Direct authority admission borrows the charge and the currently spendable
 balance from the active World overlay. Combining charges, deducting a
 reserve and exporting a quote still produce owned quantities. Settlement
 checks the actual debit against the signed asset and amount limit again.
+For a single unsponsored Nexus debit, execution checks the signed limit
+and live custody floor directly. A fully funded debit needs no reservation
+quote or gas rejection tail. A funding shortfall still goes through the
+applicable eligibility checks. A flat schedule uses the canonical base
+amount after checking the byte and instruction counts.
 
 For the four nonnegative Nexus fee terms, settlement can align the rates
 to their greatest decimal scale and evaluate the dot product with counts
@@ -1008,8 +1018,9 @@ journal and reverse apply order.
 A prepaid map still checks both writers and its original funding before
 opening a child. It advances both generations in the same order. It saves
 the root and buffer lengths on the first edit or before a nested checkpoint.
-An untouched rollback restores the original tags. An untouched apply
-retains the advances and counts one successful child. Only after consuming
+An untouched rollback restores the original tags. An untouched apply checks
+and disarms each generation in its original slot before emptying that slot.
+It retains the advances and counts one successful child. Only after consuming
 both checkpoints and advancing the counter can it skip empty journal
 cleanup. The first attempted edit installs the touch set
 and cleanup guard before admission can refuse it. Counter exhaustion
@@ -1021,6 +1032,10 @@ keys into a tree.
 Both expose the same preimages and no-op touches. The guard covers key
 cloning, promotion and destruction. Prepaid touches retain their original
 funding.
+
+On a read-only cell, apply can retire the borrow and flags without moving
+the empty undo slot. An edited cell still hands its original value to the
+block only if no earlier sibling already supplied the block preimage.
 
 The balance and asset definition stores keep replacements for up to four
 present rows per child in key order. The first edit reserves three entries
@@ -1091,7 +1106,9 @@ refusal, a codec charge or a later change to the account remains observable.
 Zero and credit-exempt legs retain their original debit-first checks.
 
 For a present balance the write port uses one live read for physical
-presence and the permit preimage. It still consumes the exact ordered
+presence and the permit preimage. A first buffered replacement borrows
+the parent value for that check and stores the new value directly.
+Repeated replacements observe the latest private value. Each consumes the exact ordered
 quantity transition before changing the journal. An absent balance leaves
 the permit untouched until the zero creation event and holder indexes are
 in place. A missing or mismatched permit latches a raw write and refuses
@@ -1121,7 +1138,10 @@ is empty. Every other case uses the complete range and existing decoders.
 An authority-paid ordinary burn can reuse one digest per payer when its
 resolved asset, scope, authority, amount and scale match the empty-binding
 burn frame. Supply policy, custody, balance, fee and receipt checks run for
-each operation. A mint, another purpose, changed binding or active codec
+each operation. A burn can keep the subtraction from its first custody
+check if the computed balance plus the debit still equals the live balance
+after settlement. It rechecks the scope and reserves even on a match.
+A mint, another purpose, changed binding or active codec
 meter computes the frame from the original fields.
 
 ### Ordered numeric execution
@@ -1169,6 +1189,10 @@ back to the debited bucket. Movement preparation reserves space for up to
 two balances and one activity row per leg. It sorts the balance keys and
 retains one running balance per distinct key through the last movement.
 Membership and daily activity reads still occur in their original order.
+For a singleton transfer the UID preflight uses the immediately preceding
+checked debit and credit for the holding limit. A self-transfer contributes
+only its final credited balance. Both scratch reservations still precede
+the policy checks. Consumption reconstructs the movement from live balances.
 The executor drops the window on success or error. A separate 16 MiB
 process budget covers window backing and position indexes. Failure to
 reserve that scratch leaves the original State admission path available.
@@ -1223,9 +1247,15 @@ internal zeros. Leading zero bytes retain their own zero digits. State paths
 made of allowed printable ASCII take one syntax pass before the NFC check.
 
 The quantity write plan keeps up to two writes, their sorted key positions
-and their lifecycle entries inline. Each array retains its exact layout
-charge, including during partial construction. Larger plans use the same
-reservation to back their vectors.
+and their lifecycle entries inline. One reservation retains the sum of
+all three inline layouts through partial construction and final disposal.
+Each heap allocation still carries its own charge. Two entries need one
+key comparison, with ties retaining their execution order.
+
+The quantity archive's optional append index stores a 16-bit hash tag and
+a one-based position in each 32-bit slot. A tag mismatch skips a row read.
+Every tag match requires full key equality. The original probe bound and
+sorted projection still apply.
 
 A single transfer resolves its borrowed balance inputs once for all journal
 and tape passes over the same pre-state. The borrow ends before applying
@@ -1617,6 +1647,10 @@ It compares the entire graph to the current frame again and checks pool
 ownership. After independent strict decodes, ordinary and prepared readers
 can share the two hash projections for identical bytes and registry. Each
 decoded graph retains its own pool and decoder-mode requirements.
+A prepared read can carry its complete ordinary comparison through strict
+decoding. Measurement can skip a second byte scan only for the same
+immutable input span, registry and retained cache image. A replaced image
+requires a fresh comparison including the certificate.
 The two height slots per store share a process-wide 64 MiB
 ceiling for these optional frame copies and their shared controls. An
 active reader can retain the charged image across slot replacement.

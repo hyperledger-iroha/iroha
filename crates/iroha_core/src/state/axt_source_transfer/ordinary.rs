@@ -189,6 +189,8 @@ fn transfers_match(
 }
 
 #[cfg(test)]
+mod contract;
+#[cfg(test)]
 mod positive;
 
 #[cfg(test)]
@@ -215,25 +217,49 @@ mod tests {
 
     #[test]
     fn ordinary_source_joins_the_original_opening_tape_and_exact_transfer() {
-        certified_transfer(DataSpaceId::UNIVERSAL, false);
+        certified_transfer(DataSpaceId::UNIVERSAL, Scenario::Source);
     }
 
     #[test]
     fn axt_certified_source_authorizes_standalone_remote_spends_once() {
-        certified_transfer(DataSpaceId::UNIVERSAL, true);
+        certified_transfer(DataSpaceId::UNIVERSAL, Scenario::Overlay);
     }
 
     #[test]
     fn axt_governed_activation_authorizes_standalone_remote_spends_once() {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
-            .spawn(|| certified_transfer(DataSpaceId::new(119), true))
+            .spawn(|| certified_transfer(DataSpaceId::new(119), Scenario::Overlay))
             .unwrap()
             .join()
             .unwrap();
     }
 
-    fn certified_transfer(home: DataSpaceId, redeem: bool) {
+    #[test]
+    fn axt_governed_contract_rejects_unverified_claim() {
+        certified_transfer(DataSpaceId::new(119), Scenario::InvalidCall);
+    }
+
+    #[test]
+    fn axt_governed_signed_contract_redeems_once_after_restart() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| certified_transfer(DataSpaceId::new(119), Scenario::SignedCall))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scenario {
+        Source,
+        Overlay,
+        InvalidCall,
+        SignedCall,
+    }
+
+    fn certified_transfer(home: DataSpaceId, scenario: Scenario) {
+        let signed_call = matches!(scenario, Scenario::InvalidCall | Scenario::SignedCall);
         let _epoch = crossbeam_epoch::pin();
         let child = home != DataSpaceId::UNIVERSAL;
         let alias = if child {
@@ -249,45 +275,80 @@ mod tests {
         let fixture = fixture_for(home);
         let issuer = &fixture.issuer;
         let template = fixture.spend.clone();
-        let (world, manifest_root) = issuer_world(issuer, Vec::new(), home);
-        assert_eq!(manifest_root, template.draft.handle.manifest_view_root);
-        let mut config = if child {
-            governed::config(world, home)
-        } else {
-            let mut config = TestChainConfig::new(world, 1_000);
-            config
-                .genesis_parameters
-                .push(iroha_data_model::parameter::Parameter::Custom(
-                    crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1().unwrap(),
-                ));
-            config.genesis_key = ALICE_KEYPAIR.clone();
-            config
+        let expected_manifest = template.draft.handle.manifest_view_root;
+        let start = || {
+            let (world, manifest_root) = issuer_world(issuer, Vec::new(), home);
+            assert_eq!(manifest_root, expected_manifest);
+            let mut config = if child {
+                governed::config(world, home)
+            } else {
+                let mut config = TestChainConfig::new(world, 1_000);
+                config
+                    .genesis_parameters
+                    .push(iroha_data_model::parameter::Parameter::Custom(
+                        crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1()
+                            .unwrap(),
+                    ));
+                config.genesis_key = ALICE_KEYPAIR.clone();
+                config
+            };
+            let payer = config.genesis_key.clone();
+            let (policy, scope) = if child {
+                (
+                    AssetBalancePolicy::DataspaceRestricted,
+                    AssetBalanceScope::Dataspace(home),
+                )
+            } else {
+                (AssetBalancePolicy::Global, AssetBalanceScope::Global)
+            };
+            config.genesis_instructions.extend([
+                Register::domain(Domain::new(domain.clone())).into(),
+                Register::account(Account::new(BOB_ID.clone())).into(),
+                Register::asset_definition(AssetDefinition::numeric(
+                    definition.clone(),
+                    "ordinary source",
+                    policy,
+                    Some(domain.clone()),
+                ))
+                .into(),
+            ]);
+            if signed_call {
+                use iroha_executor_data_model::permission::account::{
+                    AccountAliasPermissionScope, CanManageAccountAlias,
+                };
+                let account = iroha_data_model::account::AccountId::new(payer.public_key().clone());
+                config.genesis_instructions.push(
+                    iroha_data_model::isi::Grant::account_permission(
+                        CanManageAccountAlias {
+                            scope: AccountAliasPermissionScope::Domain(domain.clone()),
+                        },
+                        account.clone(),
+                    )
+                    .into(),
+                );
+                // Pre-fund the signed gas limits on the same paid child policy.
+                config.genesis_instructions.push(
+                    Mint::asset_quantity(
+                        1_000_000_000u32,
+                        AssetId::with_scope(
+                            iroha_config::parameters::defaults::nexus::fees::genesis_policy()
+                                .fee_asset_id,
+                            account,
+                            scope,
+                        ),
+                    )
+                    .into(),
+                );
+            }
+            (CertifiedTestChain::start(config).unwrap(), payer, scope)
         };
-        let payer = config.genesis_key.clone();
-        let (policy, scope) = if child {
-            (
-                AssetBalancePolicy::DataspaceRestricted,
-                AssetBalanceScope::Dataspace(home),
-            )
-        } else {
-            (AssetBalancePolicy::Global, AssetBalanceScope::Global)
-        };
-        config.genesis_instructions.extend([
-            Register::domain(Domain::new(domain.clone())).into(),
-            Register::account(Account::new(BOB_ID.clone())).into(),
-            Register::asset_definition(AssetDefinition::numeric(
-                definition.clone(),
-                "ordinary source",
-                policy,
-                Some(domain),
-            ))
-            .into(),
-        ]);
-        let mut chain = CertifiedTestChain::start(config).unwrap();
+        let (mut chain, payer, scope) = start();
         if child {
             governed::activate(&mut chain);
         }
-        let asset = AssetId::with_scope(definition, chain.genesis_account().clone(), scope);
+        let deployed =
+            signed_call.then(|| contract::Deployment::install(&mut chain, &payer, home, alias));
+        let asset = AssetId::with_scope(definition.clone(), chain.genesis_account().clone(), scope);
         let issued = chain.committed(chain.height()).block_time_ms() + 1;
         // The paid child burns a fee even for a log. Its first input has
         // a quantity statement, unlike the fee-free global fixture.
@@ -296,15 +357,17 @@ mod tests {
             [Log::new(iroha_data_model::Level::INFO, "before transfer".into()).into()],
             issued,
         );
-        let payment = chain.sign(
-            &payer,
-            [
-                Mint::asset_quantity(10_u32, asset.clone()).into(),
-                Transfer::asset_quantity(asset.clone(), 2_u32, BOB_ID.clone()).into(),
-                Transfer::asset_quantity(asset, 2_u32, BOB_ID.clone()).into(),
-            ],
-            issued,
-        );
+        // Prove the entire source transaction. The signed entrypoint takes one
+        // standalone spend. The overlay exercises two uses of the same proof.
+        let mut instructions = vec![
+            Mint::asset_quantity(10_u32, asset.clone()).into(),
+            Transfer::asset_quantity(asset.clone(), 2_u32, BOB_ID.clone()).into(),
+        ];
+        if !signed_call {
+            instructions.push(Transfer::asset_quantity(asset, 2_u32, BOB_ID.clone()).into());
+        }
+        let pair = usize::from(!signed_call);
+        let payment = chain.sign(&payer, instructions, issued);
         let payment_hash = Hash::from(payment.hash_as_entrypoint());
         let proposal = chain.proposal(None, vec![first, payment]);
         let mut pending = chain
@@ -324,26 +387,27 @@ mod tests {
             .position(|leaf| leaf.entry_index == 1 && leaf.entry_hash == payment_hash)
             .expect("the second Network input owns the payment statement");
         assert_eq!(statement, usize::from(child));
+        let limits = FastpqSourceOpeningBuildLimits {
+            max_ordinary_writes: 1_024,
+            max_ordinary_write_bytes: 1 << 20,
+            max_executed_entries: 16,
+            max_statements: 16,
+            manifest_decode: norito::DecodeLimits::new(1_024, 32_768, 65_536, 524_288, 32),
+        };
         let (opening, root) = fastpq_ordinary_source_statement_opening_v1(
             original.offered_wire_for_test(),
             original.manifest().source,
             original.entries(),
             original.leaves(),
             u32::try_from(statement).unwrap(),
-            FastpqSourceOpeningBuildLimits {
-                max_ordinary_writes: 1_024,
-                max_ordinary_write_bytes: 1 << 20,
-                max_executed_entries: 16,
-                max_statements: 16,
-                manifest_decode: norito::DecodeLimits::new(1_024, 32_768, 65_536, 524_288, 32),
-            },
+            limits,
         )
         .unwrap();
         assert_eq!(root, committed.commitment().execution.ordinary_writes_root);
         assert_eq!(opening.leaf.entry_index, 1);
         let effects = original.entry(statement).unwrap().effects();
-        let FastpqExecutionEffectKindV1::Transfer(leg) = &effects.effects[2].kind else {
-            panic!("second transfer follows the mint and first transfer");
+        let FastpqExecutionEffectKindV1::Transfer(leg) = &effects.effects[1 + pair].kind else {
+            panic!("expected a transfer after the mint");
         };
         let transcripts = &block.fastpq_transcripts()[&opening.leaf.entry_hash];
         let (transcript_index, transcript) = transcripts.iter().enumerate().next_back().unwrap();
@@ -378,6 +442,9 @@ mod tests {
         let previous_incarnation = context.asset_definition_incarnation;
         context.network_id = anchor.network_id;
         context.asset_definition_incarnation = leg.source.asset.incarnation;
+        if let Some(contract) = &deployed {
+            context.code_root = contract.code_hash().into();
+        }
         let mut handle = draft.handle.draft();
         handle.target_lane = route.lane_id;
         handle.axt_binding = iroha_data_model::nexus::AxtDescriptor {
@@ -423,18 +490,36 @@ mod tests {
         draft.source_occurrence.source_tx_index = 1;
         draft.source_occurrence.transcript_index = u32::try_from(transcript_index).unwrap();
         draft.source_occurrence.delta_index = u32::try_from(delta_index).unwrap();
-        draft.source_occurrence.pair_ordinal = 1;
+        draft.source_occurrence.pair_ordinal = u32::try_from(pair).unwrap();
         draft.source_occurrence.transfer_digest = axt_source_transfer_digest_v1(
             &FastpqPublicTransferDeltaV1::from(&transcript.deltas[delta_index]),
         );
         let sign =
             |draft, anchor| sign_public_spend(draft, anchor, template.authorization.nonce, issuer);
-        let evidence = iroha_data_model::nexus::AxtSourceEvidenceV1 {
-            certificate: certificate.clone(),
-            opening: opening.clone(),
-            effects: effects.clone(),
-            receipt_siblings,
-        };
+        // Compare the bounded issuer read against the original worker handoff.
+        // Only the durable read supplies the evidence used to authorize redemption.
+        let (archived_anchor, archived_receipt, evidence) = chain
+            .state()
+            .axt_transfer_evidence_v1(
+                committed.height(),
+                1,
+                payment_hash,
+                limits,
+                32,
+                4 * 1024 * 1024,
+            )
+            .expect("recover both exact openings and the original effects from certified history");
+        assert_eq!(archived_anchor, anchor);
+        assert_eq!(archived_receipt, draft.source_receipt);
+        assert_eq!(
+            evidence,
+            iroha_data_model::nexus::AxtSourceEvidenceV1 {
+                certificate: certificate.clone(),
+                opening: opening.clone(),
+                effects: effects.clone(),
+                receipt_siblings,
+            }
+        );
         let spend = sign(draft.clone(), anchor)
             .with_source_evidence(&evidence)
             .unwrap();
@@ -496,7 +581,7 @@ mod tests {
                 tx.verify_axt_source_v1(&substituted),
                 Err(Error::SourceReceipt)
             ));
-            if redeem {
+            if scenario == Scenario::Overlay {
                 let spends = positive::prove_spends(&spend, issuer, transcripts, &opening, alias);
                 assert_eq!(spends.len(), 2);
                 let (leaf, _) = deploy(&mut tx, &fixture);
@@ -576,20 +661,21 @@ mod tests {
             effects
         ));
         let mut wrong = draft;
-        wrong.source_occurrence.pair_ordinal = 0;
+        wrong.source_occurrence.pair_ordinal ^= 1;
         assert!(!valid(&sign(wrong, anchor), root, &opening, effects));
         let mut wrong = effects.clone();
         wrong.effects[0].authorization_context = Hash::new(b"different mint context");
         assert!(!valid(&spend, root, &opening, &wrong));
         let mut wrong = effects.clone();
-        wrong.effects[2].ordinal = 1;
+        wrong.effects[1 + pair].ordinal = 0;
         assert!(!valid(&spend, root, &opening, &wrong));
 
         // Isolate the join from the inclusion check. Every transfer has to
         // match, including the one before the selected pair.
         for field in 0..5 {
             let mut changed = effects.clone();
-            let FastpqExecutionEffectKindV1::Transfer(leg) = &mut changed.effects[2].kind else {
+            let FastpqExecutionEffectKindV1::Transfer(leg) = &mut changed.effects[1 + pair].kind
+            else {
                 unreachable!();
             };
             match field {
@@ -603,9 +689,55 @@ mod tests {
                 }
                 2 => leg.destination_after = 88_u32.into(),
                 3 => changed.effects[1].authority_digest = Hash::new(b"different authority"),
+                _ if pair == 0 => {
+                    changed.effects.remove(1);
+                }
                 _ => changed.effects.swap(1, 2),
             }
             assert!(!transfers_match(transcripts, &changed, &spend));
+        }
+
+        if let Some(contract) = deployed {
+            use crate::state::axt_spend_issuer::AxtCurrentIssuerErrorV1;
+            use iroha_data_model::ValidationFail;
+            if scenario == Scenario::InvalidCall {
+                assert_eq!(
+                    contract.submit(&mut chain, &payer, &spend).unwrap_err(),
+                    ValidationFail::NotPermitted(Error::SourceProof.to_string())
+                );
+                contract::check_journals(&chain, std::slice::from_ref(&spend), false);
+                return;
+            }
+            let spends = positive::prove_spends(&spend, issuer, transcripts, &opening, alias);
+            let [spend] = spends.as_slice() else {
+                panic!("expected one standalone spend");
+            };
+            contract.reject_malformed_inputs(&mut chain, &payer, spend);
+            let mut altered = evidence;
+            altered.receipt_siblings[0][0] ^= 1;
+            let corrupt = spend.clone().with_source_evidence(&altered).unwrap();
+            assert_eq!(
+                contract.submit(&mut chain, &payer, &corrupt).unwrap_err(),
+                ValidationFail::NotPermitted(Error::SourceReceipt.to_string())
+            );
+            contract::check_journals(&chain, &spends, false);
+            contract.submit(&mut chain, &payer, spend).unwrap();
+            contract::check_journals(&chain, &spends, true);
+
+            // Re-execute the exact signed blocks under the original genesis.
+            // A new outer transaction after restart must not consume the spend again.
+            let (mut restarted, _, _) = start();
+            restarted.replay_from(&chain).unwrap();
+            assert_eq!(
+                restarted.committed(restarted.height()).result(),
+                chain.committed(chain.height()).result()
+            );
+            contract::check_journals(&restarted, &spends, true);
+            assert_eq!(
+                contract.submit(&mut restarted, &payer, spend).unwrap_err(),
+                ValidationFail::NotPermitted(AxtCurrentIssuerErrorV1::HandleCounter.to_string())
+            );
+            contract::check_journals(&restarted, &spends, true);
         }
     }
 }

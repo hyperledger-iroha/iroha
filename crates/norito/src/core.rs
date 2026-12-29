@@ -2972,7 +2972,10 @@ pub fn write_len_header_to_vec(out: &mut Vec<u8>, value: u64) {
 }
 /// Read a length prefix from a slice honoring `COMPACT_LEN`. Returns (value, bytes_consumed).
 pub fn read_len_from_slice(bytes: &[u8]) -> Result<(usize, usize), Error> {
-    read_len_from_slice_with_flags(bytes, effective_layout_flags())
+    DECODE.with(|tls| {
+        let flags = tls.effective_flags().unwrap_or_else(default_encode_flags);
+        tls.read_charged_field_len(bytes, flags)
+    })
 }
 /// Inspect a length prefix without charging an allocation for the referenced bytes.
 ///
@@ -3012,12 +3015,21 @@ pub fn inspect_raw_len_from_slice_with_flags(
 /// Returns (value, bytes consumed).
 #[doc(hidden)]
 pub fn read_len_from_slice_with_flags(bytes: &[u8], flags: u8) -> Result<(usize, usize), Error> {
-    let (value, used) = read_raw_len_from_slice_with_flags(bytes, flags)?;
-    enforce_decode_field_length(value)?;
-    let len = usize::try_from(value).map_err(|_| Error::LengthMismatch)?;
-    Ok((len, used))
+    DECODE.with(|tls| tls.read_charged_field_len(bytes, flags))
 }
 impl DecodeTls {
+    // Prefix access, stateless ceiling and cumulative debit share one TLS
+    // lookup. Re-read the live chain for each prefix: the previous child
+    // could have entered a nested scope or consumed the remaining budget.
+    #[inline]
+    fn read_charged_field_len(&self, bytes: &[u8], flags: u8) -> Result<(usize, usize), Error> {
+        let (value, used) = self.read_prefix(bytes, compact_len_enabled_for_flags(flags))?;
+        self.check_field_length(value)?;
+        budget_scope::with_active_in(self, |layers| reserve_allocation_in(layers, value))?;
+        let len = usize::try_from(value).map_err(|_| Error::LengthMismatch)?;
+        Ok((len, used))
+    }
+
     // Minor-0 compact fields use varints but sequence counts remain fixed.
     // The layout selects the width. The caller owns the field or count budget.
     #[inline]
@@ -7594,15 +7606,68 @@ fn finish_context_fields_at(archived: &Archived<()>, offset: usize) -> Result<()
         Ok(())
     })
 }
+/// Decoder borrowed by one hand-written record walk. Only the record's
+/// prefix layout is fixed. Payload state and limits are read afresh at each
+/// field, including after recursive decoders and registry calls.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct SliceRecordDecoder<'tls> {
+    tls: &'tls DecodeTls,
+    flags: u8,
+}
+
+/// Share one lookup of the decoder across the fields of a slice record.
+#[doc(hidden)]
+#[inline]
+pub fn with_slice_record_decoder<R>(body: impl FnOnce(SliceRecordDecoder<'_>) -> R) -> R {
+    DECODE.with(|tls| {
+        let flags = tls.effective_flags().unwrap_or_else(default_encode_flags);
+        body(SliceRecordDecoder { tls, flags })
+    })
+}
+
+impl SliceRecordDecoder<'_> {
+    /// Read a charged field in the record's layout, debiting its declared
+    /// length before checking the body extent. Advance only on success.
+    #[inline]
+    pub fn take_field<'a>(self, bytes: &'a [u8], offset: &mut usize) -> Result<&'a [u8], Error> {
+        let (field, end) = take_prefixed_slice(bytes, *offset, |prefix| {
+            self.tls.read_charged_field_len(prefix, self.flags)
+        })?;
+        *offset = end;
+        Ok(field)
+    }
+
+    /// Select the record's layout for a child or group of children.
+    /// Restore the caller's selection on every exit, including an unwind.
+    #[inline]
+    pub fn with_layout<R>(self, body: impl FnOnce() -> R) -> R {
+        struct Restore<'a>(&'a DecodeTls, DecodeFlags);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.flags.set(self.1);
+            }
+        }
+        let _restore = Restore(self.tls, self.tls.select_flags(self.flags));
+        body()
+    }
+
+    /// Run the canonical slice decoder on one complete field.
+    #[inline]
+    pub fn decode_slice<T>(self, bytes: &[u8]) -> Result<T, Error>
+    where
+        T: for<'de> crate::DeserializePayload<'de> + for<'de> DecodeFromSlice<'de>,
+    {
+        decode_field_with_slice_decoder::<T>(self.tls, bytes).map(|(value, _)| value)
+    }
+}
+
 /// Decode a field using its `DecodeFromSlice` implementation, ensuring full
 /// consumption without re-encoding for canonical byte checks.
 ///
 /// This is intended for hot paths where re-serializing is too costly and the
 /// slice-based decoder already guarantees canonical consumption.
-fn decode_field_with_slice_decoder<T>(
-    bytes: &[u8],
-    require_full_consumption: bool,
-) -> Result<(T, usize), Error>
+fn decode_field_with_slice_decoder<T>(tls: &DecodeTls, bytes: &[u8]) -> Result<(T, usize), Error>
 where
     T: for<'de> crate::DeserializePayload<'de> + for<'de> DecodeFromSlice<'de>,
 {
@@ -7617,33 +7682,31 @@ where
         }
         return Err(Error::LengthMismatch);
     }
-    DECODE.with(|tls| {
-        // Keep the payload frame and its access marker in the same TLS borrow.
-        // The child owns any nested scopes, so no budget snapshot crosses it.
-        let flags = tls.effective_flags().unwrap_or_else(default_encode_flags);
-        let schema = tls.payload.get().and_then(|state| state.schema);
-        let _payload = FieldPayload {
-            tls,
-            frame: tls.enter_payload(
-                bytes,
-                bytes.len(),
-                schema,
-                Some(sanitize_layout_code(flags)),
-            ),
-        };
-        let (value, used) = <T as DecodeFromSlice>::decode_from_slice(bytes)?;
-        if require_full_consumption && used != bytes.len() {
-            return Err(Error::LengthMismatch);
-        }
-        tls.record_access(bytes.as_ptr(), used.min(bytes.len()));
-        Ok((value, used))
-    })
+    // Keep the payload frame and its access marker in the same TLS borrow.
+    // The child owns any nested scopes, so no budget snapshot crosses it.
+    let flags = tls.effective_flags().unwrap_or_else(default_encode_flags);
+    let schema = tls.payload.get().and_then(|state| state.schema);
+    let _payload = FieldPayload {
+        tls,
+        frame: tls.enter_payload(
+            bytes,
+            bytes.len(),
+            schema,
+            Some(sanitize_layout_code(flags)),
+        ),
+    };
+    let (value, used) = <T as DecodeFromSlice>::decode_from_slice(bytes)?;
+    if used != bytes.len() {
+        return Err(Error::LengthMismatch);
+    }
+    tls.record_access(bytes.as_ptr(), used.min(bytes.len()));
+    Ok((value, used))
 }
 pub fn decode_field_canonical_slice<T>(bytes: &[u8]) -> Result<(T, usize), Error>
 where
     T: for<'de> crate::DeserializePayload<'de> + for<'de> DecodeFromSlice<'de>,
 {
-    decode_field_with_slice_decoder(bytes, true)
+    DECODE.with(|tls| decode_field_with_slice_decoder(tls, bytes))
 }
 /// Decode a field using its `DecodeFromSlice` implementation, ensuring full
 /// consumption without re-encoding for canonical byte checks.

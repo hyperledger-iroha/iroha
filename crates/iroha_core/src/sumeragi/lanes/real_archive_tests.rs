@@ -235,9 +235,11 @@ fn propose_over(
         let mut parameters =
             crate::state::parameter_cell_block_for_testing(&state.world).expect("funded cell");
         let mut authored = parameters.get().get().clone();
-        authored.set_parameter(Parameter::Custom(
-            original.policy.clone().into_custom_parameter(),
-        ));
+        authored
+            .set_parameter(Parameter::Custom(
+                original.policy.clone().into_custom_parameter(),
+            ))
+            .expect("install the original lane policy");
         *parameters.get_mut() =
             crate::pipeline_gas_policy::RetainedStateParameters::try_copy_for_testing(
                 &authored,

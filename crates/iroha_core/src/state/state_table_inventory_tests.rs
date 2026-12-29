@@ -1631,19 +1631,23 @@ const ROOTS: &[Root] = &[
     Root {
         id: "taira_multisig_reservation_inventory",
         class: RootClass::LocalBindingDigest,
-        carrier: "local comparison with the independent replay constant INVENTORY",
+        carrier: "local comparison with the reservation count and SHA-256 digest signed by the four Taira validators",
         keyed: false,
-        scope: "the 87 pairs of original and mapped occurrence reservations under multisig/reservation in world.smart_contract_state",
-        construction: "check both canonical rows of each pair for identical bytes and require 174 rows. SHA-256 covers the domain then each original, mapped and instruction hash triple once in original StatePath order",
+        scope: "all original and mapped occurrence pairs under multisig/reservation in world.smart_contract_state at the signed cut",
+        construction: "require identical canonical bytes at both distinct keys of each pair. Count each original once and hash the domain followed by the original, mapped and instruction hashes in original StatePath order with SHA-256",
         witnesses: "none",
         owner: "Taira multisig checkpoint and recovery",
-        disposition: "kept to reject drift in checkpoint candidates and restored reservation images. It checks only local artifacts, never State reads or transaction validity. The World commitment binds the installed rows and admission checks the reservation key directly",
+        disposition: "kept to compare a commissioned checkpoint or restored table with its signed nonzero count and digest. A World without the migration receipt must have no reservations. This digest checks the local recovery image, never State reads or transaction validity. The World commitment binds the installed rows and admission checks the reservation key directly",
         defect: None,
         domains: &[r"iroha:taira:multisig-reservations:v1\0"],
         evidence: &[
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-                "const PAIRS: usize = 87;",
+                "|| get(&mapped) != Some(bytes)",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "count = count.checked_add(1).ok_or_else(invalid_proposal_binding)?;",
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
@@ -1651,11 +1655,23 @@ const ROOTS: &[Root] = &[
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-                "if count != 2 * PAIRS || hex::encode(digest.finalize()) != INVENTORY {",
+                "if signed.count == 0 || found != *signed {",
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-                "verify_inventory(rows, |k| current.get(k))?;",
+                "require_signed(measure_taira_reservations(rows)?, signed)",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "require_signed(measure(rows, |k| state.get(k))?, signed)",
+            ),
+            (
+                "crates/iroha_core/src/state/deserialize_core.rs",
+                "kura.taira_signed_reservations().as_ref(),",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "measure(rows, |k| current.get(k))?;",
             ),
             (
                 "crates/iroha_core/src/state/deserialize_world.rs",
@@ -2316,7 +2332,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/sumeragi_finality/world_state.rs",
-        uses: &[("WORLD_STATE_ACCUMULATOR_LANES", 6)],
+        uses: &[("WORLD_STATE_ACCUMULATOR_LANES", 11)],
         owner: UseOwner::Roots(&["world_state_root"]),
     },
 ];
@@ -3864,7 +3880,7 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
             ),
             (
                 "crates/iroha_core/src/sumeragi/amx/mod.rs",
-                "crate::exec_witness::record_write_amx_record(record)",
+                "crate::exec_witness::record_write_amx_record(record, budget)",
             ),
         ],
     },
@@ -10279,14 +10295,26 @@ fn taira_inventory_pins_recovery_bindings_and_catalog_domains() {
             Some(&BTreeMap::from([(path.to_owned(), 1_usize)])),
             "{literal}"
         );
+        let shadow = format!("{literal}:shadow");
+        let text = format!("const SHADOW: &str = r\"{shadow}\";\n");
+        assert!(
+            scan_sources([("taira_domain_shadow.rs", text.as_str())])
+                .unlisted_domains
+                .contains(&format!("{shadow} in taira_domain_shadow.rs")),
+            "a new domain must not inherit {literal}'s classification"
+        );
         if let DomainOwner::Root(id) = owner {
             let root = ROOTS
                 .iter()
                 .find(|root| root.id == id)
                 .expect("listed binding");
             assert_eq!(root.class, RootClass::LocalBindingDigest);
+            assert!(!root.keyed && !root.class.certified());
             assert_eq!(root.domains, &[literal]);
             assert_eq!(root_anchors(root), ["domain_literal"]);
+            for (path, marker) in root.evidence {
+                let _ = evidence(path, marker);
+            }
         }
     }
 }
@@ -11292,16 +11320,7 @@ fn runtime_checkpoint_and_retirement_domains_keep_exact_owners() {
                 r"iroha/game-reserved-transfer/v1",
                 r"iroha:runtime:native-game-capture:v1:source-intent-destination-reservation-export-import-ack-preexport-certified-cancel",
                 r"iroha:runtime:retirement:v1:published-history-code-needed-highwater-permanent-exclusion-effective-floor-empty-live-closure-retained-readers",
-                r"iroha:taira:runtime-migration-authorization:v1\0",
             ],
-        ),
-        (
-            DomainOwner::Root("taira_outbound_owner_binding"),
-            &[r"iroha:taira:outbound-owner:v1\0"],
-        ),
-        (
-            DomainOwner::Root("taira_multisig_reservation_inventory"),
-            &[r"iroha:taira:multisig-reservations:v1\0"],
         ),
         (
             DomainOwner::Root("runtime_checkpoint_transfer_inventory"),

@@ -69,14 +69,7 @@ mod preauth_connection_lifetime_tests {
     fn per_ip_preauth_router(app: SharedAppState) -> Router {
         Router::new()
             .route("/hold", get(|| async { StatusCode::OK }))
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_preauth,
-            ))
-            .layer(axum::middleware::from_fn_with_state(
-                app,
-                inject_remote_addr_header,
-            ))
+            .layer(axum::middleware::from_fn_with_state(app, enforce_preauth))
     }
     fn request_with_remote(transport_ip: &str, forwarded_ip: &str) -> Request<Body> {
         use axum::extract::ConnectInfo;
@@ -142,14 +135,7 @@ mod preauth_connection_lifetime_tests {
                 }),
             )
             .route("/probe", get(|| async { StatusCode::OK }))
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_preauth,
-            ))
-            .layer(axum::middleware::from_fn_with_state(
-                app,
-                inject_remote_addr_header,
-            ));
+            .layer(axum::middleware::from_fn_with_state(app, enforce_preauth));
         let mut requests = Vec::new();
         for _ in 0..=wave {
             requests.push(tokio::spawn(
@@ -317,6 +303,52 @@ mod preauth_connection_lifetime_tests {
         drop(first);
         assert_eq!(open("203.0.113.12", stream).await.status(), StatusCode::OK);
         drop((second, other));
+    }
+    #[tokio::test]
+    async fn direct_preauth_reuses_the_transport_literal_even_with_spoofed_headers() {
+        let app = app_with_per_ip_cap();
+        let ip: IpAddr = "2001:db8::20".parse().unwrap();
+        let peer = PreAuthAddress::from(ip);
+        let mut req = request_with_remote("2001:db8::20", "203.0.113.99");
+        req.extensions_mut().insert(peer.clone());
+        req.headers_mut().insert(
+            limits::REMOTE_ADDR_HEADER,
+            HeaderValue::from_static("192.0.2.1"),
+        );
+        let client = normalize_remote_addr(&app, &mut req).unwrap();
+        assert_eq!(client.ip, ip);
+        assert_eq!(
+            client.literal.as_bytes().as_ptr(),
+            peer.literal.as_bytes().as_ptr()
+        );
+        assert_eq!(req.headers()[limits::REMOTE_ADDR_HEADER], "2001:db8::20");
+        assert!(req.extensions().get::<PreAuthAddress>().is_none());
+    }
+    #[tokio::test]
+    async fn normalized_admission_address_replaces_every_untrusted_value() {
+        let app = app_with_per_ip_cap();
+        let mut req = request_with_remote("127.0.0.1", "2001:db8::7");
+        for spoof in ["192.0.2.1", "192.0.2.2"] {
+            req.headers_mut()
+                .append(limits::REMOTE_ADDR_HEADER, HeaderValue::from_static(spoof));
+        }
+        req.extensions_mut()
+            .insert(PreAuthAddress::from(IpAddr::from([127, 0, 0, 1])));
+        let ip = normalize_remote_addr(&app, &mut req).map(|client| client.ip);
+        assert_eq!(ip, Some("2001:db8::7".parse().unwrap()));
+        assert_eq!(
+            req.headers()
+                .get_all(limits::REMOTE_ADDR_HEADER)
+                .iter()
+                .count(),
+            1
+        );
+        assert_eq!(limits::effective_remote_ip(req.headers(), None), ip);
+
+        req.extensions_mut()
+            .remove::<axum::extract::ConnectInfo<std::net::SocketAddr>>();
+        assert!(normalize_remote_addr(&app, &mut req).is_none());
+        assert!(!req.headers().contains_key(limits::REMOTE_ADDR_HEADER));
     }
     #[tokio::test]
     async fn preauth_rejects_untrusted_forwarded_ip_spoofing() {
@@ -749,6 +781,25 @@ mod preauth_connection_lifetime_tests {
         assert_eq!(valid.status(), StatusCode::OK);
     }
     #[tokio::test]
+    async fn measured_response_converts_bare_errors_before_normalizing_json() {
+        let router = Router::new()
+            .route("/invalid", get(|| async { StatusCode::BAD_REQUEST }))
+            .layer(axum::middleware::from_fn_with_state(
+                app_with_scheme_cap("http"),
+                serve_with_http_metrics,
+            ));
+        let mut req = request("/invalid", false);
+        req.headers_mut()
+            .insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        let response = router.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(typed_error_code(response).await, "bad_request");
+    }
+    #[tokio::test]
     async fn guarded_http_body_keeps_its_exact_size_and_permit_without_upgrade_handoff() {
         use axum::body::HttpBody as _;
 
@@ -769,7 +820,7 @@ mod preauth_connection_lifetime_tests {
             ))
             .layer(axum::middleware::from_fn_with_state(
                 Arc::clone(&app),
-                record_http_metrics,
+                serve_with_http_metrics,
             ));
         let mut probe = request("/livez", false);
         probe
@@ -1011,6 +1062,41 @@ mod preauth_connection_lifetime_tests {
             .await
             .expect("cancelled upgrade released capacity");
     }
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn preauth_tracks_only_the_enabled_gauge_until_body_drop() {
+        let mut app = app_with_scheme_cap("http");
+        let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
+        let gauge = metrics
+            .torii_active_connections_total
+            .with_label_values(&["http"]);
+        for (profile, enabled, expected) in [
+            (TelemetryProfile::Disabled, true, 0),
+            (TelemetryProfile::Full, false, 0),
+            (TelemetryProfile::Full, true, 1),
+        ] {
+            let telemetry = iroha_core::telemetry::Telemetry::new(Arc::clone(&metrics), enabled);
+            Arc::get_mut(&mut app).expect("unique test app").telemetry =
+                routing::MaybeTelemetry::from_profile(Some(telemetry), profile);
+            let owners = Arc::strong_count(&metrics);
+            let guard = app
+                .acquire_preauth(None, ConnScheme::Http, false)
+                .await
+                .expect("admitted");
+            let response = hold_preauth_guard_in_response_body(Response::new(Body::empty()), guard);
+            assert_eq!(gauge.get(), expected);
+            assert_eq!(
+                Arc::strong_count(&metrics),
+                owners,
+                "guard retained the registry"
+            );
+            // A profile change cannot redirect or suppress the original decrement.
+            Arc::get_mut(&mut app).expect("unique test app").telemetry =
+                routing::MaybeTelemetry::disabled();
+            drop(response);
+            assert_eq!(gauge.get(), 0);
+        }
+    }
     #[tokio::test]
     async fn guarded_response_preserves_data_and_trailer_frames() {
         let app = app_with_scheme_cap("http");
@@ -1085,6 +1171,46 @@ mod preauth_connection_lifetime_tests {
         assert_eq!(authentication_response.status(), StatusCode::UNAUTHORIZED);
     }
     #[tokio::test]
+    async fn disabled_listener_token_ignores_credentials_only_on_authenticated_global_roots() {
+        for private in [false, true] {
+            let mut app = crate::tests_runtime_handlers::app_with_root_scope_for_handler_test(
+                iroha_core::state::World::new(),
+                private,
+            );
+            let inner = Arc::get_mut(&mut app).expect("unique test app");
+            inner.require_api_token = false;
+            inner.api_token_digests =
+                Arc::new(limits::ApiTokenDigestSet::from_tokens(["valid-token"]));
+            let router = Router::new()
+                .route("/livez", get(handler_livez))
+                .layer(axum::middleware::from_fn_with_state(
+                    Arc::clone(&app),
+                    enforce_api_token,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    app,
+                    enforce_required_api_token_private_no_store,
+                ));
+            let mut probe = request("/livez", false);
+            for token in ["valid-token", "duplicate"] {
+                probe
+                    .headers_mut()
+                    .append(HEADER_API_TOKEN, HeaderValue::from_static(token));
+            }
+            let response = router.oneshot(probe).await.expect("liveness response");
+            if private {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "private, no-store"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(!response.headers().contains_key(header::CACHE_CONTROL));
+            }
+        }
+    }
+    #[tokio::test]
     async fn missing_required_api_token_configuration_fails_closed_across_router() {
         let mut app = app_with_scheme_cap("http");
         let state = Arc::get_mut(&mut app).expect("test app state must be uniquely owned");
@@ -1137,6 +1263,55 @@ mod preauth_connection_lifetime_tests {
                 Some(1)
             );
         }
+    }
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn diagnostic_access_validates_before_skipping_or_charging_a_rate_bucket() {
+        let mut app = app_with_scheme_cap("http");
+        let app = Arc::get_mut(&mut app).unwrap();
+        app.api_rate_limit_bypass_nets = Arc::new(Vec::new());
+        app.require_api_token = true;
+        app.api_token_digests = Arc::new(limits::ApiTokenDigestSet::from_tokens([
+            "valid-token",
+            "another-token",
+        ]));
+        app.high_load_tx_threshold = usize::MAX;
+        app.rate_limiter =
+            limits::RateLimiter::new_without_refill_for_tests(std::num::NonZeroU32::MIN);
+        let client = "192.0.2.1".parse().unwrap();
+        let other = "192.0.2.2".parse().unwrap();
+        let probe = |token: &'static str| {
+            let mut req = request("/status", false);
+            req.headers_mut()
+                .insert(HEADER_API_TOKEN, HeaderValue::from_static(token));
+            req
+        };
+        assert!(
+            check_diagnostic_access(app, probe("invalid"), client, "status")
+                .await
+                .is_err()
+        );
+        check_diagnostic_access(app, probe("valid-token"), client, "status")
+            .await
+            .expect("ordinary load still validates the token");
+        app.high_load_tx_threshold = 0;
+        check_diagnostic_access(app, probe("valid-token"), client, "metrics")
+            .await
+            .expect("the low-load call left the token bucket untouched");
+        assert!(matches!(
+            check_diagnostic_access(app, probe("valid-token"), other, "status").await,
+            Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+            )))
+        ));
+        check_diagnostic_access(app, probe("another-token"), client, "metrics")
+            .await
+            .expect("different authenticated principal has its own bucket");
+        app.api_rate_limit_bypass_nets =
+            Arc::new(vec![limits::parse_cidr("192.0.2.1/32").unwrap()]);
+        check_diagnostic_access(app, request("/metrics", false), client, "metrics")
+            .await
+            .expect("configured network bypass");
     }
     #[tokio::test]
     async fn duplicate_api_token_headers_fail_closed() {

@@ -101,7 +101,7 @@ fn selected_amx_begin_and_expiry_writer_refusals_leave_original_rows_and_capture
         height,
         3_000,
         cadence,
-        |_| Err(AmxError::State("original witness refusal")),
+        |_| Err(AmxError::State("original witness refusal").into()),
     );
     assert!(refused.is_err());
     assert_eq!(tx.world.sumeragi_amx(), &original);
@@ -129,7 +129,7 @@ fn selected_amx_begin_and_expiry_writer_refusals_leave_original_rows_and_capture
     let due = transaction.deadline + 1;
     assert!(
         super::super::super::captured::expire_with(&mut tx, id, due, 3_001, |_| Err(
-            AmxError::State("same terminal witness refusal")
+            AmxError::State("same terminal witness refusal").into()
         ))
         .is_err()
     );
@@ -175,7 +175,7 @@ fn selected_amx_begin_keeps_the_original_local_codec_refusal_outside_protocol_re
                 height,
                 3_000,
                 cadence,
-                |_| Err(AmxError::Resource(original)),
+                |_| Err(AmxError::Resource(original).into()),
             )
             .is_err()
         );
@@ -235,7 +235,7 @@ fn selected_amx_genuine_last_vote_retries_after_witness_refusal_without_losing_i
             second.canonical(),
             height,
             5_000,
-            |_| Err(AmxError::State("original last-vote witness refusal"))
+            |_| Err(AmxError::State("original last-vote witness refusal").into())
         )
         .is_err()
     );
@@ -563,13 +563,13 @@ fn selected_amx_automatic_expiry_prechecks_every_capture_and_preserves_all_on_wr
         .advance_sumeragi_amx_with(|_| {
             writes += 1;
             if writes == 2 {
-                Err(AmxError::Resource(original.take().unwrap()))
+                Err(AmxError::Resource(original.take().unwrap()).into())
             } else {
                 Ok(())
             }
         })
         .unwrap_err();
-    let AmxError::Resource(actual) = rejected else {
+    let crate::sumeragi::amx::AmxWriteError::Record(AmxError::Resource(actual)) = rejected else {
         panic!("the finalizer must retain the original codec refusal");
     };
     assert_eq!(actual.local_refusal(), Some(expected));

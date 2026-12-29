@@ -40,7 +40,7 @@ pub enum StateRestoreError {
     /// Original resources refused a fully authenticated retained beacon session.
     #[error("snapshot beacon session admission failed: {0}")]
     BeaconSession(#[source] crate::beacon::GlobalThresholdBeaconSessionError),
-    /// Original finite resources refused the complete native participant graph.
+    /// Original finite resources refused the Global coordinator or native participant graph.
     #[error("snapshot native AMX admission deferred: {0}")]
     NativeAmx(#[source] crate::sumeragi::amx::NativeAmxAdmissionError),
     /// Original resources refused canonical immutable evidence graph restoration.
