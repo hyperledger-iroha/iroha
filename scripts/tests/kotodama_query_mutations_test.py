@@ -40,7 +40,7 @@ def checker(monkeypatch, request):
         "subscription_entry": (9, "ReplaceFault"),
         "subscription_return": (10, "UnmeteredRefund"),
         "trace": (16, "Controller"),
-        "oracle_trace": (26, "IgnorePeak"),
+        "oracle_trace": (33, "IgnorePeak"),
         "native_queue": (7, "WrongRegister"),
         "core_return": (16, "FreeProof"),
         "return_budget": (11, "CutReserve"),
@@ -130,26 +130,31 @@ def test_formal_ci_checks_measured_core_paths():
         ) < workflow.index(f"lake env python3 -B ../../{script}")
     assert '      - "scripts/tests/kotodama_dispatch_mutations_test.py"' in workflow
     assert "python3 -B -m pytest -q scripts/tests/kotodama_dispatch_mutations_test.py" in workflow
-    step = workflow.split("- name: Replay Oracle gas and queue fixtures", 1)[1].split("- name:", 1)[0]
-    assert "cargo test --locked -p iroha_core --lib" in step
-    for case in (
-        "fixed_context_preflight_matches_canonical_publication",
-        "oracle_balance_query_matches_the_measured_budget_and_refund",
-        "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
-        "oracle_ordered_queue_matches_the_lean_threshold_and_net_charge",
-        "oracle_batch_preflights_the_aggregate_price_before_queueing",
-        "oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv",
-        "oracle_reserve_minimum_agrees_with_production_preparation",
-        "subscription_bill_fixed_plan_transfers_and_reschedules",
-        "subscription_usage_recording_and_billing_use_nominal_quantities",
-        "subscription_bill_failed_reschedules_and_records_invoice",
-        "subscription_bill_suspends_after_max_failures",
-        "subscription_json_failure_discards_only_the_staged_queue",
-        "staged_effects_restore_the_prefix_and_accounting_before_a_successful_retry",
-        "refused_staged_suffix_retains_the_budget_fault_and_no_partial_effects",
-    ):
-        assert case in step
-    assert 'grep -F "::$case_name ... ok"' in step
+    _assert_named_results(workflow, "Oracle gas and queue fixtures", 'iroha_core --lib -- --exact "${cases[@]}"', (
+        "smartcontracts::ivm::host::tests::fixed_context_preflight_matches_canonical_publication",
+        "smartcontracts::ivm::host::tests::oracle_balance_query_matches_the_measured_budget_and_refund",
+        "smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
+        "smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_ordered_queue_matches_the_lean_threshold_and_net_charge",
+        "smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_mixed_queue_matches_lean_at_both_funding_boundaries",
+        "smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_bounded_quotes_match_core_preparation",
+        "smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_sysvar_payload_uses_the_schedule_and_saturates",
+        "smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_batch_preflights_the_aggregate_price_before_queueing",
+        "smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv",
+        "smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_reserve_minimum_agrees_with_production_preparation",
+        "smartcontracts::ivm::host::tests::subscription_bill_fixed_plan_transfers_and_reschedules",
+        "smartcontracts::ivm::host::tests::subscription_bill_short_reserve_rolls_back_all_five_priced_instructions",
+        "smartcontracts::ivm::host::tests::subscription_plan_metadata_rejects_negative_usage_unit_price",
+        "smartcontracts::ivm::host::tests::subscription_usage_recording_and_billing_use_nominal_quantities",
+        "smartcontracts::ivm::host::tests::subscription_bill_failed_reschedules_and_records_invoice",
+        "smartcontracts::ivm::host::tests::subscription_bill_suspends_after_max_failures",
+        "smartcontracts::ivm::host::tests::subscription_json_failure_discards_only_the_staged_queue",
+        "smartcontracts::ivm::host::output_measurement_tests::staged_effects_restore_the_prefix_and_accounting_before_a_successful_retry",
+        "smartcontracts::ivm::host::output_measurement_tests::refused_staged_suffix_retains_the_budget_fault_and_no_partial_effects",
+        "smartcontracts::ivm::host::output_measurement_tests::interrupted_staged_syscall_keeps_the_prior_effect_and_prevents_export",
+        "smartcontracts::ivm::host::tests::subscription_json_distinguishes_document_limit_from_local_refusal",
+        "smartcontracts::ivm::host::tests::local_refusal_subscription_usage_arguments_defer",
+        "smartcontracts::ivm::host::tests::local_refusal_subscription_metadata_readings_defer",
+    ))
 
 
 def test_formal_ci_requires_prepared_gas_regressions():
@@ -186,6 +191,8 @@ def test_formal_ci_tracks_oracle_and_proof_inputs():
     for name in (
         "crates/iroha_data_model/src/block/consensus/root_fees.rs",
         "crates/ivm/src/core_host.rs", "crates/ivm/src/json.rs", "crates/ivm/src/oracle.rs",
+        "crates/ivm/src/execution_summary.rs", "crates/ivm/src/value_record.rs",
+        "crates/ivm/src/value_record/**",
         "crates/ivm/src/gas.rs", "crates/ivm/src/gas/**", "crates/ivm/src/value_utilities.rs",
         "crates/ivm/src/value_utilities/**", "crates/ivm_abi/src/json.rs",
         "crates/ivm/tests/gas_schedule_hash.rs", "crates/ivm/tests/grouped/group_03.rs",
@@ -202,7 +209,7 @@ def test_formal_ci_tracks_oracle_and_proof_inputs():
 
 
 @pytest.mark.parametrize("title, command, cases", [
-    ("Oracle prices", "ivm --lib -- oracle_schedule_ schedule_hash_binds_", (
+    ("Oracle prices", 'ivm --lib -- oracle_schedule_ schedule_hash_binds_ "${cases[@]}"', (
         "gas::tests::schedule_hash_binds_domain_version_opcode_order_and_costs",
         "gas::tests::schedule_hash_binds_every_named_host_formula_parameter_and_order",
         "gas::tests::schedule_hash_binds_the_complete_live_ledger_query_formula",
@@ -218,6 +225,12 @@ def test_formal_ci_tracks_oracle_and_proof_inputs():
         "gas::tests::oracle_schedule_rejects_registry_without_native_prices",
         "core_host::tests::oracle_schedule_json_reservation_and_debit_include_the_prepared_option_size",
         "value_utilities::tests::oracle_schedule_utility_bounds_match_the_prepared_inputs",
+        "host::tests::oracle_schedule_abort_quote_enforces_the_prepared_descriptor_cap",
+        "host::tests::execution_summary_and_merkle_quotes_match_actual_costs",
+        "value_record::materialize_tests::funded_arguments_install_once_without_public_input_transport_or_record_decode",
+        "value_record::materialize_tests::funded_return_transfer_uses_explicit_escrow_and_preserves_call_descriptors",
+        "value_record::materialize_tests::empty_captured_root_is_metered_and_selection_invalidates_preparation",
+        "value_record::materialize_tests::funded_return_copy_retries_original_record_after_pool_shrink_and_guest_capacity_failure",
     )),
     ("Oracle schedule golden", "ivm --test ivm_group_03 -- gas_schedule_hash:: --show-output", (
         "gas_schedule_hash::candidate_metering_cannot_replace_a_live_schedule",

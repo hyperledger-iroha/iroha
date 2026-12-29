@@ -2,6 +2,8 @@
 pub mod account_reads;
 #[cfg(feature = "bls")]
 pub mod draw;
+pub mod economic_authority;
+pub mod economic_participation;
 pub mod manifest;
 pub mod parliament;
 pub mod parliament_anonymous;

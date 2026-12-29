@@ -182,9 +182,9 @@ def render_svg(lines: list[str], cols: int) -> bytes:
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}">',
-        '  <rect width="100%" height="100%" fill="#050912" rx="6"/>',
+        '  <rect width="100%" height="100%" fill="#070412" rx="6"/>',
         '  <g font-family="Menlo,Consolas,monospace" font-size="13" '
-        'fill="#dde6ef" xml:space="preserve">',
+        'fill="#d8ecff" xml:space="preserve">',
     ]
     for row, line in enumerate(lines):
         if line:

@@ -253,11 +253,12 @@ ci/check_mochi.sh
 ### Measuring Quickstart
 
 Use matching optimized binaries for the desktop, supervisor and validators.
-Fresh Quickstart stages genesis, runs a daemon configuration check, then starts
-four validators in parallel. Each of those six processes constructs the release
-catalog once. Unoptimized builds and concurrent compiler jobs can dominate this
-work. A stopped network already has its signed genesis, so restarting it measures
-a different path.
+On a fresh global Quickstart, the daemon builds its release catalog while Kagami
+prepares genesis. The daemon waits for Kagami to publish and validate the
+generation before reading its configuration. The check must report Ready before
+the four validators start in parallel. Each of these six processes constructs
+its own catalog. A stopped network already has its signed genesis, so restarting
+it measures a different path.
 
 ```sh
 cargo build --locked --release -p mochi-ui --features mochi-ui/gui --bin mochi \
@@ -271,10 +272,27 @@ The test uses a new private project, the normal desktop deadline and the genuine
 Quickstart action. `MOCHI_DESKTOP` reports workspace opening separately, then
 elapsed time since the click for Ready, ledger observation and agreement on the
 post-genesis block. `MOCHI_STAGE` gives individual phase durations from the
-foreground and worker logs. The test checks funding, times a separate restart
-of that exact network, then verifies authenticated shutdown with zero validators.
-Use a separate test process for each cold sample. This
-diagnostic is independent of the [installed bundle latency campaign](../specs/mochi_bundle.md#diagnostic-latency-samples).
+foreground and worker logs. `daemon_preflight_spawned` marks the early launch.
+`daemon_preflight` measures the remaining wait after generation validation.
+The test checks funding, times a separate restart of that exact network, then
+verifies authenticated shutdown with zero validators.
+
+To run 20 consecutive fresh starts under load, build the binaries above and
+pass the executable path printed by Cargo's `--no-run` to the collector.
+Choose a worker count up to the machine's logical CPU count.
+
+```sh
+cargo test --locked --release -p mochi-ui --features gui --bin mochi --no-run
+python3.12 scripts/mochi_quickstart.py --test "$MOCHI_TEST_BINARY" \
+    --runtime target/release --out target/mochi-quickstart.csv --load-workers 8
+```
+
+Each sample gets a new process, private project, genesis and four validators.
+The collector uses the default deadline, records failures without retries and
+requires every click-to-Ready time to be strictly below 30 seconds. The CSV
+must be a new file. This headless test excludes window rendering and leaves
+OS file caches intact. It is independent of the
+[installed bundle latency campaign](../specs/mochi_bundle.md#diagnostic-latency-samples).
 
 The UI attachment regression uses a stopped generation to check selection and
 replacement. It does not launch validators or establish parent finality. To test

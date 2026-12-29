@@ -14,15 +14,12 @@ builders can stay aligned with the Rust data model.
 
 ## 1. Inputs & Evidence
 
-- The exporter source now enumerates **112**
-  `InstructionBox` entries with discriminants, schema hashes, enum layouts, and
-  Rust type names exported by `norito_codegen_exporter`
-  (`tools/norito_codegen_exporter/src/main.rs`). Each entry now carries a
-  schema-derived summary when rustdoc text is unavailable, eliminating the
-  earlier `TODO` placeholders. The tracked files under
-  `specs/sdk/android/generated/` still describe the previous 110-entry run;
-  rerun `make android-codegen-docs` from a settled Cargo workspace before
-  treating those generated references as current.
+- The exporter lists 79 instruction types in
+  [`for_each_instruction_type!`](../../../tools/norito_codegen_exporter/src/main.rs).
+  It resolves each discriminant through the default instruction registry,
+  then sorts the manifest by wire ID. The checked-in
+  [catalog](generated/manifest_catalog.md) and [metadata](generated/codegen_manifest_metadata.json)
+  also list 79 entries. Matching counts alone do not establish parity.
 - `target-codex/android_codegen/builder_index.json` lists the generated Kotlin /
   Java builders plus package names, feature gates, and stability annotations
   consumed by `scripts/android_codegen_docs.py` (and surfaced in
@@ -43,37 +40,15 @@ builders can stay aligned with the Rust data model.
 
 ## 2. Instruction Coverage Snapshot
 
-- The current 111-discriminant exporter set spans 18 generator families sourced from
-  `crates/iroha_data_model/src/isi/`, and every discriminant has a builder
-  entry. The four boxed helpers use the short wire IDs `iroha.grant`,
-  `iroha.revoke`, `iroha.set_key_value`, and `iroha.remove_key_value` while
-  mapping to their fully qualified Rust types.
-- An earlier 110-discriminant run has one Norito example per entry. The new
-  `ReportKaigiRelayHealth`, `UnregisterKaigiRelay`, `AttestRuntimeSupportV1` and
-  `ContainRuntimeV1` entries still need the canonical generator rerun before
-  fixture generation is complete. Android then needs to bundle the examples into
-  a signed manifest per release (see §4).
-
-| Module | Count | Example discriminants |
-|---|---:|---|
-| `transparent` | 23 | iroha.custom, iroha.execute_trigger |
-| `register` | 16 | iroha.register, iroha.unregister |
-| `zk` | 7 | CancelConfidentialPolicyTransition, CreateElection |
-| `sorafs` | 15 | ApprovePinManifest, BindManifestAlias |
-| `governance` | 6 | CastPlainBallot, ProposeDeployContract |
-| `kaigi` | 9 | CreateKaigi, UnregisterKaigiRelay |
-| `ministry` | 1 | SubmitAgendaProposal |
-| `mint_burn` | 6 | iroha.burn, iroha.mint |
-| `transfer` | 6 | iroha.transfer, iroha.transfer_batch |
-| `smart_contract_code` | 8 | ActivateContractInstance, UploadSmartContractCodeChunk |
-| `repo` | 3 | iroha.repo.initiate, iroha.repo.reverse |
-| `runtime_upgrade` | 2 | iroha.runtime.support.attest.v1, iroha.runtime.contain.v1 |
-| `settlement` | 3 | iroha.settlement.dvp, iroha.settlement.pvp |
-| `verifying_keys` | 2 | RegisterVerifyingKey, UpdateVerifyingKey |
-| `GrantBox` | 1 | iroha.grant |
-| `RemoveKeyValueBox` | 1 | iroha.remove_key_value |
-| `RevokeBox` | 1 | iroha.revoke |
-| `SetKeyValueBox` | 1 | iroha.set_key_value |
+The Android projection counts each boxed instruction once. The two runtime
+upgrade entries are `ContainRuntimeV1` and `AttestRuntimeSupportV1`. A governed
+change set activates through protocol state. No separate activation
+instruction is exported. The test
+`runtime_upgrade_projection_has_exactly_the_governed_wire_ids` checks the
+complete upgrade subset against the registered Rust types and wire IDs.
+The [catalog](generated/manifest_catalog.md) lists the other entries and
+their schema hashes. Compare the complete regenerated trees and both
+summaries before signing an Android distribution.
 
 The first-release Android projection intentionally omits the generic shield,
 shielded-transfer, and unshield discriminants. The KAGEMUSHA V1
@@ -221,8 +196,9 @@ artifacts are not generic transaction builders.
 5. **Recorded metadata.** `specs/sdk/android/generated/codegen_manifest_metadata.json`
    now stores the blessed SHA-256 digests and entry counts for the instruction
    manifest and builder index. The helper `scripts/check_android_codegen_parity.py`
-   ingests those values and emits a parity summary (see `make android-codegen-verify`),
-   failing the build when regenerated manifests drift from the recorded hashes.
+   requires both digests and both integer counts. Missing or null fields,
+   duplicate JSON keys, Boolean or fractional counts and changed digests
+   fail verification. The replay compares the complete logical summaries.
 
 ## 5. Next Steps & Owners
 

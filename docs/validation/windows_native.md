@@ -475,10 +475,13 @@ tests passed. The five-target supply chain check requires three packaged
 programs to pass the Windows smoke test and five on each Unix target.
 All 47 combined manifest and supply chain tests passed under WSL.
 
-The December 27 x64 MSVC packages use clean commit
-`79d83ab0892f504f2f754b94cda049266b5d9251` on NTFS with LF line endings
-and real symlinks. Cargo.lock has SHA-256
-`5fe44d784470a3920f0a1b29700b041d843c416b51512d8dfdd5f8756a0a6b74`.
+The December 29 x64 MSVC packages use commit
+`bac4646150e8d93d9db927c7de160672b644e0d0` on NTFS with LF line endings
+and real symlinks, plus the four-file candidate patch with SHA-256
+`ffe18851e3b15e0c877e1f52cc520b27b7eaa8aa60b2a6caae2ba68e63055156`.
+The patch covers private share publication, independent private copies of
+lane archives and the Kaigi close record and its test. Cargo.lock has SHA-256
+`7eab97cbefaff4ac87113d51dccc564c1c891c73ced52356467e3277896c2bdf`.
 The three CLI builds used separate locked Cargo invocations matching the
 [release job](../../.github/workflows/sorafs-cli-release.yml).
 Hash-verified copies of `iroha`, `iroha3d`, `kagami`, `sorafs_cli` and
@@ -495,16 +498,16 @@ SoraFS package executables passed the clean extraction smoke test.
 
 | Unsigned MSVC package | Archive SHA-256 |
 | --- | --- |
-| Iroha CLI | `77a1037ca3f123b0cb4675b121b355e731acdd4d1308ff38b789157ae71da301` |
-| SoraFS CLI | `65258795c43cc96ee842ecb1b2b85231433350232cfa9530ebcb9f64e0eefe9a` |
+| Iroha CLI | `4dced3c90868e517656ecca7f3226c0c592bb293325105d7a389ba9e64190cf8` |
+| SoraFS CLI | `b4cf58cb59acfbeb1be05a75c2739c9de54fe3009a4f1180eadead51391712cf` |
 
 Every packaged executable matched its build output. The local
-`dist/windows-79d83ab0-qualification/` directory contains the source identity,
-build commands, executable inventory and a Python verifier. The authenticated
+`dist/windows-bac46461-qualification/` directory contains the source identity,
+candidate patch, build commands, executable inventory and a Python verifier. The authenticated
 release still requires independently trusted tools and a signed aggregate
 manifest.
 
-The staged SoraFS CLI packed the 44,704,749-byte Iroha archive into a CAR
+The staged SoraFS CLI packed the 44,837,287-byte Iroha archive into a CAR
 and built its manifest with an explicit pin retention epoch. Fetch
 refused a local provider without an advert.
 With implicit provider metadata explicitly enabled for this offline check,
@@ -515,10 +518,11 @@ SORA CARS website distribution still needs its own package check.
 The Windows release readers check reparse points and retain native
 file identity through validation. Version checks covered 13 packages
 and automation checks covered three workflows. The combined Windows
-selection passed 737 cases and 107 subtests. The 12 skips cover one
+selection passed 739 cases and 107 subtests. The 12 skips cover one
 Unix FIFO case and 11 physical JavaScript tree checks that require POSIX
 directory descriptors. Windows verifies refusal before opening the tree
-and checks member bounds independently. All 93 JavaScript qualification
+and checks member bounds independently. The installed JavaScript tree
+and parent input suites passed all 156 checks in WSL. All 93 JavaScript qualification
 source tests passed under WSL, including the physical checks. The Linux
 packager passed 33 cases on the native WSL filesystem.
 
@@ -614,6 +618,16 @@ The rebuilt daemon passed the paid merge, stopped-lane isolation, recovery,
 all-peer restart and fresh paid work checks. Only one of 83 observed builds
 of height 4 finished within 200 ms under concurrent load. The passing run
 does not establish sustained throughput.
+
+On `19401ba1a7`, the full MSVC workspace command with the
+[release workflow](../../.github/workflows/workspace_release.yml) feature
+set exited 101 before any test ran. After correcting the economics fixture
+import and the required `Copy` implementations, Core still lacks the
+`producer_finance` module root and the execution handler for
+`ExecuteEconomicOperationV1`. The native Lean build completed all 1,141
+jobs. The catalog covers 474 of 475 instructions. The economics operation
+has no entry, five Parliament handlers need model review and the report
+is stale. The earlier packages do not qualify this source.
 
 The full `cargo test --locked --workspace --no-fail-fast` run on MSVC
 Rust 1.99.1 with `c8466f0406` and test patch `b18da221402c` exited 101.

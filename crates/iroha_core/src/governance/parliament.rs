@@ -473,7 +473,7 @@ pub(super) const SCCP_ROUTE_GOVERNANCE_REQUIRED_BODIES_V1: &[ParliamentBody] = &
     ParliamentBody::PolicyJury,
 ];
 
-const VALIDATION_FEE_REQUIRED_BODIES_V1: &[ParliamentBody] = &[
+const MONETARY_REQUIRED_BODIES_V1: &[ParliamentBody] = &[
     ParliamentBody::RulesCommittee,
     ParliamentBody::AgendaCouncil,
     ParliamentBody::InterestPanel,
@@ -499,9 +499,9 @@ pub(crate) fn parliament_attempt_policy_v1(
         | ProposalKind::ContractLifecycleGovernance(_)
         | ProposalKind::ContractEmergencyHold(_) => CONTRACT_LIFECYCLE_REQUIRED_BODIES_V1,
         ProposalKind::SccpRouteGovernance(_) => SCCP_ROUTE_GOVERNANCE_REQUIRED_BODIES_V1,
-        ProposalKind::ValidationFeePolicy(_) | ProposalKind::ValidationFeePayoutLifecycle(_) => {
-            VALIDATION_FEE_REQUIRED_BODIES_V1
-        }
+        ProposalKind::ValidationFeePolicy(_)
+        | ProposalKind::ValidationFeePayoutLifecycle(_)
+        | ProposalKind::EconomicMandate(_) => MONETARY_REQUIRED_BODIES_V1,
         ProposalKind::RuntimeUpgrade(_)
         | ProposalKind::MusubiRegistryGovernance(_)
         | ProposalKind::SorafsProviderGovernance(_)

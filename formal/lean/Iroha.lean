@@ -386,6 +386,7 @@ import Iroha.Isi.Governance.Citizens
 import Iroha.Isi.Governance.Closed
 import Iroha.Isi.Governance.Common
 import Iroha.Isi.Governance.ContractProposals
+import Iroha.Isi.Governance.Economic
 import Iroha.Isi.Governance.FeeProposals
 import Iroha.Isi.Governance.Findings
 import Iroha.Isi.Governance.HoldProposals
@@ -980,6 +981,7 @@ import Iroha.Isi.Witness.BondBase
 import Iroha.Isi.Witness.BondFull
 import Iroha.Isi.Witness.CustodyRepoFx
 import Iroha.Isi.Witness.Defi
+import Iroha.Isi.Witness.Economic
 import Iroha.Isi.Witness.EscrowBase
 import Iroha.Isi.Witness.EscrowNative
 import Iroha.Isi.Witness.EscrowProgress

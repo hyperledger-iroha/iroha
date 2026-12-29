@@ -2,6 +2,8 @@
 //!
 //! Live sessions use `run::granted` and receive-credit framing. Superseded batching
 //! helpers are retained only as unit-test fixtures for their regression coverage.
+mod partition;
+use partition::{Charge, Partition};
 pub(crate) mod post_admission;
 #[cfg(feature = "quic")]
 mod quic_datagram;
@@ -2523,6 +2525,18 @@ enum PeerMessageRetention {
     Source(InboundFrameRetention),
     Dispatch(DispatchRetention),
 }
+/// A queued post owns one reservation. Only test mailboxes can supply a
+/// plain byte lease in place of the authenticated peer's semantic charge.
+#[derive(Debug)]
+enum OutboundPostLease {
+    Granted {
+        _lease: post_admission::Lease,
+    },
+    #[cfg(test)]
+    Synthetic {
+        _lease: SharedByteLease,
+    },
+}
 /// Ownership that follows one admitted post through the complete stream-write
 /// pipeline.
 ///
@@ -2538,26 +2552,24 @@ enum PeerMessageRetention {
 /// deduplicate authenticated message identities.
 #[derive(Debug)]
 struct OutboundPostOwnership {
-    _byte_lease: Option<SharedByteLease>,
-    _semantic_lease: Option<post_admission::Lease>,
+    _lease: OutboundPostLease,
     flush_ack: Option<oneshot::Sender<()>>,
     /// Declared last: it wakes the network actor only after the byte leases
     /// are released and the acknowledgement is sent or abandoned.
     flush_notice: Option<crate::network::WriterFlushNotice>,
 }
 impl OutboundPostOwnership {
+    #[cfg(test)]
     fn new(byte_lease: SharedByteLease, flush_ack: Option<oneshot::Sender<()>>) -> Self {
         Self {
-            _byte_lease: Some(byte_lease),
-            _semantic_lease: None,
+            _lease: OutboundPostLease::Synthetic { _lease: byte_lease },
             flush_ack,
             flush_notice: None,
         }
     }
     fn granted(lease: post_admission::Lease) -> Self {
         Self {
-            _byte_lease: None,
-            _semantic_lease: Some(lease),
+            _lease: OutboundPostLease::Granted { _lease: lease },
             flush_ack: None,
             flush_notice: None,
         }
@@ -2575,19 +2587,15 @@ impl OutboundPostOwnership {
         }
     }
 }
-impl From<SharedByteLease> for OutboundPostOwnership {
-    fn from(byte_lease: SharedByteLease) -> Self {
-        Self::new(byte_lease, None)
-    }
-}
 /// The post queue charges the outer Data envelope, while the credit record
 /// carries the nested Norito frame. Both sizes come from the same count.
 struct DataMessageLengths {
     post: usize,
     payload_frame: usize,
 }
+/// The queue hands off the complete post by value, including on refusal.
 struct RetainedPost<T> {
-    message: Option<T>,
+    message: T,
     payload_frame_len: usize,
     ownership: OutboundPostOwnership,
 }
@@ -2601,22 +2609,12 @@ impl<T> RetainedPost<T> {
             payload_frame_len: run::checked_data_message_lengths(&message)
                 .expect("count synthetic outbound post")
                 .payload_frame,
-            message: Some(message),
+            message,
             ownership,
         }
     }
     fn into_parts(self) -> (T, OutboundPostOwnership) {
-        let Self {
-            mut message,
-            ownership,
-            ..
-        } = self;
-        (
-            message
-                .take()
-                .expect("retained post must be consumed exactly once"),
-            ownership,
-        )
+        (self.message, self.ownership)
     }
     #[cfg(test)]
     fn into_inner(self) -> T {
@@ -3705,7 +3703,7 @@ pub mod handles {
             ownership.flush_ack = flush_ack;
             ownership.flush_notice = notice;
             let retained = RetainedPost {
-                message: Some(msg),
+                message: msg,
                 payload_frame_len: lengths.payload_frame,
                 ownership,
             };

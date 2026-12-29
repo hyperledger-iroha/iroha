@@ -548,7 +548,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(Sha256::digest(compiled.as_bytes())),
-            "f1828d3b6eb1b4952c909cb3e5ffee36e8b87779266e033a56347a45f4d69adc",
+            "d83ac14a541a0c2a22a312eb9053d6d4c168bfe2acb583a886b8304dd5c74d50",
             "first-release instruction inventory changed"
         );
     }
@@ -653,6 +653,7 @@ mod tests {
         "iroha.game_partition.reserve_import.v1",
         "iroha.game_partition.seed.v1",
         crate::isi::citizen_referendum::CreateCitizenReferendumV1::WIRE_ID,
+        crate::isi::producer_finance::ExecuteEconomicOperationV1::WIRE_ID,
         crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1::WIRE_ID,
         crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID,
         crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1::WIRE_ID,

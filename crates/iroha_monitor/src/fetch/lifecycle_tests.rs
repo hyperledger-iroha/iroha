@@ -7,6 +7,34 @@ use tokio::{
     sync::oneshot,
 };
 
+// Long-running HTTP servers need cancellation. A panic always fails the test,
+// even if the server stopped before we could request cancellation.
+async fn finish_server(server: JoinHandle<()>, cancel: bool) {
+    if cancel {
+        server.abort();
+    }
+    if let Err(error) = server.await {
+        if error.is_panic() {
+            std::panic::resume_unwind(error.into_panic());
+        }
+        assert!(
+            cancel && error.is_cancelled(),
+            "unexpected server exit: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn server_join_preserves_the_original_panic_payload() {
+    let server = tokio::spawn(async {
+        std::panic::resume_unwind(Box::new(42_u32));
+    });
+    let error = tokio::spawn(finish_server(server, false))
+        .await
+        .unwrap_err();
+    assert_eq!(error.into_panic().downcast_ref::<u32>(), Some(&42));
+}
+
 async fn request_headers(stream: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {
@@ -62,7 +90,7 @@ async fn polls_status_and_metrics_concurrently() {
         update.snapshot.notices[0].kind,
         NoticeKind::SmHelpersAdvertised
     );
-    server.await.unwrap();
+    finish_server(server, false).await;
 }
 
 #[tokio::test]
@@ -106,7 +134,7 @@ async fn dropping_fetcher_cancels_status_metrics_and_consensus_requests() {
         .unwrap()
         .unwrap();
     drop(fetcher);
-    server.await.unwrap();
+    finish_server(server, false).await;
 }
 
 #[tokio::test]
@@ -165,7 +193,7 @@ async fn http_failures_keep_endpoint_specific_notice_kinds() {
         );
         assert!(result.snapshot.status.is_none());
         assert_eq!(result.snapshot.metrics, MetricsSnapshot::default());
-        server.await.unwrap();
+        finish_server(server, false).await;
     }
 }
 
@@ -235,7 +263,7 @@ async fn optional_metrics_restrictions_are_distinct_from_service_failures() {
         let notice = snapshot.primary_notice().unwrap();
         assert_eq!(notice.kind, kind);
         assert_eq!(notice.level, level);
-        server.abort();
+        finish_server(server, true).await;
     }
 }
 
@@ -306,7 +334,7 @@ async fn status_retries_only_one_explicitly_busy_snapshot() {
             assert_eq!(notice.kind, NoticeKind::StatusUnavailable);
             assert_eq!(notice.message.contains(BUSY), classified);
         }
-        server.abort();
+        finish_server(server, true).await;
     }
 }
 
@@ -334,8 +362,23 @@ async fn empty_partial_or_scalar_uptime_status_is_invalid_not_offline() {
         let notice = fetch_status(&client, &url).await.unwrap_err();
         assert_eq!(notice.kind, NoticeKind::StatusParseFailed);
         assert_eq!(notice.level, NoticeLevel::Warning);
-        server.await.unwrap();
+        finish_server(server, false).await;
     }
+}
+
+#[tokio::test]
+async fn closed_listener_reports_a_connection_failure_without_repeating_the_url() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/status", listener.local_addr().unwrap());
+    drop(listener);
+    let notice = fetch_status(&PollingClient::new().unwrap(), &url)
+        .await
+        .unwrap_err();
+    assert_eq!(notice.kind, NoticeKind::StatusFetchFailed);
+    assert_eq!(
+        notice.message,
+        format!("GET {url} failed: connection failed")
+    );
 }
 
 #[tokio::test]
@@ -352,7 +395,68 @@ async fn transport_failure_is_distinct_from_an_http_error_response() {
         .unwrap_err();
     assert_eq!(notice.kind, NoticeKind::StatusFetchFailed);
     assert_eq!(notice.level, NoticeLevel::Critical);
-    server.await.unwrap();
+    finish_server(server, false).await;
+}
+
+#[tokio::test]
+async fn an_interrupted_body_on_any_route_still_establishes_reachability() {
+    for route in [
+        "/status",
+        "/metrics",
+        "/v1/sumeragi/status",
+        "/v1/sumeragi/lanes",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = request_headers(&mut stream).await;
+                if request.split_whitespace().nth(1) == Some(route) {
+                    // The last working endpoint returns headers and starts
+                    // its body. The other requests end before headers arrive.
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let op = crate::operator::tests::fixture();
+        let mut fetcher =
+            PeerFetcher::new(vec![endpoint], Duration::from_secs(60), Some(op)).unwrap();
+        let update = tokio::time::timeout(Duration::from_secs(5), fetcher.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        finish_server(server, false).await;
+        let sample = update.snapshot;
+        assert!(sample.received_response(), "{route}: {sample:?}");
+        assert!(sample.status.is_none());
+        assert!(sample.details.global.is_none() && sample.details.lanes.is_none());
+        assert_eq!(sample.details.responded, route.starts_with("/v1/"));
+        assert_eq!(
+            sample.notices[0].kind,
+            if route == "/status" {
+                NoticeKind::StatusUnavailable
+            } else {
+                NoticeKind::StatusFetchFailed
+            }
+        );
+        assert_eq!(
+            sample.notices[1].kind,
+            if route == "/metrics" {
+                NoticeKind::MetricsFetchFailed
+            } else {
+                NoticeKind::MetricsTransportFailed
+            }
+        );
+        for reason in [sample.details.global_error, sample.details.lanes_error] {
+            assert!(!reason.unwrap().contains("200 OK"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -394,7 +498,7 @@ async fn operator_headers_are_limited_to_direct_consensus_reads() {
         .await
         .unwrap()
         .unwrap();
-    server.await.unwrap();
+    finish_server(server, false).await;
     assert!(update.snapshot.details.signed_read_failed());
     assert!(update.snapshot.details.lanes.is_none());
     for error in [

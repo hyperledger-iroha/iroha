@@ -352,6 +352,7 @@ impl_direct_instruction_box!(
     crate::isi::kaigi_session::PruneKaigiV1,
 );
 impl_direct_instruction_box!(crate::isi::citizen_referendum::CreateCitizenReferendumV1);
+impl_direct_instruction_box!(crate::isi::producer_finance::ExecuteEconomicOperationV1);
 impl_direct_instruction_box!(
     crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
     crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1,
@@ -2512,6 +2513,8 @@ pub mod private_dataspace;
 pub mod private_settlement;
 /// Private swap and priced private-settlement carrier instructions.
 pub mod private_swap;
+/// Governed SORA Parliament economic operations.
+pub mod producer_finance;
 /// Generic RAM-LFE program-policy instructions.
 pub mod ram_lfe;
 /// Registration-related instructions (accounts, assets, domains, etc.).

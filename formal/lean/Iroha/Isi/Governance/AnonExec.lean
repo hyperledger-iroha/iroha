@@ -47,6 +47,9 @@ structure State where
   admits : Nat → Bool
   /-- Runtime proposer of the authenticated, activated network bootstrap plan. -/
   bootstrapProposer : Option AccountId := none
+  /-- Projections of economic_authority for the stored proposal and public record. -/
+  economicEligible : Nat → AccountId → Bool := fun _ _ => false
+  findingMatches : Attempt → Nat → Nat → Bool := fun _ _ _ => false
 
 structure Env where
   attemptId : (content sequence : Nat) → Nat
@@ -65,6 +68,7 @@ structure Request where
   operator : Option AccountId
   isRuntime : Bool
   isSccp : Bool
+  isEconomic : Bool
   jsonSafe : Bool
   risk : Nat
   pipeline : List Body
@@ -97,22 +101,25 @@ def newAttempt (env : Env) (r : Request) (seq : Nat) (s : State) : Attempt :=
   let current := (s.freeze r.pipeline).getD ⟨[], 0, 0, 0, 0, 0, 0, 0, 0, fun _ => false,
     fun _ => 0, fun _ => 0⟩
   { id := env.attemptId r.content seq, content := r.content, sequence := seq, operator := r.operator,
-    isRuntime := r.isRuntime, risk := r.risk, riskLocked := false, stage := 0, status := .active,
+    isRuntime := r.isRuntime, isEconomic := r.isEconomic,
+    risk := r.risk, riskLocked := false, stage := 0, status := .active,
     policy := lineagePolicy current prior,
     redrawsBefore := (prior.map Attempt.redraws).getD 0, createdAt := s.now,
     started := none, early := none, generations := [], bodies := [],
     proposalBytes := env.proposalBytes r.content }
 
-/-- `create_attempt`. -/
-def createChecks (env : Env) (r : Request) (seq : Nat) (s : State) : List (Bool × Err) :=
+/-- `create_attempt`. Only the dedicated economic handler supplies the economic effect owner. -/
+def createChecks (env : Env) (r : Request) (seq : Nat) (s : State)
+    (economicOwner : Bool := false) : List (Bool × Err) :=
   let id := env.attemptId r.content seq
   let p := previous env s r.content seq
   let f := s.freeze r.pipeline
   let a := newAttempt env r seq s
   -- The qualified binding ballot is unavailable, including for retries.
-  [(!r.isSccp, .policy), (r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
+  [(r.isEconomic == economicOwner, .policy), (!r.isSccp, .policy),
+   (r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
    (seq == 0 || p.isSome, .notFound), (p.all (fun a => retryable a.status), .policy),
-   (!s.production || r.isRuntime || r.isSccp, .policy),
+   (!s.production || r.isRuntime || r.isSccp || economicOwner, .policy),
    (s.limit.isSome, .policy), (s.limit.all (fun k => decide (s.due.length < k)), .policy),
    (f.isSome, .policy), (env.head r.content, .policy), (id != 0 && r.content != 0, .malformed),
    (f.all (fun f => decide (seq ≤ f.maxAttempts)), .policy),

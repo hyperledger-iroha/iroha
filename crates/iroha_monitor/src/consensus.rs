@@ -5,7 +5,10 @@ use iroha_data_model::{
     sumeragi_lanes::SumeragiLaneStatus,
 };
 use iroha_model_base::topology::is_valid_committee_size;
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Details {
@@ -48,14 +51,18 @@ pub(crate) struct Lane {
     pub merged_at: u64,
     pub rescued: u64,
     pub instance: Option<Round>,
-    /// Local observation while the lane driver starts after activation.
+    /// Local observation while the lane driver starts after activation or reconnection.
     pub starting: bool,
 }
 
 impl Lane {
     pub fn incarnation_prefix(&self) -> String {
-        let [a, b, c, d, e, f, ..] = self.incarnation;
-        format!("{a:02x}{b:02x}{c:02x}{d:02x}{e:02x}{f:02x}…")
+        let mut prefix = String::with_capacity(12 + '…'.len_utf8());
+        for byte in &self.incarnation[..6] {
+            write!(&mut prefix, "{byte:02x}").expect("write to String");
+        }
+        prefix.push('…');
+        prefix
     }
 
     /// The runner starts a member or observer at the global *applied* height.
@@ -107,7 +114,6 @@ pub(crate) struct Round {
 
 impl From<SumeragiStatus> for Round {
     fn from(s: SumeragiStatus) -> Self {
-        use std::fmt::Write as _;
         let mut instance = format!("{}:", s.config_fingerprint);
         for byte in s.instance {
             write!(&mut instance, "{byte:02x}").expect("write to String");
@@ -175,9 +181,7 @@ async fn observe<T: norito::json::JsonDeserialize>(
     let response = client
         .get_json(&url, body_limit, STATUS_HTTP_TIMEOUT, headers)
         .await;
-    *responded = response
-        .as_ref()
-        .map_or_else(|e| e.http_status().is_some(), |_| true);
+    *responded = response.as_ref().map_or_else(|e| e.responded, |_| true);
     let response = response.map_err(|err| match err.http_status() {
         Some(code @ (reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED))
             if operator.is_none() =>
@@ -291,40 +295,118 @@ pub(crate) fn committee_size(raw: &str) -> Result<usize, String> {
         .ok_or_else(|| "expected a committee of 4, 7, 10, …, 31 validators".into())
 }
 
-/// Compare only unique, eligible signers reporting the same instance and round.
-/// The tool never infers a committee from transport peers or from the attach list.
+/// Same-round observations are neither votes nor a certificate.
+pub(crate) struct SignerReport {
+    pub text: String,
+    /// Short form for terminals without space for the full comparison.
+    pub warning: Option<&'static str>,
+}
+
+/// Count distinct eligible keys once per instance and again for this exact
+/// round. A split across views is different from observing too few keys.
 pub(crate) fn quorum<'a>(
     reference: &Round,
     rounds: impl Iterator<Item = &'a Round>,
     size: Option<usize>,
-) -> String {
-    let signers = rounds
-        .filter(|round| {
-            round.instance == reference.instance
-                && round.height == reference.height
-                && round.view == reference.view
-                && round.leader == reference.leader
-                && !round.abstaining
-                && !round.awaiting
-                && !round.unanchored
-                && round.halted.is_none()
-        })
-        .filter_map(|round| round.signer.as_deref())
-        .collect::<BTreeSet<_>>()
-        .len();
-    match size {
-        Some(n) if signers > n => format!("{signers} signers exceed expected {n}"),
+) -> SignerReport {
+    let mut eligible = BTreeSet::new();
+    let mut matching = BTreeSet::new();
+    let mut leader = reference.leader.as_deref();
+    for round in rounds.filter(|r| r.instance == reference.instance) {
+        let same_round = round.height == reference.height && round.view == reference.view;
+        if same_round && let Some(key) = round.leader.as_deref() {
+            if leader.is_some_and(|other| other != key) {
+                return SignerReport {
+                    text: "conflicting leaders".into(),
+                    warning: Some("Leader conflict"),
+                };
+            }
+            leader = Some(key);
+        }
+        if !round.abstaining
+            && !round.awaiting
+            && !round.unanchored
+            && round.halted.is_none()
+            && let Some(key) = round.signer.as_deref()
+        {
+            eligible.insert(key);
+            if same_round && round.leader == reference.leader {
+                matching.insert(key);
+            }
+        }
+    }
+    let signers = matching.len();
+    let noun = if signers == 1 { "signer" } else { "signers" };
+    let (text, warning) = match size.filter(|&n| is_valid_committee_size(n)) {
+        Some(n) if eligible.len() > n => (
+            format!("{} signers exceed expected {n}", eligible.len()),
+            Some("Excess signers"),
+        ),
         Some(n) => {
             let q = n - (n - 1) / 3;
-            format!("{signers} signers observed / {q} needed")
+            let detail = if eligible.len() < q {
+                " · below threshold"
+            } else if signers < q {
+                " · rounds differ"
+            } else {
+                ""
+            };
+            (
+                format!("{signers} {noun} observed / {q} needed{detail}"),
+                (eligible.len() < q).then_some("Below threshold"),
+            )
         }
-        None => format!("{signers} signers observed / threshold unknown"),
+        None => (
+            format!("{signers} {noun} observed / threshold unknown"),
+            None,
+        ),
+    };
+    SignerReport { text, warning }
+}
+
+/// Index fresh reports once per frame. A recreated lane cannot inherit
+/// observations from the previous committee at that lane number.
+#[derive(Default)]
+pub(crate) struct LaneRounds<'a> {
+    by_incarnation: BTreeMap<[u8; 32], Vec<&'a Lane>>,
+}
+
+impl<'a> LaneRounds<'a> {
+    pub fn record(&mut self, lane: &'a Lane) {
+        if lane.instance.is_some() {
+            self.by_incarnation
+                .entry(lane.incarnation)
+                .or_default()
+                .push(lane);
+        }
+    }
+
+    pub fn compare(&self, lane: &Lane) -> Option<SignerReport> {
+        let reference = lane.instance.as_ref()?;
+        let peers = self.by_incarnation.get(&lane.incarnation)?;
+        let rounds = peers
+            .iter()
+            .filter(|peer| {
+                peer.dataspace == lane.dataspace
+                    && peer.lane == lane.lane
+                    && peer.committee_size == lane.committee_size
+            })
+            .filter_map(|peer| peer.instance.as_ref());
+        Some(quorum(reference, rounds, Some(lane.committee_size)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incarnation_prefix_keeps_six_zero_padded_bytes_in_order() {
+        let mut lane = Lane::default();
+        lane.incarnation[..7].copy_from_slice(&[0, 1, 15, 16, 171, 255, 42]);
+        assert_eq!(lane.incarnation_prefix(), "00010f10abff…");
+    }
+
     #[test]
     fn counts_distinct_eligible_signers_in_the_same_round() {
         assert_eq!(committee_size("4"), Ok(4));
@@ -338,11 +420,58 @@ mod tests {
         let mut halted = demo(4, 4, &status).global.unwrap();
         halted.halted = Some("DriverAnomaly".into());
         let peers = [&first, &first, &second, &other, &halted];
-        assert_eq!(
-            quorum(&first, peers.into_iter(), Some(4)),
-            "2 signers observed / 3 needed"
+        let split = quorum(&first, peers.into_iter(), Some(4));
+        assert_eq!(split.text, "2 signers observed / 3 needed · rounds differ");
+        assert!(split.warning.is_none());
+        assert!(
+            quorum(&first, peers.into_iter(), None)
+                .text
+                .contains("threshold unknown")
         );
-        assert!(quorum(&first, peers.into_iter(), None).contains("threshold unknown"));
+        let short = quorum(
+            &first,
+            [&first, &first, &second, &halted].into_iter(),
+            Some(4),
+        );
+        assert_eq!(
+            short.text,
+            "2 signers observed / 3 needed · below threshold"
+        );
+        assert_eq!(short.warning, Some("Below threshold"));
+    }
+
+    #[test]
+    fn lane_signers_are_scoped_to_the_incarnation_and_its_own_committee() {
+        let lane = |index| {
+            demo(index, 7, &StatusPayload::default())
+                .lanes
+                .unwrap()
+                .remove(0)
+        };
+        let first = lane(1);
+        let second = lane(2);
+        let mut others = (3..=10).map(lane).collect::<Vec<_>>();
+        others[0].incarnation = [1; 32];
+        others[1].dataspace += 1;
+        others[2].lane += 1;
+        others[3].committee_size = 4;
+        others[4].instance.as_mut().unwrap().instance = "other".into();
+        others[5].instance.as_mut().unwrap().unanchored = true;
+        others[6].instance.as_mut().unwrap().abstaining = true;
+        others[7].instance.as_mut().unwrap().awaiting = true;
+        let mut rounds = LaneRounds::default();
+        for record in [&first, &second, &second].into_iter().chain(&others) {
+            rounds.record(record);
+        }
+        let observation = rounds.compare(&first).unwrap();
+        assert_eq!(
+            observation.text,
+            "2 signers observed / 5 needed · below threshold"
+        );
+        assert_eq!(observation.warning, Some("Below threshold"));
+        let mut pending = lane(11);
+        pending.instance = None;
+        assert!(rounds.compare(&pending).is_none());
     }
 
     #[tokio::test]

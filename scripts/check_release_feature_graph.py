@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "215561a070061e521bde055471320315ccf457c2feea757a0c103ed80a38cc7a"
+    "1a0ad3a573f12e538268db9e29cf82e8daa74c0bfa44bb50ccb0686d6e23ce05"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -467,6 +467,8 @@ def trusted_release_surface_paths(repo: Path) -> tuple[Path, ...]:
             ":(top,glob)crates/kotodama_verify/**",
             ":(top,literal)formal/lean/Kotodama.lean",
             ":(top,glob)formal/lean/Kotodama/**",
+            # The Oracle replay executable emits the Lean side of the price comparison.
+            ":(top,glob)formal/lean/tools/Kotodama*.lean",
             ":(top,literal)formal/lean/lakefile.toml",
             ":(top,literal)formal/lean/lake-manifest.json",
             ":(top,literal)formal/lean/lean-toolchain",
@@ -478,8 +480,50 @@ def trusted_release_surface_paths(repo: Path) -> tuple[Path, ...]:
             # External production dependencies and embedded acceptance inputs.
             ":(top,glob)experiments/kagemusha-spartan/src/**",
             ":(top,literal)experiments/kagemusha-spartan/fixtures/credential-source-vectors.txt",
-            ":(top,literal)examples/hello/hello.ko",
-            ":(top,literal)fixtures/kotodama/entrypoint_argument_record_v1.json",
+            # External files consumed by Kotodama qualification and by the
+            # repository artifact inventory, including Rust fixture modules.
+            ":(top,glob)crates/iroha/tests/fixtures/contract_code_readback/**",
+            ":(top,glob)integration_tests/fixtures/ivm/**",
+            ":(top,glob)configs/soranexus/nexus/**",
+            ":(top,literal)demo/authority_probe.ko",
+            ":(top,literal)demo/authority_probe.to",
+            ":(top,literal)demo/irohaswap.to",
+            ":(top,literal)demo/ivm_smoke.ko",
+            ":(top,literal)demo/ivm_smoke.to",
+            ":(top,literal)demo/prediction_market.ko",
+            ":(top,literal)demo/prediction_market.to",
+            ":(top,literal)demo/transfer.to",
+            ":(top,glob)examples/hello/**",
+            ":(top,glob)examples/map/**",
+            ":(top,glob)examples/nft/**",
+            ":(top,glob)examples/transfer/**",
+            ":(top,literal)fixtures/account/gost256a_public_key.hex",
+            ":(top,glob)fixtures/core/**",
+            ":(top,literal)fixtures/governance/anonymous_ballot_http_v1/attempt.nrt",
+            ":(top,glob)fixtures/iso20022/**",
+            ":(top,literal)fixtures/kagemusha/wallet_v1_vectors.json",
+            ":(top,glob)fixtures/kotodama/**",
+            ":(top,literal)fixtures/musubi/sdk_v1.json",
+            ":(top,literal)fixtures/numeric_v1_golden.json",
+            ":(top,glob)fixtures/poseidon/**",
+            ":(top,literal)fixtures/sccp/bls_consensus_rust_v1.json",
+            ":(top,literal)fixtures/soracloud/agent_apartment_manifest_v1.json",
+            ":(top,literal)fixtures/soracloud/sora_deployment_bundle_v1.json",
+            ":(top,literal)fixtures/sorafs_gateway/1.0.0/manifest_v1.to",
+            ":(top,literal)fixtures/sorafs_manifest/provider_admission/advert_v1.to",
+            ":(top,glob)fixtures/sumeragi/taira-adoption/**",
+            ":(top,literal)generatediso20022.md",
+            ":(top,literal)javascript/iroha_js/test/fixtures/current_rust_contract_artifact.json",
+            ":(top,glob)mochi/fixtures/proofs/**",
+            ":(top,literal)python/iroha_python/iroha_python_rs/src/scheduled_lifecycle_supported_pairs.rs",
+            ":(top,literal)specs/kotodama_examples.md",
+            ":(top,literal)specs/kotodama_grammar.md",
+            ":(top,literal)specs/runtime_baseline_catalog.json",
+            ":(top,literal)specs/runtime_baseline_storage_layouts.tsv",
+            ":(top,literal)specs/runtime_pq_genesis_storage_layouts.tsv",
+            ":(top,literal)specs/runtime_successor_storage_layouts.tsv",
+            ":(top,literal)specs/state_table_inventory.json",
+            ":(top,literal)tools/kotodama_linguist/grammar-repo/syntaxes/kotodama.tmLanguage.json",
             ":(top,literal)fixtures/sorafs_manifest/por/challenge_v1.to",
             ":(top,literal)fixtures/sorafs_manifest/por/proof_v1.to",
             ":(top,literal)fixtures/sorafs_manifest/provider_admission/envelope_v1.to",

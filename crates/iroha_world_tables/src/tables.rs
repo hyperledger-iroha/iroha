@@ -165,6 +165,7 @@ world_tables! {
         kaigi_deposits: (KaigiSeatKeyV1, KaigiDepositV1),
         citizen_referenda: (String, CitizenReferendumV1),
         citizen_referendum_proposers: (AccountId, String),
+        economic_records: (String, Vec<u8>),
         sccp_risk: (u64, iroha_data_model::sccp::risk::SccpRiskV1),
         sccp_release_at: (String, u64),
         priced_settlement_bundles: (PricedBundleIdV1, PricedBundleStateV1),

@@ -55,6 +55,8 @@ pub mod privacy;
 pub mod private_settlement;
 /// Swap-pool administration and priced private-settlement carrier execution.
 pub mod private_swap;
+/// Governed producer financing, civic and servicing operations.
+pub mod producer_finance;
 pub mod query;
 pub mod ram_lfe;
 pub mod repo;
@@ -487,6 +489,7 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::kaigi_session::FundKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
     dispatch_instruction::<iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
     dispatch_instruction::<iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
     dispatch_instruction::<iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     // The anonymous Parliament family records facts, intents and credentials; it moves no
     // asset. Core derives every authority its reducer needs (design §8.1).
