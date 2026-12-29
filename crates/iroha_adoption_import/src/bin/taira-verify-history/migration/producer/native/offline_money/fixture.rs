@@ -205,23 +205,23 @@ impl World {
 /// Two schemes as on Taira at 22,508: 52.12 of one asset and 1 of the other are open.
 pub(crate) fn open_world() -> (World, Place, Place) {
     let mut world = World::default();
-    let kina = world.register(1, 1, "Kina");
-    let shekel = world.register(2, 2, "DS");
-    world.load(kina, 1, 6_000);
-    world.load(kina, 1, 1);
-    world.load(kina, 2, 4_000);
-    world.unload(kina, 4_789);
-    world.load(shekel, 3, 100);
+    let alpha = world.register(1, 1, "Alpha");
+    let beta = world.register(2, 2, "Beta");
+    world.load(alpha, 1, 6_000);
+    world.load(alpha, 1, 1);
+    world.load(alpha, 2, 4_000);
+    world.unload(alpha, 4_789);
+    world.load(beta, 3, 100);
     world.reserve(1, 1, "52.12");
     world.reserve(2, 2, "1");
-    (world, kina, shekel)
+    (world, alpha, beta)
 }
 
 /// The same two schemes after every holder has withdrawn.
 pub(crate) fn settled_world() -> World {
-    let (mut world, kina, shekel) = open_world();
-    world.unload(kina, 5_212);
-    world.unload(shekel, 100);
+    let (mut world, alpha, beta) = open_world();
+    world.unload(alpha, 5_212);
+    world.unload(beta, 100);
     world.reserve(1, 1, "0");
     world.reserve(2, 2, "0");
     world
@@ -242,8 +242,8 @@ pub(crate) fn list(mut rows: Vec<Remainder>) -> Vec<Remainder> {
 
 /// The rows that accept exactly what is open in [`open_world`].
 pub(crate) fn exact() -> Vec<Remainder> {
-    let (_, kina, shekel) = open_world();
-    list(vec![remainder(kina, 5_212), remainder(shekel, 100)])
+    let (_, alpha, beta) = open_world();
+    list(vec![remainder(alpha, 5_212), remainder(beta, 100)])
 }
 
 /// The content of [`RECORD`] for these rows.

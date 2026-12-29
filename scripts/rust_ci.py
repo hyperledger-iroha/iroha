@@ -1048,26 +1048,30 @@ def commands_for_checks(
     package_args = (["--workspace"] if workspace else [
         argument for package in packages for argument in ("-p", package)
     ])
-    feature_args = []
+    diagnostics = []
     if any(check in ("clippy", "doc") for check in checks):
         inventory = workspace_check_features() if features_by_package is None else features_by_package
-        feature_args = _supported_feature_args(packages, inventory)
+        # Cargo unifies features even across different selected packages. Neither the
+        # Core cut source nor the offline runner that forwards it can share a build
+        # with a daemon, including one pulled in by a test dependency. Keep ordinary
+        # Core coverage and check each offline owner with its full matrix separately.
+        shared = dict(inventory)
+        if workspace or len(packages) > 1:
+            for owner, feature in (
+                ("iroha_core", "taira-cut"),
+                ("iroha_adoption_import", "cut-run"),
+            ):
+                if owner in packages and feature in inventory.get(owner, ()):
+                    shared[owner] = tuple(name for name in inventory[owner] if name != feature)
+                    diagnostics.append([*_supported_feature_args((owner,), inventory), "-p", owner])
+        diagnostics.insert(0, [*_supported_feature_args(packages, shared), *package_args])
     commands: list[list[str]] = []
     for check in checks:
         if check == "clippy":
-            commands.append(
-                [
-                    "cargo",
-                    "clippy",
-                    "--locked",
-                    "--all-targets",
-                    *feature_args,
-                    *package_args,
-                    "--",
-                    "-D",
-                    "warnings",
-                ]
-            )
+            for args in diagnostics:
+                commands.append(
+                    ["cargo", "clippy", "--locked", "--all-targets", *args, "--", "-D", "warnings"]
+                )
         elif check == "build":
             commands.append(["cargo", "build", "--locked", *package_args])
         elif check == "test":
@@ -1083,16 +1087,8 @@ def commands_for_checks(
                 ["cargo", "test", "--locked", "--no-fail-fast", *test_features, *package_args]
             )
         elif check == "doc":
-            commands.append(
-                [
-                    "cargo",
-                    "doc",
-                    "--locked",
-                    "--no-deps",
-                    *feature_args,
-                    *package_args,
-                ]
-            )
+            for args in diagnostics:
+                commands.append(["cargo", "doc", "--locked", "--no-deps", *args])
         else:
             raise ClassificationError(
                 f"unknown check {check!r}; choose from {', '.join(CHECK_NAMES)}"

@@ -479,10 +479,8 @@ fn the_reader_and_the_step_of_the_conversion_agree() {
         assert_eq!(reader.peers(&old, &world), Ok(()));
         // The one list for the archive has these rows. The pair has no other one.
         let list = reconstruct::archived::collect(&reconstruct::archived::Old {
-            state: &state,
             world: &world,
             addresses: &reconstruct::source_accounts(&world).unwrap().addresses,
-            height: 2,
             settled: &settled,
         });
         assert_eq!(list.unwrap(), settled.archived());

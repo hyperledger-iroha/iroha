@@ -96,7 +96,7 @@ fn without_first_row(table: &str) -> String {
 }
 
 /// The stake tables are lists.
-fn without_first_share(table: &str) -> String {
+fn without_first_stake_row(table: &str) -> String {
     let mut table: Value = json::from_str(table).unwrap();
     let rows = table.get_mut("blocks").and_then(Value::as_array_mut);
     rows.expect("a list of rows").remove(0);
@@ -185,10 +185,15 @@ fn a_change_in_the_old_state_alone_is_refused() {
             "1759: account_roles",
             with_table(source, "account_roles", &without_first_row),
         ),
-        // A stake share.
+        // A missing share leaves the validator's declared total unfunded.
+        (
+            "1760: public_lane_validators",
+            with_table(source, "public_lane_stake_shares", &without_first_stake_row),
+        ),
+        // A missing validator leaves its shares without a seat.
         (
             "1760: public_lane_stake_shares",
-            with_table(source, "public_lane_stake_shares", &without_first_share),
+            with_table(source, "public_lane_validators", &without_first_stake_row),
         ),
         // An offline payout.
         (

@@ -8,9 +8,10 @@ use super::{
 };
 use crate::migration::producer::native::inventory::{self, fixture::pair};
 use iroha_adoption_import::{PredecessorDerivation, retired_literal, taira_cut::ADDRESS_PREFIX};
-use iroha_crypto::Hash;
+use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
-    account::protocol_domains::CONTRACT_SUBJECT, smart_contract::ContractAddress,
+    account::{AccountDetails, AccountId, protocol_domains::CONTRACT_SUBJECT},
+    smart_contract::{ContractAddress, ContractLifecycleControlV1},
 };
 use std::{fs, path::Path};
 
@@ -171,16 +172,26 @@ pub(in super::super) fn example(who: &str) -> [List; 2] {
 /// stranger left an upload. Each contract has its number of rows after A. If the flag is set, A
 /// changed its first row.
 pub(in super::super) fn unread(contracts: &[(ContractAddress, usize, bool)]) -> List {
+    // Account 1 is an ordinary registered account in both images of pair(). The predecessor
+    // stored its old address as both the deployer and the owner of each direct deployment.
+    let key = KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519);
+    let owner = AccountId::new(key.public_key().clone());
+    let control = ContractLifecycleControlV1::direct(owner.clone());
+    let lifecycle = json::to_json(&control).unwrap().replace(
+        &json::to_json(&owner).unwrap(),
+        &json::to_json(&address(1)).unwrap(),
+    );
+    let mut subjects = BTreeSet::new();
     let mut bound = BTreeSet::new();
     let [mut present, mut before] = [BTreeSet::new(), BTreeSet::new()];
     for (address, count, changed) in contracts {
         let subject = PredecessorDerivation::ContractSubject(address.clone());
-        let subject = retired_literal(&subject.retired_id(CONTRACT_SUBJECT), ADDRESS_PREFIX);
+        let subject =
+            retired_literal(&subject.retired_id(CONTRACT_SUBJECT), ADDRESS_PREFIX).unwrap();
         bound.insert(format!(
-            r#""{address}":{{"subject":"{}","lifecycle":{{"owner":{{"value":"{}"}}}}}}"#,
-            subject.unwrap(),
-            self::address(5)
+            r#""{address}":{{"subject":"{subject}","lifecycle":{lifecycle}}}"#
         ));
+        assert!(subjects.insert(subject));
         let path = format!("sc/{}", hex::encode(Hash::new(address.as_str()).as_ref()));
         present.extend((0..*count).map(|note| format!(r#""{path}/Note{note}":[1,2,3]"#)));
         before.extend(changed.then(|| format!(r#""{path}/Note0":{{"value":[4]}}"#)));
@@ -191,6 +202,25 @@ pub(in super::super) fn unread(contracts: &[(ContractAddress, usize, bool)]) -> 
         ("contract_code_uploads", r#""x|0":{}"#),
         ("contract_subject_bindings", &bound),
     ]);
+    // Each binding must name an actual non-signing account in both images. Keep the original
+    // undo table unchanged, since all these contracts already existed before A.
+    let outer = parts(&source).unwrap();
+    let world = parts(&outer["world"]).unwrap();
+    let accounts = parts(&world["accounts"]).unwrap();
+    let current = &accounts["blocks"];
+    let Value::Object(mut registered) = json::from_str(current).unwrap() else {
+        panic!("expected the account table");
+    };
+    for subject in subjects {
+        let details = AccountDetails::new(Default::default(), None, None, Vec::new());
+        assert!(
+            registered
+                .insert(subject, json::to_value(&details).unwrap())
+                .is_none()
+        );
+    }
+    let updated = json::to_json(&Value::Object(registered)).unwrap();
+    let source = once(&source, current, &updated);
     let source = with_table(&source, "smart_contract_state", &before, &present);
     rows(&source, HEIGHT).unwrap().list
 }
