@@ -5264,13 +5264,21 @@ dependencies = [
  "clap",
  "crossterm",
  "eyre",
+ "iroha",
+ "iroha_data_model",
+ "iroha_fs",
+ "iroha_model_base",
+ "iroha_torii_shared",
+ "maudio",
  "norito",
+ "rand 0.10.3",
  "ratatui",
  "rcgen",
  "reqwest",
  "rustls",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -6793,6 +6801,24 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "maudio"
+version = "0.1.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a8c12c69ee8b6c42705ca1ae980bbb9b0b30f278224d68849c4219a8d1430ad"
+dependencies = [
+ "maudio-sys",
+]
+
+[[package]]
+name = "maudio-sys"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b407c39b290e82b248dd0c9662b5fb4b4b8dbf231025d864a3ca15b7cc3afe0c"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "maybe-rayon"

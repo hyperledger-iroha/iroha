@@ -474,7 +474,7 @@ fn hub_closes_bind_the_code_ticket_challenge_and_signer() {
     for code in (0..=7).map(|value| KaigiRouteCloseV1::from_u8(value).expect("known code")) {
         let proof = KaigiHubCloseV1::sign(&opening, challenge, code, &key(HUB)).expect("signed");
         let mut bytes = proof.encode_wire().expect("canonical");
-        assert_eq!(KaigiHubCloseV1::decode_wire(&bytes), Ok(proof.clone()));
+        assert_eq!(KaigiHubCloseV1::decode_wire(&bytes), Ok(proof));
         assert_eq!(proof.verify(&public(HUB), &opening, &challenge), Ok(code));
         assert!(proof.verify(&public(OTHER), &opening, &challenge).is_err());
         assert!(proof.verify(&public(HUB), &[0; 32], &challenge).is_err());

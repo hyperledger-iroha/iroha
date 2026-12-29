@@ -40,26 +40,30 @@ impl ReleaseCatalog {
         // The successor still inherits its own predecessor's services and access.
         let mut resolved = BTreeMap::new();
         let mut composed = Vec::new();
+        let mut implementations = Vec::new();
         for (id, descriptor) in &self.definitions {
-            let source = self.native_module(id);
-            // The child can reserve custody first, then activate sponsorship,
-            // and after all obligations drain return to custody-only bindings.
-            let custody_pair = (module == additions::PRIVATE_SPONSORSHIP.module
-                && source == Some(additions::PRIVATE_FEE_CUSTODY.module))
-                || (module == additions::PRIVATE_FEE_CUSTODY.module
-                    && source == Some(additions::PRIVATE_SPONSORSHIP.module));
-            if self.single_rebinds.contains_key(&(module, *id))
-                || !(custody_pair
-                    || matches!(
-                        source,
-                        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
-                    ))
-            {
-                continue;
-            }
             let DefinitionDescriptorV1::Implementation(owner) = descriptor else {
                 continue;
             };
+            let ImplementationCodeV1::Native { module: name, .. } = &owner.code else {
+                continue;
+            };
+            let source = name.as_str();
+            // The child can reserve custody first, then activate sponsorship,
+            // and after all obligations drain return to custody-only bindings.
+            let custody_pair = (module == additions::PRIVATE_SPONSORSHIP.module
+                && source == additions::PRIVATE_FEE_CUSTODY.module)
+                || (module == additions::PRIVATE_FEE_CUSTODY.module
+                    && source == additions::PRIVATE_SPONSORSHIP.module);
+            if !(custody_pair
+                || matches!(
+                    source,
+                    BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1"
+                ))
+                || self.single_rebinds.contains_key(&(module, *id))
+            {
+                continue;
+            }
             let EntrypointV1::Instructions(interfaces) = &owner.entrypoint else {
                 continue;
             };
@@ -81,11 +85,12 @@ impl ReleaseCatalog {
             let mut successor = owner.clone();
             successor.code = declared.code.clone();
             successor.entrypoint = entrypoint.clone();
-            composed.push((*id, addition.clone(), successor));
+            composed.push((*id, addition.clone()));
+            implementations.push(DefinitionDescriptorV1::Implementation(successor));
         }
-        for (predecessor, mut addition, successor) in composed {
-            addition.implementation =
-                self.publish(DefinitionDescriptorV1::Implementation(successor))?;
+        let ids = self.publish_projections(implementations)?;
+        for ((predecessor, mut addition), id) in composed.into_iter().zip(ids) {
+            addition.implementation = id;
             self.single_rebinds.insert((module, predecessor), addition);
         }
         Ok(())

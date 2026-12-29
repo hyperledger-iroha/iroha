@@ -79,6 +79,9 @@ impl ProofsView {
                 "Pledge something, and I'll prove it.".to_owned(),
             );
         }
+        if let Some(warning) = volume.source_state.warning() {
+            return (Mood::Curious, warning.to_owned());
+        }
         if totals.refuted > 0 {
             let broken = if volume.catalog() {
                 "theorem"
@@ -110,14 +113,14 @@ impl ProofsView {
             };
             return (Mood::Curious, format!("{many} not opened yet."));
         }
-        if volume.report().is_sealed() && volume.vouched() {
-            (Mood::Happy, "Everything is proved. Sealed!".to_owned())
-        } else if volume.report().is_sealed() {
+        if volume.seal_blocker().is_none() && volume.vouched() {
+            (Mood::Happy, "All obligations proved. Sealed!".to_owned())
+        } else if volume.seal_blocker().is_none() {
             (Mood::Happy, "Every petal is reported proved.".to_owned())
         } else {
             (
                 Mood::Curious,
-                "Proved by whom? No checker is listed.".to_owned(),
+                volume.seal_blocker().unwrap_or_default().to_owned(),
             )
         }
     }
@@ -212,7 +215,7 @@ impl ProofsView {
         let sealed = self.run.is_none()
             && self
                 .current()
-                .is_some_and(|volume| volume.report().is_sealed());
+                .is_some_and(|volume| volume.seal_blocker().is_none());
         let share = share(totals);
         let shown = wave.map_or(share, |elapsed| {
             let t = (elapsed / garden::BLOOM_SECONDS).clamp(0.0, 1.0);
@@ -291,7 +294,9 @@ impl ProofsView {
             } else if sealed {
                 "Sealed by the report: it says every obligation is proved, and Mochi did not re-check it"
             } else {
-                "Not sealed: an obligation is still open, or no checker is listed"
+                self.current()
+                    .and_then(Volume::seal_blocker)
+                    .unwrap_or("Waiting for the proof")
             };
             response.widget_info(|| WidgetInfo::labeled(Role::Label, true, meaning));
             response.on_hover_text(meaning);
@@ -441,7 +446,7 @@ impl ProofsView {
             } else {
                 (
                     "Waiting for the flowers",
-                    "Drop a .ko here to prove it, or a .proof.json to read it",
+                    "Open a .ko in Contracts to prove it, or drop a .proof.json",
                 )
             };
             for (below, text, size, color) in [
@@ -462,7 +467,8 @@ impl ProofsView {
         paint_names(&painter, ui, palette, canvas, report, origin);
         let hovered = response
             .hover_pos()
-            .and_then(|pointer| canvas.layout.tile_at(pointer - origin));
+            .and_then(|pointer| canvas.layout.tile_at(pointer - origin))
+            .filter(|&tile| canvas.lit.get(tile).copied().unwrap_or(false));
         let outline = |tile: usize, color: Color32, width: f32| {
             let points = canvas
                 .layout

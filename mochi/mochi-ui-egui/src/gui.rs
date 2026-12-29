@@ -7,6 +7,7 @@ mod chrome;
 mod develop;
 mod endpoints;
 mod home;
+mod inspect;
 mod ledger;
 mod proofs;
 #[cfg(test)]
@@ -84,6 +85,7 @@ type UiResult<T> = Result<T, String>;
 enum View {
     Home,
     Accounts,
+    Transactions,
     Blocks,
     Activity,
     State,
@@ -95,19 +97,31 @@ enum View {
     Logs,
 }
 impl View {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Home,
-        Self::Accounts,
-        Self::Blocks,
-        Self::Activity,
-        Self::State,
-        Self::Composer,
         Self::Contracts,
         Self::Proofs,
         Self::Packages,
+        Self::Accounts,
+        Self::Composer,
+        Self::Blocks,
+        Self::Transactions,
+        Self::Activity,
+        Self::State,
         Self::Endpoints,
         Self::Logs,
     ];
+
+    fn section(self) -> Option<&'static str> {
+        match self {
+            Self::Home => None,
+            Self::Contracts | Self::Proofs | Self::Packages => Some("Build"),
+            Self::Accounts | Self::Composer => Some("Interact"),
+            Self::Blocks | Self::Transactions | Self::Activity | Self::State => Some("Explore"),
+            Self::Endpoints | Self::Logs => Some("Network"),
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Home => "Home",
@@ -115,7 +129,8 @@ impl View {
             Self::Blocks => "Blocks",
             Self::Activity => "Activity",
             Self::State => "State",
-            Self::Composer => "Transactions",
+            Self::Composer => "Compose",
+            Self::Transactions => "Transactions",
             Self::Contracts => "Contracts",
             Self::Proofs => "Proofs",
             Self::Packages => "Packages",
@@ -163,9 +178,16 @@ fn load_network_selection(
     let status = workspace
         .status(&network.prepared().context.name)
         .map_err(|e| e.to_string())?;
-    let attachment = workspace
-        .dataspace_status(&network.prepared().context.name)
-        .map_err(|e| e.to_string());
+    // Global localnets have no parent. Asking for their attachment would
+    // authenticate the same supervisor and check signed genesis a second time.
+    let context = &network.prepared().context;
+    let attachment = if context.dataspace_id == 0 {
+        Ok(None)
+    } else {
+        workspace
+            .dataspace_status(&context.name)
+            .map_err(|e| e.to_string())
+    };
     validate_selection_observation(&network.prepared().context, &status, &attachment)?;
     // Include failed parent observations: they may not conceal a replaced local generation.
     network.validate().map_err(|e| e.to_string())?;
@@ -284,13 +306,19 @@ enum Message {
         result: UiResult<(std::sync::Arc<iroha_data_model::block::SignedBlock>, usize)>,
     },
     Logs(UiResult<String>),
+    Connection {
+        peer: usize,
+        result: UiResult<u64>,
+    },
     /// A transaction signed with quoted fee limits; quick actions also carry their drafts.
     Previewed {
+        revision: u64,
         result: UiResult<TransactionPreview>,
         drafts: Option<String>,
     },
     /// The reviewed transaction's single submission settled, or its outcome stayed unknown.
     Submitted {
+        revision: u64,
         hash: String,
         result: UiResult<SubmissionOutcome>,
     },
@@ -310,11 +338,9 @@ enum Message {
         result: UiResult<String>,
         refreshed: UiResult<Opened>,
     },
-    /// A contract view or call finished; `mutated` marks calls, which can change balances.
-    ContractResult {
-        mutated: bool,
-        result: UiResult<String>,
-    },
+    ContractLoaded(UiResult<develop::ContractInspection>),
+    CallInspected(UiResult<mochi_core::developer::CallRecovery>),
+    ContractResult(Box<develop::Invocation>),
     SavedDeployments(UiResult<Vec<SavedDeployment>>),
     Published {
         result: UiResult<PublicationOutput>,
@@ -338,6 +364,7 @@ enum Message {
 /// The call card's fields after a deployment: the alias and any initialization hook to run.
 struct CallPrefill {
     alias: String,
+    deployment_hash: String,
     entrypoint: Option<String>,
     arguments: Option<String>,
 }
@@ -501,11 +528,12 @@ impl PublicationOutput {
     }
 }
 
-/// The native workspace identity is separate from editable display text.
+/// Pending input only. Active paths always come from the opened DeveloperWorkspace.
 /// Rendering a non-Unicode path must not select its lossy Unicode counterpart.
 struct WorkspacePath {
     native: PathBuf,
     text: String,
+    open_error: Option<String>,
 }
 
 impl WorkspacePath {
@@ -513,6 +541,7 @@ impl WorkspacePath {
         Self {
             text: path.to_string_lossy().into_owned(),
             native: path,
+            open_error: None,
         }
     }
 
@@ -522,6 +551,7 @@ impl WorkspacePath {
             // A deliberate edit selects the typed path. An untouched display retains the
             // exact original native argument, including bytes Unicode cannot represent.
             self.native = PathBuf::from(&self.text);
+            self.open_error = None;
         }
         response
     }
@@ -584,8 +614,11 @@ struct Desktop {
     /// `None` reads the supervisor log.
     logs_source: Option<usize>,
     endpoint_peer: usize,
+    /// Last explicit status read for a specific validator in this generation.
+    connection: Option<(usize, UiResult<u64>)>,
     /// The block drilled into from the Blocks view.
     block_view: Option<block_view::BlockView>,
+    inspector: inspect::Inspector,
     query: StateQueryKind,
     page: Option<StatePage>,
     filter: String,
@@ -607,6 +640,10 @@ struct Desktop {
     asset: String,
     quantity: String,
     destination: String,
+    /// Shared by the quick actions and the JSON composer. Quotes only apply to their input revision.
+    draft_revision: u64,
+    /// Only the form that requested a review can offer to submit it.
+    review_origin: View,
     preview: Option<TransactionPreview>,
     /// The reviewed transaction's single submission and how it settled.
     submission: Option<develop::Submission>,
@@ -704,7 +741,9 @@ impl Desktop {
             activity_filter: String::new(),
             logs_source: None,
             endpoint_peer: 0,
+            connection: None,
             block_view: None,
+            inspector: inspect::Inspector::default(),
             query: StateQueryKind::Accounts,
             page: None,
             filter: String::new(),
@@ -719,6 +758,8 @@ impl Desktop {
             asset: String::new(),
             quantity: "1".into(),
             destination: String::new(),
+            draft_revision: 0,
+            review_origin: View::Accounts,
             preview: None,
             submission: None,
             reveal_review: false,
@@ -809,7 +850,8 @@ impl Desktop {
         self.blocks_feed.clear();
         self.motion.clear_blocks();
         self.block_view = None;
-        self.call.output = None;
+        self.inspector = inspect::Inspector::default();
+        self.call = develop::CallForm::default();
         self.saved_deployments = None;
         self.latest_height = None;
         self.block_tips = home::BlockTips::default();
@@ -817,12 +859,20 @@ impl Desktop {
         self.ledger_error = None;
         self.ledger_stale = false;
         // Generated test keys live only as long as the environment they were made for.
-        self.quick.generated = None;
-        self.quick.reveal_key = false;
+        self.quick = accounts::QuickActions::default();
+        self.accounts_filter.clear();
+        self.drafts = "[]".into();
+        self.asset.clear();
+        self.destination.clear();
+        self.quantity = "1".into();
+        self.contract_alias.clear();
+        self.journal_path.clear();
+        self.auto_approve = false;
         self.logs_source = None;
         self.endpoint_peer = 0;
-        self.preview = None;
+        self.connection = None;
         self.submission = None;
+        self.invalidate_review();
         self.receipt = None;
         self.publication_output = None;
         self.publication.operation_id.clear();
@@ -860,10 +910,18 @@ impl Desktop {
         &mut self,
         opener: impl FnOnce(PathBuf, Duration) -> UiResult<Opened> + Send + 'static,
     ) {
+        self.workspace_path.open_error = None;
+        let path = self.workspace_path.native.clone();
+        let timeout = self.localnet_startup_timeout;
+        self.spawn(move || Message::Opened(opener(path, timeout)));
+    }
+
+    /// Commit the change only after opening succeeds. A failed attempt leaves the old
+    /// generation, its streams and any in-memory account keys available.
+    fn replace_workspace(&mut self, opened: Opened) {
         self.epoch = self.epoch.wrapping_add(1);
         self.clear_network();
-        self.workspace = None;
-        self.names.clear();
+        self.workspace_path = WorkspacePath::new(opened.workspace.project_path().to_owned());
         self.new_name = "local".into();
         self.localnet_dialog = None;
         self.profiles = Ok(Vec::new());
@@ -871,9 +929,10 @@ impl Desktop {
         self.attaching = None;
         self.attachment_progress = None;
         self.attachment_poll_pending = false;
-        let path = self.workspace_path.native.clone();
-        let timeout = self.localnet_startup_timeout;
-        self.spawn(move || Message::Opened(opener(path, timeout)));
+        self.contract_path.clear();
+        self.package.clear();
+        self.contract.clear();
+        self.install_opened(opened);
     }
 
     fn select(&mut self, name: String) {
@@ -1050,6 +1109,15 @@ impl Desktop {
             self.names.push(name);
             self.names.sort();
         }
+        if selection.phase == ManagedPhase::Ready && !self.ready() {
+            self.ledger_stale = true;
+        }
+        if selection.phase != ManagedPhase::Ready {
+            self.connection = None;
+            self.call.reviewing = false;
+            self.auto_approve = false;
+            self.invalidate_review();
+        }
         self.selected = Some(selection);
         self.last_poll = Instant::now();
         self.connect_streams();
@@ -1163,7 +1231,10 @@ impl Desktop {
             }
             match message {
                 Message::Opened(result) => match result {
-                    Ok(opened) => self.install_opened(opened),
+                    Ok(opened) => self.replace_workspace(opened),
+                    Err(error) if self.workspace.is_some() => {
+                        self.workspace_path.open_error = Some(error);
+                    }
                     Err(error) => self.error = Some(error),
                 },
                 Message::Selected(result) => match result {
@@ -1226,6 +1297,11 @@ impl Desktop {
                     Ok(page) => self.page = Some(page),
                     Err(error) => self.error = Some(error),
                 },
+                Message::Connection { peer, result } => {
+                    if self.ready() {
+                        self.connection = Some((peer, result));
+                    }
+                }
                 Message::Logs(result) => match result {
                     Ok(logs) => self.logs = logs,
                     Err(error) => self.error = Some(error),
@@ -1237,17 +1313,24 @@ impl Desktop {
                         .as_mut()
                         .filter(|view| view.height == height)
                     {
+                        let _profile = self.selected.as_ref().map(|selected| {
+                            iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+                                selected.network.address_discriminant(),
+                            )
+                        });
                         view.receive(result);
                     }
                 }
-                Message::ContractResult { mutated, result } => {
-                    if mutated && result.is_ok() {
-                        self.ledger_stale = true;
-                    }
-                    self.call.output = Some(result);
+                Message::ContractLoaded(result) => self.call.loaded(result),
+                Message::CallInspected(result) => self.call.inspected(result),
+                Message::ContractResult(invocation) => {
+                    // A self-grant can apply before a later stage fails.
+                    self.ledger_stale |= invocation.mutated;
+                    self.call.record(*invocation);
                 }
                 Message::SavedDeployments(result) => self.saved_deployments = Some(result),
-                Message::Previewed { result, drafts } => match result {
+                Message::Previewed { revision, .. } if revision != self.draft_revision => continue,
+                Message::Previewed { result, drafts, .. } => match result {
                     Ok(preview) => {
                         if let Some(drafts) = drafts {
                             self.drafts = drafts;
@@ -1258,29 +1341,38 @@ impl Desktop {
                     }
                     Err(error) => self.error = Some(error),
                 },
-                Message::Submitted { hash, result } => {
+                Message::Submitted {
+                    revision,
+                    hash,
+                    result,
+                } => {
+                    if self
+                        .submission
+                        .as_ref()
+                        .is_none_or(|submission| submission.hash != hash)
+                    {
+                        continue;
+                    }
+                    let unchanged = revision == self.draft_revision;
                     // Rejected transactions still pay their fees, so balances change either way.
                     self.ledger_stale = true;
                     if let Ok(SubmissionOutcome::Applied { block_height }) = &result {
                         self.notice = Some(format!("Applied in block {block_height}."));
-                        // A token just created is the one to mint next.
-                        if let Some(definition) = self
-                            .preview
-                            .as_ref()
-                            .filter(|preview| preview.hash() == hash)
-                            .and_then(develop::created_token)
+                        // Offer the new token without replacing a newer edit.
+                        if unchanged
+                            && let Some(definition) = self
+                                .preview
+                                .as_ref()
+                                .filter(|preview| preview.hash() == hash)
+                                .and_then(develop::created_token)
                         {
                             self.quick.definition = definition;
                             self.quick.kind = accounts::QuickKind::Mint;
                         }
                     }
-                    if let Some(submission) = self
-                        .submission
-                        .as_mut()
-                        .filter(|submission| submission.hash == hash)
-                    {
+                    if let Some(submission) = &mut self.submission {
                         submission.outcome = Some(result);
-                        self.reveal_review = true;
+                        self.reveal_review = unchanged;
                     }
                 }
                 Message::Deployed {
@@ -1291,16 +1383,6 @@ impl Desktop {
                     self.review = None;
                     // Deploying and resuming both change which journals are resumable.
                     self.saved_deployments = None;
-                    if let Some(prefill) = prefill {
-                        self.call.alias = prefill.alias;
-                        if let Some(entrypoint) = prefill.entrypoint {
-                            self.call.entrypoint = entrypoint;
-                        }
-                        if let Some(arguments) = prefill.arguments {
-                            self.call.arguments = arguments;
-                        }
-                        self.call.output = None;
-                    }
                     match refreshed {
                         Ok(opened) => self.install_observed_workspace(opened),
                         Err(_) if result.is_ok() => {
@@ -1316,6 +1398,9 @@ impl Desktop {
                     }
                     match result {
                         Ok(receipt) => {
+                            if let Some(prefill) = prefill {
+                                self.call.deployed(prefill);
+                            }
                             self.receipt = Some(receipt);
                             self.motion.celebrate();
                         }
@@ -1375,7 +1460,7 @@ impl Desktop {
                 &self.sender.waker,
                 &mut self.activity,
                 block_activity,
-                |event| {
+                |event, line| {
                     if let mochi_core::BlockStreamEvent::Block {
                         summary,
                         block,
@@ -1384,6 +1469,7 @@ impl Desktop {
                         && let Some(height) =
                             ledger::record_block(feed, summary, Some(block.clone()), *raw_len)
                     {
+                        line.block = Some(height);
                         *latest = Some(latest.map_or(height, |current| current.max(height)));
                         *stale = true;
                     }
@@ -1396,7 +1482,7 @@ impl Desktop {
                 &self.sender.waker,
                 &mut self.activity,
                 event_activity,
-                |_| {},
+                |event, line| self.inspector.record(event, &mut line.transactions),
             );
         }
         if self.attaching.is_some()
@@ -1421,12 +1507,12 @@ impl Desktop {
         {
             self.fetch_open_block();
         }
-        // Balances follow committed blocks; idle chains make no blocks and cause no queries.
+        // Commits mark balances stale. Idle chains only need an initial read or a failed read retried.
         if self.wants_ledger()
             && self.observation.is_none()
             && !self.busy
             && self.ready()
-            && self.last_ledger_refresh.elapsed() >= LEDGER_INTERVAL
+            && self.last_ledger_refresh.elapsed() >= self.ledger_interval()
         {
             self.refresh_ledger();
         }
@@ -1435,7 +1521,16 @@ impl Desktop {
 
     fn wants_ledger(&self) -> bool {
         matches!(self.view, View::Home | View::Accounts | View::Composer)
-            && (self.ledger_stale || (self.ledger.is_none() && self.ledger_error.is_none()))
+            && (self.ledger_stale || self.ledger.is_none() || self.ledger_error.is_some())
+    }
+
+    fn ledger_interval(&self) -> Duration {
+        // A failed read on an idle network needs a retry even if no new block arrives.
+        if self.ledger_error.is_some() && !self.ledger_stale {
+            Duration::from_secs(15)
+        } else {
+            LEDGER_INTERVAL
+        }
     }
 
     fn refresh_ledger(&mut self) {
@@ -1468,11 +1563,14 @@ impl Desktop {
         }
         self.cancel_observation();
         self.peer = index;
+        self.activity.retain(|line| !line.streamed);
+        self.invalidate_review();
         self.disconnect_streams();
         self.page = None;
         self.blocks_feed.clear();
         self.motion.clear_blocks();
         self.block_view = None;
+        self.inspector = inspect::Inspector::default();
         self.latest_height = None;
         self.ledger = None;
         self.ledger_error = None;
@@ -1480,6 +1578,21 @@ impl Desktop {
     }
 
     /// Accept a contract dropped anywhere on the window as deployment input.
+    fn reset_contract_options(&mut self) {
+        self.contract_alias.clear();
+        self.package.clear();
+        self.contract.clear();
+        self.auto_approve = false;
+    }
+
+    fn stage_contract(&mut self, path: &str) {
+        if self.contract_path != path {
+            self.reset_contract_options();
+            path.clone_into(&mut self.contract_path);
+        }
+        self.view = View::Contracts;
+    }
+
     fn accept_dropped_files(&mut self, context: &egui::Context) {
         let dropped = context.input(|input| {
             input
@@ -1492,8 +1605,8 @@ impl Desktop {
         let Some(path) = dropped.into_iter().next() else {
             return;
         };
-        // Reports belong to Proofs wherever they land; sources are proved only while it is open.
-        if is_proof_report(&path) || (self.view == View::Proofs && is_kotodama_source(&path)) {
+        // A dropped source always opens one choice of local proof or deployment review.
+        if is_proof_report(&path) {
             self.view = View::Proofs;
             self.submit_proof(&path);
             return;
@@ -1512,21 +1625,29 @@ impl Desktop {
             );
             return;
         };
-        self.contract_path = text.to_owned();
-        self.view = View::Contracts;
+        self.stage_contract(text);
         let name = path.file_name().map_or_else(
             || text.to_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
-        widgets::notify(context, format!("Ready to deploy {name}"));
+        let action = if is_kotodama_source(&path) {
+            "Prove or prepare deployment"
+        } else {
+            "Prepare deployment"
+        };
+        widgets::notify(context, format!("{name} · {action}"));
+    }
+
+    fn resolve_proof_path(&self, path: &std::path::Path) -> PathBuf {
+        match &self.workspace {
+            Some(workspace) => workspace.resolve_path(path),
+            None => self.workspace_path.native.join(path),
+        }
     }
 
     /// Open a proof report, or prove a Kotodama source away from the window's thread.
     fn submit_proof(&mut self, path: &std::path::Path) {
-        let path = match &self.workspace {
-            Some(workspace) => workspace.resolve_path(path),
-            None => self.workspace_path.native.join(path),
-        };
+        let path = self.resolve_proof_path(path);
         self.proofs.submit(
             &path,
             || Ok(Arc::new(NativeRunner) as Arc<dyn ProofRunner>),
@@ -1537,6 +1658,13 @@ impl Desktop {
     fn proofs(&mut self, ui: &mut egui::Ui) {
         if let Some(path) = self.proofs.show(ui, self.brand.as_ref()) {
             self.submit_proof(&path);
+        }
+        if let Some(path) = self.proofs.take_source() {
+            if let Some(input) = path.to_str() {
+                self.stage_contract(input);
+            } else {
+                self.error = Some("The source path cannot be shown as Unicode.".into());
+            }
         }
     }
 
@@ -1577,9 +1705,10 @@ impl Desktop {
     }
 
     fn deploy(&mut self, resume: bool) {
-        let auto_cap = if self.auto_approve {
+        // Recovery always requests a new decision on the retained plan.
+        let auto_cap = if self.auto_approve && !resume {
             match self.auto_approve_cap.trim().parse::<Quantity>() {
-                Ok(cap) if !cap.is_zero() => Some(cap),
+                Ok(cap) if !cap.is_zero() => self.ready().then_some(cap),
                 _ => {
                     self.error = Some("Automatic approval needs a positive fee cap.".into());
                     return;
@@ -1681,6 +1810,7 @@ impl Desktop {
                 );
                 let prefill = CallPrefill {
                     alias: run.receipt.contract_alias.to_string(),
+                    deployment_hash: run.receipt.commit.hash.clone(),
                     entrypoint: run
                         .lifecycle
                         .as_ref()
@@ -1836,7 +1966,7 @@ impl Desktop {
         let palette = theme::palette(context);
         let modal = egui::Modal::new(egui::Id::unique("private-dataspace")).show(context, |ui| {
             ui.set_width(460.0);
-            widgets::card_title(ui, icon::PRIVATE, "Private dataspace");
+            widgets::card_title(ui, icon::PRIVATE, "Private data space");
             ui.add_space(4.0);
             widgets::hint(
                 ui,
@@ -1894,7 +2024,7 @@ impl Desktop {
                             && !self.busy
                             && self.workspace.is_some()
                             && !self.private_alias.trim().is_empty(),
-                        widgets::primary_button(palette, "Start private dataspace"),
+                        widgets::primary_button(palette, "Start private data space"),
                     )
                     .clicked()
                 {
@@ -2001,6 +2131,7 @@ impl Desktop {
             .show(ui, |ui| {
                 self.banners(ui);
                 egui::ScrollArea::vertical()
+                    .id_salt(self.view.label())
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         match self.view {
@@ -2010,6 +2141,7 @@ impl Desktop {
                             View::Activity => self.activity(ui),
                             View::State => self.state(ui),
                             View::Composer => self.composer(ui),
+                            View::Transactions => self.transactions(ui),
                             View::Contracts => self.contracts(ui),
                             View::Proofs => self.proofs(ui),
                             View::Packages => self.packages(ui),
@@ -2041,13 +2173,17 @@ impl Desktop {
                         if self.view == View::Proofs {
                             format!("{}  {}", icon::DROP, proofs::DROP_HINT)
                         } else {
-                            format!("{}  Drop a contract to deploy it", icon::DROP)
+                            format!(
+                                "{}  Drop a contract to review it or a proof report to read it",
+                                icon::DROP
+                            )
                         },
                         egui::FontId::proportional(22.0),
                         palette.sakura,
                     );
                 }
             });
+        self.inspector_window(&context);
         self.reset_dialog(&context);
         if let Some(dialog) = &mut self.localnet_dialog
             && let Some(action) = dialog.show(&context, &self.names, self.busy)
@@ -2082,7 +2218,8 @@ impl Desktop {
             context.request_repaint_after(STATUS_INTERVAL.saturating_sub(self.last_poll.elapsed()));
             if self.ready() && self.runtime.is_some() && self.wants_ledger() {
                 context.request_repaint_after(
-                    LEDGER_INTERVAL.saturating_sub(self.last_ledger_refresh.elapsed()),
+                    self.ledger_interval()
+                        .saturating_sub(self.last_ledger_refresh.elapsed()),
                 );
             }
         }
@@ -2252,29 +2389,9 @@ fn fetch_ledger(
     network: &ManagedNetwork,
     peer: usize,
 ) -> UiResult<accounts::LedgerSnapshot> {
-    let client = network.observer(peer).map_err(|e| e.to_string())?;
     let reader = network.ledger_reader(peer).map_err(|e| e.to_string())?;
-    let signer = network.signer();
-    let discriminant = network.address_discriminant();
-    let query = |kind, size| {
-        run_state_query(
-            client.clone(),
-            &reader,
-            &signer,
-            discriminant,
-            kind,
-            None,
-            std::num::NonZeroU64::new(size),
-        )
-    };
     let (accounts, holdings, definitions) = handle
-        .block_on(async {
-            tokio::try_join!(
-                query(StateQueryKind::Accounts, 100),
-                query(StateQueryKind::Assets, 200),
-                query(StateQueryKind::AssetDefinitions, 100)
-            )
-        })
+        .block_on(mochi_core::state::ledger_pages(&reader))
         .map_err(|e| e.to_string())?;
     network.validate().map_err(|e| e.to_string())?;
     Ok(accounts::LedgerSnapshot::new(
@@ -2284,9 +2401,13 @@ fn fetch_ledger(
     ))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ActivityLine {
     text: String,
+    streamed: bool,
+    /// Navigation targets only come from typed events, never arbitrary status text.
+    block: Option<u64>,
+    transactions: Vec<String>,
     lowercase: std::cell::OnceCell<String>,
 }
 
@@ -2297,6 +2418,10 @@ impl ActivityLine {
                 .lowercase
                 .get_or_init(|| self.text.to_lowercase())
                 .contains(lowercase_filter)
+            || self
+                .transactions
+                .iter()
+                .any(|hash| hash.to_ascii_lowercase().contains(lowercase_filter))
     }
 }
 
@@ -2308,7 +2433,7 @@ fn push_activity(activity: &mut VecDeque<ActivityLine>, value: String) {
     };
     activity.push_back(ActivityLine {
         text,
-        lowercase: Default::default(),
+        ..ActivityLine::default()
     });
     while activity.len() > 256 {
         activity.pop_front();
@@ -2367,14 +2492,17 @@ fn drain_stream<T: Clone + Send + 'static>(
     waker: &Waker,
     activity: &mut VecDeque<ActivityLine>,
     summarize: impl Fn(&T) -> String,
-    mut record: impl FnMut(&T),
+    mut record: impl FnMut(&T, &mut ActivityLine),
 ) {
     let mut cx = Context::from_waker(waker);
     for _ in 0..UPDATES_PER_FRAME {
         match Pin::new(&mut *receiver).poll_next(&mut cx) {
             Poll::Ready(Some(Ok(event))) => {
-                record(&event);
                 push_activity(activity, summarize(&event));
+                if let Some(line) = activity.back_mut() {
+                    line.streamed = true;
+                    record(&event, line);
+                }
             }
             Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(count)))) => push_activity(
                 activity,
@@ -2441,7 +2569,10 @@ mod tests {
         fn find(shape: &egui::Shape, expected: &str) -> Option<egui::Pos2> {
             match shape {
                 egui::Shape::Text(text) if text.galley.text() == expected => {
-                    Some(text.pos + text.galley.size() * 0.5)
+                    // In horizontal_wrapped, egui lays out a link from the start
+                    // of the entire row. Only its glyphs are clickable.
+                    let row = text.galley.rows.first()?;
+                    Some(text.pos + row.rect_without_leading_space().center().to_vec2())
                 }
                 egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, expected)),
                 _ => None,
@@ -2964,7 +3095,7 @@ mod tests {
     }
 
     #[test]
-    fn deployments_prefill_the_call_card_and_failures_leave_it_alone() {
+    fn deployment_prefills_the_call_card_and_network_withdrawal_discards_it() {
         let mut desktop = Desktop::model(PathBuf::from("unused"));
         desktop.busy = true;
         desktop.call.output = Some(Ok("an earlier view".into()));
@@ -2975,6 +3106,7 @@ mod tests {
                 Message::Deployed {
                     prefill: Some(CallPrefill {
                         alias: "counter.universal".into(),
+                        deployment_hash: "original".into(),
                         entrypoint: Some("hajimari".into()),
                         arguments: Some(r#"{"start": 0}"#.into()),
                     }),
@@ -3007,7 +3139,8 @@ mod tests {
             ))
             .unwrap();
         desktop.poll();
-        assert_eq!(desktop.call.alias, "typed.universal");
+        assert!(desktop.call.alias.is_empty());
+        assert!(desktop.call.entrypoint.is_empty());
     }
 
     #[test]
@@ -3015,7 +3148,7 @@ mod tests {
         let mut desktop = Desktop::model(PathBuf::from("unused"));
         for (mutated, result, stale) in [
             (false, Ok("{\n  \"cups\": 3\n}".to_owned()), false),
-            (true, Err("maximum fee must be positive".to_owned()), false),
+            (true, Err("grant applied, call rejected".to_owned()), true),
             (
                 true,
                 Ok("counter.universal `bump` applied on local".to_owned()),
@@ -3024,15 +3157,12 @@ mod tests {
         ] {
             desktop.ledger_stale = false;
             desktop.busy = true;
+            let mut finished = develop::Invocation::default();
+            finished.mutated = mutated;
+            finished.result = result.clone();
             desktop
                 .sender
-                .send((
-                    desktop.epoch,
-                    Message::ContractResult {
-                        mutated,
-                        result: result.clone(),
-                    },
-                ))
+                .send((desktop.epoch, Message::ContractResult(Box::new(finished))))
                 .unwrap();
             desktop.poll();
             assert!(!desktop.busy);
@@ -3131,7 +3261,7 @@ mod tests {
                 Message::Deployed {
                     prefill: None,
                     result: Ok(
-                        "Applied on private dataspace original; exact retained receipt".into(),
+                        "Applied on private data space original; exact retained receipt".into(),
                     ),
                     refreshed: Err("generation was replaced".into()),
                 },
@@ -3142,7 +3272,7 @@ mod tests {
         assert!(desktop.error.is_none());
         assert_eq!(
             desktop.receipt.as_deref(),
-            Some("Applied on private dataspace original; exact retained receipt")
+            Some("Applied on private data space original; exact retained receipt")
         );
         assert!(
             desktop
@@ -3157,7 +3287,7 @@ mod tests {
     #[test]
     fn completed_deployment_survives_automatic_selection_failure_until_explicit_selection() {
         let mut desktop = Desktop::model(PathBuf::from("unused"));
-        let receipt = "Applied on private dataspace original; exact retained receipt";
+        let receipt = "Applied on private data space original; exact retained receipt";
         // Drive the real completion and polling owners; this is presentation evidence, not
         // a synthesized native transaction or managed network.
         desktop
@@ -3741,6 +3871,7 @@ mod tests {
                     View::Activity => desktop.activity(ui),
                     View::State => desktop.state(ui),
                     View::Composer => desktop.composer(ui),
+                    View::Transactions => desktop.transactions(ui),
                     View::Contracts => desktop.contracts(ui),
                     View::Proofs => desktop.proofs(ui),
                     View::Packages => desktop.packages(ui),
@@ -3769,11 +3900,15 @@ mod tests {
             Waker::noop(),
             &mut activity,
             |event| event.to_string(),
-            |event| recorded.push(*event),
+            |event, line| {
+                recorded.push(*event);
+                line.transactions.push(format!("AABB{event}"));
+            },
         );
         assert_eq!(recorded.first(), Some(&8));
         assert!(activity.front().unwrap().text.contains("skipped"));
         assert_eq!(activity.back().unwrap().text, "9");
+        assert!(activity.back().unwrap().matches("aabb9"));
     }
 
     fn drop_file(desktop: &mut Desktop, path: PathBuf) {
@@ -3806,6 +3941,10 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let mut desktop = Desktop::model(PathBuf::from("unused"));
         desktop.contract_path = "original.ko".into();
+        desktop.contract_alias = "old-alias".into();
+        desktop.package = "old-package".into();
+        desktop.contract = "old-target".into();
+        desktop.auto_approve = true;
         drop_file(&mut desktop, temporary.path().join("notes.txt"));
         assert_eq!(desktop.contract_path, "original.ko");
         assert_eq!(desktop.view, View::Home);
@@ -3814,13 +3953,17 @@ mod tests {
         let contract = temporary.path().join("coffee.ko");
         drop_file(&mut desktop, contract.clone());
         assert_eq!(desktop.contract_path, contract.to_str().unwrap());
+        assert!(desktop.contract_alias.is_empty());
+        assert!(desktop.package.is_empty());
+        assert!(desktop.contract.is_empty());
+        assert!(!desktop.auto_approve);
         assert_eq!(desktop.view, View::Contracts);
         assert!(!desktop.busy, "dropping never dispatches a deployment");
         assert!(desktop.review.is_none());
     }
 
     #[test]
-    fn dropped_reports_open_proofs_and_sources_are_proved_only_there() {
+    fn dropped_reports_open_proofs_and_sources_always_offer_both_actions() {
         let mut desktop = Desktop::model(PathBuf::from("unused"));
         let report = proofs::samples::fixture("auction.proof.json");
         drop_file(&mut desktop, report);
@@ -3828,11 +3971,12 @@ mod tests {
         assert!(desktop.error.is_none());
         assert!(desktop.contract_path.is_empty());
 
-        // While Proofs is open a source is proved, not prepared for deployment.
+        // Dropping a source prepares the same explicit choice from every tab.
         drop_file(&mut desktop, proofs::samples::fixture("savings.ko"));
-        assert_eq!(desktop.view, View::Proofs);
-        assert!(desktop.contract_path.is_empty());
-        assert!(!desktop.busy, "proving never blocks the desktop");
+        assert_eq!(desktop.view, View::Contracts);
+        assert!(desktop.contract_path.ends_with("savings.ko"));
+        assert!(!desktop.busy);
+        assert!(desktop.review.is_none());
 
         desktop.view = View::Home;
         drop_file(&mut desktop, proofs::samples::fixture("savings.ko"));
@@ -3878,7 +4022,10 @@ mod tests {
         let mut desktop = Desktop::model(PathBuf::from("unused"));
         desktop.quick.generated = Some(mochi_core::GeneratedAccount::generate());
         desktop.quick.reveal_key = true;
-        desktop.quick.asset = "kept form input".into();
+        desktop.quick.asset = "previous-network-balance".into();
+        desktop.quick.recipient = "previous-recipient".into();
+        desktop.drafts = "previous-network-draft".into();
+        desktop.auto_approve = true;
         desktop.ledger_stale = true;
         desktop.latest_height = Some(9);
         desktop.logs_source = Some(3);
@@ -3886,7 +4033,10 @@ mod tests {
         desktop.clear_network();
         assert!(desktop.quick.generated.is_none());
         assert!(!desktop.quick.reveal_key);
-        assert_eq!(desktop.quick.asset, "kept form input");
+        assert!(desktop.quick.asset.is_empty());
+        assert!(desktop.quick.recipient.is_empty());
+        assert_eq!(desktop.drafts, "[]");
+        assert!(!desktop.auto_approve);
         assert!(!desktop.ledger_stale);
         assert!(desktop.latest_height.is_none());
         assert_eq!(desktop.logs_source, None);
@@ -3900,7 +4050,9 @@ mod tests {
             hash: "original".into(),
             outcome: None,
         });
-        desktop.spawn(|| Message::Submitted {
+        let revision = desktop.draft_revision;
+        desktop.spawn(move || Message::Submitted {
+            revision,
             hash: "original".into(),
             result: Ok(SubmissionOutcome::Applied { block_height: 4 }),
         });
@@ -3937,7 +4089,10 @@ mod tests {
             reason: "Validation failed: Operation is not permitted: no".into(),
         };
         for (hash, result) in [
-            ("another", Ok(SubmissionOutcome::Expired)),
+            (
+                "another",
+                Ok(SubmissionOutcome::Applied { block_height: 5 }),
+            ),
             ("original", Ok(rejected.clone())),
         ] {
             desktop
@@ -3945,6 +4100,7 @@ mod tests {
                 .send((
                     desktop.epoch,
                     Message::Submitted {
+                        revision: desktop.draft_revision,
                         hash: hash.into(),
                         result,
                     },

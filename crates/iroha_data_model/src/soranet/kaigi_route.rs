@@ -1009,7 +1009,7 @@ impl KaigiRouteCloseV1 {
 
 /// A terminal hub statement for one joined connection. The initial holder challenge and ticket
 /// identify that connection even if a renewal races with teardown. This never proves membership.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::soranet::kaigi_route::KaigiHubCloseV1")]
 pub struct KaigiHubCloseV1 {
     /// Nonce of the hub's signed holder challenge, unchanged across renewals.

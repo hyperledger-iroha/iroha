@@ -581,10 +581,12 @@ pub(crate) fn nav_item(
     glyph: &str,
     label: &str,
     badge: Option<usize>,
+    compact: bool,
 ) -> Response {
     let palette = palette(ui);
+    let height = if compact { 27.0 } else { 34.0 };
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, label));
     let painter = ui.painter();
     if selected {
@@ -594,8 +596,19 @@ pub(crate) fn nav_item(
             Vec2::new(3.0, rect.height() - 16.0),
         );
         painter.rect_filled(bar, CornerRadius::same(2), palette.sakura);
-    } else if response.hovered() {
+    } else if response.hovered() || response.has_focus() {
         painter.rect_filled(rect, CornerRadius::same(10), palette.inset);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(10),
+            Stroke::new(1.5, palette.sky),
+            egui::StrokeKind::Inside,
+        );
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
     }
     let color = if selected {
         palette.sakura
