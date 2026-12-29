@@ -647,12 +647,14 @@ fn an_exact_old_block_is_refused_for_good_and_not_called_unavailable() {
             .unwrap_err()
     };
     for error in [
-        refused(CompoundPredicate::build(|p| p.equals("height", 2_u64))),
+        refused(CompoundPredicate::<SignedBlock>::build(|p| {
+            p.equals("height", 2_u64)
+        })),
         // One old and one current height.
-        refused(CompoundPredicate::build(|p| {
+        refused(CompoundPredicate::<SignedBlock>::build(|p| {
             p.in_values("height", [A + 1, 2])
         })),
-        refused(CompoundPredicate::build(|p| {
+        refused(CompoundPredicate::<SignedBlock>::build(|p| {
             p.equals("hash", store.hash(2))
         })),
         ValidQuery::execute(
