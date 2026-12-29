@@ -156,8 +156,10 @@ export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
 make bridge-xcframework
 ```
 
-The build requires Python 3.12, uses only the repository-root `Cargo.lock`, and
-rejects in-tree or symbolic Cargo targets. A nonempty external isolated target
+The build requires Python 3.12 and an explicit `--lockfile-path`. The Make target
+selects the repository-root `Cargo.lock`; release qualification selects the exact
+reviewed external lock. Both the root source lock and selected build graph are
+authenticated independently. In-tree or symbolic Cargo targets are rejected. A nonempty external isolated target
 is supported; builds sharing that target or output are serialized by held locks,
 and every Apple slice is freshly invoked. The archive owner requires the explicit
 epoch, snapshots the complete authenticated generation under the output lock, and
@@ -282,15 +284,17 @@ export CARGO_NET_OFFLINE=true
 export RUSTC_BOOTSTRAP=1
 export RUSTC="$(rustup which --toolchain 1.93.1 rustc)"
 export RUSTDOC="$(rustup which --toolchain 1.93.1 rustdoc)"
-scripts/build_norito_xcframework.sh --privacy-production-enabled
+scripts/build_norito_xcframework.sh --lockfile-path "$PWD/Cargo.lock" --privacy-production-enabled
 ```
 
 That option passes the existing `privacy-production-enabled` Cargo feature to
 every Apple slice and marks the XCFramework plus its artifact manifest. The
 `Mobile SDK Artifacts` manual workflow exposes the same default-off option.
 The builder always compiles all five target libraries into the one caller-selected target,
-uses the root `Cargo.lock`, and fails closed if `xcodebuild` cannot package them.
-There is no skip-build, preserved-target, alternate-lock, or manual-packaging mode.
+uses the explicitly selected `Cargo.lock`, and fails closed if `xcodebuild` cannot
+package them. The validator, Swift pin projector, and archive owner require the
+same explicit `--lockfile-path`; omitted, symbolic, source-contained alternate,
+and unreviewed external selections are rejected.
 
 The KAGEMUSHA V1 pull-request lane preserves that build envelope while avoiding a
 hosted-runner timeout: five isolated macOS jobs each build one attested target

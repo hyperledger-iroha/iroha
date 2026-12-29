@@ -109,14 +109,14 @@ run_python312_clean() {
 #   rustup executable when the canonical home-local proxy is unavailable.
 #
 # Usage:
-#   scripts/build_norito_xcframework.sh
-#   scripts/build_norito_xcframework.sh --bridge-version 1.0.0
-#   scripts/build_norito_xcframework.sh --archive-output /absolute/NoritoBridge.xcframework.zip
-#   scripts/build_norito_xcframework.sh --privacy-production-enabled
-#   scripts/build_norito_xcframework.sh --privacy-production-enabled --allow-dirty-source
-#   scripts/build_norito_xcframework.sh --ci-handoff-only
-#   scripts/build_norito_xcframework.sh --ci-apple-slice aarch64-apple-ios
-#   scripts/build_norito_xcframework.sh --ci-handoff-only \
+#   scripts/build_norito_xcframework.sh --lockfile-path "$PWD/Cargo.lock"
+#   scripts/build_norito_xcframework.sh --lockfile-path "$PWD/Cargo.lock" --bridge-version 1.0.0
+#   scripts/build_norito_xcframework.sh --lockfile-path "$PWD/Cargo.lock" --archive-output /absolute/NoritoBridge.xcframework.zip
+#   scripts/build_norito_xcframework.sh --lockfile-path "$PWD/Cargo.lock" --privacy-production-enabled
+#   scripts/build_norito_xcframework.sh --lockfile-path "$PWD/Cargo.lock" --privacy-production-enabled --allow-dirty-source
+#   scripts/build_norito_xcframework.sh --lockfile-path "$PWD/Cargo.lock" --ci-handoff-only
+#   scripts/build_norito_xcframework.sh --lockfile-path "$PWD/Cargo.lock" --ci-apple-slice aarch64-apple-ios
+#   scripts/build_norito_xcframework.sh --lockfile-path "$PWD/Cargo.lock" --ci-handoff-only \
 #     --ci-assemble-apple-slices /absolute/download/root \
 #     --ci-apple-slice-sha256 aarch64-apple-ios=<sha256> [...]
 #
@@ -354,9 +354,17 @@ CI_HANDOFF_ONLY=0
 CI_APPLE_SLICE=""
 CI_ASSEMBLE_APPLE_SLICES=""
 CI_APPLE_SLICE_SHA256=()
-CARGO_LOCKFILE="${IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH:-$ROOT_DIR/Cargo.lock}"
+CARGO_LOCKFILE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --lockfile-path)
+      shift
+      if [[ -n "$CARGO_LOCKFILE" || -z "${1:-}" ]]; then
+        echo "error: --lockfile-path requires exactly one explicit value" >&2
+        exit 64
+      fi
+      CARGO_LOCKFILE="$1"
+      ;;
     --bridge-version)
       shift
       BRIDGE_VERSION="${1:-}"
@@ -439,12 +447,17 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "[-] Unknown argument: $1" >&2
-      echo "    Usage: $0 [--bridge-version <version>] [--archive-output <absolute-path>] [--privacy-production-enabled] [--allow-dirty-source] [--ci-handoff-only] [--ci-apple-slice <target>] [--ci-assemble-apple-slices <absolute-dir> --ci-apple-slice-sha256 <target=digest> ...]" >&2
+      echo "    Usage: $0 --lockfile-path <absolute-path> [--bridge-version <version>] [--archive-output <absolute-path>] [--privacy-production-enabled] [--allow-dirty-source] [--ci-handoff-only] [--ci-apple-slice <target>] [--ci-assemble-apple-slices <absolute-dir> --ci-apple-slice-sha256 <target=digest> ...]" >&2
       exit 1
       ;;
   esac
   shift
 done
+
+if [[ -z "$CARGO_LOCKFILE" ]]; then
+  echo "error: --lockfile-path is required; no implicit Cargo.lock selection" >&2
+  exit 64
+fi
 
 CI_HANDOFF_DIR="$OUT_DIR/NoritoBridge.ci-handoff"
 CI_APPLE_SLICE_ARCHIVE="$OUT_DIR/NoritoBridge.apple-slice.tar"
@@ -789,9 +802,8 @@ PY
 }
 
 CARGO_LOCK_SHA256_START="$(selected_cargo_lock_sha256)"
-if [[ -n "${IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH+x}" ]]; then
-  if [[ "$CARGO_LOCKFILE" == "$ROOT_DIR/Cargo.lock" \
-      || "$CARGO_LOCK_SHA256_START" != \
+if [[ "$CARGO_LOCKFILE" != "$ROOT_DIR/Cargo.lock" ]]; then
+  if [[ "$CARGO_LOCK_SHA256_START" != \
         "cd9e829e454171f17540abeb7fd1aa14129252082bd8b076a0199b0ffa4e3f79" ]]; then
     echo "[-] Privacy release builds require the distinct authenticated cd9e Cargo.lock" >&2
     exit 1
@@ -1828,6 +1840,7 @@ SWIFT_PIN_PREIMAGE_SHA256="$(
 SWIFT_PIN_OWNER_ARGUMENTS=(
   --root "$ROOT_DIR"
   --artifact-dir "$PUBLISH_ROOT"
+  --lockfile-path "$CARGO_LOCKFILE"
   --output "$PUBLISH_PROSPECTIVE_LOADER"
   --expected-preimage-sha256 "$SWIFT_PIN_PREIMAGE_SHA256"
 )
@@ -2036,6 +2049,7 @@ PY
 run_isolated_python \
   "$ROOT_DIR/scripts/validate_norito_bridge_xcframework.py" \
   --root "$ROOT_DIR" \
+  --lockfile-path "$CARGO_LOCKFILE" \
   --xcframework "$PUBLISH_XCFRAMEWORK" \
   --manifest "$PUBLISH_MANIFEST" \
   --manifest-link "$PUBLISH_MANIFEST_LINK" \
@@ -2054,13 +2068,13 @@ else
       MOBILE_SDK_RUSTUP_BINARY="$RUSTUP_BINARY" \
       MOBILE_SDK_STAGED_BUILD_VALIDATION=1 \
       MOBILE_SDK_PROSPECTIVE_SWIFT_LOADER_PATH="$PUBLISH_PROSPECTIVE_LOADER" \
-      bash "$ROOT_DIR/scripts/check_mobile_sdk_artifacts.sh" --root "$ROOT_DIR" --apple-only
+      bash "$ROOT_DIR/scripts/check_mobile_sdk_artifacts.sh" --root "$ROOT_DIR" --lockfile-path "$CARGO_LOCKFILE" --apple-only
   else
     MOBILE_SDK_APPLE_ARTIFACT_DIR="$PUBLISH_ROOT" \
       MOBILE_SDK_RUSTUP_BINARY="$RUSTUP_BINARY" \
       MOBILE_SDK_STAGED_BUILD_VALIDATION=1 \
       MOBILE_SDK_PROSPECTIVE_SWIFT_LOADER_PATH="$PUBLISH_PROSPECTIVE_LOADER" \
-      bash "$ROOT_DIR/scripts/check_mobile_sdk_artifacts.sh" --root "$ROOT_DIR" --apple-only
+      bash "$ROOT_DIR/scripts/check_mobile_sdk_artifacts.sh" --root "$ROOT_DIR" --lockfile-path "$CARGO_LOCKFILE" --apple-only
   fi
 
   assert_bridge_source_seal "pre-publication artifact verification"
@@ -2312,6 +2326,7 @@ if [[ -n "$ARCHIVE_OUTPUT" ]]; then
     exit 1
   fi
   ARCHIVE_OWNER_ARGUMENTS=(
+    --lockfile-path "$CARGO_LOCKFILE"
     --xcframework "$FINAL_XCFRAMEWORK"
     --output "$ARCHIVE_OUTPUT"
     --scratch-dir "$BUILD_DIR"

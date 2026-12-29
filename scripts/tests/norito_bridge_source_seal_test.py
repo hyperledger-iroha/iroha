@@ -98,7 +98,7 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
 
     def inputs(self, platform: str) -> list[str]:
         with mock.patch.object(seal, "local_dependency_roots", return_value=set()):
-            return seal.seal_inputs(self.root, platform)
+            return seal.seal_inputs(self.root, platform, lockfile_path=self.root / "Cargo.lock")
 
     def test_apple_seal_includes_package_lock_and_mobile_transports(self) -> None:
         apple = self.inputs("apple")
@@ -145,28 +145,28 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
 
     def test_apple_fingerprint_normalizes_only_native_bridge_hash_pins(self) -> None:
         inputs = self.inputs("apple")
-        original = seal.fingerprint(self.root, inputs)
+        original = seal.fingerprint(self.root, inputs, lockfile_path=self.root / "Cargo.lock")
         loader = self.root / "IrohaSwift/Sources/IrohaSwift/NativeBridge.swift"
         contents = loader.read_text(encoding="utf-8")
         loader.write_text(contents.replace("1" * 64, "a" * 64), encoding="utf-8")
-        self.assertEqual(original, seal.fingerprint(self.root, inputs))
+        self.assertEqual(original, seal.fingerprint(self.root, inputs, lockfile_path=self.root / "Cargo.lock"))
 
         loader.write_text(
             loader.read_text(encoding="utf-8") + "let changedLogic = true\n",
             encoding="utf-8",
         )
-        self.assertNotEqual(original, seal.fingerprint(self.root, inputs))
+        self.assertNotEqual(original, seal.fingerprint(self.root, inputs, lockfile_path=self.root / "Cargo.lock"))
 
     def test_apple_fingerprint_authenticates_a_tracked_source_deletion(self) -> None:
         inputs = self.inputs("apple")
         relative = "IrohaSwift/Sources/IrohaSwift/Core.swift"
-        original = seal.fingerprint(self.root, inputs)
+        original = seal.fingerprint(self.root, inputs, lockfile_path=self.root / "Cargo.lock")
 
         (self.root / relative).unlink()
 
-        self.assertNotIn(relative, seal.listed_files(self.root, inputs))
-        self.assertNotEqual(original, seal.fingerprint(self.root, inputs))
-        self.assertIn(f" D {relative}", seal.status(self.root, inputs))
+        self.assertNotIn(relative, seal.listed_files(self.root, inputs, lockfile_path=self.root / "Cargo.lock"))
+        self.assertNotEqual(original, seal.fingerprint(self.root, inputs, lockfile_path=self.root / "Cargo.lock"))
+        self.assertIn(f" D {relative}", seal.status(self.root, inputs, lockfile_path=self.root / "Cargo.lock"))
 
     def test_selected_lock_is_root_lock_in_metadata_and_fingerprint(self) -> None:
         root_lock = self.root / "Cargo.lock"
@@ -197,31 +197,88 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
             str(root_lock),
         )
 
-    def test_selected_lock_must_be_exact_root_regular_and_non_symbolic(self) -> None:
+    def test_selected_lock_must_be_explicit_canonical_regular_and_non_symbolic(self) -> None:
         root_lock = self.root / "Cargo.lock"
-        self.assertEqual(seal.selected_lockfile_path(self.root), root_lock)
+        with self.assertRaisesRegex(RuntimeError, "explicit --lockfile-path"):
+            seal.selected_lockfile_path(self.root)
         self.assertEqual(seal.selected_lockfile_path(self.root, root_lock), root_lock)
 
-        with self.assertRaisesRegex(RuntimeError, "explicit root Cargo lock"):
+        with self.assertRaisesRegex(RuntimeError, "absolute and canonical"):
             seal.selected_lockfile_path(self.root, Path("Cargo.lock"))
 
         alternate = self.root / "alternate-Cargo.lock"
         alternate.write_text("# alternate lock\n", encoding="utf-8")
-        with self.assertRaisesRegex(RuntimeError, "explicit root Cargo lock"):
+        with self.assertRaisesRegex(RuntimeError, "outside the source root"):
             seal.selected_lockfile_path(self.root, alternate)
 
         root_lock.unlink()
         with self.assertRaisesRegex(RuntimeError, "non-symbolic regular file"):
-            seal.selected_lockfile_path(self.root)
+            seal.selected_lockfile_path(self.root, root_lock)
 
         root_lock.mkdir()
         with self.assertRaisesRegex(RuntimeError, "non-symbolic regular file"):
-            seal.selected_lockfile_path(self.root)
+            seal.selected_lockfile_path(self.root, root_lock)
         root_lock.rmdir()
 
         root_lock.symlink_to(alternate)
         with self.assertRaisesRegex(RuntimeError, "non-symbolic regular file"):
-            seal.selected_lockfile_path(self.root)
+            seal.selected_lockfile_path(self.root, root_lock)
+
+    def test_reviewed_external_lock_binds_root_source_and_selected_graph_separately(self) -> None:
+        with tempfile.TemporaryDirectory() as external_directory:
+            external = Path(external_directory).resolve() / "Cargo.lock"
+            external.write_bytes(b"reviewed unit-test graph\n")
+            digest = seal.hashlib.sha256(external.read_bytes()).hexdigest()
+            with mock.patch.object(seal, "APPROVED_EXTERNAL_CARGO_LOCK_SHA256", digest):
+                self.assertEqual(seal.selected_lockfile_path(self.root, external), external)
+                with mock.patch.object(seal, "local_dependency_roots", return_value=set()):
+                    inputs = seal.seal_inputs(self.root, "apple", external)
+                baseline = seal.fingerprint(self.root, inputs, external)
+                root_lock = self.root / "Cargo.lock"
+                root_lock.write_bytes(root_lock.read_bytes() + b"# root source change\n")
+                changed_root = seal.fingerprint(self.root, inputs, external)
+                self.assertNotEqual(baseline, changed_root)
+                self.assertIn("Cargo.lock", seal.status(self.root, inputs, external))
+                self.assertEqual(seal.lockfile_identity(external)[-1], digest)
+                external.write_bytes(b"unreviewed graph\n")
+                with self.assertRaisesRegex(RuntimeError, "reviewed release graph"):
+                    seal.fingerprint(self.root, inputs, external)
+                # A separately reviewed fixture graph changes the seal even when
+                # the root source is unchanged. No production pin is relaxed.
+                next_digest = seal.hashlib.sha256(external.read_bytes()).hexdigest()
+                with mock.patch.object(seal, "APPROVED_EXTERNAL_CARGO_LOCK_SHA256", next_digest):
+                    self.assertNotEqual(changed_root, seal.fingerprint(self.root, inputs, external))
+
+    def test_external_lock_rejects_unreviewed_graph_and_symbolic_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as external_directory:
+            directory = Path(external_directory).resolve()
+            external = directory / "Cargo.lock"
+            external.write_bytes(b"unreviewed unit-test graph\n")
+            with self.assertRaisesRegex(RuntimeError, "reviewed release graph"):
+                seal.selected_lockfile_path(self.root, external)
+            alias = self.root / "lock-alias"
+            alias.symlink_to(directory, target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, "non-symbolic regular file"):
+                seal.selected_lockfile_path(self.root, alias / "Cargo.lock")
+
+    def test_external_metadata_receives_exact_selected_path_and_retains_locked_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as external_directory:
+            external = Path(external_directory).resolve() / "Cargo.lock"
+            external.write_bytes(b"reviewed metadata fixture\n")
+            digest = seal.hashlib.sha256(external.read_bytes()).hexdigest()
+            with (
+                mock.patch.object(seal, "APPROVED_EXTERNAL_CARGO_LOCK_SHA256", digest),
+                mock.patch.object(seal, "source_seal_tools", return_value=(mock.Mock(), mock.Mock(), mock.Mock(), Path("/usr/bin/git"))),
+                mock.patch.object(seal, "source_seal_environment", return_value={}),
+                mock.patch.object(seal, "run", return_value=b"{}") as run,
+            ):
+                seal.metadata(self.root, "aarch64-apple-darwin", external)
+            arguments = run.call_args.args[2]
+            self.assertEqual(arguments[arguments.index("--lockfile-path") + 1], str(external))
+            self.assertIn("--locked", arguments)
+            self.assertIn("--offline", arguments)
+            self.assertIn("-Z", arguments)
+            self.assertIn("unstable-options", arguments)
 
     def test_source_seal_cargo_environment_binds_jobs_rustdoc_and_fixed_target(
         self,
@@ -277,25 +334,25 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
 
     def test_apple_fingerprint_and_dirty_state_bind_mobile_transport_bytes(self) -> None:
         inputs = self.inputs("apple")
-        original = seal.fingerprint(self.root, inputs)
+        original = seal.fingerprint(self.root, inputs, lockfile_path=self.root / "Cargo.lock")
         transport = self.root / "IrohaSwift/Sources/IrohaSwiftMobileTransports/Nfc.swift"
         transport.write_text("public struct MutatedNfc {}\n", encoding="utf-8")
 
-        self.assertNotEqual(original, seal.fingerprint(self.root, inputs))
-        self.assertIn("Nfc.swift", seal.status(self.root, inputs))
+        self.assertNotEqual(original, seal.fingerprint(self.root, inputs, lockfile_path=self.root / "Cargo.lock"))
+        self.assertIn("Nfc.swift", seal.status(self.root, inputs, lockfile_path=self.root / "Cargo.lock"))
 
     def test_apple_fingerprint_binds_package_resolution_and_untracked_transport(self) -> None:
         inputs = self.inputs("apple")
-        original = seal.fingerprint(self.root, inputs)
+        original = seal.fingerprint(self.root, inputs, lockfile_path=self.root / "Cargo.lock")
         resolved = self.root / "IrohaSwift/Package.resolved"
         resolved.write_text('{"pins":[{"identity":"changed"}],"version":3}\n', encoding="utf-8")
-        changed_lock = seal.fingerprint(self.root, inputs)
+        changed_lock = seal.fingerprint(self.root, inputs, lockfile_path=self.root / "Cargo.lock")
         self.assertNotEqual(original, changed_lock)
 
         extra = self.root / "IrohaSwift/Sources/IrohaSwiftMobileTransports/Extra.swift"
         extra.write_text("public struct Extra {}\n", encoding="utf-8")
-        self.assertNotEqual(changed_lock, seal.fingerprint(self.root, inputs))
-        dirty = seal.status(self.root, inputs)
+        self.assertNotEqual(changed_lock, seal.fingerprint(self.root, inputs, lockfile_path=self.root / "Cargo.lock"))
+        dirty = seal.status(self.root, inputs, lockfile_path=self.root / "Cargo.lock")
         self.assertIn("Package.resolved", dirty)
         self.assertIn("Extra.swift", dirty)
 

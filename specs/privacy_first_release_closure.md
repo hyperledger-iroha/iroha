@@ -2,7 +2,7 @@
 
 This ledger records the implementation and qualification work for the final V1
 privacy stack. It is not an audit certificate or permission to activate an
-unqualified protocol. Source observations below were checked on 2026-09-06–07 in a
+unqualified protocol. Source observations below were checked on 2026-09-06–08 in a
 shared working tree; they do not identify a sealed release candidate.
 
 ## Final interface contracts
@@ -73,7 +73,7 @@ implementation markers must not be substituted for the qualification record in
 | Component | Completion criterion still required |
 | --- | --- |
 | Generic native STARK | Current Binding and Explicit paths reconstruct the complete public trace/composition roots and enforce a zero terminal value. A future hidden-trace AIR still needs a verified initial degree/proximity argument; binary fold consistency alone is insufficient. Standalone public-padding verification remains unavailable, and BFV/Soracloud callers must complete explicit material replay. |
-| FASTPQ | Resolve the single verifier architecture: a justified bounded-opening quotient/degree proof or an explicit full-replay artifact. Complete protocol-specific qROM analysis and independently reproduce the permutation and six-lane construction. |
+| FASTPQ | Replace the replay representation and SHAKE candidate with one final six-lane V1 proof, complete the bounded-opening AIR/FRI and witness-privacy arguments, and meet production proof limits. Complete protocol-specific qROM analysis and independently reproduce the permutation and six-lane construction. |
 | AXT | Both Core execution pipelines now commit exact ordered canonical transaction wires; missing block-owned commitments cannot be synthesized from transcript identities. Anchor-bound proof verification checks ordered wire membership, exact public roots and context, and mandatory expiry. Consensus witness roots and transfer-batch trees still commit subsets, which cannot substitute for full persisted WSV roots. Complete successful-execution/transfer binding, rooted state witnesses, immutable anchor resolution and durable spend nonces. |
 | BFV/Soracloud and MKHE | Full BFV-RNS and one atomic 40-limb source/materialization/packing/cross-field/padding verifier, full-size/eight-party KAT, resource measurements and governed noise/qROM evidence. Unavailable stages cannot issue receipts. |
 | Confidential assets and private settlement | Regenerated canonical proofs/keys, authority/amount/conservation adversaries, complete SDK routes and deployment evidence described by the owning settlement/asset specifications. |
@@ -290,33 +290,95 @@ Its unchanged executable SHA256 is
 The frozen official addon and package tests remain pending. None of these
 results attests deployment, relay transport or release readiness.
 
-The FASTPQ balance-key migration passes 181 focused model/prover tests, including
+The pre-merge FASTPQ balance-key migration passed 181 focused model/prover tests, including
 four account display discriminants crossed with all ten Norito layouts. The
 sole `FastpqBalanceKeyV1` canonical frame replaces display-text key material;
 it binds the full asset identity and account controller. All 11 Core integration
-tests pass. The regenerated raw64 proof independently replays successfully;
-its 1,138,854 bytes have SHA256
-`46f4011476733460bf772e25fc11d0c8edfbc889aabf2647e503f8ca88b5e5b9`.
-It exceeds the production 512-KiB cap and qualifies only its diagnostic budget.
+tests passed on that earlier source. The merged raw64 transcript now verifies
+and regenerates identical bytes in its focused replay test; its 1,831,049 bytes
+have SHA256 `bd53a7c7bcfdf4a1529e92e7466636b588f8a99dbce786b5241d900a76a76de2`.
+It exceeds both the production 512-KiB cap and the AXT 1-MiB cap; its 2-MiB
+diagnostic budget does not qualify production admission.
 The coupled JSON CLI, Torii recovery batch producer and Core persisted-proof
 writer now use the sole canonical public model frames and bounded encoders;
-these subsequent corrections await the next capture.
+these corrections now pass the rebuilt JSON CLI's seven tests and Core's 116
+selected FASTPQ tests. Torii recovery now passes all seven tests: its repaired
+pagination fixture first proves that an unanchored sidecar is rejected, then
+stores the exact canonical block before checking pagination and byte budgets.
+The combined retry passes after the 14 CLI compilation repairs, with all 8,714
+captured inputs unchanged. The current FASTPQ integration target passes 20 tests
+with four diagnostic cases ignored; its separate raw transcript replay passes.
 
-A fresh independent Python/Metal diagnostic compiles the unchanged production
+The merged public `offline_compact` verifier uses SHAKE256 commitments and a
+375-query profile. Its 48-byte output carrier does not implement the required
+six-lane Goldilocks construction. Production ingress rejects this compact frame;
+offline mathematical verification supplies no authenticated ledger authority.
+The compact AIR/FRI work must be reconciled with the required six-lane hash and
+transcript construction, one final proof schema, resource limits and independent
+security review before admission. The SHAKE recommendation in the compact design
+record does not satisfy the final interface contract above. Source hashes and
+the exact affected owners are recorded in ignored
+`target/privacy-release-evidence/2026-09-07-recovery/merged-privacy-audit/fastpq-hash-cutover-open.json`.
+The current compact preflight requires at least 375 complete 342-field rows and
+375 pairs of Fp4 mixed/quotient values. Their raw values alone require
+`375 * (342 * 8 + 2 * 32) = 1,050,000` bytes, exceeding even the AXT 1-MiB cap
+before indices, frames, roots, frontiers or FRI data. The six-lane hash cutover
+therefore cannot by itself close the production proof-size requirement.
+
+A fresh merged-source independent Python/Metal diagnostic compiles the production
 six-lane kernel and passes all 204 output words across 23 canonical frames,
 four arithmetic boundary frames and seven invalid descriptors on the M1 Ultra.
 Twelve extra dispatched threads preserve the 96-byte output guard. Source
 hashes remain unchanged throughout the run; input, shader, compiler, executable,
 output and log hashes are retained under
-`target/privacy-release-evidence/2026-09-07-recovery/metal-current/`.
+`target/privacy-release-evidence/2026-09-07-recovery/metal-merged-20260908/`.
 The evidence manifest SHA256 is
-`f74b0b8ad86200efbcfb5047dea269069325530c12938b86aa1f7750f099769f`.
-Separately, the captured Metal-enabled Rust prover passes 68 device/runtime
+`7ac3687cf29d14f4d6ce194f30630006fe9eb6bfd217a4a618d68dbe5b1b6c5b`.
+This run corrects the old diagnostic's repeated field tag: three multi-field
+cases in `metal-current/` proved arbitrary-wordstream parity, not canonical
+framing. The original evidence is retained with an explicit correction record;
+the new encoder uses tag `12 + field_index` and checks the complete reference KAT.
+Separately, the pre-merge captured Metal-enabled Rust prover passed 68 device/runtime
 tests: ten digest tests, two native Merkle tests and 56 Metal runtime tests,
 including staging, allocation, cleanup and injected failures. The executable
 SHA256 is `dd5b547358846978f03ea350afd9105173a5ce80abf2942f6a70ac1678490b2c`.
 Neither selection qualifies a complete GPU proof, CUDA hardware or the release
 qualification workflow.
+
+The merged native capture also passes all three Core Kaigi integration tests
+and all 21 Rust JS-host Kaigi tests, including real proofs and the 31/25-row
+mutation controls. The Kaigi unit suite now passes all 97 tests after four
+sample-account calls use the domain's name as the single-label seed; domain
+state and all existing assertions are retained. Its earlier typed capacity-error
+assertion also passes. All 29 restored Torii
+MCP security tests and both Rust JNI account-controller tests pass. These are
+Rust bridge tests; installed JNI and addon packages remain unqualified.
+Two explicitly enabled Metal continuation tests execute the actual device on
+heterogeneous frames and independent reference vectors; both pass. Every run
+retains unchanged source and binary hashes under
+`target/privacy-release-evidence/2026-09-07-recovery/core-retry-5/`;
+the repaired Kaigi and Torii results are in `core-retry-6/`. The latter combined
+build passes in 135 seconds with no source drift; the 97-test and seven-test
+runs finish in 279 seconds and 17 seconds, respectively. Previous failed
+captures remain available and do not count as passes.
+
+The seventh combined capture passes in 136.49 seconds with all 8,715 inputs
+unchanged. Core FASTPQ passes 116 tests in 19.83 seconds and Torii passes seven
+in 9.12 seconds against the rebuilt storage code; both retain unchanged source
+and binary hashes. SoraFS passes 95 focused and 1,468 ordinary tests, followed
+by both explicitly enabled real local Kubo tests. These cover canonical PoR
+outbox publication and authenticated IPNS pin recovery, with test-only signer
+providers; they do not qualify regional deployment or hardware custody.
+All five storage accounting regressions pass on the eighth capture, which builds
+in 86.52 seconds with no source drift. Its only two Rust changes correct fixture
+setup: establish configured lane markers before publishing the baseline and bind
+the signed payload's exact incarnation before publishing its catalog journal.
+Real authority checks and all assertions remain intact; the failed seventh-run
+records are preserved. The JavaScript extraction passes 167 focused tests, 19
+bundle tests, nine SoraFS archive tests and two native-absence tests. Bundle and
+lint gates pass, all 91 browser exports remain present, and the instruction-builder
+source budget is reduced from 5,803 to its current 5,353 lines. These structural
+and absence results do not qualify an installed native addon.
 
 The captured four-validator harness compiles, but its first runtime attempt
 stopped before peer startup on a stale X509 status expectation: the current

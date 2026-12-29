@@ -53,36 +53,38 @@ The three OpenAPI schema copies agree, but release manifest provenance and
 artifact digests require the clean-candidate replay before release. Those checks
 do not qualify a release.
 
-Kaigi's final model passes 33 tests, its proof circuits pass 20, and the fresh
-JS-host native proof suite passes 21, including every 31/25-row mutation. All
-three real Core Kaigi integration tests pass; its unit selection passes 96/97,
-with a typed capacity-error assertion corrected for the next capture. Strict
-Rust account decoding passes 42 cases across all ten Norito layouts. Updated
-Kotlin/Java sources compile with JDK 8 API enforcement; three decoder/absence
-tests pass. Earlier managed full-controller passes predate mandatory native
-key admission. Python's separate native-owner test-target check passes, but
-installed SDK wheels/addon/JNI/XCFramework execution remains pending. Fresh
-Metal digest/Merkle/runtime tests pass 68 cases; complete GPU proofs, relay
-transport and four-validator deployment remain unqualified.
+The eighth combined Core/Torii/privacy/Node/SDK/CLI test-target build passes in
+87 seconds with all 8,715 captured inputs unchanged. Current Core FASTPQ passes 116 tests; Kaigi
+integration passes all three. Restored Torii security tests pass 29, FASTPQ JSON
+passes seven, native account-controller checks pass two, and real Metal
+continuation checks pass two. After test-only fixture repairs, Kaigi units pass
+all 97 tests and Torii FASTPQ recovery passes all seven, with source and binary
+hashes unchanged during both runs. The current JS-host proof suite passes all
+21 tests. The offline compact verifier uses
+SHAKE commitments and still needs the required six-lane cutover and qualification.
+Pre-merge evidence covers Kaigi model/circuit/JS-host suites and 68 Metal runtime
+checks. Current Kotlin boundary/absence checks pass five with JDK 8 enforcement.
+Apple's explicit selected-lock tooling passes 103 unit tests and 19 script tests;
+actual SDK wheels/addon/JNI/XCFramework packages remain pending. Complete GPU
+proofs, relay transport and four-validator deployment remain unqualified.
 See the [current privacy evidence](specs/privacy_first_release_closure.md).
 
 Production multilane work has [six implementation milestones under an active goal](specs/sumeragi_v2_multilane_completion_goals.md).
 No milestone or release gate is closed. The current source adds authenticated
 terminal replay, bounded atomic cache retirement, a real second autonomous
 application fixture and mandatory move-only authority for shipping Queue release.
-G-UNIT registers 531 tests; production registers 881 across 43 modules. The
-shared Core build passed with all 22 captured multilane inputs unchanged.
-Its first 89 direct runtime tests finished with 39 passes and 50 failures. The
-production witness still minted an old model identity and rejected otherwise
-valid transitions. That constant is corrected; the real wrapper test now covers
-25 producer/committee combinations and rejects altered witnesses. Nonzero BLS
-fixture seeds, matching network context and manifest-backed Queue initialization
-also repair distinct setup failures. All original assertions remain. Four changed
-files were captured for a second build, which failed on unrelated SoraFS/Torii
-compile errors before producing a Core executable. No post-fix runtime pass is
-claimed. The production trace audit also found an unwrapped 28th replica-release
-action; its witness wrapper and exhaustive registration are being repaired for
-the next batch. Evidence is under ignored `dist/multilane-validation-20260907/`.
+The sixth merged common build passed with unchanged captured source. All 96
+focused Core regressions and 24 SDK status tests pass; private binaries and all
+51 selected inputs remained unchanged. The corrected READY fixture preserves
+all 26 assertions and adds three checks separating durable PoP recovery from
+canonical committee authority. Both mixed Commit/live and post-tombstone crash
+tests pass. Core finished at 02:05:28 UTC on September 8. These focused results
+do not qualify the full workspace or the remaining multilane release gates.
+The eighth build also passes five disk-accounting writer regressions after ten
+duplicate total-byte updates and two fixture setups are corrected. Its 60 selected
+inputs and copied binary remain unchanged; the earlier three-pass/two-fail run is retained.
+The full 28-action production witness mapping is present. Evidence is under
+ignored `dist/multilane-validation-20260907/`.
 
 A fresh formal audit reproduced direct FIFO release with active Kura custody,
 then lane Commit and WSV application, in the former model and shared predicate.
@@ -91,13 +93,16 @@ activation and excludes Commit/application from every release disposition.
 Exhaustive TLC passes all 20 configured invariants over 280,818 distinct states;
 all 25 exact mutation controls produce their named counterexamples, including
 the new 4/19/4-action failures. Four explicit replica/application and release
-paths also pass. Verus reports zero proof errors (1,690 and 221 verified), but
-its evidence driver rejects a changed input and the stale expected proof count.
-The scope audit and clean rerun remain open, as does current-model Apalache.
+paths also pass. Fresh-target Verus verified 1,690 library and 221 project queries
+with zero errors and the exact 19 current compiler sources. Its strict driver
+remains unqualified because the whole-checkout digest changed outside the
+declared input scope. The current source diagnostic retains 41 contract errors
+and an unrelated Python-file change; reconciliation remains open. Current-model
+Apalache is live at state 14, with no terminal result.
 The current model has its own 18-step Apalache run; the separate earlier-model
 run cannot qualify this repair. These results do not establish a live exploit.
 
-Fresh source evidence passes 69 terminal controls, 21 merge-cache semantic
+Retained pre-merge source evidence passes 69 terminal controls, 21 merge-cache semantic
 negatives with copied positives, all eight cache owners, and the complete
 QueuePlan contract with 14 release-authority negatives. The terminal baseline
 also passes after the custody correction. The repaired model/source registration
@@ -117,8 +122,10 @@ The strict scaling evidence contract now requires fixed-schedule transaction
 identities, authoritative Applied results, drained warmup and complete-cohort
 latency including the drain tail. Validator checks pass 56 tests/86 subcases;
 runner integration passes 13 tests/nine subcases, preserving all old assertions.
-The production collector, exact routing/resource observations and real paired
-trials remain open.
+The production collector passes all 17 Rust tests after a reviewed virtual
+clock correction that preserves all 93 assertions and adds eight timer checks.
+The captured source and private binary remain unchanged. Exact routing, complete
+resource accounting and real paired trials remain open.
 
 The host restart deleted temporary raw artifacts and unfinished Core/Apple
 builds. Earlier SDK/formal/source observations are recorded in the linked goals

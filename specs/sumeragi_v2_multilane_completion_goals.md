@@ -586,3 +586,84 @@ old logs, skipped tests and mutable-tree inventories cannot close a release gate
   Current SDK/CLI changes also require fresh provenance and execution. The
   private transaction collector includes fixed-slot completion ordering and
   exact deadline tests; no private test is reported as an executed Rust test.
+- After merge release, the collector and one final-context voting-journal
+  regression are published. The frozen V4 manifest contains 51 files, including
+  45 Rust sources. The successor selection explicitly accounts for all 91 prior
+  Core cases and adds five required cases, for 96; SDK status retains 24 and CLI
+  collection adds 16. Formatting, diff checks and retired-codec guards pass.
+  Compilation and execution are still pending. Complete owner-published Kura
+  resource accounting is being implemented privately; incomplete inventory must
+  remain unavailable to the scaling collector.
+
+### 2026-09-08 sixth-build focused regression result
+
+- The fourth common build emitted Core/SDK artifacts but failed CLI compilation.
+  The CLI repair uses explicit expression grouping in the native Norito JSON
+  macro and the canonical metadata JSON conversion. The fifth build passed;
+  its exact Core selection finished 95/96, SDK status 24/24 and CLI 13/16.
+  All original failures and source receipts remain retained.
+- The sixth common build passes after two scoped test corrections. The READY
+  recovery fixture restores the exact canonical authority only after asserting
+  durable PoP recovery under the intentionally empty authority map. It retains
+  all 26 original assertions and adds three checks. The virtual clock yields
+  before advancing future time and rechecks newly registered waiters; all 93
+  prior assertions remain and eight timer checks are added.
+- The source-matched Core binary passes **96/96**, zero failures/ignored, from
+  `01:52:17.947197Z` to `02:05:28.643058Z`. CLI passes **17/17**. SDK retains
+  **24/24** on its exact unchanged fifth-build binary, validated again by the
+  successful sixth build and unchanged SDK source closure. All 51 selected
+  sources and each private binary remain unchanged throughout their runs.
+- V6 manifest SHA-256 is
+  `f38a945e1895532d5ce95990131d2637a8b5367da00556a2cacfb4302dfa46ad`;
+  Core selection V5 is
+  `f8a5b0b59484409033d2823840e225f0a77c4e7ef112b6ffe825c959504e5ae9`;
+  CLI selection V2 is
+  `9d75d4e4af274e06d0b8246de47af57c7d6f4ccd776c5cdc8f6eaee868a210d7`.
+  Core binary SHA-256 is
+  `f179fa1c6ffdc682fc0ca536fb08522dd8f9377c46bb953a518149991224d234`;
+  CLI is `24d69ce37ffeb81a18591d4d696dccc29a2f46607594674ec78a26bf9eee5fa7`;
+  SDK is `3d5c90e4927abb905d8b3c3c73cea79ba0bbbcc4d3a84d1066e3f681fc5a6521`.
+  The retained `core-sdk-cli-retry6-provenance-review/` receipts bind the
+  compiler outputs and current source to these direct test runs.
+- Fresh-target Verus reports 1,690 library and 221 project queries with zero
+  errors and exactly 19 compiler inputs. Its strict driver remains unqualified
+  because the broader checkout digest changed during execution; zero declared
+  input changes do not override that condition. The full source diagnostic's
+  41 remaining errors are undergoing semantic and independently rehashed
+  negative-control reconciliation. No new proof run qualifies those changes.
+- Complete Kura resource accounting, exact workload routing, SDK parity,
+  four-peer/13-global-validator network runs, ten deterministic seeds, the
+  two-hour soak, five pinned scaling pairs and final workspace qualification
+  remain open. The focused passes close no release gate.
+
+### 2026-09-08 disk-accounting writer regression result
+
+- Code review found ten identical total-cache deltas immediately after the
+  enforced-cache helper, which already updates both caches. The scoped runtime
+  correction removes only those duplicate calls. Legitimate total-only DA
+  deltas and all mutation guards remain unchanged. Two new actual-writer tests
+  and eight raw-cache checkpoints inspect actual file lengths before any refresh
+  could conceal duplicate accounting. Original assertions remain intact.
+- The seventh common build passed. Its five exact writer tests finished three
+  pass/two fail, with unchanged selected sources and binary. The process fixture
+  had no configured lane marker; the signed-bootstrap terminal fixtures changed
+  an incarnation after anchoring the journal. Reviewed fixture-only corrections
+  establish the final authenticated geometry before opening lifecycle authority,
+  preserving all 17 file-level test names and 228 assertion sites.
+- The eighth common build passes, and the same five cases pass without failures
+  or ignored tests from `02:36:45.825396Z` to `02:37:33.901919Z`. All 60 selected
+  files, including 54 Rust sources, and the copied binary remain unchanged.
+  Core binary SHA-256 is
+  `772c303807523c14507db5ce9e74ddb36a71e664df156ae5b0568b0b15ad543c`.
+  V8 manifest SHA-256 is
+  `5fe3b6f4f3a7c710df50e913cf6989f4e1f8943d1bddb546ccb1ce468eaad6b9`;
+  the five-test selection V2 is
+  `3f980336d36c7aca4191d7230ad0766d4b58a42b4d778179fda50ca47b0b8870`.
+  Retained receipts and results are under
+  `core-total-delta-retry8-provenance-review/` and
+  `core-kura-total-delta-direct-5-retry8/`. The failed seventh-run evidence remains.
+- Physical resource accounting is still private and incomplete. It must bind
+  exact path ownership, directory identity across publication, nested recovery
+  and verified deletion before a complete metric may be registered. Resident
+  source review passes with 23 tests prepared; those tests are not yet compiled
+  or executed. No resource or release gate closes from the five writer passes.
