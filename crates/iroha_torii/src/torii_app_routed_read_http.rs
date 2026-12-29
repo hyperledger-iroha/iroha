@@ -216,6 +216,10 @@ enum AppLocalCollectionRead {
     AccountInspection,
     ContractActivity,
     ContractEvents,
+    SwapFills,
+    SwapCandles,
+    TraderActivity,
+    TraderAccount,
     AssetMovements,
     RepoAgreements,
     SubscriptionPlans,
@@ -280,7 +284,7 @@ impl AppReadHttpRoute {
     }
 }
 #[cfg(feature = "app_api")]
-const APP_LOCAL_COLLECTION_HTTP_ROUTES_V1: [AppReadHttpRoute; 45] = [
+const APP_LOCAL_COLLECTION_HTTP_ROUTES_V1: [AppReadHttpRoute; 49] = [
     AppReadHttpRoute {
         endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::AccountInspection),
         route: route_catalog::application_api::ACCOUNTS_INSPECT_POST,
@@ -305,6 +309,28 @@ const APP_LOCAL_COLLECTION_HTTP_ROUTES_V1: [AppReadHttpRoute; 45] = [
         endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::ContractEvents),
         route: route_catalog::application_api::CONTRACTS_EVENTS_QUERY_POST,
         decoder: AppRoutedReadHttpDecoder::Json("ListQuery"),
+    },
+    // Rollups read the same authenticated event history as /contracts/events.
+    // Even an empty wallet may need to build the index under the HTTP reservation.
+    AppReadHttpRoute {
+        endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::SwapFills),
+        route: route_catalog::application_api::CONTRACTS_ROLLUPS_SWAPS_FILLS_GET,
+        decoder: AppRoutedReadHttpDecoder::Query("ContractRollupSwapsFillsParams"),
+    },
+    AppReadHttpRoute {
+        endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::SwapCandles),
+        route: route_catalog::application_api::CONTRACTS_ROLLUPS_SWAPS_CANDLES_GET,
+        decoder: AppRoutedReadHttpDecoder::Query("ContractRollupSwapsCandlesParams"),
+    },
+    AppReadHttpRoute {
+        endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::TraderActivity),
+        route: route_catalog::application_api::CONTRACTS_ROLLUPS_TRADER_ACTIVITY_GET,
+        decoder: AppRoutedReadHttpDecoder::Query("ContractEventGetParams"),
+    },
+    AppReadHttpRoute {
+        endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::TraderAccount),
+        route: route_catalog::application_api::CONTRACTS_ROLLUPS_TRADER_ACCOUNT_GET,
+        decoder: AppRoutedReadHttpDecoder::Query("TraderRollupAccountParams"),
     },
     AppReadHttpRoute {
         endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::AssetMovements),
