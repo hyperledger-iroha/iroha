@@ -1138,6 +1138,8 @@ def test_feature_graph_queries_all_targets(monkeypatch, tmp_path: Path) -> None:
         [
             "cargo",
             "tree",
+            "--color",
+            "never",
             "--locked",
             "--target",
             "all",
@@ -1162,7 +1164,9 @@ def test_extracted_native_owner_test_helpers_are_rejected(package: str) -> None:
     assert checker.forbidden_features_in_graph(f'{package} feature "default"\n') == ()
 
 
-def test_shipping_packages_exclude_test_fixtures() -> None:
+def test_shipping_packages_exclude_test_fixtures(monkeypatch) -> None:
+    # CI forces color even for captured output, including Cargo's repeated-node marker.
+    monkeypatch.setenv("CARGO_TERM_COLOR", "always")
     checker = load_checker()
     _targets, profiles = live_shipping_analysis(checker)
     for profile in profiles:
@@ -1172,6 +1176,7 @@ def test_shipping_packages_exclude_test_fixtures() -> None:
             profile.features,
             profile.default_features,
         )
+        assert "\x1b" not in graph
         assert all(feature not in graph for feature in checker.FORBIDDEN_FEATURES)
 
 
