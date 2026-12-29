@@ -611,7 +611,7 @@ mod tests {
     };
 
     fn fixture() -> NposRows {
-        let wire = include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/1.norito");
+        let wire = crate::archive_fixture::proof(1);
         let first: SumeragiFinalityProof = norito::decode_canonical(wire).unwrap();
         let origin = TairaOriginV1::authenticate(&first).unwrap();
         let schedule =
@@ -718,6 +718,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn taira_native_registry_checks_original_fields_and_both_elected_roles() {
         let rows = fixture();
         let next = rows.next().unwrap();
@@ -778,6 +779,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn taira_native_stake_roundtrip_uses_each_real_state_field() {
         let rows = fixture();
         let budget = AllocationBudget::new(64 << 20);
@@ -821,6 +823,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn taira_native_stake_fields_refuse_unbacked_or_misassigned_rows() {
         let rows = fixture();
         let reject = |modify: fn(&mut NposRows)| {
@@ -851,6 +854,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn taira_native_stake_fields_refuse_wrong_services_or_unfunded_schedule() {
         let rows = fixture();
         let mut world = World::new();

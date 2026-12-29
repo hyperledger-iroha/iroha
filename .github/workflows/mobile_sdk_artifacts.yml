@@ -441,7 +441,7 @@ jobs:
       actions: read
       contents: read
     env:
-      IROHA_NATIVE_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+      IROHA_NATIVE_LIBRARY_PATH: ${{ github.workspace }}/target/release
       IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -534,7 +534,7 @@ jobs:
             "CARGO_INCREMENTAL=0" \
             "CARGO_NET_OFFLINE=true" \
             "CARGO_TARGET_DIR=$cargo_target" \
-            "IROHA_NATIVE_LIBRARY_PATH=$cargo_target/debug" \
+            "IROHA_NATIVE_LIBRARY_PATH=$cargo_target/release" \
             "RUSTC=$rustc_path" \
             "RUSTDOC=$rustdoc_path" >> "$GITHUB_ENV"
       - name: Prepare external Android build and artifact roots
@@ -558,9 +558,12 @@ jobs:
       - name: Build host SoraFS reference native bridge
         run: |
           set -euo pipefail
-          cargo build --locked -p connect_norito_bridge --lib --features privacy-production-enabled
-          cargo build --locked -p kotlin-fixture-gen --features dev-tools --bin kotlin-fixture-gen
-          fixture_generator="$CARGO_TARGET_DIR/debug/kotlin-fixture-gen"
+          cargo build --locked --release -p connect_norito_bridge --lib --features privacy-production-enabled
+          cargo build --locked --release -p kotlin-fixture-gen --features dev-tools --bin kotlin-fixture-gen
+          [[ "$IROHA_NATIVE_LIBRARY_PATH" == "$CARGO_TARGET_DIR/release" ]]
+          bridge="$IROHA_NATIVE_LIBRARY_PATH/libconnect_norito_bridge.so"
+          [[ -f "$bridge" && ! -L "$bridge" ]]
+          fixture_generator="$CARGO_TARGET_DIR/release/kotlin-fixture-gen"
           [[ -f "$fixture_generator" && ! -L "$fixture_generator" && -x "$fixture_generator" ]]
           echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$fixture_generator" >> "$GITHUB_ENV"
       - name: Make reviewed Iroha source read-only

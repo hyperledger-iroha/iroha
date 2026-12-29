@@ -1398,10 +1398,10 @@ NATIVE_GOVERNANCE_SDK_CONTRACTS: dict[str, tuple[str, ...]] = {
         '- "java/iroha_android/**"',
         '- "fixtures/sorafs_manifest/governance/**"',
         "name: Build host SoraFS reference native bridge",
-        "cargo build --locked -p connect_norito_bridge --lib --features privacy-production-enabled",
-        "cargo build --locked -p kotlin-fixture-gen --features dev-tools --bin kotlin-fixture-gen",
+        "cargo build --locked --release -p connect_norito_bridge --lib --features privacy-production-enabled",
+        "cargo build --locked --release -p kotlin-fixture-gen --features dev-tools --bin kotlin-fixture-gen",
         '- "tools/kotlin-fixture-gen/**"',
-        "IROHA_NATIVE_LIBRARY_PATH: ${{ github.workspace }}/target/debug",
+        "IROHA_NATIVE_LIBRARY_PATH: ${{ github.workspace }}/target/release",
         JAVA_GOVERNANCE_WORKFLOW_STEP_NAME,
         *JAVA_GOVERNANCE_WORKFLOW_STEP_MARKERS,
     ),
@@ -1686,6 +1686,7 @@ def _validate_native_governance_sdk_contract(root: Path) -> list[str]:
                 )
 
     workflow = sources[MOBILE_SDK_ARTIFACTS_WORKFLOW]
+    errors.extend(_mobile_host_jvm_prerequisite_errors(workflow))
     required_env_marker = (
         f'{NATIVE_GOVERNANCE_VALIDATION_REQUIRED_ENV}: "1"'
     )
@@ -2410,13 +2411,18 @@ def _mobile_host_jvm_prerequisite_errors(source: str) -> list[str]:
     job = _workflow_job(source, "android-mobile-sdk")
     if job is None:
         return ["mobile host JVM prerequisites require the existing android-mobile-sdk job"]
+    if job.count('"IROHA_NATIVE_LIBRARY_PATH=$cargo_target/release"') != 1:
+        return ["mobile host JVM tests must load the release bridge from the external Cargo target"]
     build = (
         '      - name: Build host SoraFS reference native bridge\n'
         '        run: |\n'
         '          set -euo pipefail\n'
-        '          cargo build --locked -p connect_norito_bridge --lib --features privacy-production-enabled\n'
-        '          cargo build --locked -p kotlin-fixture-gen --features dev-tools --bin kotlin-fixture-gen\n'
-        '          fixture_generator="$CARGO_TARGET_DIR/debug/kotlin-fixture-gen"\n'
+        '          cargo build --locked --release -p connect_norito_bridge --lib --features privacy-production-enabled\n'
+        '          cargo build --locked --release -p kotlin-fixture-gen --features dev-tools --bin kotlin-fixture-gen\n'
+        '          [[ "$IROHA_NATIVE_LIBRARY_PATH" == "$CARGO_TARGET_DIR/release" ]]\n'
+        '          bridge="$IROHA_NATIVE_LIBRARY_PATH/libconnect_norito_bridge.so"\n'
+        '          [[ -f "$bridge" && ! -L "$bridge" ]]\n'
+        '          fixture_generator="$CARGO_TARGET_DIR/release/kotlin-fixture-gen"\n'
         '          [[ -f "$fixture_generator" && ! -L "$fixture_generator" && -x "$fixture_generator" ]]\n'
         '          echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$fixture_generator" >> "$GITHUB_ENV"\n'
         '      - name: Make reviewed Iroha source read-only\n'
@@ -2431,7 +2437,7 @@ def _mobile_host_jvm_prerequisite_errors(source: str) -> list[str]:
     )
     runtime = list(re.finditer("^" + re.escape(runtime_prefix), job, re.MULTILINE))
     if len(matches) != 1 or len(runtime) != 1 or matches[0].end() >= runtime[0].start():
-        return ["mobile host JVM prerequisites must build and bind the exact dev-tools executable before the complete suite"]
+        return ["mobile host JVM prerequisites must build and bind the release bridge and exact dev-tools executable before the complete suite"]
     return []
 
 
@@ -2439,8 +2445,6 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
     """Return deterministic contract errors for one workflow source."""
 
     errors: list[str] = []
-    if relative == MOBILE_SDK_ARTIFACTS_WORKFLOW:
-        errors.extend(_mobile_host_jvm_prerequisite_errors(source))
     if "pull_request_target:" in source:
         errors.append(f"{relative}: pull_request_target is forbidden")
     if re.search(r"\b(?:curl|wget)\b", source):

@@ -1028,13 +1028,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn staged_taira_decode_distinguishes_an_enclosing_refusal_from_bad_storage() {
         let root = tempfile::tempdir().unwrap();
         let dir = OwnerDirectory::open(root.path())
             .unwrap()
             .create_private_child("taira-history")
             .unwrap();
-        let bytes = include_bytes!("../../../../../../fixtures/sumeragi/taira-adoption/2.norito");
+        let bytes = crate::archive_fixture::proof(2);
         dir.write_atomic("2.norito", bytes, PublishMode::CreateNew)
             .unwrap();
         let read = || PqArchivedDecisionV1::read_staged_taira(&dir, 2);

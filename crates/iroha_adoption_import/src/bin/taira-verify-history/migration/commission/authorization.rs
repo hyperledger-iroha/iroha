@@ -3,7 +3,10 @@
 use super::{
     Cut, Path, PrivateDirectory, Result, Sha256, Source, detached, publish, read, release,
 };
-use crate::migration::{HISTORY_LIMIT, file_digest, producer::native::reconstruct};
+use crate::migration::{
+    HISTORY_LIMIT, file_digest,
+    producer::native::{authenticated_origin, reconstruct},
+};
 use iroha_core::runtime::lifecycle_activation::taira_migration::Request;
 use iroha_crypto::PublicKey;
 use sha2::Digest;
@@ -115,7 +118,9 @@ pub(super) fn run(
                 .map(|f| read(Path::new(f), 4 << 20))
                 .transpose()?;
             let supplied = approvals.as_deref().map(std::str::from_utf8).transpose()?;
-            let result = reconstruct::author_review(raw, supplied, None)
+            let inputs = PrivateDirectory::open(local)?;
+            let origin = authenticated_origin(&inputs)?;
+            let result = reconstruct::author_review(raw, supplied, None, origin.authority())
                 .map_err(|c| format!("contract author review refused ({c})"))?;
             let file = if supplied.is_some() {
                 "author-review.json"
@@ -168,11 +173,19 @@ pub(in crate::migration) fn review_boundary(
     if donor.len() != BYTES || <[u8; 32]>::from(Sha256::digest(&donor)) != cut.snapshot_sha256 {
         return Err(1353);
     }
+    // The authenticated proof lives beside the donor in the operator's LOCAL.
+    let local = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let inputs = PrivateDirectory::open(local).map_err(|_| 1313u32)?;
+    let origin = authenticated_origin(&inputs).map_err(|_| 1313u32)?;
     reconstruct::review_cut(
         std::str::from_utf8(&donor).map_err(|_| 1354u32)?,
         cut.height,
         &cut.committee,
         cut.snapshot_sha256,
+        origin.authority(),
     )
 }
 

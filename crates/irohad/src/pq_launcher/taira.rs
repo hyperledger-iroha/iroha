@@ -137,8 +137,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn commissioning_accepts_only_the_exact_staged_original_genesis() {
-        let wire = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito");
+        let wire = iroha_data_model::archive_fixture::proof(1);
         let proof: SumeragiFinalityProof = decode(wire).unwrap();
         let origin = TairaOriginV1::authenticate(&proof).unwrap();
         let network = origin.initial_epoch().network_id;
@@ -170,18 +171,12 @@ mod tests {
                 })
                 .collect(),
         );
-        let second: SumeragiFinalityProof = decode(include_bytes!(
-            "../../../../fixtures/sumeragi/taira-adoption/2.norito"
-        ))
-        .unwrap();
-        let third: SumeragiFinalityProof = decode(include_bytes!(
-            "../../../../fixtures/sumeragi/taira-adoption/3.norito"
-        ))
-        .unwrap();
-        let later: SumeragiFinalityProof = decode(include_bytes!(
-            "../../../../fixtures/sumeragi/taira-adoption/31.norito"
-        ))
-        .unwrap();
+        let second: SumeragiFinalityProof =
+            decode(iroha_data_model::archive_fixture::proof(2)).unwrap();
+        let third: SumeragiFinalityProof =
+            decode(iroha_data_model::archive_fixture::proof(3)).unwrap();
+        let later: SumeragiFinalityProof =
+            decode(iroha_data_model::archive_fixture::proof(31)).unwrap();
         let encoding = TairaEncodingBoundaryV1 {
             network,
             foundation_height: 2,

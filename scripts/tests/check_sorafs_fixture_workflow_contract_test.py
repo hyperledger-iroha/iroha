@@ -1305,10 +1305,15 @@ def test_mobile_full_jvm_suite_builds_and_binds_its_fixture_generator(mobile_hos
 
 @pytest.mark.parametrize("before,after", (
     ('--features privacy-production-enabled', '--features dev-tools'),
-    ('cargo build --locked -p kotlin-fixture-gen', '# cargo build --locked -p kotlin-fixture-gen'),
+    ('cargo build --locked --release -p connect_norito_bridge', 'cargo build --locked -p connect_norito_bridge'),
+    ('cargo build --locked --release -p kotlin-fixture-gen', 'cargo build --locked -p kotlin-fixture-gen'),
+    ('cargo build --locked --release -p kotlin-fixture-gen', '# cargo build --locked --release -p kotlin-fixture-gen'),
+    ('[[ -f "$bridge" && ! -L "$bridge" ]]', '[[ -f "$bridge" ]]'),
+    ('IROHA_NATIVE_LIBRARY_PATH=$cargo_target/release', 'IROHA_NATIVE_LIBRARY_PATH=$cargo_target/debug'),
     ('--features dev-tools --bin kotlin-fixture-gen', '--bin kotlin-fixture-gen'),
     ('--features dev-tools --bin kotlin-fixture-gen', '--features dev-tools --bin wrong-generator'),
-    ('fixture_generator="$CARGO_TARGET_DIR/debug/kotlin-fixture-gen"', 'fixture_generator="$GITHUB_WORKSPACE/target/debug/kotlin-fixture-gen"'),
+    ('fixture_generator="$CARGO_TARGET_DIR/release/kotlin-fixture-gen"', 'fixture_generator="$CARGO_TARGET_DIR/debug/kotlin-fixture-gen"'),
+    ('fixture_generator="$CARGO_TARGET_DIR/release/kotlin-fixture-gen"', 'fixture_generator="$GITHUB_WORKSPACE/target/release/kotlin-fixture-gen"'),
     ('&& ! -L "$fixture_generator" && -x "$fixture_generator"', '&& -x "$fixture_generator"'),
     ('&& ! -L "$fixture_generator" && -x "$fixture_generator"', '&& ! -L "$fixture_generator"'),
     ('echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$fixture_generator"', 'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=stale-generator"'),
@@ -1317,13 +1322,28 @@ def test_mobile_full_jvm_suite_builds_and_binds_its_fixture_generator(mobile_hos
 ))
 def test_mobile_full_jvm_suite_refuses_missing_wrong_or_unexecuted_generator_prerequisites(mobile_host_jvm_prerequisite_checker, before, after) -> None:
     source = read(".github/workflows/mobile_sdk_artifacts.yml")
-    # Only the actual host prerequisite step is changed; other jobs keep their
-    # genuine source, ABI, artifact and SDK assertions.
-    start = source.index('      - name: Build host SoraFS reference native bridge\n')
+    # Mutate the Android host prerequisites, including the native directory export.
+    start = source.index('      - name: Bind the first-release Android Cargo envelope\n')
     prefix, body = source[:start], source[start:]
     assert before in body
     changed = prefix + body.replace(before, after, 1)
     assert mobile_host_jvm_prerequisite_checker._mobile_host_jvm_prerequisite_errors(changed)
+
+
+def test_release_validator_rejects_a_debug_host_bridge_export(mobile_host_jvm_prerequisite_checker, tmp_path):
+    """The mobile workflow enters release validation through its native SDK contract."""
+    checker = mobile_host_jvm_prerequisite_checker
+    for relative in checker.NATIVE_GOVERNANCE_SDK_CONTRACTS:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / relative, target)
+    assert checker._validate_native_governance_sdk_contract(tmp_path) == []
+    workflow = tmp_path / checker.MOBILE_SDK_ARTIFACTS_WORKFLOW
+    workflow.write_text(workflow.read_text().replace(
+        "IROHA_NATIVE_LIBRARY_PATH=$cargo_target/release", "IROHA_NATIVE_LIBRARY_PATH=$cargo_target/debug",
+    ))
+    errors = checker._validate_native_governance_sdk_contract(tmp_path)
+    assert any("load the release bridge" in error for error in errors)
 
 
 def test_mobile_full_jvm_suite_rejects_late_generator_build(mobile_host_jvm_prerequisite_checker) -> None:

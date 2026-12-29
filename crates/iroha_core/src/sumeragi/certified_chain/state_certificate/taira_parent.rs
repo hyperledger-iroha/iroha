@@ -175,6 +175,7 @@ mod tests {
     };
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn taira_parent_admission_rechecks_the_actual_quorum_and_finite_pool() {
         let proof = |bytes: &[u8]| -> SumeragiFinalityProof {
             norito::decode_canonical_with_limits(
@@ -183,15 +184,9 @@ mod tests {
             )
             .unwrap()
         };
-        let one = proof(include_bytes!(
-            "../../../../../../fixtures/sumeragi/taira-adoption/1.norito"
-        ));
-        let two = proof(include_bytes!(
-            "../../../../../../fixtures/sumeragi/taira-adoption/2.norito"
-        ));
-        let three = proof(include_bytes!(
-            "../../../../../../fixtures/sumeragi/taira-adoption/3.norito"
-        ));
+        let one = proof(crate::archive_fixture::proof(1));
+        let two = proof(crate::archive_fixture::proof(2));
+        let three = proof(crate::archive_fixture::proof(3));
         let mut walk = TairaOriginV1::authenticate(&one).unwrap().into_history();
         assert!(walk.advance_with_source_anchor(&three).is_err());
         let previous = walk.advance_with_source_anchor(&two).unwrap();

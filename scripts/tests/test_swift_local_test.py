@@ -121,6 +121,35 @@ def test_post_test_verification_does_not_repin_mutated_record(monkeypatch, recip
     assert after[-1] != runner.unit.digest(run / "artifact/producer-record.json")
 
 
+def test_archive_selection_adds_both_replays_only_to_swift(monkeypatch, recipe):
+    root, target, config = recipe
+    archive = root.parent / "originals"
+    archive.mkdir()
+    for name in ("kagemusha-public-checkpoint49.norito", "kagemusha-public-proof49-50-page.json"):
+        (archive / name).write_bytes(b"synthetic runner input")
+    key = "TAIRA_MIGRATION_INPUT_DIR"
+    calls = intercept_steps(monkeypatch)
+    runner.run_suite(root, target, 2, config, {key: str(archive)})
+    assert len(calls) == 5
+    for log, command, environment in calls:
+        if log == "swift-test.log":
+            index = command.index("-DTAIRA_ARCHIVE_REPLAY")
+            assert command[index - 1] == "-Xswiftc"
+            assert environment[key] == str(archive)
+            assert "--filter" not in command and "--skip" not in command
+        else:
+            assert key not in environment and "-DTAIRA_ARCHIVE_REPLAY" not in command
+
+
+def test_invalid_archive_cannot_fall_back_to_the_ordinary_suite(monkeypatch, recipe):
+    root, target, config = recipe
+    calls = intercept_steps(monkeypatch)
+    for value in ("", "relative", str(root), str(root.parent / "missing"), str(root.parent)):
+        with pytest.raises(runner.unit.Refused, match="TAIRA_MIGRATION_INPUT_DIR|archive file"):
+            runner.run_suite(root, target, None, config, {"TAIRA_MIGRATION_INPUT_DIR": value})
+    assert not calls
+
+
 def test_repeated_runs_preserve_old_outputs_but_use_fresh_swift_scratch(monkeypatch, recipe):
     root, target, config = recipe
     markers = [root / "dist/unchanged", root / "IrohaSwift/.build/unchanged", target / "unchanged"]

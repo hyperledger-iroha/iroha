@@ -1,12 +1,7 @@
 use super::*;
 
 fn proof(height: u64) -> SumeragiFinalityProof {
-    let bytes: &[u8] = match height {
-        1 => include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-        2 => include_bytes!("../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-        3 => include_bytes!("../../../../fixtures/sumeragi/taira-adoption/3.norito"),
-        _ => unreachable!(),
-    };
+    let bytes = crate::archive_fixture::proof(height);
     norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
         .unwrap()
 }
@@ -22,6 +17,7 @@ fn source() -> (TransitionConsensus, TairaSourceAnchorV1) {
     (cut, third)
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn next_authority_is_the_exact_already_scheduled_native_context() {
     let (cut, third) = source();
@@ -65,6 +61,7 @@ fn next_authority_is_the_exact_already_scheduled_native_context() {
     );
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn replayed_substituted_or_foreign_candidate_cannot_rewrite_authority() {
     let (cut, third) = source();
@@ -87,6 +84,7 @@ fn replayed_substituted_or_foreign_candidate_cannot_rewrite_authority() {
     assert!(cut.candidate_schedule(&candidate).is_ok());
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn wrong_cut_or_duplicate_edge_is_refused() {
     let origin = TairaOriginV1::authenticate(&proof(1)).unwrap();

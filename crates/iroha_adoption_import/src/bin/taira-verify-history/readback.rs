@@ -126,10 +126,10 @@ mod tests {
     const TIP: &str = "8d4d0dc92f7c8762b7cf5bebb162dae2e240293e442b275a76cb419d70d5d113";
     const RESULT: &str = "6895d28e7179cf4b9a5a84bbf4f677dadd5beb5f3b2192ac0cfb921a606cfa9e";
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn physical_readback_requires_both_scans_and_the_complete_pinned_archive() {
-        let archive =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");
+        let archive = crate::archive_fixture::directory().to_path_buf();
         let work = tempfile::tempdir().unwrap();
         let parent = PrivateDirectory::open_or_create(work.path().join("private")).unwrap();
         let dir = parent.create_child("scan").unwrap();

@@ -1539,7 +1539,7 @@ async fn the_reconcile_task_checks_unproven_custody_again() -> Result<()> {
 fn a_refused_submission_is_the_condition_of_the_node_while_it_lasts() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
     let mut config = test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?);
-    config.inrou.enabled = false;
+    config.inrou = iroha_config::parameters::actual::SoracloudRuntimeInrou::default();
     let manager = SoracloudRuntimeManager::new(config, test_state())
         .with_mutation_sink(Arc::new(RefusingRuntimeMutationSink));
     let condition_after_pass = || -> Result<Option<String>> {

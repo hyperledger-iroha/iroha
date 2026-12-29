@@ -149,6 +149,7 @@ fn taira_migration_binds_every_inventory_digest_and_exact_original_chain() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn taira_migration_rejects_early_source_and_archive_only_recovery() {
     let origin = TairaOriginV1::authenticate(&proof(1)).unwrap();
     let history = origin.into_history();

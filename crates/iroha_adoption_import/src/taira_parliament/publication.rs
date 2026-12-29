@@ -73,11 +73,8 @@ mod tests {
     use super::*;
 
     fn proof(height: u64) -> SumeragiFinalityProof {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../fixtures/sumeragi/taira-adoption/{height}.norito"
-        ));
-        let bytes = std::fs::read(path).unwrap();
-        norito::decode_canonical_with_limits(&bytes, norito::canonical_decode_limits(bytes.len()))
+        let bytes = crate::archive_fixture::proof(height);
+        norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap()
     }
 
@@ -85,6 +82,7 @@ mod tests {
         hex::decode(value).unwrap().try_into().unwrap()
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn publication_uses_the_authenticated_successors_parent_root() {
         let mut history = TairaOriginV1::authenticate(&proof(1))

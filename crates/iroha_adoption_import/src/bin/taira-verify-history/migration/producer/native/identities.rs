@@ -4,7 +4,7 @@
 //! subjects first, then use one injective map for both images of every store.
 //! Refusals are numeric because even a parser diagnostic can contain an ID.
 
-use super::{TAIRA_DISCRIMINANT, currency_rekey};
+use super::{PublicKey, TAIRA_DISCRIMINANT, currency_rekey};
 use iroha_adoption_import::{
     AdoptionRekey, DerivedRow, PredecessorDerivation, decode_retired_literal, retired_controller,
 };
@@ -194,8 +194,8 @@ fn wrapped(row: Value) -> Value {
     Value::Object(Map::from([("value".to_owned(), row)]))
 }
 
-fn enumerate(world: &Value, escrow: &AccountId) -> Checked<(Mapping, Map)> {
-    let mut rekey = currency_rekey(escrow).map_err(|_| 113u32)?;
+fn enumerate(world: &Value, escrow: &AccountId, authority: &PublicKey) -> Checked<(Mapping, Map)> {
+    let mut rekey = currency_rekey(escrow, authority).map_err(|_| 113u32)?;
     protocol(&mut rekey)?;
     // Other custody owners have no records at this historical stop. Never
     // silently assign their retired protocol keys to ordinary signers.
@@ -559,12 +559,16 @@ fn validate(tables: &Map, before: bool) -> Checked<BTreeSet<String>> {
 /// The caller authenticates the input snapshot and independently checks the
 /// escrow against the stake inventory. The returned map also includes former
 /// identities with retained rekey history. No signing key is ever enrolled.
-pub(super) fn convert(world: &mut Value, escrow: &AccountId) -> Checked<Mapping> {
+pub(super) fn convert(
+    world: &mut Value,
+    escrow: &AccountId,
+    authority: &PublicKey,
+) -> Checked<Mapping> {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
     if obj(world)?.contains_key("account_controllers") {
         return Err(171);
     }
-    let (ids, mut controllers) = enumerate(world, escrow)?;
+    let (ids, mut controllers) = enumerate(world, escrow, authority)?;
     let mut tables = Map::new();
     for name in FIELDS {
         tables.insert(name.to_owned(), translate(&ids, name, get(world, name)?)?);

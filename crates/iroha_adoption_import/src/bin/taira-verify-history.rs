@@ -18,6 +18,9 @@ use iroha_data_model::sumeragi_finality::{
     taira_history::{TairaEncodingBoundaryV1, TairaOriginV1},
 };
 
+#[cfg(test)]
+use iroha_data_model::archive_fixture;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[path = "taira-verify-history/migration.rs"]
 mod migration;
@@ -210,10 +213,10 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn checks_both_external_pins_and_rejects_gaps() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");
+        let path = crate::archive_fixture::directory().to_path_buf();
         let mut hash = [0; 32];
         let mut result = [0; 32];
         hex::decode_to_slice(
@@ -236,10 +239,10 @@ mod tests {
         assert!(audit(&path, 31, hash, result, None).is_err());
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn binds_published_world_to_the_verified_predecessor() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");
+        let path = crate::archive_fixture::directory().to_path_buf();
         let mut hash = [0; 32];
         let mut result = [0; 32];
         hex::decode_to_slice(
@@ -261,13 +264,19 @@ mod tests {
         )));
     }
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn encoding_requires_separate_successor_and_exact_foundation() {
-        let archive =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");
-        let tmp = std::env::temp_dir().join(format!("taira-encoding-test-{}", std::process::id()));
-        std::fs::create_dir(&tmp).unwrap();
-        let out = tmp.join("pins.norito");
+        let archive = crate::archive_fixture::directory().to_path_buf();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("taira-encoding-test-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let tmp = builder.tempdir().unwrap();
+        let out = tmp.path().join("pins.norito");
         let mut pin = Crossing {
             foundation: 2,
             foundation_hash: digest(
@@ -284,7 +293,7 @@ mod tests {
         let result =
             digest("6895d28e7179cf4b9a5a84bbf4f677dadd5beb5f3b2192ac0cfb921a606cfa9e").unwrap();
         assert!(audit(&archive, 3, hash, result, Some(&pin)).is_err());
-        pin.current = &tmp;
+        pin.current = tmp.path();
         pin.foundation_hash[0] ^= 1;
         assert!(
             audit(&archive, 3, hash, result, Some(&pin))
@@ -294,10 +303,9 @@ mod tests {
         );
         pin.foundation_hash[0] ^= 1;
         assert!(audit(&archive, 3, hash, result, Some(&pin)).is_err());
-        std::fs::copy(archive.join("3.norito"), tmp.join("4.norito")).unwrap();
+        std::fs::copy(archive.join("3.norito"), tmp.path().join("4.norito")).unwrap();
         assert!(audit(&archive, 3, hash, result, Some(&pin)).is_err());
         assert!(!out.exists());
-        std::fs::remove_file(tmp.join("4.norito")).unwrap();
-        std::fs::remove_dir(tmp).unwrap();
+        tmp.close().unwrap();
     }
 }
