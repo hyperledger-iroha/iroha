@@ -102,6 +102,45 @@ the builder for the corrections candidate:
 
   docker pull ghcr.io/baziorek/iroha1-cpp/iroha-builder:release-1.6.1-correctionsAfterReview
 
+Building the runtime image locally
+""""""""""""""""""""""""""""""""""
+
+The development image contains the compiler and dependencies, not a running
+node. The release Dockerfile installs **two** Debian packages. Building the
+development image alone does not create ``iroha.deb`` in a Docker build
+context. For a normal Linux x86-64 build, run the following in Bash from the
+root of a clean ``iroha1-main`` checkout. Use the development image's default
+compiler: its exported vcpkg libraries can contain compiler-specific LTO
+objects and must not be linked with a different GCC major version.
+
+.. code-block:: bash
+
+  set -eu
+  out=$(mktemp -d)
+  docker build -f docker/develop/Dockerfile -t iroha1-dev:local .
+  docker run --rm --user "$(id -u):$(id -g)" \
+    -v "$PWD:/src:ro" -v "$out:/out" -w /src iroha1-dev:local bash -ec '
+      cmake -S /src -B /out -G Ninja -DCMAKE_BUILD_TYPE=Release -DTESTING=OFF -DPACKAGE_DEB=ON
+      cmake --build /out --parallel 3 --target irohad iroha-cli iroha_migrate iroha_wsv_diff shepherd
+      cpack -G DEB --config /out/CPackConfig.cmake -B /out/runtime-debs \
+        -D "CPACK_COMPONENTS_ALL=irohad;iroha_shepherd"
+    '
+
+Stage the two freshly built packages with the entrypoint scripts in a
+separate context. This avoids copying old packages or the source tree into
+the runtime build:
+
+.. code-block:: bash
+
+  mkdir "$out/context"
+  cp docker/release/{Dockerfile,entrypoint.sh,wait-for-it.sh,healthcheck.sh} "$out/context/"
+  cp "$out"/runtime-debs/*-irohad.deb "$out/context/iroha.deb"
+  cp "$out"/runtime-debs/*-iroha_shepherd.deb "$out/context/iroha_shepherd.deb"
+  docker build -t iroha1-runtime:local "$out/context"
+  bash docker/release/test-runtime-image.sh iroha1-runtime:local
+
+The last command starts a disposable single-node fixture, checks readiness,
+and removes the test container. No registry push or existing ledger is needed.
 
 Iroha Builder
 """""""""""""
