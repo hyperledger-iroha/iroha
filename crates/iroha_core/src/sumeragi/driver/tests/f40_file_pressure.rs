@@ -487,7 +487,8 @@ fn commit(w: &World, peers: &[Peer], height: u64) -> Hash32 {
         for key in config.committee.keys_of(&qc.signers).unwrap() {
             assert!(w.log.lock().unwrap().was_signed(key, &signed));
         }
-        assert_eq!(*agreed.get_or_insert(qc.value()), qc.value());
+        let value = qc.value();
+        assert_eq!(*agreed.get_or_insert(value), value);
         assert_eq!(
             peer.exec.state.lock().applied,
             (height, qc.block_hash, qc.result)

@@ -52,7 +52,8 @@ REQUIRED_OUTPUTS = frozenset((
 ))
 CONSUMER_OUTPUTS = frozenset(("index.js", "native.js", "toriiTestHooks.js", "public/sorafs.js",
                               "public/norito.js", "toriiClient.js", "public/connect.browser.js",
-                              "connect.browser.js", "connectQueueJournal.js", "connectJournalRecord.js"))
+                              "connect.browser.js", "connectQueueJournal.js", "connectQueueSession.js",
+                              "connectJournalRecord.js"))
 
 
 @dataclass(frozen=True)

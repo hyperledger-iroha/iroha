@@ -510,9 +510,10 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Module name of the iroha.governance.referenda.v1 addition and exact wire identity of its one added instruction (specs/governance_pipeline.md), the creation of a citizen referendum. Each selects a definition or an instruction layout; neither computes a digest or grants authority",
+        reason: "The two citizen referendum modules and their shared creation instruction (specs/governance_pipeline.md) identify native implementations and an instruction layout. None computes a digest or grants authority",
         literals: &[
             r"iroha.governance.citizen_referendum.create.v1",
+            r"iroha.governance.referenda.keyless.v1",
             r"iroha.governance.referenda.v1",
         ],
     },

@@ -1,9 +1,7 @@
-//! Gagaku-inspired soft synth for the monitor's Etenraku theme.
+//! Live stereo rendering of the monitor's Etenraku score.
 //!
-//! The implementation keeps the monitor self-contained while aiming closer to
-//! court-music timbre than a chiptune arrangement: shō is rendered as a soft
-//! breathing aitake cloud, hichiriki as a nasal reed, ryūteki as an airy
-//! transverse flute, and the plucked layers are sparse supportive punctuation.
+//! Score scheduling, voice storage and the room delay lines are prepared before
+//! the device starts. The callback only advances the ensemble's sample clock.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -12,34 +10,53 @@
 use crate::etenraku::{
     self, OrnamentMark, Ornaments, SequenceEvent, SequenceLayer, layer_intonation_cents,
 };
+use maudio::{
+    audio::sample_rate::SampleRate,
+    context::Context,
+    device::{
+        Device,
+        device_builder::{DeviceBuilder, DeviceBuilderOps as _},
+    },
+};
 use std::f32::consts::{PI, TAU};
-const MASTER_GAIN: f32 = 0.26;
-const TAIL_SECONDS: f32 = 3.5;
-const PAN_SHO: f32 = 0.0;
-const PAN_HICHIRIKI: f32 = -0.18;
-const PAN_RYUTEKI: f32 = 0.18;
-const PAN_KOTO: f32 = 0.12;
-const PAN_BIWA: f32 = -0.08;
-const PAN_TAIKO: f32 = -0.05;
-const PAN_SHOKO: f32 = 0.14;
-const PAN_KAKKO: f32 = 0.05;
-fn saturating_samples(value: f32) -> u32 {
-    if !value.is_finite() {
-        return 0;
+
+const MASTER_GAIN: f32 = 0.32;
+const PAN_SHO: f32 = 0.24;
+const PAN_HICHIRIKI: f32 = 0.0;
+const PAN_RYUTEKI: f32 = -0.32;
+const PAN_KOTO: f32 = -0.38;
+const PAN_BIWA: f32 = 0.32;
+const PAN_TAIKO: f32 = 0.0;
+const PAN_SHOKO: f32 = -0.42;
+const PAN_KAKKO: f32 = 0.38;
+
+pub fn start_output(context: Option<&Context>) -> maudio::MaResult<Device<f32>> {
+    let rate = SampleRate::Sr48000;
+    let mut state = prepare(rate.into(), 2);
+    let mut builder = DeviceBuilder::playback().f32();
+    if let Some(context) = context {
+        builder.context(context);
     }
-    value.clamp(0.0, u32::MAX as f32) as u32
+    let mut device = builder
+        .playback_channels(2)
+        .sample_rate(rate)
+        .period_size_frames(1024)
+        .with_callback(move |_, samples| state.render_chunk(samples))?;
+    device.device_start()?;
+    Ok(device)
 }
-/// Streaming synth state used by the CPAL callback.
+
+/// Only the event cursor and beat position wrap. Releases and room sound continue.
 pub struct SynthState {
     events: Vec<TimedEvent>,
     event_idx: usize,
     channels: usize,
     current_sample: u64,
     total_samples: u64,
-    voices: RetroVoices,
+    voices: Ensemble,
     sample_rate: f32,
     timeline: etenraku::ScoreTimeline,
-    finished: bool,
+    room: Room,
 }
 #[derive(Clone)]
 struct TimedEvent {
@@ -55,7 +72,7 @@ struct RenderContext {
     dist_to_obachi: f32,
 }
 impl RenderContext {
-    fn new(_time_seconds: f32, beat: f32) -> Self {
+    fn new(beat: f32) -> Self {
         let hyoshi = (beat / etenraku::HYOSHI_BEATS).floor();
         let section_index = hyoshi.max(0.0) as usize;
         let hyoshi_phase = hyoshi.mul_add(-etenraku::HYOSHI_BEATS, beat);
@@ -78,19 +95,11 @@ impl RenderContext {
 }
 impl SynthState {
     pub fn render_chunk(&mut self, dest: &mut [f32]) {
-        if dest.is_empty() {
-            return;
-        }
-        if self.finished {
-            dest.fill(0.0);
-            return;
-        }
         let channels = self.channels.max(1);
         assert!(
             dest.len().is_multiple_of(channels),
             "dest buffer must be a multiple of the channel count"
         );
-        dest.fill(0.0);
         let frames = dest.len() / channels;
         for frame_idx in 0..frames {
             // Dispatch due events.
@@ -102,16 +111,17 @@ impl SynthState {
                 if event.on {
                     self.voices.note_on(event, timed.beat);
                 } else {
-                    self.voices.note_off(event, timed.beat);
+                    self.voices.note_off(event);
                 }
                 self.event_idx += 1;
             }
             let time_seconds = self.current_sample as f32 / self.sample_rate;
             let beat = self.timeline.beat_at(time_seconds);
-            let context = RenderContext::new(time_seconds, beat);
+            let context = RenderContext::new(beat);
             let (mut left, mut right) = self.voices.next_stereo_sample(context);
-            left *= MASTER_GAIN;
-            right *= MASTER_GAIN;
+            (left, right) = self.room.process(left, right);
+            left = (left * MASTER_GAIN).clamp(-1.0, 1.0);
+            right = (right * MASTER_GAIN).clamp(-1.0, 1.0);
             let offset = frame_idx * channels;
             match channels {
                 1 => dest[offset] = f32::midpoint(left, right),
@@ -128,93 +138,66 @@ impl SynthState {
                     }
                 }
             }
-            self.current_sample = self.current_sample.saturating_add(1);
-            if self.event_idx >= self.events.len()
-                && self.voices.is_idle()
-                && self.current_sample >= self.total_samples
-            {
-                self.finished = true;
-                break;
+            self.current_sample += 1;
+            if self.current_sample == self.total_samples {
+                self.current_sample = 0;
+                self.event_idx = 0;
             }
         }
     }
 }
-/// Build the streaming synth state for the monitor's builtin audio.
-pub fn prepare(sample_rate: u32, channels: usize) -> SynthState {
+
+/// Schedule MIDI note events once, rounding timestamps to frames at the output rate.
+fn prepare(sample_rate: u32, channels: usize) -> SynthState {
     let (raw_events, timeline) = etenraku::synth_events();
-    let sample_rate_f = sample_rate.max(1) as f32;
-    let mut events: Vec<TimedEvent> = raw_events
+    let sample_rate = sample_rate.max(1) as f32;
+    let frame_at = |seconds: f32| (seconds * sample_rate).round() as u64;
+    // The last frame of a pass must dispatch note-offs at the end of the score.
+    let total_samples = frame_at(timeline.total_seconds()) + 1;
+    let events = raw_events
         .into_iter()
-        .filter(|event| {
-            matches!(
-                event.layer,
-                SequenceLayer::Sho
-                    | SequenceLayer::Hichiriki
-                    | SequenceLayer::Ryuteki
-                    | SequenceLayer::Koto
-                    | SequenceLayer::Biwa
-                    | SequenceLayer::Taiko
-                    | SequenceLayer::Shoko
-                    | SequenceLayer::Kakko
-            )
-        })
-        .map(|event| {
-            let mut sample = (event.t * sample_rate_f).round();
-            if sample < 0.0 {
-                sample = 0.0;
-            }
-            let sample = u64::try_from(sample as i64).unwrap_or(0);
-            let beat = timeline.beat_at(event.t);
-            TimedEvent {
-                sample,
-                beat,
-                event,
-            }
+        .map(|event| TimedEvent {
+            sample: frame_at(event.t),
+            beat: timeline.beat_at(event.t),
+            event,
         })
         .collect();
-    events.sort_by(|a, b| {
-        a.sample
-            .cmp(&b.sample)
-            .then_with(|| b.event.on.cmp(&a.event.on))
-            .then_with(|| a.event.note.cmp(&b.event.note))
-    });
-    let last_event_sample = events.iter().map(|ev| ev.sample).max().unwrap_or(0);
-    let tail = ((timeline.total_seconds() + TAIL_SECONDS) * sample_rate_f).ceil();
-    let tail_samples = u64::try_from(tail as i64).unwrap_or(0);
-    let total_samples = last_event_sample.max(tail_samples);
     SynthState {
         events,
         event_idx: 0,
         channels: channels.max(1),
         current_sample: 0,
         total_samples,
-        voices: RetroVoices::new(sample_rate_f),
-        sample_rate: sample_rate_f,
+        voices: Ensemble::new(sample_rate),
+        sample_rate,
         timeline,
-        finished: false,
+        room: Room::new(sample_rate),
     }
 }
-struct RetroVoices {
+
+struct Ensemble {
     sho: ShoVoice,
     hichiriki: HichirikiVoice,
     ryuteki: RyutekiVoice,
-    koto: KotoVoice,
+    koto: [KotoVoice; 3],
     biwa: BiwaVoice,
     taiko: PercussionVoice,
     shoko: PercussionVoice,
-    kakko: PercussionVoice,
+    kakko: [PercussionVoice; 2],
 }
-impl RetroVoices {
+impl Ensemble {
     fn new(sample_rate: f32) -> Self {
         Self {
             sho: ShoVoice::new(sample_rate),
             hichiriki: HichirikiVoice::new(sample_rate),
             ryuteki: RyutekiVoice::new(sample_rate),
-            koto: KotoVoice::new(sample_rate),
+            koto: std::array::from_fn(|_| KotoVoice::new(sample_rate)),
             biwa: BiwaVoice::new(sample_rate),
             taiko: PercussionVoice::new(sample_rate, PercussionInstrument::Taiko),
             shoko: PercussionVoice::new(sample_rate, PercussionInstrument::Shoko),
-            kakko: PercussionVoice::new(sample_rate, PercussionInstrument::Kakko),
+            kakko: std::array::from_fn(|_| {
+                PercussionVoice::new(sample_rate, PercussionInstrument::Kakko)
+            }),
         }
     }
     fn note_on(&mut self, event: SequenceEvent, beat: f32) {
@@ -228,34 +211,51 @@ impl RetroVoices {
                 self.ryuteki
                     .note_on(event.note, event.vel, event.ornaments, beat)
             }
-            SequenceLayer::Koto => self.koto.note_on(event.note, event.vel, event.ornaments),
+            SequenceLayer::Koto => {
+                // Each string in the three-note rake rings independently.
+                if let Some(string) = self
+                    .koto
+                    .iter_mut()
+                    .min_by(|a, b| a.amplitude.total_cmp(&b.amplitude))
+                {
+                    string.note_on(event.note, event.vel, event.ornaments);
+                }
+            }
             SequenceLayer::Biwa => self.biwa.note_on(event.note, event.vel, event.ornaments),
             SequenceLayer::Taiko => self.taiko.note_on(event.note, event.vel),
             SequenceLayer::Shoko => self.shoko.note_on(event.note, event.vel),
-            SequenceLayer::Kakko => self.kakko.note_on(event.note, event.vel),
+            SequenceLayer::Kakko => {
+                let head = usize::from(event.note == etenraku::KAKKO_HIGH_NOTE);
+                self.kakko[head].note_on(event.note, event.vel);
+            }
         }
     }
-    fn note_off(&mut self, event: SequenceEvent, _beat: f32) {
+    fn note_off(&mut self, event: SequenceEvent) {
         match event.layer {
             SequenceLayer::Sho => self.sho.note_off(event.note),
             SequenceLayer::Hichiriki => self.hichiriki.note_off(),
             SequenceLayer::Ryuteki => self.ryuteki.note_off(),
-            SequenceLayer::Koto => self.koto.note_off(),
-            SequenceLayer::Biwa => self.biwa.note_off(),
-            SequenceLayer::Taiko => self.taiko.note_off(),
-            SequenceLayer::Shoko => self.shoko.note_off(),
-            SequenceLayer::Kakko => self.kakko.note_off(),
+            // Plucked strings, drum skins and the gong decay from the strike.
+            SequenceLayer::Koto
+            | SequenceLayer::Biwa
+            | SequenceLayer::Taiko
+            | SequenceLayer::Shoko
+            | SequenceLayer::Kakko => {}
         }
     }
     fn next_stereo_sample(&mut self, ctx: RenderContext) -> (f32, f32) {
         let sho = self.sho.next_sample(ctx);
         let hichiriki = self.hichiriki.next_sample(ctx);
         let ryuteki = self.ryuteki.next_sample(ctx);
-        let koto = self.koto.next_sample();
+        let koto = self.koto.iter_mut().map(KotoVoice::next_sample).sum();
         let biwa = self.biwa.next_sample();
         let taiko = self.taiko.next_sample();
         let shoko = self.shoko.next_sample();
-        let kakko = self.kakko.next_sample();
+        let kakko = self
+            .kakko
+            .iter_mut()
+            .map(PercussionVoice::next_sample)
+            .sum();
         let (mut left, mut right) = pan_sample(sho, PAN_SHO);
         let (hl, hr) = pan_sample(hichiriki, PAN_HICHIRIKI);
         let (rl, rr) = pan_sample(ryuteki, PAN_RYUTEKI);
@@ -268,15 +268,46 @@ impl RetroVoices {
         right += hr + rr + kr + br + tr + sr + xr;
         (left, right)
     }
-    fn is_idle(&self) -> bool {
-        self.sho.is_idle()
-            && self.hichiriki.is_idle()
-            && self.ryuteki.is_idle()
-            && self.koto.is_idle()
-            && self.biwa.is_idle()
-            && self.taiko.is_idle()
-            && self.shoko.is_idle()
-            && self.kakko.is_idle()
+}
+
+// Four unequal reflection paths, with a low pass in the feedback loop so
+// the reed and the gong lose brightness as the room dies away.
+struct Room {
+    lines: [Vec<f32>; 4],
+    heads: [usize; 4],
+    damped: [f32; 4],
+    damping: f32,
+}
+
+impl Room {
+    fn new(sample_rate: f32) -> Self {
+        Self {
+            lines: [0.0297, 0.0371, 0.0411, 0.0533]
+                .map(|delay| vec![0.0; (sample_rate * delay).round().max(1.0) as usize]),
+            heads: [0; 4],
+            damped: [0.0; 4],
+            damping: 1.0 - (-TAU * 4_200.0 / sample_rate).exp(),
+        }
+    }
+
+    fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        // Householder reflection mixes the four paths without increasing energy.
+        let half_sum = self.damped.iter().sum::<f32>() * 0.5;
+        let input = [left, right, -right, left];
+        for (idx, &dry) in input.iter().enumerate() {
+            let line = &mut self.lines[idx];
+            let head = &mut self.heads[idx];
+            let tap = line[*head];
+            let low = &mut self.damped[idx];
+            line[*head] = 0.806f32.mul_add(*low - half_sum, dry);
+            *low = (tap - *low).mul_add(self.damping, *low);
+            *head += 1;
+            if *head == line.len() {
+                *head = 0;
+            }
+        }
+        let [a, b, c, d] = self.damped;
+        (0.22f32.mul_add(a + c, left), 0.22f32.mul_add(b + d, right))
     }
 }
 #[derive(Clone, Copy)]
@@ -291,6 +322,7 @@ struct PercussionVoice {
     active: bool,
     phase: f32,
     overtone_phase: f32,
+    resonance_phase: f32,
     base_freq: f32,
     overtone_ratio: f32,
     amplitude: f32,
@@ -317,6 +349,7 @@ impl PercussionVoice {
             active: false,
             phase: 0.0,
             overtone_phase: 0.0,
+            resonance_phase: 0.0,
             base_freq: 110.0,
             overtone_ratio: 2.0,
             amplitude: 0.0,
@@ -334,6 +367,7 @@ impl PercussionVoice {
     fn note_on(&mut self, note: u8, velocity: u8) {
         self.phase = 0.0;
         self.overtone_phase = 0.0;
+        self.resonance_phase = 0.0;
         self.pitch_env = 1.0;
         self.active = true;
         let gain = velocity_to_gain(velocity);
@@ -344,26 +378,26 @@ impl PercussionVoice {
                 self.amplitude = gain * 0.84;
                 self.amp_decay = exp_decay(self.sample_rate, 0.42);
                 self.pitch_decay = exp_decay(self.sample_rate, 0.09);
-                self.pitch_drop_hz = 42.0;
+                self.pitch_drop_hz = 23.0;
                 self.noise_level = 0.42;
                 self.noise_decay = exp_decay(self.sample_rate, 0.07);
-                self.ring_mix = 0.18;
+                self.ring_mix = 0.54;
                 self.tail_threshold = 1.8e-3;
             }
             PercussionInstrument::Shoko => {
-                self.base_freq = self.noise.next().mul_add(45.0, 1_180.0);
+                self.base_freq = self.noise.next().mul_add(45.0, 930.0);
                 self.overtone_ratio = 2.63;
-                self.amplitude = gain * 0.33;
+                self.amplitude = gain * 0.31;
                 self.amp_decay = exp_decay(self.sample_rate, 0.88);
                 self.pitch_decay = exp_decay(self.sample_rate, 0.04);
                 self.pitch_drop_hz = 18.0;
                 self.noise_level = 0.12;
                 self.noise_decay = exp_decay(self.sample_rate, 0.03);
-                self.ring_mix = 0.82;
+                self.ring_mix = 0.62;
                 self.tail_threshold = 6.0e-4;
             }
             PercussionInstrument::Kakko => {
-                let is_high = note >= 76;
+                let is_high = note == etenraku::KAKKO_HIGH_NOTE;
                 self.base_freq = if is_high { 310.0 } else { 228.0 };
                 self.overtone_ratio = if is_high { 2.32 } else { 1.86 };
                 self.amplitude = gain * if is_high { 0.42 } else { 0.46 };
@@ -372,17 +406,12 @@ impl PercussionVoice {
                 self.pitch_drop_hz = if is_high { 26.0 } else { 20.0 };
                 self.noise_level = if is_high { 0.22 } else { 0.28 };
                 self.noise_decay = exp_decay(self.sample_rate, 0.025);
-                self.ring_mix = if is_high { 0.22 } else { 0.16 };
+                self.ring_mix = if is_high { 0.58 } else { 0.46 };
                 self.tail_threshold = 1.1e-3;
             }
         }
         self.noise
             .reseed((u32::from(note) << 9) ^ u32::from(velocity) ^ 0x51A7_0F21);
-    }
-    fn note_off(&mut self) {
-        self.amplitude *= 0.32;
-        self.noise_level *= 0.2;
-        self.pitch_env *= 0.4;
     }
     fn next_sample(&mut self) -> f32 {
         if !self.active {
@@ -398,21 +427,26 @@ impl PercussionVoice {
         let sample = match self.instrument {
             PercussionInstrument::Taiko => {
                 let body = self.phase.sin();
-                let sub = (self.phase * 0.51).sin() * 0.28;
+                self.resonance_phase =
+                    wrap_phase(self.resonance_phase + TAU * body_freq * 2.13 / self.sample_rate);
+                let rim = self.resonance_phase.sin() * 0.31;
                 let skin = self.overtone_phase.sin() * self.ring_mix;
-                let tone = skin.mul_add(0.55, body + sub);
-                soft_clip(tone.mul_add(self.amplitude, noise * 0.08))
+                let tone = skin.mul_add(0.87, body + rim);
+                soft_clip(tone.mul_add(self.amplitude, noise * 0.31))
             }
             PercussionInstrument::Shoko => {
-                let body = self.phase.sin() * 0.22;
+                let body = self.phase.sin() * 0.58;
                 let ring = self.overtone_phase.sin() * self.ring_mix;
-                let sheen = self.overtone_phase.mul_add(1.91, 0.3).sin() * 0.34;
+                self.resonance_phase = wrap_phase(
+                    self.resonance_phase + TAU * overtone_freq * 1.91 / self.sample_rate,
+                );
+                let sheen = self.resonance_phase.sin() * 0.24;
                 soft_clip((body + ring + sheen).mul_add(self.amplitude, noise * 0.03))
             }
             PercussionInstrument::Kakko => {
                 let body = self.phase.sin() * 0.72;
                 let shell = (self.overtone_phase + 0.2).sin() * self.ring_mix;
-                soft_clip((body + shell).mul_add(self.amplitude, noise * 0.06))
+                soft_clip((body + shell).mul_add(self.amplitude, noise * 0.63))
             }
         };
         self.amplitude *= self.amp_decay;
@@ -424,6 +458,7 @@ impl PercussionVoice {
         }
         sample
     }
+    #[cfg(test)]
     fn is_idle(&self) -> bool {
         !self.active
     }
@@ -445,18 +480,18 @@ impl ShoVoice {
     fn new(sample_rate: f32) -> Self {
         Self {
             sample_rate,
-            notes: Vec::new(),
+            notes: Vec::with_capacity(15), // One voice per sounding pipe.
             noise: Lcg32::new(0x5A5A_1F1F),
         }
     }
     fn note_on(&mut self, note: u8, velocity: u8, beat: f32) {
         let freq = midi_note_to_freq(note, SequenceLayer::Sho);
-        let gain = velocity_to_gain(velocity) * 0.52;
+        let gain = velocity_to_gain(velocity) * 0.73;
         let section = (beat / etenraku::HYOSHI_BEATS).floor() as usize;
         let attack = match section {
-            0 => 0.34,
-            1 => 0.29,
-            _ => 0.24,
+            0 => 0.65,
+            1 => 0.54,
+            _ => 0.44,
         };
         let release = 0.82;
         let detune_ratio = cents_to_ratio(sho_detune_cents(note));
@@ -517,418 +552,287 @@ impl ShoVoice {
         };
         acc * section_halo
     }
+    #[cfg(test)]
     fn is_idle(&self) -> bool {
         self.notes.is_empty()
     }
 }
+// Band-limit the air at the mouthpiece. An unfiltered random sample sounds
+// like a continuous hiss, especially above the ryūteki's upper register.
+struct Breath {
+    noise: Lcg32,
+    fast: f32,
+    slow: f32,
+    high_cut: f32,
+    low_cut: f32,
+}
+
+impl Breath {
+    fn new(sample_rate: f32, seed: u32, low_hz: f32, high_hz: f32) -> Self {
+        Self {
+            noise: Lcg32::new(seed),
+            fast: 0.0,
+            slow: 0.0,
+            high_cut: 1.0 - (-TAU * high_hz / sample_rate).exp(),
+            low_cut: 1.0 - (-TAU * low_hz / sample_rate).exp(),
+        }
+    }
+    fn next(&mut self) -> f32 {
+        self.fast = self
+            .high_cut
+            .mul_add(self.noise.next() - self.fast, self.fast);
+        self.slow = self.low_cut.mul_add(self.fast - self.slow, self.slow);
+        self.fast - self.slow
+    }
+}
+
 struct HichirikiVoice {
     sample_rate: f32,
     oscillator: Oscillator,
     envelope: Envelope,
-    base_gain: f32,
-    breath_mix: f32,
-    vibrato_phase: f32,
-    vibrato_rate: f32,
-    vibrato_depth_cents: f32,
-    vibrato_delay_samples: u32,
-    vibrato_counter: u32,
-    glide_peak_cents: f32,
-    glide_duration_samples: u32,
-    glide_release_samples: u32,
-    glide_counter: u32,
-    breath_lag_samples: u32,
-    breath_env: f32,
-    current_note: u8,
-    noise: Lcg32,
+    air: Breath,
+    unison: [Oscillator; 2],
+    target_hz: f32,
+    bend_cents: f32,
+    bend_step: f32,
+    bend_position: f32,
+    vibrato: Oscillator,
+    swell: Oscillator,
+    gain: f32,
+    accent: f32,
+    accent_decay: f32,
+    brightness: f32,
+    pressure: f32,
+    edge: f32,
+    response: f32,
 }
+
 impl HichirikiVoice {
     fn new(sample_rate: f32) -> Self {
         Self {
             sample_rate,
-            oscillator: Oscillator::new(440.0),
-            envelope: Envelope::with_times(sample_rate, 0.02, 0.35),
-            base_gain: 0.0,
-            breath_mix: 0.1,
-            vibrato_phase: 0.0,
-            vibrato_rate: 5.1,
-            vibrato_depth_cents: 12.0,
-            vibrato_delay_samples: 0,
-            vibrato_counter: 0,
-            glide_peak_cents: 0.0,
-            glide_duration_samples: 0,
-            glide_release_samples: 0,
-            glide_counter: 0,
-            breath_lag_samples: 0,
-            breath_env: 0.0,
-            current_note: 0,
-            noise: Lcg32::new(0x1357_2468),
+            oscillator: Oscillator::new(430.0),
+            envelope: Envelope::with_times(sample_rate, 0.115, 0.26),
+            air: Breath::new(sample_rate, 0x1357_2468, 950.0, 3_400.0),
+            unison: [Oscillator::new(432.0), Oscillator::new(428.0)],
+            target_hz: 430.0,
+            bend_cents: 0.0,
+            bend_step: 0.0,
+            bend_position: 0.0,
+            vibrato: Oscillator::new(4.6),
+            swell: Oscillator::new(0.31),
+            gain: 0.0,
+            accent: 0.0,
+            accent_decay: exp_decay(sample_rate, 0.13),
+            brightness: 0.0,
+            pressure: 0.0,
+            edge: 0.0,
+            response: 1.0 - exp_decay(sample_rate, 0.006),
         }
     }
     fn note_on(&mut self, note: u8, velocity: u8, ornaments: Ornaments, beat: f32) {
-        self.current_note = note;
-        let freq = midi_note_to_freq(note, SequenceLayer::Hichiriki);
-        self.oscillator = Oscillator::new(freq);
-        let attack = if ornaments.contains(OrnamentMark::Tataku) {
-            0.012
+        // Enbai: pressure carries adjacent pitches into one another on
+        // the same breath. A fresh entry scoops up from below the note.
+        self.target_hz = midi_note_to_freq(note, SequenceLayer::Hichiriki);
+        let connected = !self.envelope.is_idle();
+        self.bend_cents = if connected {
+            (1200.0 * (self.oscillator.freq / self.target_hz).log2()).clamp(-205.0, 205.0)
         } else {
-            0.028
+            -85.0
         };
-        let release = 0.32;
-        self.envelope.reset_with(self.sample_rate, attack, release);
+        let strong = ornaments.contains(OrnamentMark::Seme);
+        self.bend_step = step_for(self.sample_rate, if strong { 0.36 } else { 0.22 });
+        self.bend_position = 0.0;
         self.envelope.trigger();
-        let mut gain = velocity_to_gain(velocity) * 0.74;
-        if ornaments.contains(OrnamentMark::Fukura) {
-            gain *= 1.06;
-        }
-        self.base_gain = gain;
-        self.breath_mix = if ornaments.contains(OrnamentMark::Fukura) {
-            0.22
+        self.gain = velocity_to_gain(velocity) * 0.51;
+        self.accent = if ornaments.contains(OrnamentMark::Tataku) {
+            0.24
         } else {
-            0.16
+            0.08
         };
-        self.vibrato_rate = if ornaments.contains(OrnamentMark::Mawashi) {
-            5.4
+        self.brightness = if ornaments.contains(OrnamentMark::Fukura) {
+            0.93
         } else {
-            4.6
+            0.75
         };
-        self.vibrato_depth_cents = if ornaments.contains(OrnamentMark::Mawashi) {
-            11.0
-        } else {
-            7.0
-        };
-        self.vibrato_phase = 0.0;
-        let base_delay: f32 = if ornaments.contains(OrnamentMark::Tataku) {
-            0.26
-        } else {
-            0.84
-        };
-        let delay_samples = base_delay.mul_add(self.sample_rate, 0.0).round().max(0.0);
-        self.vibrato_delay_samples = saturating_samples(delay_samples);
-        self.vibrato_counter = 0;
-        if ornaments.contains(OrnamentMark::Seme) {
-            let peak = self.noise.next().mul_add(0.08, 0.30);
-            self.glide_peak_cents = (peak * 100.0).clamp(20.0, 45.0);
-            let up_ms = self.noise.next().abs().mul_add(0.04, 0.09);
-            let rel_ms = self.noise.next().abs().mul_add(0.03, 0.08);
-            self.glide_duration_samples =
-                saturating_samples(up_ms.mul_add(self.sample_rate, 0.0).max(0.0));
-            self.glide_release_samples =
-                saturating_samples(rel_ms.mul_add(self.sample_rate, 0.0).max(0.0));
-            self.glide_counter = 0;
-        } else if ornaments.contains(OrnamentMark::Mawashi) {
-            let sweep = self.noise.next().mul_add(0.06, 0.20);
-            self.glide_peak_cents = (sweep * 100.0).clamp(-35.0, 35.0);
-            let duration = 0.18_f32.mul_add(self.sample_rate, 0.0).max(0.0);
-            let duration_samples = saturating_samples(duration);
-            self.glide_duration_samples = duration_samples;
-            self.glide_release_samples = duration_samples;
-            self.glide_counter = 0;
-        } else {
-            self.glide_peak_cents = 0.0;
-            self.glide_duration_samples = 0;
-            self.glide_release_samples = 0;
-            self.glide_counter = 0;
-        }
-        let lag = self.noise.next().abs().mul_add(0.03, 0.04);
-        self.breath_lag_samples = saturating_samples(lag.mul_add(self.sample_rate, 0.0).max(0.0));
-        self.breath_env = 0.0;
-        self.noise
-            .reseed((u32::from(note) << 16) ^ u32::from(velocity) ^ 0x9E37_79B9 ^ beat.to_bits());
+        self.vibrato.set_freq(0.35f32.mul_add(beat.sin(), 4.0));
     }
     fn note_off(&mut self) {
         self.envelope.release();
     }
     fn next_sample(&mut self, ctx: RenderContext) -> f32 {
         let env = self.envelope.advance();
-        if env <= f32::EPSILON && self.envelope.is_idle() {
+        if self.envelope.is_idle() {
             return 0.0;
         }
-        self.vibrato_counter = self.vibrato_counter.saturating_add(1);
-        let obachi_lock = ctx.dist_to_obachi().abs() < 0.18;
-        let mut cents_mod = 0.0;
-        if self.glide_peak_cents.abs() > f32::EPSILON {
-            if self.glide_counter <= self.glide_duration_samples {
-                let dur = self.glide_duration_samples.max(1);
-                let progress = (self.glide_counter as f32 / dur as f32).clamp(0.0, 1.0);
-                let shaped = 1.0 - (-6.0 * progress).exp();
-                cents_mod = self.glide_peak_cents.mul_add(shaped, cents_mod);
-            } else if self.glide_release_samples > 0
-                && self.glide_counter <= self.glide_duration_samples + self.glide_release_samples
-            {
-                let rel = self.glide_release_samples.max(1);
-                let idx = self.glide_counter - self.glide_duration_samples;
-                let progress = (idx as f32 / rel as f32).clamp(0.0, 1.0);
-                cents_mod = self.glide_peak_cents.mul_add(1.0 - progress, cents_mod);
-            }
-            self.glide_counter = self.glide_counter.saturating_add(1);
-        }
-        if !obachi_lock
-            && self.vibrato_counter >= self.vibrato_delay_samples
-            && self.vibrato_depth_cents > 0.0
-        {
-            cents_mod = (self.vibrato_phase.sin()).mul_add(self.vibrato_depth_cents, cents_mod);
-            self.vibrato_phase =
-                (self.vibrato_phase + TAU * self.vibrato_rate / self.sample_rate).rem_euclid(TAU);
-        }
-        match self.current_note % 12 {
-            4 | 9 => {
-                if obachi_lock {
-                    cents_mod += 1.5;
-                }
-            }
-            1 | 6 => {
-                let phase = ctx.hyoshi_phase;
-                if (7.0..=7.4).contains(&phase) {
-                    cents_mod -= 2.0;
-                } else if (7.7..=8.05).contains(&phase) {
-                    cents_mod += 2.0;
-                }
-            }
-            _ => {}
-        }
-        let base_freq = midi_note_to_freq(self.current_note, SequenceLayer::Hichiriki);
+        let swell = self.swell.advance_phase(self.sample_rate).sin();
+        let vibrato = self.vibrato.advance_phase(self.sample_rate).sin();
+        let position = self.bend_position;
+        let slide = position * position * 2.0f32.mul_add(-position, 3.0);
+        self.bend_position = (position + self.bend_step).min(1.0);
+        let motion = (ctx.dist_to_obachi().abs() * 2.0).min(1.0);
+        let vibrato_depth = swell.mul_add(5.0, 9.0);
+        let drift = vibrato.mul_add(vibrato_depth, swell * 13.0);
+        let cents = (motion * slide).mul_add(drift, self.bend_cents * (1.0 - slide));
+        let air = self.air.next();
         self.oscillator
-            .set_freq(base_freq * cents_to_ratio(cents_mod));
+            .set_freq(self.target_hz * cents_to_ratio(30.0f32.mul_add(air, cents)));
         let phase = self.oscillator.advance_phase(self.sample_rate);
-        let tone = reed_wave(phase);
-        let mut target_noise = self.breath_mix * env.mul_add(0.4, 0.6);
-        if self.vibrato_counter < self.breath_lag_samples {
-            target_noise *= 0.25;
-        }
-        self.breath_env = target_noise.mul_add(0.12, self.breath_env * 0.88);
-        let breath = self.noise.next() * self.breath_env;
-        let sample = tone.mul_add(self.breath_env.mul_add(-0.32, 1.0), breath);
-        sample * self.base_gain * env
+        // The other two reeds share the pitch contour, but settle into
+        // the note at different rates and beat gently against the leader.
+        let lag = self.bend_cents * slide * (1.0 - slide);
+        let near_cents = lag.mul_add(0.48, swell.mul_add(-7.0, cents + 8.0));
+        let far_cents = lag.mul_add(-0.32, vibrato.mul_add(-6.0, cents - 9.0));
+        self.unison[0].set_freq(self.target_hz * cents_to_ratio(near_cents));
+        self.unison[1].set_freq(self.target_hz * cents_to_ratio(far_cents));
+        let near = self.unison[0].advance_phase(self.sample_rate);
+        let far = self.unison[1].advance_phase(self.sample_rate);
+        // Carry pressure and reed brightness smoothly across finger changes.
+        let target = 0.13f32.mul_add(swell, 0.84) + self.accent;
+        self.pressure = self.response.mul_add(target - self.pressure, self.pressure);
+        self.edge = self
+            .response
+            .mul_add(self.brightness - self.edge, self.edge);
+        let pressure = env * self.pressure;
+        let edge = pressure * self.edge;
+        let leader = reed_wave(phase, edge);
+        let pair = reed_wave(near, edge * 0.80).mul_add(0.46, leader);
+        let tone = reed_wave(far, edge * 0.92).mul_add(0.32, pair);
+        self.accent *= self.accent_decay;
+        air.mul_add(0.19, tone) * self.gain * pressure
     }
+    #[cfg(test)]
     fn is_idle(&self) -> bool {
         self.envelope.is_idle()
     }
 }
+
 struct RyutekiVoice {
     sample_rate: f32,
     oscillator: Oscillator,
     envelope: Envelope,
-    base_gain: f32,
-    noise_env: f32,
-    noise_decay: f32,
-    noise_level: f32,
-    vibrato_phase: f32,
-    vibrato_rate: f32,
-    vibrato_depth_cents: f32,
-    vibrato_delay_samples: u32,
-    vibrato_counter: u32,
-    lip_phase: f32,
-    lip_rate: f32,
-    lip_depth_cents: f32,
-    current_note: u8,
-    noise: Lcg32,
+    target_hz: f32,
+    gain: f32,
+    air: Breath,
+    attack: f32,
+    attack_decay: f32,
+    vibrato: Oscillator,
+    vibrato_depth: f32,
+    lip: Oscillator,
 }
+
 impl RyutekiVoice {
     fn new(sample_rate: f32) -> Self {
         Self {
             sample_rate,
-            oscillator: Oscillator::new(440.0),
-            envelope: Envelope::with_times(sample_rate, 0.03, 0.26),
-            base_gain: 0.0,
-            noise_env: 0.0,
-            noise_decay: 0.0,
-            noise_level: 0.22,
-            vibrato_phase: 0.0,
-            vibrato_rate: 5.8,
-            vibrato_depth_cents: 9.0,
-            vibrato_delay_samples: 0,
-            vibrato_counter: 0,
-            lip_phase: 0.0,
-            lip_rate: 0.3,
-            lip_depth_cents: 4.0,
-            current_note: 0,
-            noise: Lcg32::new(0x2468_ACED),
+            oscillator: Oscillator::new(860.0),
+            envelope: Envelope::with_times(sample_rate, 0.135, 0.28),
+            target_hz: 860.0,
+            gain: 0.0,
+            air: Breath::new(sample_rate, 0x2468_ACED, 1_800.0, 5_600.0),
+            attack: 0.0,
+            attack_decay: exp_decay(sample_rate, 0.105),
+            vibrato: Oscillator::new(4.7),
+            vibrato_depth: 6.0,
+            lip: Oscillator::new(0.49),
         }
     }
     fn note_on(&mut self, note: u8, velocity: u8, ornaments: Ornaments, beat: f32) {
-        self.current_note = note;
-        let freq = midi_note_to_freq(note, SequenceLayer::Ryuteki);
-        self.oscillator = Oscillator::new(freq);
-        self.envelope.reset_with(self.sample_rate, 0.045, 0.28);
+        self.target_hz = midi_note_to_freq(note, SequenceLayer::Ryuteki);
+        self.attack = if self.envelope.is_idle() { 1.0 } else { 0.32 };
         self.envelope.trigger();
-        self.base_gain = velocity_to_gain(velocity) * 0.56;
-        self.noise_env = 1.0;
-        self.noise_decay = exp_decay(self.sample_rate, 0.08);
-        self.noise_level = if ornaments.contains(OrnamentMark::Fukura) {
-            0.24
+        self.gain = velocity_to_gain(velocity) * if beat < 0.5 { 0.52 } else { 0.33 };
+        self.vibrato_depth = if ornaments.contains(OrnamentMark::Mawashi) {
+            13.0
         } else {
-            0.18
+            7.0
         };
-        self.vibrato_rate = if ornaments.contains(OrnamentMark::Mawashi) {
-            5.3
-        } else {
-            4.8
-        };
-        self.vibrato_depth_cents = if ornaments.contains(OrnamentMark::Mawashi) {
-            10.0
-        } else {
-            6.0
-        };
-        self.vibrato_phase = 0.0;
-        let hyoshi_phase = beat.rem_euclid(etenraku::HYOSHI_BEATS);
-        let delay: f32 = if hyoshi_phase < 4.0 { 0.55 } else { 0.28 };
-        let delay_samples = delay.mul_add(self.sample_rate, 0.0).round().max(0.0);
-        self.vibrato_delay_samples = saturating_samples(delay_samples);
-        self.vibrato_counter = 0;
-        self.lip_rate = self.noise.next().abs().mul_add(0.11, 0.16);
-        self.lip_depth_cents = self.noise.next().abs().mul_add(1.6, 1.6);
-        self.lip_phase = 0.0;
-        self.noise.reseed((u32::from(note) << 8) ^ 0xA5A5_1122);
+        self.vibrato.set_freq(0.49f32.mul_add(beat.cos(), 4.7));
     }
     fn note_off(&mut self) {
         self.envelope.release();
     }
     fn next_sample(&mut self, ctx: RenderContext) -> f32 {
         let env = self.envelope.advance();
-        if env <= f32::EPSILON && self.envelope.is_idle() {
+        if self.envelope.is_idle() {
             return 0.0;
         }
-        self.noise_env *= self.noise_decay;
-        let noise_env = self.noise_env.clamp(0.0, 1.0);
-        self.vibrato_counter = self.vibrato_counter.saturating_add(1);
-        let obachi_lock = ctx.dist_to_obachi().abs() < 0.18;
-        let mut cents_mod = 0.0;
-        self.lip_phase = (self.lip_phase + TAU * self.lip_rate / self.sample_rate).rem_euclid(TAU);
-        if !obachi_lock {
-            cents_mod = self
-                .lip_phase
-                .sin()
-                .mul_add(self.lip_depth_cents, cents_mod);
-        }
-        if !obachi_lock
-            && self.vibrato_counter >= self.vibrato_delay_samples
-            && self.vibrato_depth_cents > 0.0
-        {
-            cents_mod = (self.vibrato_phase.sin()).mul_add(self.vibrato_depth_cents, cents_mod);
-            self.vibrato_phase =
-                (self.vibrato_phase + TAU * self.vibrato_rate / self.sample_rate).rem_euclid(TAU);
-        }
-        // Hyōshi-based intonation shading near obachi landing.
-        let phase = ctx.hyoshi_phase;
-        if (7.2..=8.0).contains(&phase) {
-            cents_mod -= 2.0;
-        } else if phase > 8.0 && phase < 9.0 {
-            let blend = ((phase - 8.0) / 1.0).clamp(0.0, 1.0);
-            cents_mod = 2.0f32.mul_add(-(1.0 - blend), cents_mod);
-        }
-        if matches!(self.current_note % 12, 1 | 6) && (7.0..=7.4).contains(&phase) {
-            cents_mod -= 1.5;
-        }
-        let base_freq = midi_note_to_freq(self.current_note, SequenceLayer::Ryuteki);
+        self.attack *= self.attack_decay;
+        let lip = self.lip.advance_phase(self.sample_rate).sin();
+        let vibrato = self.vibrato.advance_phase(self.sample_rate).sin();
+        let air = self.air.next();
+        let depth = self.vibrato_depth * 0.4f32.mul_add(lip, 0.6);
+        let onset = lip.mul_add(11.0, -108.0 * self.attack);
+        let cents = (depth * vibrato).mul_add(1.0 - self.attack, air.mul_add(34.0, onset));
         self.oscillator
-            .set_freq(base_freq * cents_to_ratio(cents_mod));
+            .set_freq(self.target_hz * cents_to_ratio(cents));
         let phase = self.oscillator.advance_phase(self.sample_rate);
         let tone = flute_wave(phase);
-        let breath_mix = noise_env.mul_add(0.6, 0.4);
-        let env_mix = env.mul_add(0.5, 0.5);
-        let breath = self.noise.next() * self.noise_level * breath_mix * env_mix;
-        let sample = tone.mul_add(self.noise_level.mul_add(-0.25, 1.0), breath);
-        sample * self.base_gain * env
-    }
-    fn is_idle(&self) -> bool {
-        self.envelope.is_idle()
+        let pressure = 0.03f32.mul_add(
+            (ctx.hyoshi_phase * PI * 0.5).cos(),
+            0.16f32.mul_add(lip, 0.83),
+        );
+        let breath = air * self.attack.mul_add(1.10, 0.38);
+        tone.mul_add(pressure, breath) * self.gain * env
     }
 }
 struct KotoVoice {
     sample_rate: f32,
-    active: bool,
-    carrier_phase: f32,
-    mod_phase: f32,
-    carrier_freq: f32,
-    mod_freq: f32,
+    string: Oscillator,
+    overtone: Oscillator,
     amplitude: f32,
-    amp_decay: f32,
-    mod_env: f32,
-    mod_decay: f32,
-    mod_index: f32,
-    tail_threshold: f32,
-    noise_burst: f32,
-    noise: Lcg32,
+    decay: f32,
+    brightness: f32,
+    brightness_decay: f32,
+    bend: f32,
+    pick: Breath,
 }
 impl KotoVoice {
     fn new(sample_rate: f32) -> Self {
         Self {
             sample_rate,
-            active: false,
-            carrier_phase: 0.0,
-            mod_phase: 0.0,
-            carrier_freq: 440.0,
-            mod_freq: 880.0,
+            string: Oscillator::new(430.0),
+            overtone: Oscillator::new(860.0),
             amplitude: 0.0,
-            amp_decay: exp_decay(sample_rate, 1.4),
-            mod_env: 0.0,
-            mod_decay: exp_decay(sample_rate, 0.4),
-            mod_index: 2.4,
-            tail_threshold: 1.0e-4,
-            noise_burst: 0.0,
-            noise: Lcg32::new(0xBEEF_CAFE),
+            decay: exp_decay(sample_rate, 0.48),
+            brightness: 0.0,
+            brightness_decay: exp_decay(sample_rate, 0.145),
+            bend: 0.0,
+            pick: Breath::new(sample_rate, 0xBEEF_CAFE, 2_100.0, 6_400.0),
         }
     }
     fn note_on(&mut self, note: u8, velocity: u8, ornaments: Ornaments) {
-        self.carrier_freq = midi_note_to_freq(note, SequenceLayer::Koto);
-        self.mod_freq = self.carrier_freq * 1.52;
-        self.carrier_phase = 0.0;
-        self.mod_phase = 0.0;
-        self.amplitude = velocity_to_gain(velocity) * 0.72;
-        self.amp_decay = exp_decay(self.sample_rate, 0.48);
-        self.mod_env = 1.0;
-        self.mod_decay = exp_decay(self.sample_rate, 0.42);
-        let base_index = if ornaments.contains(OrnamentMark::Tataku) {
-            2.8
+        let freq = midi_note_to_freq(note, SequenceLayer::Koto);
+        self.string = Oscillator::new(freq);
+        self.overtone = Oscillator::new(freq * 2.004);
+        self.amplitude = velocity_to_gain(velocity) * 0.54;
+        self.brightness = 1.0;
+        self.bend = if ornaments.contains(OrnamentMark::Suriage) {
+            -0.024
         } else {
-            2.1
+            0.0
         };
-        let brightness = self.noise.next().mul_add(0.08, 1.0);
-        self.mod_index = base_index * brightness;
-        self.tail_threshold = 6.0e-3;
-        self.noise_burst = 1.0;
-        self.active = true;
-        self.noise
-            .reseed((u32::from(note) << 4) ^ u32::from(velocity) ^ 0xCAFE_BABE);
-    }
-    fn note_off(&mut self) {
-        self.amplitude *= 0.35;
-        self.mod_env *= 0.35;
     }
     fn next_sample(&mut self) -> f32 {
-        if !self.active {
+        if self.amplitude < 0.003 {
+            self.amplitude = 0.0;
             return 0.0;
         }
-        let mod_signal = self.mod_phase.sin() * self.mod_index * self.mod_env * 0.32;
-        let base = self.carrier_phase + mod_signal;
-        let primary = base.sin();
-        let duplex = (base * 2.01).sin() * 0.16;
-        let body = base.mul_add(0.51, 0.25).sin() * 0.08;
-        let noise_jitter = self.noise.next();
-        let freq_step = self
-            .carrier_freq
-            .mul_add(TAU / self.sample_rate, self.carrier_phase);
-        self.carrier_phase = wrap_phase(noise_jitter.mul_add(0.0003, freq_step));
-        self.mod_phase = wrap_phase(
-            self.mod_freq
-                .mul_add(TAU / self.sample_rate, self.mod_phase),
-        );
-        self.amplitude *= self.amp_decay;
-        self.mod_env *= self.mod_decay;
-        if self.amplitude < self.tail_threshold {
-            self.active = false;
-            self.noise_burst = 0.0;
-            return 0.0;
-        }
-        let mut sample = (primary + duplex + body) * self.amplitude;
-        if self.noise_burst > 1.0e-3 {
-            sample = (self.noise.next() * 0.032).mul_add(self.noise_burst, sample);
-            self.noise_burst *= 0.82;
-        }
-        soft_clip(sample)
+        let rate = self.sample_rate / self.brightness.mul_add(self.bend, 1.0);
+        let phase = self.string.advance_phase(rate);
+        let overtone = self.overtone.advance_phase(rate);
+        let sustain = 0.31f32.mul_add(overtone.sin(), phase.sin());
+        let third = 0.76 * (phase * 3.0).sin();
+        let fifth = (phase * 5.0).sin().mul_add(0.44, third);
+        let seventh = (phase * 7.0).sin().mul_add(0.29, fifth);
+        let attack = (2.1 * self.brightness.powi(8)).mul_add(self.pick.next(), seventh);
+        self.amplitude *= self.decay;
+        self.brightness *= self.brightness_decay;
+        self.amplitude * self.brightness.mul_add(attack, sustain)
     }
+    #[cfg(test)]
     fn is_idle(&self) -> bool {
-        !self.active
+        self.amplitude == 0.0
     }
 }
 struct BiwaVoice {
@@ -964,7 +868,7 @@ impl BiwaVoice {
     }
     fn note_on(&mut self, note: u8, velocity: u8, ornaments: Ornaments) {
         self.freq = midi_note_to_freq(note, SequenceLayer::Biwa);
-        self.overtone_freq = self.freq * 1.48;
+        self.overtone_freq = self.freq * 2.005;
         self.phase = 0.0;
         self.overtone_phase = 0.0;
         self.amplitude = velocity_to_gain(velocity) * 0.62;
@@ -985,10 +889,6 @@ impl BiwaVoice {
         self.tail_threshold = 4.0e-3;
         self.active = true;
     }
-    fn note_off(&mut self) {
-        self.amplitude *= 0.45;
-        self.attack_noise *= 0.3;
-    }
     fn next_sample(&mut self) -> f32 {
         if !self.active {
             return 0.0;
@@ -998,8 +898,13 @@ impl BiwaVoice {
             wrap_phase(self.overtone_phase + TAU * self.overtone_freq / self.sample_rate);
         let body = self.phase.sin();
         let overtone = self.overtone_phase.sin() * 0.28;
-        let twang = self.phase.mul_add(2.0, 0.2).sin() * 0.14;
-        let attack = self.noise.next() * 0.05 * self.attack_noise;
+        let edge = (8.0 * self.phase)
+            .sin()
+            .mul_add(0.32, (5.0 * self.phase).sin() * 0.55);
+        let twang = self
+            .attack_noise
+            .mul_add(edge, (3.0 * self.phase).sin() * 0.26);
+        let attack = self.noise.next() * 0.20 * self.attack_noise;
         self.amplitude *= self.amp_decay;
         self.attack_noise *= self.attack_decay;
         if self.amplitude < self.tail_threshold {
@@ -1008,6 +913,7 @@ impl BiwaVoice {
         }
         soft_clip((body + overtone + twang).mul_add(self.amplitude, attack))
     }
+    #[cfg(test)]
     fn is_idle(&self) -> bool {
         !self.active
     }
@@ -1157,12 +1063,23 @@ fn wrap_phase(phase: f32) -> f32 {
 fn soft_clip(sample: f32) -> f32 {
     (sample * 1.2).tanh() * 0.9
 }
-fn reed_wave(phase: f32) -> f32 {
-    let fundamental = phase.sin();
-    let second = phase.mul_add(2.0, 0.08).sin() * 0.46;
-    let third = phase.mul_add(3.0, -0.05).sin() * 0.21;
-    let fifth = (phase * 5.0).sin() * 0.08;
-    soft_clip(fundamental + second + third + fifth)
+fn reed_wave(phase: f32, pressure: f32) -> f32 {
+    // Broad double-reed formant. Opening the reed brings out the upper
+    // partials as well as raising the level.
+    let (fundamental, cos) = phase.sin_cos();
+    let twice_cos = 2.0 * cos;
+    let second = fundamental * twice_cos;
+    let body = second.mul_add(0.54, fundamental * 0.63);
+    // sin((n + 1)x) = 2 cos(x) sin(nx) - sin((n - 1)x). This only
+    // needs one trig evaluation per reed, including all eight partials.
+    let mut previous = fundamental;
+    let mut harmonic = second;
+    let mut edge = 0.0;
+    for weight in [0.52, 0.48, 0.36, 0.25, 0.14, 0.08] {
+        (previous, harmonic) = (harmonic, twice_cos.mul_add(harmonic, -previous));
+        edge = harmonic.mul_add(weight, edge);
+    }
+    edge.mul_add(pressure, body)
 }
 fn flute_wave(phase: f32) -> f32 {
     let fundamental = phase.sin();
@@ -1195,22 +1112,9 @@ fn sho_detune_cents(note: u8) -> f32 {
     }
 }
 fn sho_breath_gain(ctx: &RenderContext) -> f32 {
-    let section_scale = match ctx.section_index() {
-        0 => 1.0,
-        1 => 1.035,
-        _ => 1.065,
-    };
-    let beat = ctx.bar_phase;
-    let base = if beat < 1.0 {
-        0.08f32.mul_add(beat, 0.92)
-    } else if beat < 3.0 {
-        let progress = (beat - 1.0) / 2.0;
-        progress.mul_add(0.07, 0.95)
-    } else {
-        let tail = (beat - 3.0).clamp(0.0, 1.0);
-        tail.mul_add(-0.14, 1.02)
-    };
-    (base * section_scale).clamp(0.6, 1.5)
+    // Inhalation and exhalation both sound. Leave a smooth dip at the change.
+    let swell = (ctx.bar_phase * (PI / 4.0)).sin().powi(2);
+    0.48f32.mul_add(swell, 0.60)
 }
 fn sho_breath_shape(raw: f32) -> f32 {
     let clamped = raw.clamp(0.6, 1.4);
@@ -1226,7 +1130,7 @@ mod tests {
         let time = sample_idx as f32 / sample_rate;
         // Approximate beat progression around 54 BPM for testing.
         let beat = time * (54.0 / 60.0);
-        RenderContext::new(time, beat)
+        RenderContext::new(beat)
     }
     #[test]
     fn sho_voice_attack_and_release() {
@@ -1303,7 +1207,6 @@ mod tests {
             max = max.max(voice.next_sample().abs());
         }
         assert!(max > 0.001, "taiko should emit at attack");
-        voice.note_off();
         for _ in 0..180_000 {
             voice.next_sample();
         }
@@ -1340,5 +1243,105 @@ mod tests {
         let chord = [69, 81, 83, 85, 86, 88];
         let sum: f32 = chord.iter().map(|&n| sho_detune_cents(n)).sum();
         assert!(sum.abs() < 0.5, "detune offsets should balance, got {sum}");
+    }
+
+    #[test]
+    fn score_loops_inside_a_buffer_without_a_gap_or_cut_tail() {
+        // Use a low output rate to exercise every scheduling boundary cheaply.
+        let rate = 8_000;
+        let mut state = prepare(rate, 2);
+        let frames = usize::try_from(state.total_samples).unwrap();
+        let mut rendered = vec![f32::NAN; (frames + 8_000) * 2];
+        for chunk in rendered.chunks_mut(514) {
+            state.render_chunk(chunk);
+        }
+        assert_eq!(state.current_sample, 8_000);
+        assert!(state.event_idx > 0);
+        assert!(rendered.iter().all(|v| v.is_finite() && v.abs() < 1.0));
+        for window in rendered.chunks_exact(4_000) {
+            assert!(
+                window.iter().any(|v| v.abs() > 0.005),
+                "silent quarter second"
+            );
+        }
+        let seam = 2 * frames;
+        assert!(
+            rendered[seam..seam + 160].iter().any(|v| v.abs() > 0.005),
+            "tail cut on wrap"
+        );
+        // The shō releases over 820 ms and re-enters after the flute pickup.
+        assert!(
+            state.voices.sho.notes.is_empty(),
+            "all held pipes must release before the next chord"
+        );
+    }
+
+    #[test]
+    fn chunk_boundaries_do_not_change_stereo_mix() {
+        let mut whole = prepare(48_000, 2);
+        let mut split = prepare(48_000, 2);
+        let mut expected = vec![0.0; 48_000];
+        let mut actual = vec![0.0; expected.len()];
+        whole.render_chunk(&mut expected);
+        for chunk in actual.chunks_mut(318) {
+            split.render_chunk(chunk);
+        }
+        assert!(expected == actual);
+        assert!(
+            actual
+                .chunks_exact(2)
+                .any(|pair| (pair[0] - pair[1]).abs() > 0.005)
+        );
+    }
+
+    #[test]
+    fn connected_reed_bends_from_previous_pitch_on_one_breath() {
+        let mut voice = HichirikiVoice::new(48_000.0);
+        voice.note_on(71, 108, Ornaments::empty(), 1.0);
+        for idx in 0..24_000 {
+            voice.next_sample(sample_context(idx, 48_000.0));
+        }
+        let start = voice.oscillator.freq;
+        voice.note_off();
+        voice.note_on(69, 108, Ornaments::empty(), 2.0);
+        voice.next_sample(sample_context(24_000, 48_000.0));
+        assert!((voice.oscillator.freq - start).abs() < 6.0);
+        assert!(voice.envelope.level > 0.95);
+        for idx in 24_001..48_000 {
+            voice.next_sample(sample_context(idx, 48_000.0));
+        }
+        assert!((voice.oscillator.freq - voice.target_hz).abs() < 10.0);
+    }
+
+    #[test]
+    fn sustained_strings_and_two_kakko_heads_are_distinct() {
+        let mut ensemble = Ensemble::new(48_000.0);
+        let (events, _) = etenraku::synth_events();
+        for event in events
+            .into_iter()
+            .filter(|ev| ev.on && matches!(ev.layer, SequenceLayer::Kakko | SequenceLayer::Koto))
+        {
+            ensemble.note_on(event, 0.0);
+        }
+        assert!(ensemble.koto.iter().all(|voice| !voice.is_idle()));
+        assert!(ensemble.kakko.iter().all(|head| !head.is_idle()));
+        assert!(ensemble.kakko[1].base_freq > ensemble.kakko[0].base_freq);
+    }
+
+    #[test]
+    fn room_returns_a_damped_tail_in_both_channels() {
+        let mut room = Room::new(48_000.0);
+        room.process(1.0, 0.0);
+        let mut peak = [0.0_f32; 2];
+        for _ in 0..48_000 {
+            let (l, r) = room.process(0.0, 0.0);
+            peak[0] = peak[0].max(l.abs());
+            peak[1] = peak[1].max(r.abs());
+        }
+        assert!(peak[0] > 0.02 && peak[1] > 0.005);
+        for _ in 0..4096 {
+            let (l, r) = room.process(0.0, 0.0);
+            assert!(l.abs().max(r.abs()) < 0.001);
+        }
     }
 }

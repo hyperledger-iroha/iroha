@@ -88,9 +88,13 @@ fn stream_arrival_wakes_an_idle_window_and_backlog_continues_next_frame() {
     let mut activity = VecDeque::new();
     let mut seen = Vec::new();
     let mut drain = |seen: &mut Vec<usize>| {
-        drain_stream(&mut stream, &waker, &mut activity, usize::to_string, |n| {
-            seen.push(*n)
-        });
+        drain_stream(
+            &mut stream,
+            &waker,
+            &mut activity,
+            usize::to_string,
+            |n, _| seen.push(*n),
+        );
     };
     drain(&mut seen);
     assert_eq!(counter.0.load(Ordering::Relaxed), 0);
@@ -135,7 +139,9 @@ fn balance_queries_are_deferred_until_a_view_uses_them() {
     }
     desktop.view = View::Accounts;
     desktop.ledger_error = Some("last read failed".into());
-    assert!(!desktop.wants_ledger());
+    assert!(desktop.wants_ledger());
+    assert_eq!(desktop.ledger_interval(), Duration::from_secs(15));
     desktop.ledger_stale = true;
+    assert_eq!(desktop.ledger_interval(), LEDGER_INTERVAL);
     assert!(desktop.wants_ledger());
 }

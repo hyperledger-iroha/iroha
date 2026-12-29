@@ -3,11 +3,11 @@
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-//! Etenraku scheduling for the monitor's gagaku-inspired intro.
+//! Etenraku scheduling for the monitor's background ensemble.
 //!
-//! The score focuses on hichiriki melodic primacy, slower shō breathing, lighter heterophonic
-//! ryūteki support, and sparse string/percussion punctuation. It provides timed events, MIDI export
-//! helpers, and small helpers that keep the ASCII prologue in sync with the audio rendition.
+//! The ryūteki opens the piece, then follows the hichiriki melody with its own
+//! timing and ornaments. The live renderer and optional MIDI export share the
+//! same note events and tempo map.
 use eyre::Result;
 use std::{
     cmp::Ordering,
@@ -20,8 +20,8 @@ pub const PRELUDE_BEATS: f32 = 0.0;
 const TOTAL_SECTIONS: usize = 3;
 const BEATS_PER_SECTION: f32 = HYOSHI_BEATS;
 const TOTAL_BEATS: f32 = BEATS_PER_SECTION * TOTAL_SECTIONS as f32;
-const BASE_SECTION_BPM: [f32; TOTAL_SECTIONS] = [52.4, 54.6, 56.2];
-const SECTION_WANDER_BPM: [f32; TOTAL_SECTIONS] = [0.04, 0.06, 0.08];
+const BASE_SECTION_BPM: [f32; TOTAL_SECTIONS] = [34.0, 38.0, 42.0];
+const SECTION_WANDER_BPM: [f32; TOTAL_SECTIONS] = [0.95, 1.15, 1.35];
 const TEMPO_SUBDIVISIONS_PER_BEAT: usize = 128;
 const MIDI_TICKS_PER_BEAT: u16 = 480;
 #[cfg_attr(
@@ -33,7 +33,6 @@ const MIDI_TICKS_PER_BEAT: u16 = 480;
     allow(dead_code)
 )]
 const A4_TUNING_HZ: f32 = 430.0;
-const APPROX_SECONDS_PER_BEAT: f32 = 74.0 / TOTAL_BEATS;
 const HICHIRIKI_EVENTS: &[(f32, f32, &str)] = &[
     // Section 1 (Jo)
     (0.0, 2.0, "B4"),
@@ -74,7 +73,7 @@ const HICHIRIKI_EVENTS: &[(f32, f32, &str)] = &[
 ];
 const SHO_CHORD_PROGRESSION: &[(f32, f32, &str)] = &[
     // Jo
-    (0.0, 16.0, "Kotsu"),
+    (1.25, 14.75, "Kotsu"),
     // Ha
     (16.0, 4.0, "Ichikotsu"),
     (20.0, 12.0, "Kotsu"),
@@ -84,7 +83,7 @@ const SHO_CHORD_PROGRESSION: &[(f32, f32, &str)] = &[
     (40.0, 8.0, "Kotsu"),
 ];
 const KOTO_ARPEGGIOS: &[(f32, f32, &[&str])] = &[
-    (0.5, 6.5, &["A3", "E4", "A4", "C#5"]),
+    (4.5, 3.5, &["A3", "E4", "A4", "C#5"]),
     (8.5, 5.5, &["B3", "F#4", "B4", "D5"]),
     (16.75, 5.5, &["C#4", "G#4", "C#5", "E5"]),
     (24.5, 5.5, &["B3", "F#4", "B4", "D5"]),
@@ -93,7 +92,7 @@ const KOTO_ARPEGGIOS: &[(f32, f32, &[&str])] = &[
     (46.0, 4.0, &["A3", "C#4", "E4", "A4"]),
 ];
 const BIWA_SWELLS: &[(f32, f32, &str, bool)] = &[
-    (1.0, 2.5, "E3", true),
+    (5.0, 2.5, "E3", true),
     (9.0, 2.0, "F#3", false),
     (17.0, 2.5, "A3", true),
     (25.0, 2.25, "G#3", false),
@@ -101,36 +100,32 @@ const BIWA_SWELLS: &[(f32, f32, &str, bool)] = &[
     (41.0, 3.0, "E3", true),
     (47.0, 2.5, "A3", true),
 ];
+// A quieter drum stroke leads into the joint obachi accent. The kakko
+// accelerates into the landing, leaving space under the sustained winds.
 const TAIKO_ACCENTS: &[(f32, u8)] = &[
-    // Jo
-    (10.0, 108),
-    (12.0, 122),
-    // Ha
-    (26.0, 108),
-    (28.0, 122),
-    // Kyū
-    (42.0, 110),
-    (44.0, 124),
+    (6.0, 78),
+    (8.0, 116),
+    (22.0, 82),
+    (24.0, 119),
+    (38.0, 86),
+    (40.0, 122),
 ];
-const SHOKO_STRIKES: &[f32] = &[13.0, 29.0, 45.0];
-const KAKKO_STRIKES: &[(f32, bool)] = &[
-    (0.0, true),
-    (4.0, false),
-    (8.0, true),
-    (12.0, false),
-    (16.0, true),
-    (20.0, false),
-    (24.0, true),
-    (28.0, false),
-    (32.0, true),
-    (36.0, false),
-    (40.0, true),
-    (44.0, false),
-    (46.0, true),
+const SHOKO_STRIKES: &[f32] = &[
+    4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 32.0, 36.0, 40.0, 44.0,
+];
+const KAKKO_PATTERN: &[(f32, u8)] = &[
+    (4.0, 82),
+    (6.72, 65),
+    (7.19, 68),
+    (7.53, 73),
+    (7.76, 79),
+    (7.91, 86),
+    (8.0, 98),
+    (12.0, 80),
 ];
 const TAIKO_NOTE: u8 = 48;
 const SHOKO_NOTE: u8 = 81;
-const KAKKO_HIGH_NOTE: u8 = 76;
+pub const KAKKO_HIGH_NOTE: u8 = 76;
 const KAKKO_LOW_NOTE: u8 = 77;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SequenceLayer {
@@ -299,18 +294,12 @@ impl ScoreTimeline {
         }
     }
 }
-fn approx_seconds_to_beats(seconds: f32) -> f32 {
-    if seconds <= f32::EPSILON {
-        0.0
-    } else {
-        seconds / APPROX_SECONDS_PER_BEAT
-    }
-}
 fn base_hichiriki_specs() -> Vec<NoteSpec> {
     let mut specs = Vec::with_capacity(HICHIRIKI_EVENTS.len());
     for &(start_beats, duration_beats, name) in HICHIRIKI_EVENTS {
-        let start = start_beats.max(0.0);
-        let duration = duration_beats.max(0.25);
+        // Let the flute sound the opening pitch alone for one beat.
+        let start = start_beats.max(1.0);
+        let duration = start_beats + duration_beats - start;
         let note = note_name_to_midi(name);
         let ornaments = ornaments_for_hichiriki_beats(duration);
         specs.push(NoteSpec {
@@ -322,14 +311,13 @@ fn base_hichiriki_specs() -> Vec<NoteSpec> {
             ornaments,
         });
     }
-    enforce_monophonic_line(&mut specs);
     specs
 }
 fn base_ryuteki_specs() -> Vec<NoteSpec> {
     let mut specs = Vec::new();
     for (idx, &(start_beats, duration_beats, name)) in HICHIRIKI_EVENTS.iter().enumerate() {
         let section = ScoreSection::from_beat(start_beats);
-        if matches!(section, ScoreSection::Jo) && matches!(idx % 6, 1 | 4) {
+        if matches!(section, ScoreSection::Jo) && idx % 6 == 4 {
             continue;
         }
         let entry_delay = match section {
@@ -344,11 +332,15 @@ fn base_ryuteki_specs() -> Vec<NoteSpec> {
             ScoreSection::Kyu => 0.06,
         };
         let duration_scale = match section {
-            ScoreSection::Jo => 0.78,
-            ScoreSection::Ha => 0.72,
-            ScoreSection::Kyu => 0.66,
+            ScoreSection::Jo => 0.93,
+            ScoreSection::Ha => 0.88,
+            ScoreSection::Kyu => 0.82,
         };
-        let start = (start_beats + entry_delay).max(0.0);
+        let start = if idx == 0 {
+            0.0
+        } else {
+            start_beats + entry_delay
+        };
         let duration = (duration_beats * duration_scale).max(0.25);
         let note = note_name_to_midi(name).saturating_add(12);
         let ornaments = ornaments_for_ryuteki_beats(duration);
@@ -361,29 +353,41 @@ fn base_ryuteki_specs() -> Vec<NoteSpec> {
             ornaments,
         });
     }
-    enforce_monophonic_line(&mut specs);
     specs
 }
-/// Ensure single-line winds (hichiriki, ryūteki) never emit overlapping notes.
-fn enforce_monophonic_line(notes: &mut [NoteSpec]) {
-    if notes.is_empty() {
-        return;
-    }
-    let mut last_end = 0.0;
-    for note in notes.iter_mut() {
-        if note.start_beats < last_end {
-            note.start_beats = last_end;
-        }
-        last_end = note.end_beats();
+/// Preserve the played onsets. Leave a breath between phrases and a very
+/// short finger change inside a phrase, even after the timing offsets.
+fn phrase_wind_line(notes: &mut [NoteSpec]) {
+    for idx in 1..notes.len() {
+        let next = notes[idx].start_beats;
+        let phrase = HYOSHI_BEATS * 0.5;
+        let gap = if (next / phrase).round().mul_add(-phrase, next).abs() < 0.05 {
+            0.23
+        } else if notes[idx].note.abs_diff(notes[idx - 1].note) > 2 {
+            0.085
+        } else {
+            0.008
+        };
+        let note = &mut notes[idx - 1];
+        note.duration_beats = note.duration_beats.min(next - gap - note.start_beats);
     }
 }
 fn base_sho_specs() -> Vec<NoteSpec> {
-    let mut specs = Vec::new();
+    let mut specs: Vec<NoteSpec> = Vec::new();
     for &(start_beats, duration_beats, chord) in SHO_CHORD_PROGRESSION {
         let start = start_beats.max(0.0);
         let duration = duration_beats.max(0.25);
         for &name in chord_note_names(chord) {
             let note = note_name_to_midi(name);
+            // A covered shō pipe keeps sounding through the chord change.
+            if let Some(held) = specs
+                .iter_mut()
+                .rev()
+                .find(|held| held.note == note && (held.end_beats() - start).abs() < f32::EPSILON)
+            {
+                held.duration_beats += duration;
+                continue;
+            }
             specs.push(NoteSpec {
                 start_beats: start,
                 duration_beats: duration,
@@ -478,22 +482,23 @@ fn base_shoko_specs() -> Vec<NoteSpec> {
     specs
 }
 fn base_kakko_specs() -> Vec<NoteSpec> {
-    let mut specs = Vec::with_capacity(KAKKO_STRIKES.len());
-    for &(beat, high) in KAKKO_STRIKES {
-        let note = if high {
-            KAKKO_HIGH_NOTE
-        } else {
-            KAKKO_LOW_NOTE
-        };
-        let velocity = if high { 92 } else { 84 };
-        specs.push(NoteSpec {
-            start_beats: beat.max(0.0),
-            duration_beats: 0.16,
-            note,
-            layer: SequenceLayer::Kakko,
-            velocities: (velocity, 0),
-            ornaments: Ornaments::empty(),
-        });
+    let mut specs = Vec::with_capacity(TOTAL_SECTIONS * KAKKO_PATTERN.len());
+    for section in 0..TOTAL_SECTIONS {
+        let start = section as f32 * HYOSHI_BEATS;
+        for (idx, &(offset, velocity)) in KAKKO_PATTERN.iter().enumerate() {
+            specs.push(NoteSpec {
+                start_beats: start + offset,
+                duration_beats: 0.08,
+                note: if idx % 2 == 0 {
+                    KAKKO_HIGH_NOTE
+                } else {
+                    KAKKO_LOW_NOTE
+                },
+                layer: SequenceLayer::Kakko,
+                velocities: (velocity, 0),
+                ornaments: Ornaments::empty(),
+            });
+        }
     }
     specs
 }
@@ -514,24 +519,6 @@ fn apply_obachi_anchor(notes: &mut [NoteSpec], window: f32, offset: f32) {
         let obachi = nearest_obachi(note.start_beats);
         if (note.start_beats - obachi).abs() <= window {
             note.start_beats = obachi + offset;
-        }
-    }
-}
-fn apply_section_entry_alignment(notes: &mut [NoteSpec], landing_offset: f32) {
-    for section_idx in 0..TOTAL_SECTIONS {
-        let section_start = section_idx as f32 * BEATS_PER_SECTION;
-        let section_end = section_start + BEATS_PER_SECTION;
-        let target = (section_start + OBACHI_OFFSET_BEATS) + landing_offset;
-        if let Some(entry) = notes
-            .iter_mut()
-            .filter(|note| note.start_beats >= section_start && note.start_beats < section_end)
-            .min_by(|a, b| {
-                a.start_beats
-                    .partial_cmp(&b.start_beats)
-                    .unwrap_or(Ordering::Equal)
-            })
-        {
-            entry.start_beats = target.clamp(section_start, section_end);
         }
     }
 }
@@ -570,16 +557,6 @@ fn apply_hichiriki_phrasing(notes: &mut [NoteSpec]) {
         note.start_beats = (note.start_beats + shift).max(section_start);
     }
 }
-fn apply_hichiriki_tataku_timing(notes: &mut [NoteSpec]) {
-    let target = approx_seconds_to_beats(0.2);
-    for note in notes.iter_mut() {
-        if note.ornaments.contains(OrnamentMark::Tataku) {
-            note.duration_beats = note.duration_beats.min(target * 1.1).max(target * 0.9);
-            let (on, off) = note.velocities;
-            note.velocities = (on.saturating_sub(8), off);
-        }
-    }
-}
 fn apply_sho_member_stagger(notes: &mut [NoteSpec]) {
     if notes.is_empty() {
         return;
@@ -592,19 +569,15 @@ fn apply_sho_member_stagger(notes: &mut [NoteSpec]) {
     let mut idx = 0;
     while idx < notes.len() {
         let start = notes[idx].start_beats;
-        let duration = notes[idx].duration_beats;
         let mut end_idx = idx + 1;
-        while end_idx < notes.len()
-            && (notes[end_idx].start_beats - start).abs() <= f32::EPSILON
-            && (notes[end_idx].duration_beats - duration).abs() <= f32::EPSILON
-        {
+        while end_idx < notes.len() && (notes[end_idx].start_beats - start).abs() <= f32::EPSILON {
             end_idx += 1;
         }
         let section = notes[idx].section();
         let spread = match section {
-            ScoreSection::Jo => 0.03,
-            ScoreSection::Ha => 0.02,
-            ScoreSection::Kyu => 0.01,
+            ScoreSection::Jo => 0.18,
+            ScoreSection::Ha => 0.15,
+            ScoreSection::Kyu => 0.12,
         };
         let count = (end_idx - idx).max(1);
         let step = if count <= 1 {
@@ -615,6 +588,7 @@ fn apply_sho_member_stagger(notes: &mut [NoteSpec]) {
         for (offset_idx, note) in notes[idx..end_idx].iter_mut().enumerate() {
             let offset = step * offset_idx as f32;
             note.start_beats += offset;
+            note.duration_beats -= offset;
         }
         idx = end_idx;
     }
@@ -636,6 +610,9 @@ fn apply_jitter(
     let mut rng = ScoreRng::new(seed);
     for note in notes.iter_mut() {
         let section = note.section();
+        if note.start_beats == 0.0 {
+            continue;
+        }
         let std = section_std[section.index()];
         if std <= f32::EPSILON {
             continue;
@@ -761,9 +738,11 @@ pub fn layer_intonation_cents(layer: SequenceLayer, note: u8) -> f32 {
         _ => 0.0,
     };
     match layer {
-        SequenceLayer::Hichiriki | SequenceLayer::Ryuteki | SequenceLayer::Sho => {
-            base_offset + scale_adjust
-        }
+        SequenceLayer::Hichiriki
+        | SequenceLayer::Ryuteki
+        | SequenceLayer::Sho
+        | SequenceLayer::Koto
+        | SequenceLayer::Biwa => base_offset + scale_adjust,
         _ => 0.0,
     }
 }
@@ -919,14 +898,20 @@ pub fn write_demo_midi_file() -> Result<String> {
 pub fn synth_events() -> (Vec<SequenceEvent>, ScoreTimeline) {
     let timeline = ScoreTimeline::new(build_tempo_map());
     let mut hichiriki = base_hichiriki_specs();
-    apply_section_entry_alignment(&mut hichiriki, -0.01);
     apply_hichiriki_phrasing(&mut hichiriki);
-    apply_hichiriki_tataku_timing(&mut hichiriki);
     apply_obachi_anchor(&mut hichiriki, 0.05, -0.005);
     apply_jitter(&mut hichiriki, [0.008, 0.006, 0.005], 0.015, 0xB137_1F11);
+    phrase_wind_line(&mut hichiriki);
     let mut ryuteki = base_ryuteki_specs();
     apply_obachi_anchor(&mut ryuteki, 0.05, 0.003);
     apply_jitter(&mut ryuteki, [0.007, 0.006, 0.005], 0.015, 0xC001_FEED);
+    phrase_wind_line(&mut ryuteki);
+    // Finish the flute's release before it starts the next solo pickup.
+    if let Some(last) = ryuteki.last_mut() {
+        last.duration_beats = last
+            .duration_beats
+            .min(TOTAL_BEATS - 0.25 - last.start_beats);
+    }
     let mut sho = base_sho_specs();
     apply_sho_member_stagger(&mut sho);
     apply_obachi_anchor(&mut sho, 0.04, 0.0);
@@ -976,7 +961,7 @@ pub fn synth_events() -> (Vec<SequenceEvent>, ScoreTimeline) {
     events.sort_by(|a, b| {
         a.t.partial_cmp(&b.t)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| b.on.cmp(&a.on))
+            .then_with(|| a.on.cmp(&b.on))
             .then_with(|| a.note.cmp(&b.note))
     });
     (events, timeline)
@@ -1076,26 +1061,22 @@ fn write_track_chunk(file: &mut Vec<u8>, track_bytes: &[u8]) {
     file.extend_from_slice(track_bytes);
 }
 fn ornaments_for_hichiriki_beats(duration_beats: f32) -> Ornaments {
-    let long_threshold = approx_seconds_to_beats(6.0);
-    let short_threshold = approx_seconds_to_beats(2.0);
-    if duration_beats >= long_threshold {
+    if duration_beats >= 1.8 {
         Ornaments::with(&[
             OrnamentMark::Seme,
             OrnamentMark::Fukura,
             OrnamentMark::Mawashi,
         ])
-    } else if duration_beats <= short_threshold {
+    } else if duration_beats <= 1.0 {
         Ornaments::with(&[OrnamentMark::Tataku])
     } else {
         Ornaments::with(&[OrnamentMark::Seme, OrnamentMark::Fukura])
     }
 }
 fn ornaments_for_ryuteki_beats(duration_beats: f32) -> Ornaments {
-    let long_threshold = approx_seconds_to_beats(6.0);
-    let short_threshold = approx_seconds_to_beats(2.0);
-    if duration_beats >= long_threshold {
+    if duration_beats >= 1.8 {
         Ornaments::with(&[OrnamentMark::Mawashi])
-    } else if duration_beats <= short_threshold {
+    } else if duration_beats <= 1.0 {
         Ornaments::with(&[OrnamentMark::Tataku])
     } else {
         Ornaments::empty()
@@ -1258,7 +1239,7 @@ mod tests {
         let mut has_taiko = false;
         let mut has_shoko = false;
         let mut has_kakko = false;
-        let mut last_taiko_time = 0.0_f32;
+
         for event in &events {
             if !event.on {
                 continue;
@@ -1268,7 +1249,6 @@ mod tests {
                 SequenceLayer::Biwa => has_biwa = true,
                 SequenceLayer::Taiko => {
                     has_taiko = true;
-                    last_taiko_time = last_taiko_time.max(event.t);
                 }
                 SequenceLayer::Shoko => has_shoko = true,
                 SequenceLayer::Kakko => has_kakko = true,
@@ -1295,10 +1275,22 @@ mod tests {
             has_kakko,
             "kakko pulses must be present in the rendered sequence"
         );
-        assert!(
-            last_taiko_time > timeline.total_seconds() - 6.0,
-            "final taiko cadence should reach the closing section"
-        );
+        for section in 0..TOTAL_SECTIONS {
+            let landing =
+                timeline.seconds_at((section as f32).mul_add(HYOSHI_BEATS, OBACHI_OFFSET_BEATS));
+            for layer in [
+                SequenceLayer::Taiko,
+                SequenceLayer::Shoko,
+                SequenceLayer::Kakko,
+            ] {
+                assert!(
+                    events
+                        .iter()
+                        .any(|ev| ev.layer == layer && ev.on && (ev.t - landing).abs() < 0.001),
+                    "{layer:?} missing at obachi in section {section}"
+                );
+            }
+        }
         let kakko_hits = events
             .iter()
             .filter(|event| event.on && matches!(event.layer, SequenceLayer::Kakko))
@@ -1317,5 +1309,61 @@ mod tests {
     fn ryuteki_sequence_is_monophonic() {
         let specs = base_ryuteki_specs();
         assert_monophonic(&specs, "ryūteki");
+    }
+
+    #[test]
+    fn performed_winds_keep_their_notes_and_do_not_overlap() {
+        let (events, timeline) = synth_events();
+        assert_eq!(events[0].layer, SequenceLayer::Ryuteki);
+        for layer in [SequenceLayer::Hichiriki, SequenceLayer::Ryuteki] {
+            let mut playing = None;
+            let mut starts = Vec::new();
+            for ev in events.iter().filter(|ev| ev.layer == layer) {
+                if ev.on {
+                    assert!(
+                        playing.replace((ev.note, ev.t)).is_none(),
+                        "overlapping {layer:?}"
+                    );
+                    starts.push((timeline.beat_at(ev.t), ev.note));
+                } else {
+                    let (note, start) = playing.take().expect("matching attack");
+                    assert_eq!(ev.note, note);
+                    assert!(ev.t - start > 0.85, "truncated {layer:?} at {start}");
+                }
+            }
+            assert!(playing.is_none());
+            if layer == SequenceLayer::Ryuteki {
+                let last = events.iter().rfind(|event| event.layer == layer).unwrap();
+                assert!(timeline.total_seconds() - last.t > 0.28);
+            }
+            if layer == SequenceLayer::Hichiriki {
+                assert_eq!(starts.len(), HICHIRIKI_EVENTS.len());
+                for ((beat, note), &(written, _, pitch)) in starts.into_iter().zip(HICHIRIKI_EVENTS)
+                {
+                    assert!((beat - written.max(1.0)).abs() < 0.06);
+                    assert_eq!(note, note_name_to_midi(pitch));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn common_sho_pipes_hold_through_changes_and_strings_follow_wind_tuning() {
+        let (events, timeline) = synth_events();
+        let a = note_name_to_midi("A4");
+        let pipe: Vec<_> = events
+            .iter()
+            .filter(|ev| ev.layer == SequenceLayer::Sho && ev.note == a)
+            .collect();
+        assert_eq!(pipe.len(), 2);
+        assert!(pipe[0].on && !pipe[1].on);
+        assert!(timeline.beat_at(pipe[1].t) > TOTAL_BEATS - 0.03);
+        for string in [SequenceLayer::Biwa, SequenceLayer::Koto] {
+            assert!(
+                (layer_intonation_cents(string, a) - layer_intonation_cents(SequenceLayer::Sho, a))
+                    .abs()
+                    < 0.01
+            );
+        }
     }
 }

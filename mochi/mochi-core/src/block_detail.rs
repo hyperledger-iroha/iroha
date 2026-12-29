@@ -385,6 +385,15 @@ impl BlockDetail {
     }
 }
 
+/// Project only one input and its actual execution output, including any governance prefix.
+#[must_use]
+pub fn transaction_at(block: &SignedBlock, index: usize) -> Option<TransactionRow> {
+    block
+        .network_entrypoints()
+        .nth(index)
+        .map(|entry| transaction_row(block, index, entry))
+}
+
 fn transaction_row(
     block: &SignedBlock,
     index: usize,
@@ -860,6 +869,8 @@ mod tests {
             reason: "too many instructions".to_owned(),
         });
         let block = sample_block(Err(rejection), Vec::new());
+        assert!(transaction_at(&block, 0).unwrap().outcome.is_rejected());
+        assert!(transaction_at(&block, 1).is_none());
         let detail = BlockDetail::from_block(&block, 0);
         assert_eq!(detail.rejected(), 1);
         let Outcome::Rejected { reason, detail } = &detail.transactions[0].outcome else {
