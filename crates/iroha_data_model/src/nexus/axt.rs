@@ -17,7 +17,9 @@ use norito::codec::{Decode, Encode, encode_adaptive};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
+mod pair;
 mod source_receipt;
+pub use pair::{AxtAnchoredSpendPairErrorV1, AxtAnchoredSpendPairV1};
 pub use source_receipt::{
     axt_source_receipt_opening_v1, axt_source_receipt_write_v1,
     verify_axt_source_receipt_opening_v1,

@@ -70,21 +70,26 @@ mod named_profile_tests {
     use super::*;
     #[test]
     fn deployment_diagnostics_accept_the_named_profile_but_refuse_an_unknown_hash() {
-        let mut artifact = kotodama_lang::compiler::Compiler::new_with_options(
-            kotodama_lang::compiler::CompilerOptions {
-                host_policy: ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
-                ..kotodama_lang::compiler::CompilerOptions::default()
-            },
-        )
-        .compile_source("seiyaku Named { view fn read() authorize(anyone) -> int { 1 } }")
-        .unwrap();
-        assert!(
-            artifact_deployment_warnings(&artifact)
-                .unwrap()
-                .diagnostics
-                .is_empty()
-        );
-        artifact[ivm::HEADER_ABI_HASH_OFFSET] ^= 1;
-        assert!(artifact_deployment_warnings(&artifact).is_err());
+        use kotodama_lang::compiler::{Compiler, CompilerOptions};
+
+        for host_policy in [
+            ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
+            ivm::SyscallPolicy::AbiV1AxtPair,
+        ] {
+            let mut artifact = Compiler::new_with_options(CompilerOptions {
+                host_policy,
+                ..CompilerOptions::default()
+            })
+            .compile_source("seiyaku Named { view fn read() authorize(anyone) -> int { 1 } }")
+            .unwrap();
+            assert!(
+                artifact_deployment_warnings(&artifact)
+                    .unwrap()
+                    .diagnostics
+                    .is_empty()
+            );
+            artifact[ivm::HEADER_ABI_HASH_OFFSET] ^= 1;
+            assert!(artifact_deployment_warnings(&artifact).is_err());
+        }
     }
 }

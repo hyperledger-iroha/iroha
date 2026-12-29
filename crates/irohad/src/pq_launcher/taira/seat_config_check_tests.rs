@@ -94,7 +94,7 @@ impl Files {
     }
 
     fn read(&self, name: &str) -> Option<String> {
-        let folder = if name.ends_with(".old") {
+        let folder = if name.as_bytes().ends_with(b".old") {
             &self.copies
         } else {
             &self.home

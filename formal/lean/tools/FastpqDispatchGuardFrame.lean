@@ -30,6 +30,9 @@ def Disjoint (m : Cpu) (state : Nat) : Prop :=
   (∀ i, i < 8 → Outside m (j+i)) ∧
   (∀ i, i < 12 → Outside m (j+336+i))
 
+private theorem unpackEq {a b c d : Nat} (low : a = b) (high : c = d) :
+    unpack a c = unpack b d := by rw [low,high]
+
 theorem unchanged {σ : Type} (s : State σ) (init : Nat → Words) (m : Cpu) (state : Nat)
     (ok : Layout m) (valid : Valid m.mem state) (rep : Represents m.mem (journal m.mem state) s)
     (apart : Disjoint m state) :
@@ -47,7 +50,7 @@ theorem unchanged {σ : Type} (s : State σ) (init : Nat → Words) (m : Cpu) (s
     same_read _ _ _ _ 8 (fun i hi => preserved init m ok _ (tag i hi))
   have body : read n (j+336) = read m.mem (j+336) := by
     unfold DispatchOriginLayout.read
-    congr 1
+    apply unpackEq
     · exact same_read _ _ _ _ 8 (fun i hi => preserved init m ok _ (field i (by omega)))
     · apply same_read
       intro i hi

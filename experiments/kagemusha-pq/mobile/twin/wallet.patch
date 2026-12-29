@@ -1,0 +1,288 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -24,5 +24,5 @@
+ pub use wallet::{Identity, Settlement, Wallet, verify_transfer};
+
+-pub use recursive::{Engine, MAX_SETUP, Verifier, read_gap};
++pub use recursive::{Engine, MAX_SETUP, Verifier, read_gap, read_twin};
+
+ fn digest_bytes(value: relation::Digest) -> [u8; 32] {
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -248,4 +248,7 @@
+     let args = env::args().skip(1).collect::<Vec<_>>();
+     let arguments = args.iter().map(String::as_str).collect::<Vec<_>>();
++    if let ["derive-twin", pin, hash, len] = arguments.as_slice() {
++        return kagemusha_pq_recursive::read_twin(parse_hex(pin)?, parse_hex(hash)?, len.parse()?);
++    }
+     if arguments.as_slice() == ["derive-gap"] {
+         return kagemusha_pq_recursive::read_gap();
+--- a/src/recursive/whole/gap/boundary.rs
++++ b/src/recursive/whole/gap/boundary.rs
+@@ -2,4 +2,5 @@
+ //! TODO: authenticate both evaluations over the separately bound halves.
+ use super::*;
++#[cfg(test)]
+ use plonky2::iop::{
+     challenger::RecursiveChallenger, ext_target::ExtensionTarget, witness::WitnessWrite,
+@@ -10,4 +11,5 @@
+ const AXES: usize = BITS + 3;
+ const _: () = assert!(OFFSET == LEN - 3 && AXES == 23);
++#[cfg(test)]
+ type X = ExtensionTarget<2>;
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+@@ -25,8 +27,8 @@
+ #[derive(Clone, PartialEq, Eq)]
+ pub(in crate::recursive::whole) struct Boundary {
+-    seal: [F; 8],
++    pub(super) seal: [F; 8],
+     z: Pair,
+-    points: [[E; AXES]; 2],
+-    targets: Pair,
++    pub(super) points: [[E; AXES]; 2],
++    pub(super) targets: Pair,
+ }
+ impl Boundary {
+@@ -87,4 +89,5 @@
+         Ok(p)
+     }
++    #[cfg(test)]
+     pub(super) fn check(&self, v: &Secret, a: &[E], b: &[E]) -> Result<()> {
+         let start = Instant::now();
+@@ -134,4 +137,5 @@
+         Ok(())
+     }
++    #[cfg(test)]
+     #[allow(clippy::too_many_arguments)]
+     pub(in crate::recursive::whole) fn constrain(
+--- a/src/recursive/whole/gap.rs
++++ b/src/recursive/whole/gap.rs
+@@ -10,10 +10,11 @@
+ use plonky2::field::types::Field64;
+ use std::io::{Read, Write};
+-#[cfg(test)]
+ mod boundary;
+ #[cfg(test)]
+ mod circuit;
++pub(super) mod public_reader;
+ mod quotient;
+ mod reader;
++mod residue;
+
+ const BITS: usize = 20;
+@@ -293,5 +294,4 @@
+         let reads = quotient::Reads::derive(fs, &packet, z, b)?;
+         Ok(Record {
+-            #[cfg(test)]
+             boundary: boundary::Boundary::from_context(&s, &packet.seal)?,
+             packet,
+@@ -309,5 +309,4 @@
+     b: Pair,
+     reads: quotient::Reads,
+-    #[cfg(test)]
+     pub(in crate::recursive::whole) boundary: boundary::Boundary,
+ }
+@@ -483,4 +482,5 @@
+         "gap references disagree"
+     );
++    residue::check(v, &s, &r.boundary, a, b, &salt)?;
+     check_pads(v, &s, &r, xa)?;
+     private.check(v, a, b, &r.reads)?;
+--- a/src/recursive/whole/measure.rs
++++ b/src/recursive/whole/measure.rs
+@@ -214,5 +214,4 @@
+ #[path = "project.rs"]
+ mod project;
+-pub(super) use project::align;
+ #[path = "stride.rs"]
+ mod stride;
+--- a/src/recursive/whole/point.rs
++++ b/src/recursive/whole/point.rs
+@@ -130,5 +130,4 @@
+     pub(super) fn digest(&self, salt: &[u8; 32]) -> [F; 8] {
+         let mut h = Sha384::new();
+-        #[cfg(test)]
+         h.update(b"KP/TERMINAL/STRIDED/1");
+         h.update(b"KP/TERMINAL/ENCODED/1");
+@@ -551,5 +550,4 @@
+ }
+
+-#[cfg(test)]
+ pub(super) fn source_map() -> Result<Vec<usize>> {
+     let labels = positions().map(|p| p.anchor.map_or(WORDS, |j| A + j));
+--- a/src/recursive/whole/project.rs
++++ b/src/recursive/whole/project.rs
+@@ -61,81 +61,5 @@
+ const M: usize = 983704;
+
+-use super::stride::COPIES as TRIPLES;
+-fn bases(kinds: &[GateRef<F, 2>], rows: &[Row]) -> Result<[usize; 3]> {
+-    let mut out = [0; 3];
+-    for (phase, label) in ["First", "Middle", "Last"].into_iter().enumerate() {
+-        let name = format!("WalletPoseidon2Thirds53({label})");
+-        let k = kinds
+-            .iter()
+-            .position(|g| g.0.id() == name)
+-            .ok_or_else(|| anyhow::anyhow!("missing phase"))?;
+-        let base = rows
+-            .iter()
+-            .position(|r| r.k == k)
+-            .ok_or_else(|| anyhow::anyhow!("empty phase"))?;
+-        ensure!(
+-            rows.iter().filter(|r| r.k == k).count() == TRIPLES
+-                && rows[base..base + TRIPLES].iter().all(|r| r.k == k)
+-        );
+-        out[phase] = base;
+-    }
+-    Ok(out)
+-}
+-// Reorder only private copy classes. Reserve a per-permutation block for
+-// the repeated template. Any alias or fixed/public deviation is accounted
+-// for in the residual graph. Leave every original row in place.
+-pub(in super::super) fn align(
+-    kinds: &[GateRef<F, 2>],
+-    rows: &mut [Row],
+-    private: &mut [Target],
+-) -> Result<()> {
+-    let base = bases(kinds, rows)?;
+-    let layout = point::source_map()?;
+-    let mut dst = vec![usize::MAX; private.len()];
+-    let mut used = vec![false; private.len()];
+-    for (phase, start) in base.into_iter().enumerate() {
+-        for k in 0..TRIPLES {
+-            for (j, &id) in rows[start + k].src.iter().enumerate() {
+-                let Some(s) = stride::slot(phase, j, true) else {
+-                    continue;
+-                };
+-                let pos = layout[stride::address(k, s)];
+-                ensure!(pos < private.len(), "reserved address overlap");
+-                if id < PUB && dst[id as usize] == usize::MAX && !used[pos] {
+-                    dst[id as usize] = pos;
+-                    used[pos] = true;
+-                }
+-            }
+-        }
+-    }
+-    let mut free = (0..private.len()).filter(|&j| !used[j]);
+-    for a in &mut dst {
+-        if *a == usize::MAX {
+-            *a = free.next().ok_or_else(|| anyhow::anyhow!("missing slot"))?;
+-        }
+-    }
+-    ensure!(free.next().is_none());
+-    let original = private.to_vec();
+-    used.fill(false);
+-    for (i, &a) in dst.iter().enumerate() {
+-        ensure!(!used[a]);
+-        used[a] = true;
+-        private[a] = original[i];
+-    }
+-    for row in rows {
+-        for id in &mut row.src {
+-            if *id < PUB {
+-                let old = *id as usize;
+-                *id = dst[old] as u32;
+-                ensure!(
+-                    private[*id as usize] == original[old],
+-                    "copy-class permutation"
+-                );
+-            }
+-        }
+-    }
+-    Ok(())
+-}
+-
++use super::super::alignment::{COPIES as TRIPLES, bases};
+ type Id = u32;
+ #[derive(Clone, Copy)]
+--- a/src/recursive/whole/stride.rs
++++ b/src/recursive/whole/stride.rs
+@@ -5,27 +5,5 @@
+ use plonky2::field::types::Field;
+
+-pub(super) const COPIES: usize = 7471;
+-
+-/// Slots 0 and 1 are reserved. Slots 2..=111 cover internal wires.
+-/// Only use 112..=123 when also accounting for Last output exceptions.
+-pub(super) fn slot(phase: usize, wire: usize, include_last: bool) -> Option<usize> {
+-    match (phase, wire) {
+-        (0, 12..=23) => Some(wire - 12 + 2),
+-        (0, 25..=52) => Some(wire - 25 + 14),
+-        (1, 0..=11) => Some(wire + 2),
+-        (1, 12..=52) => Some(wire - 12 + 42),
+-        (2, 0..=11) => Some(wire + 42),
+-        (2, 12..=23) if include_last => Some(wire - 12 + 112),
+-        (2, 24..=52) => Some(wire - 24 + 83),
+-        _ => None,
+-    }
+-}
+-
+-/// This is an ENCODED table address, before applying the inverse scatter.
+-pub(super) fn address(k: usize, s: usize) -> usize {
+-    assert!(k < COPIES && (2..=123).contains(&s));
+-    128 * (k + 2) + s
+-}
+-
++pub(super) use super::super::alignment::{COPIES, address, slot};
+ trait Arithmetic {
+     type T: Copy;
+--- a/src/recursive/whole.rs
++++ b/src/recursive/whole.rs
+@@ -1,5 +1,5 @@
+ //! Witness-local reduction of the *entire* active builder, including both
+ //! recursive verifications. It runs alongside the original proof. Only a bounded in-memory
+-//! reduction frame is constructed. No witness or tape leaves the process. Only the pinned proof can authorize.
++//! reduction frame is constructed. Only diagnostic transcripts and public setup enter a local pipe. Only the pinned proof can authorize.
+ //! TODO: authenticate the final linear functional in zero knowledge and
+ //! verify that opening in both recursive slots before replacing FRI.
+@@ -28,7 +28,10 @@
+ use std::{array::from_fn, time::Instant};
+ use zeroize::{Zeroize, Zeroizing};
++mod alignment;
+ mod gap;
+ mod point;
++mod process;
+ pub use gap::read_gap;
++pub use process::read_twin;
+ type E = QuadraticExtension<F>;
+ type Fs = Challenger<F, H>;
+@@ -186,6 +189,5 @@
+         // Group equal selectors. Permutation changes only the public row order.
+         rows.sort_by_key(|row| row.k);
+-        #[cfg(test)]
+-        measure::align(&kinds, &mut rows, &mut private)?;
++        alignment::align(&kinds, &mut rows, &mut private)?;
+         Ok(Self {
+             kinds,
+@@ -527,4 +529,5 @@
+     pub(super) fn audit(
+         &self,
++        #[cfg(not(test))] verifier: &super::Verifier,
+         data: &Data,
+         pw: &PartialWitness<F>,
+@@ -556,6 +559,9 @@
+         let (_messages, _claim) = point::audit(&public, &tape, &q, &secret)?;
+         let _gap = gap::audit(&public, &tape, &secret, &_claim)?;
++        #[cfg(not(test))]
++        process::compare(verifier, &public, &tape, &_messages, &_gap)?;
+         #[cfg(test)]
+         {
++            gap::public_reader::replay(self, &public, &tape, &_messages, &_gap.boundary)?;
+             *pending = Some(measure::Capture::new(
+                 &public, &tape, q.target, &_messages, _gap,
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -33,5 +33,5 @@
+ mod whole;
+ pub use setup::MAX_SETUP;
+-pub use whole::read_gap;
++pub use whole::{read_gap, read_twin};
+
+ type VerificationData = plonky2::plonk::circuit_data::VerifierCircuitData<F, Config, 2>;
+@@ -303,4 +303,6 @@
+         let mut pending = None;
+         let public = self.whole.audit(
++            #[cfg(not(test))]
++            &self.verifier,
+             &self.data,
+             &pw,

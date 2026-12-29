@@ -702,6 +702,11 @@ request. No row shows another account's ballot, seat or invitation.
   `PARLIAMENT_ATTEMPT` and `ANONYMOUS_PARLIAMENT_ATTEMPT` name an attempt. They are
   listed in this order. At most 50 are listed, and `blockers_truncated` says whether more
   exist. There is at most one `OPEN_REFERENDUM_PROPOSAL`, so truncation never hides it.
+  Each blocker lists `pending_pulse_slots` as decimal height strings for the exact
+  outstanding draws whose candidate snapshots retain the caller. A nonempty list
+  gives `pulse_remedy` `WAIT_FOR_EXACT_PULSE`. Otherwise the list is empty and the
+  remedy is `null`. Passing a slot without a pulse leaves the hold in place.
+  The proposed expiry experiment does not change the selected rule.
 - Errors use the ordinary envelope: 400 `invalid_limit`, `invalid_cursor`,
   `invalid_status`, `invalid_escrow_id`; 403 `court_permission_required`; 404
   `escrow_not_found`, which is the same for an unknown escrow and for one that the caller

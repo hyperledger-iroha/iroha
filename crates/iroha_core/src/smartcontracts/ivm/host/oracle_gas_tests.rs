@@ -29,7 +29,11 @@ pub(super) fn probe(number: Option<u32>) -> IVM {
     if let Some(number) = number {
         code.extend_from_slice(&encoding::wide::encode_scall(number).to_le_bytes());
     }
-    let template = build_authenticated_test_contract_program(&code, false);
+    oracle_program(&code)
+}
+
+fn oracle_program(code: &[u8]) -> IVM {
+    let template = build_authenticated_test_contract_program(code, false);
     let parsed = ivm::ProgramMetadata::parse(&template).unwrap();
     let profile = ivm::IvmProfileId::of_policy(POLICY);
     let mut interface = parsed.contract_interface.unwrap();
@@ -43,7 +47,7 @@ pub(super) fn probe(number: Option<u32>) -> IVM {
     program.extend_from_slice(&template[parsed.code_offset..]);
     let mut vm = IVM::new(LIMIT);
     vm.load_program_for_profile(&program, profile)
-        .unwrap_or_else(|error| panic!("load {number:?}: {error:?}"));
+        .unwrap_or_else(|error| panic!("load Oracle probe {code:?}: {error:?}"));
     vm
 }
 
@@ -338,9 +342,17 @@ fn expected_native_queue(
     request: Option<InstructionBox>,
 ) -> Vec<InstructionBox> {
     use iroha_data_model::{
-        asset::Mintable,
+        account::{AccountController, rekey::AccountAlias},
+        asset::{
+            AssetTransferAvailability, AssetTransferControlWindow, AssetTransferLimit, Mintable,
+        },
         escrow::control::{AssetLockWaterfallSettlementV1, controlled_asset_lock_id},
         isi::{
+            SetAssetHoldingLimit, SetAssetTransferAvailability, SetAssetTransferControl,
+            account_recovery::{
+                ApproveAccountRecovery, CancelAccountRecovery, FinalizeAccountRecovery,
+                ProposeAccountRecovery,
+            },
             asset_fi::TransferToLinkedFiV1,
             escrow::{CancelAssetLock, DrawdownAssetLock, ExpireAssetLock},
             escrow_control::{
@@ -365,6 +377,15 @@ fn expected_native_queue(
             permission: name.clone(),
         })
     };
+    // Construct the expected alias independently of the host's literal parser.
+    let recovery_alias = || {
+        AccountAlias::new(
+            "alice".parse().unwrap(),
+            Some("wonderland".parse().unwrap()),
+            DataSpaceId::UNIVERSAL,
+        )
+    };
+    let generation = std::num::NonZeroU64::MIN;
     let escrow_id = EscrowId::from_kotodama_name(&name);
     let evidence_hashes = if alternate {
         Vec::new()
@@ -425,6 +446,42 @@ fn expected_native_queue(
             bob,
         ))
         .into(),
+        SYSCALL_SET_ASSET_TRANSFER_AVAILABILITY => SetAssetTransferAvailability::new(
+            alice,
+            asset,
+            7,
+            AssetTransferAvailability::Enabled,
+            AssetTransferAvailability::Enabled,
+            alternate.then(|| "key".to_owned()),
+        )
+        .into(),
+        SYSCALL_SET_ASSET_TRANSFER_DAILY_LIMIT => SetAssetTransferControl::new(
+            alice,
+            asset,
+            vec![AssetTransferLimit {
+                window: AssetTransferControlWindow::Day,
+                cap_amount: alternate.then_some(amount),
+            }],
+        )
+        .into(),
+        SYSCALL_SET_ASSET_HOLDING_LIMIT => {
+            SetAssetHoldingLimit::new(alice, asset, alternate.then_some(amount)).into()
+        }
+        SYSCALL_ACCOUNT_RECOVERY_PROPOSE => ProposeAccountRecovery::new(
+            recovery_alias(),
+            AccountController::single(BOB_KEYPAIR.public_key().clone()),
+            generation,
+        )
+        .into(),
+        SYSCALL_ACCOUNT_RECOVERY_APPROVE => {
+            ApproveAccountRecovery::new(recovery_alias(), generation).into()
+        }
+        SYSCALL_ACCOUNT_RECOVERY_CANCEL => {
+            CancelAccountRecovery::new(recovery_alias(), generation).into()
+        }
+        SYSCALL_ACCOUNT_RECOVERY_FINALIZE => {
+            FinalizeAccountRecovery::new(recovery_alias(), generation).into()
+        }
         SYSCALL_NFT_MINT_ASSET => {
             let mut expected = vec![InstructionBox::from(RegisterBox::from(Register::nft(
                 Nft::new(nft.clone(), Metadata::default()),
@@ -685,35 +742,184 @@ fn oracle_native_reservations_cover_metered_queues_and_refund_the_difference() {
                 "net debit for {number:#x}"
             );
             assert_eq!(vm.syscall_reserved_gas(), 0);
-            if !CONTROLS.contains(&number) {
-                let mut expected =
-                    expected_native_queue(number, &address, &definition, alternate, request);
-                assert!(
-                    matches_native_queue(&host.queued, &expected, &address),
-                    "wrong queued effect for {number:#x}, alternate={alternate}: {:?}",
-                    host.queued
-                );
-                // The two NFT effects have the same total cost in either order.
-                if expected.len() == 2 {
-                    expected.reverse();
-                    assert!(!matches_native_queue(&host.queued, &expected, &address));
-                    expected.reverse();
-                }
-                // Try every earlier distinct fixture with the same measured
-                // debit. A matcher based only on queue length and gas must fail.
-                let alternatives = by_charge.entry(actual).or_default();
-                for other in alternatives.iter() {
-                    assert!(
-                        !matches_native_queue(&host.queued, other, &address),
-                        "equal-price substitution for {number:#x}, alternate={alternate}"
-                    );
-                }
-                alternatives.push(expected);
+            let mut expected =
+                expected_native_queue(number, &address, &definition, alternate, request);
+            assert!(
+                matches_native_queue(&host.queued, &expected, &address),
+                "wrong queued effect for {number:#x}, alternate={alternate}: {:?}",
+                host.queued
+            );
+            // The two NFT effects have the same total cost in either order.
+            if expected.len() == 2 {
+                expected.reverse();
+                assert!(!matches_native_queue(&host.queued, &expected, &address));
+                expected.reverse();
             }
+            // Include controls. Approving and cancelling a recovery share
+            // the same alias, generation and gas but are different instructions.
+            let alternatives = by_charge.entry(actual).or_default();
+            for other in alternatives.iter() {
+                assert!(
+                    !matches_native_queue(&host.queued, other, &address),
+                    "equal-price substitution for {number:#x}, alternate={alternate}"
+                );
+            }
+            alternatives.push(expected);
         }
     }
-    assert_eq!(by_charge.values().map(Vec::len).sum::<usize>(), 51 + 7);
+    assert_eq!(by_charge.values().map(Vec::len).sum::<usize>(), cases);
     assert_eq!(cases, 51 + 7 + CONTROLS.len() + 3);
+}
+
+/// Exercise both orders in Kotodama.OracleTrace.restaged and restaged_return.
+/// Include the argument moves and the protected Unit result checks.
+#[test]
+fn oracle_ordered_queue_matches_the_lean_threshold_and_net_charge() {
+    let address = ContractAddress::derive(
+        &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+            .parse()
+            .unwrap(),
+        &ALICE_ID,
+        222,
+        DataSpaceId::UNIVERSAL,
+    )
+    .unwrap();
+    let definition =
+        AssetDefinitionId::derive_from_components(fixture_domain_id(), "rose".parse().unwrap());
+    let state = scoped_transfer_state(
+        &ALICE_ID,
+        &BOB_ID,
+        definition.clone(),
+        "rose",
+        AssetBalancePolicy::Global,
+        Some(fixture_domain_id()),
+    );
+    let view = state.view();
+    let mut baseline = probe(None);
+    baseline.run().unwrap();
+    // The baseline has the same root, two moves and protected Unit return.
+    let overhead = LIMIT - baseline.remaining_gas();
+    let setup = authenticated_test_probe_setup_gas();
+    assert_eq!(setup, 21);
+    // Eight return instructions cost 15. Validate the Unit node and one word.
+    assert_eq!(overhead, setup + 2 + 15 + 1 + 8);
+    let mint = SYSCALL_NFT_MINT_ASSET;
+    let toggle = SYSCALL_SET_TRIGGER_ENABLED;
+    for (first, second, threshold, charged_on_short, partial_count) in [
+        (mint, toggle, 385, 5, 0),
+        // Enabling costs 5 + 68. Restaging costs 2 before the mint's 385.
+        (toggle, mint, 458 + 2, 73 + 2 + 5, 1),
+    ] {
+        let body = [
+            encoding::wide::encode_scall(first),
+            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 10, 19, 0),
+            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 11, 20, 0),
+            encoding::wide::encode_scall(second),
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        let mut expected = expected_native_queue(first, &address, &definition, true, None);
+        expected.extend(expected_native_queue(
+            second,
+            &address,
+            &definition,
+            true,
+            None,
+        ));
+        assert_eq!(expected.len(), 2);
+        // Extend the ordinary return path until the exact body threshold
+        // leaves seven gas for the final eight-gas result word.
+        let padding = threshold + 1 - (280 + 24);
+        let mut padded = body.clone();
+        let clear = encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 18, 0, 0);
+        for _ in 0..padding {
+            padded.extend_from_slice(&clear.to_le_bytes());
+        }
+        for (available, extra, code) in [
+            4,
+            5,
+            73,
+            74,
+            75,
+            79,
+            80,
+            threshold - 1,
+            threshold,
+            threshold + 1,
+        ]
+        .into_iter()
+        .map(|available| (available, 0, &body))
+        .chain([
+            (threshold, padding, &padded),
+            (threshold + 1, padding, &padded),
+        ]) {
+            let mut vm = oracle_program(code);
+            let mut host = CoreHostImpl::new(ALICE_ID.clone());
+            host.set_query_state(&view);
+            host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
+                contract_address: address.clone(),
+                contract_subject: address.subject_id(),
+                contract_alias: None,
+                entrypoint: "main".to_owned(),
+            }));
+            for (number, reg) in [(first, 14), (second, 19)] {
+                let (args, reserve, actual) =
+                    arguments(&mut vm, number, &address, &definition, true, &mut None);
+                assert_eq!(args.len(), 2);
+                assert_eq!(
+                    (reserve, actual),
+                    if number == mint { (380, 200) } else { (69, 68) }
+                );
+                vm.set_register(reg, args[0]);
+                vm.set_register(reg + 1, args[1]);
+            }
+            let budget = setup + available;
+            vm.set_gas_limit(budget);
+            let result = vm.run_with_host(&mut host);
+            let (spent, completed) = if available < threshold {
+                assert!(
+                    matches!(result, Err(ivm::VMError::Trap(VmTrap::OutOfGas))),
+                    "first={first:#x}, available={available}: {result:?}"
+                );
+                match (first, available) {
+                    (_, 4) => (setup, 0),
+                    // At 73 even enable cannot reserve 69 after the opcode.
+                    (_, 5 | 73) => (setup + 5, 0),
+                    // Enable refunds one gas. At 74 only the first move fits.
+                    (SYSCALL_SET_TRIGGER_ENABLED, 74) => (setup + 74, 1),
+                    // Both moves fit, but the mint opcode still needs five gas.
+                    (SYSCALL_SET_TRIGGER_ENABLED, 75 | 79) => (setup + 75, 1),
+                    (SYSCALL_SET_TRIGGER_ENABLED, 80) => (setup + 80, 1),
+                    // Mint first always stops at its reserve. Enable first at
+                    // threshold - 1 stops one gas short of the mint reserve.
+                    _ => (setup + charged_on_short, partial_count),
+                }
+            } else if extra != 0 && available == threshold {
+                // The word debit fails before subtracting gas. Both callbacks
+                // completed, but the root cannot publish even its Unit result.
+                assert!(matches!(result, Err(ivm::VMError::Trap(VmTrap::OutOfGas))));
+                assert!(vm.call_result_word_count().is_err());
+                assert!(vm.public_call_result_word(0).is_err());
+                (setup + 280 + extra + 15 + 1, 2)
+            } else {
+                result.unwrap();
+                assert_eq!(vm.call_result_word_count().unwrap(), 1);
+                assert_eq!(vm.public_call_result_word(0).unwrap(), 0);
+                (overhead + 278 + extra, 2)
+            };
+            assert_eq!(
+                vm.remaining_gas(),
+                budget - spent,
+                "first={first:#x}, available={available}, extra={extra}"
+            );
+            assert_eq!(vm.syscall_reserved_gas(), 0);
+            // Only completed callbacks may have staged effects at this boundary.
+            assert!(
+                matches_native_queue(&host.queued, &expected[..completed], &address),
+                "first={first:#x}, available={available}, extra={extra}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -740,17 +946,39 @@ fn oracle_batch_preflights_the_aggregate_price_before_queueing() {
     let expected = InstructionBox::from(batch);
     let price = crate::gas::meter_instruction(&expected, &crate::gas::DEFAULT_ZK_GAS).unwrap();
     assert_eq!(price, 360);
-    for available in [price - 1, price, price + 17] {
+    assert_eq!(ivm::gas::cost_of(scall).unwrap(), 5);
+    let empty = norito_blob(&TransferAssetBatch::new(Vec::new()));
+    // Budgets include the five-unit opcode. At 20 the floor rejects the call
+    // before reading either request. At 21 an empty batch reaches decoding
+    // and the valid batch reaches gas preflight. Both consume the reserve.
+    for (budget, is_empty, left) in [
+        (4, false, 4),
+        (20, false, 15),
+        (21, false, 0),
+        (364, false, 0),
+        (365, false, 0),
+        (382, false, 17),
+        (20, true, 15),
+        (21, true, 0),
+        (382, true, 0),
+    ] {
         let mut host = CoreHost::new(ALICE_ID.clone());
-        let mut vm = IVM::new(available + ivm::gas::cost_of(scall).unwrap());
+        let mut vm = IVM::new(budget);
         vm.load_program_for_profile(&program, profile).unwrap();
-        let pointer = store_tlv(&mut vm, PointerType::NoritoBytes, &payload);
+        let bytes = if is_empty { &empty } else { &payload };
+        let pointer = store_tlv(&mut vm, PointerType::NoritoBytes, bytes);
         vm.set_register(10, pointer);
         let result = vm.run_with_host(&mut host);
-        if available < price {
+        if is_empty && budget >= 21 {
+            assert!(
+                matches!(result, Err(ivm::VMError::Trap(VmTrap::DecodeError))),
+                "empty batch with budget {budget}: {result:?}"
+            );
+            assert!(host.queued.is_empty());
+        } else if budget < 5 + price {
             assert!(
                 matches!(result, Err(ivm::VMError::Trap(VmTrap::OutOfGas))),
-                "{result:?}"
+                "budget={budget}, empty={is_empty}: {result:?}"
             );
             assert!(host.queued.is_empty());
         } else {
@@ -758,13 +986,23 @@ fn oracle_batch_preflights_the_aggregate_price_before_queueing() {
             assert_eq!(host.queued.len(), 1);
             assert_eq!(host.queued[0].instruction().unwrap(), &expected);
         }
-        assert_eq!(vm.remaining_gas(), available.saturating_sub(price));
+        assert_eq!(
+            vm.remaining_gas(),
+            left,
+            "budget={budget}, empty={is_empty}"
+        );
         assert_eq!(vm.syscall_reserved_gas(), 0);
     }
 }
 
 #[test]
 fn oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv() {
+    use iroha_data_model::{
+        escrow::control::{AssetLockControlV1, controlled_asset_lock_id},
+        isi::{escrow::OpenAssetLock, escrow_control::OpenControlledAssetLockV1},
+    };
+    use std::num::NonZeroU64;
+
     let network: NetworkId =
         "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
             .parse()
@@ -774,7 +1012,7 @@ fn oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv() {
     host.set_network_id(network);
     host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
         contract_subject: address.subject_id(),
-        contract_address: address,
+        contract_address: address.clone(),
         contract_alias: None,
         entrypoint: "main".to_owned(),
     }));
@@ -794,7 +1032,7 @@ fn oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv() {
         ),
         store_quantity(&mut vm, &100_u32.into()),
         300,
-        701,
+        501,
         701,
     ];
     let table = vm.alloc_heap(64).unwrap();
@@ -804,12 +1042,43 @@ fn oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv() {
     vm.set_register(14, table);
     vm.run_with_host(&mut host).unwrap();
     assert_eq!(host.queued.len(), 1);
+    // Distinct deadlines catch a swap of the cancellation and expiry words.
+    // Derive custody from the request, independently of the queued opening.
+    let id = controlled_asset_lock_id(&address, b"ns:1/lock");
+    let custody =
+        crate::smartcontracts::isi::escrow::escrow_custody_account_id(&network, &id, &asset);
+    let expected = OpenControlledAssetLockV1 {
+        source: ALICE_ID.clone(),
+        key: b"ns:1/lock".to_vec(),
+        lock: OpenAssetLock::with_options(
+            id,
+            asset,
+            BOB_ID.clone(),
+            100_u32,
+            Some(address.subject_id()),
+            Some(701),
+            vec![],
+        ),
+        control: AssetLockControlV1 {
+            controller: address.clone(),
+            release_until_ms: NonZeroU64::new(300),
+            cancel_not_before_ms: NonZeroU64::new(501),
+        },
+    };
+    assert!(
+        matches_native_queue(&host.queued, &[expected.into()], &address),
+        "wrong controlled lock opening"
+    );
     let instruction = host.queued[0].instruction().unwrap();
     let price = crate::gas::meter_instruction(instruction, &crate::gas::DEFAULT_ZK_GAS).unwrap();
     assert_eq!(price, 128);
     let result = authenticated_test_probe_result(&vm);
     let (kind, bytes) = vm.syscall_quote().quote_any_tlv_at(result).unwrap();
     assert_eq!(kind, PointerType::AccountId);
+    let returned = vm.memory.validate_tlv(result).unwrap();
+    assert_eq!(returned.type_id, PointerType::AccountId);
+    assert_eq!(returned.payload, norito_blob(&custody).as_slice());
+    assert_eq!(bytes, returned.payload.len());
     let envelope = 2 + 1 + 4 + bytes as u64 + 32;
     let opcode = ivm::gas::cost_of(encoding::wide::encode_scall(SYSCALL_ASSET_LOCK_OPEN)).unwrap();
     assert_eq!(

@@ -32,6 +32,106 @@ def test_repository_feature_hygiene() -> None:
     assert FEATURE_HYGIENE.check_repository(ROOT) == []
 
 
+def test_offline_adoption_tools_are_classified_and_have_no_default_features() -> None:
+    package = "iroha_adoption_import"
+    owner = _guarded_document(package)
+    features = FEATURE_HYGIENE.cargo_visible_features(owner)
+    assert not FEATURE_HYGIENE.local_default_feature_closure(features)
+    assert FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES.get(package) == (
+        "adoption-tools", "cut-run", "native-successor", "seat-sign",
+    )
+    assert FEATURE_HYGIENE.CONTEXTUAL_SHIPPING_FEATURES[package] == ()
+    assert FEATURE_HYGIENE.EXPECTED_FEATURES[package] == features
+    assert _guarded_errors(package, owner) == []
+    owner["features"]["default"] = ["cut-run"]
+    assert any(
+        "explicit opt-in feature `cut-run` is reachable from `default`" in error
+        for error in _guarded_errors(package, owner)
+    )
+
+
+@pytest.mark.parametrize("feature", ("adoption-tools", "native-successor", "seat-sign"))
+def test_cut_cannot_be_selected_through_another_adoption_tool(feature: str) -> None:
+    package = "iroha_adoption_import"
+    owner = _guarded_document(package)
+    owner["features"][feature].append("cut-run")
+    assert any(
+        f"feature `{feature}` must be" in error for error in _guarded_errors(package, owner)
+    )
+
+
+def test_taira_cut_is_only_forwarded_by_the_non_default_offline_tool() -> None:
+    core = _guarded_document("iroha_core")
+    assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
+    assert core["features"]["taira-cut"] == []
+    owner = _guarded_document("iroha_adoption_import")
+    assert not owner["package"]["publish"]
+    assert "iroha_core/taira-cut" in owner["features"]["cut-run"]
+    assert [
+        (package, feature)
+        for package, feature, target in FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
+        if target == "iroha_core/taira-cut"
+    ] == [("iroha_adoption_import", "cut-run")]
+    core["features"]["default"].append("taira-cut")
+    assert any(
+        "explicit opt-in feature `taira-cut` is reachable from `default`" in error
+        for error in _guarded_errors("iroha_core", core)
+    )
+
+
+def test_core_test_library_owns_model_fixtures_only_through_its_test_opt_in() -> None:
+    core = _guarded_document("iroha_core")
+    assert "test-fixtures" not in core["dependencies"]["iroha_data_model"]["features"]
+    assert "test-fixtures" in core["dev-dependencies"]["iroha_data_model"]["features"]
+    assert "iroha_data_model/test-fixtures" in core["features"]["iroha-core-tests"]
+    assert "iroha-core-tests" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
+    assert "test-fixtures" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_data_model"]
+    core["features"]["default"].append("iroha-core-tests")
+    assert any(
+        "explicit opt-in feature `iroha-core-tests` is reachable from `default`" in error
+        for error in _guarded_errors("iroha_core", core)
+    )
+
+
+def test_kaigi_transport_is_scoped_to_the_integration_campaign() -> None:
+    package = "integration_tests"
+    path = ROOT / package / "Cargo.toml"
+    doc = FEATURE_HYGIENE._load_toml(path)
+    assert FEATURE_HYGIENE._check_expected_features(doc, path) == []
+    features = FEATURE_HYGIENE.cargo_visible_features(doc)
+    assert FEATURE_HYGIENE.local_default_feature_closure(features) == {"default", "telemetry"}
+    for section in ("dependencies", "dev-dependencies"):
+        assert "kaigi-soranet" not in doc[section].get("iroha", {}).get("features", [])
+    selected = "iroha/kaigi-soranet"
+    assert [name for name, members in features.items() if selected in members] == [
+        "privacy-release-evidence"
+    ]
+    assert (package, "privacy-release-evidence", selected) in (
+        FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
+    )
+    assert all(
+        owner != package
+        for owner, _, _ in FEATURE_HYGIENE.EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS
+    )
+    for feature in features.keys() - {"privacy-release-evidence"}:
+        changed = copy.deepcopy(doc)
+        changed["features"][feature].append("privacy-release-evidence")
+        assert any(
+            f"feature `{feature}` must be" in error
+            for error in FEATURE_HYGIENE._check_expected_features(changed, path)
+        ), feature
+    doc["features"]["privacy-release-evidence"].remove(selected)
+    assert any(
+        "feature `privacy-release-evidence` must be" in error
+        for error in FEATURE_HYGIENE._check_expected_features(doc, path)
+    )
+    doc["features"]["default"].append("privacy-release-evidence")
+    assert any(
+        "explicit opt-in feature `privacy-release-evidence` is reachable from `default`" in error
+        for error in FEATURE_HYGIENE._check_expected_features(doc, path)
+    )
+
+
 def test_node_simd_selects_only_the_ballot_accelerator() -> None:
     """The node can accelerate verification without activating diagnostics or fixed tapes."""
     core = _guarded_document("iroha_core")
@@ -57,24 +157,6 @@ def _manifest_path(package: str) -> Path:
 
 def _guarded_document(package: str) -> dict:
     return FEATURE_HYGIENE._load_toml(_manifest_path(package))
-
-
-def test_core_model_fixtures_stay_on_the_dev_edge_and_adoption_cut_is_opt_in() -> None:
-    core = _guarded_document("iroha_core")
-    assert "iroha_data_model/test-fixtures" not in core["features"]["iroha-core-tests"]
-    assert "test-fixtures" not in core["dependencies"]["iroha_data_model"]["features"]
-    assert "test-fixtures" in core["dev-dependencies"]["iroha_data_model"]["features"]
-    assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
-    assert core["features"]["taira-cut"] == []
-    adoption = _guarded_document("iroha_adoption_import")
-    assert not adoption["package"]["publish"]
-    assert "iroha_core/taira-cut" in adoption["features"]["cut-run"]
-    assert [
-        (package, feature) for package, feature, target in
-        FEATURE_HYGIENE.EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS
-        if target == "iroha_core/taira-cut"
-    ] == [("iroha_adoption_import", "cut-run")]
-    assert "cut-run" not in adoption["features"].get("default", [])
 
 
 def test_payment_workflow_fixtures_do_not_enable_model_certificate_fixtures() -> None:

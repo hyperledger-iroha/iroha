@@ -549,7 +549,7 @@ fn proposed(guard: &mut ChosenBlocks<Recorder>, height: u64) -> Option<[u8; 32]>
 /// The executor, the queue and A+1 are real here.
 #[test]
 fn a_plus_2_follows_an_a_plus_1_of_earlier_choices() {
-    let mut chain = chain();
+    let chain = chain();
     let [one, two, old] = transactions(&chain);
     let queue = Arc::new(Queue::test(
         iroha_config::parameters::actual::Queue::default(),

@@ -29,7 +29,7 @@ mod adopted_history_http {
     };
     use iroha_torii_shared::list_query::{ListQuery, field};
     use norito::json::Value;
-    use std::{sync::Arc, time::Duration};
+    use std::{fmt::Write as _, sync::Arc, time::Duration};
     use tower::ServiceExt as _;
 
     /// The block 1 hash of the original network in the form of the explorer's JSON.
@@ -513,10 +513,10 @@ mod adopted_history_http {
         for path in ["/v1/node/capabilities", "/v1/accounts/capabilities"] {
             get(&fixture, path).await;
         }
-        let segment = OLD_ADDRESS
-            .bytes()
-            .map(|byte| format!("%{byte:02X}"))
-            .collect::<String>();
+        let mut segment = String::with_capacity(3 * OLD_ADDRESS.len());
+        for byte in OLD_ADDRESS.bytes() {
+            write!(segment, "%{byte:02X}").expect("writing to a String cannot fail");
+        }
         for list in ["assets", "permissions"] {
             let path = format!("/v1/accounts/{segment}/{list}/query");
             let body = Some(r#"{"limit":10}"#.to_owned());

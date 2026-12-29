@@ -14,10 +14,12 @@ coordinated cutover (native bridge ABI 34) moves account IDs to
 """
 from __future__ import annotations
 
+import builtins
 import hashlib
 from dataclasses import dataclass
 from enum import IntEnum
 from functools import total_ordering
+from itertools import pairwise
 from typing import Iterable, List, Optional, Sequence, Tuple, cast
 
 ACCOUNT_ID_LENGTH = 50
@@ -173,7 +175,7 @@ def multisig_preimage(
     for member in members:
         if not isinstance(member, AccountIdCommitmentMember):
             raise TypeError("multisig members must be AccountIdCommitmentMember values")
-    for previous, member in zip(members, members[1:]):
+    for previous, member in pairwise(members):
         if _member_key(previous) >= _member_key(member):
             raise AccountIdCommitmentInputError(
                 "NonCanonicalMemberOrder",
@@ -376,7 +378,7 @@ class AccountIdBytes:
         return None if curve is None else _ALGORITHM_BY_CURVE_ID.get(curve)
 
     @property
-    def digest(self) -> bytes:
+    def digest(self) -> builtins.bytes:
         """The commitment digest, the last 48 bytes."""
 
         return self._bytes[2:]
@@ -411,7 +413,7 @@ class AccountIdBytes:
         return f"AccountIdBytes({self.canonical_hex})"
 
     @classmethod
-    def _assemble(cls, account_class: AccountIdClass, curve: int, preimage: bytes) -> "AccountIdBytes":
+    def _assemble(cls, account_class: AccountIdClass, curve: int, preimage: builtins.bytes) -> "AccountIdBytes":
         return cls(bytes((account_class.header, curve)) + account_id_digest(preimage))
 
 

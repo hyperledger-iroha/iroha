@@ -103,6 +103,39 @@ def test_selected_interpreter_controls_venv_dispatch(tmp_path: Path, host: str, 
     assert output[3:] == ([".exe"] if host == "nt" else [""])
 
 
+@pytest.mark.parametrize("runner", ["check_privacy_python_sdk.sh", "check_sorafs_python_native_sdk.sh"])
+def test_pytest_runner_rejects_ambient_collection_only(tmp_path: Path, runner: str):
+    """A successful collection-only exit must never stand in for running the SDK tests."""
+    source = (ROOT / "ci" / runner).read_text(encoding="utf-8")
+    if runner == "check_privacy_python_sdk.sh":
+        start = source.index("unset ", source.index("\nreject_ambient_native_build_environment\n"))
+        end = source.index('"${PYTHON_BIN}" -I -B', start)
+    else:
+        start = source.index("export PYTHONDONTWRITEBYTECODE=1")
+        end = source.index("capture_python() {", start)
+    assert end < source.index(" -m pytest ")
+    command = source[start:end] + '\n"$VENV_PYTHON" -I -B -m pytest -q -p no:cacheprovider test_owner.py\n'
+    (tmp_path / "test_owner.py").write_text(
+        "from pathlib import Path\n"
+        "import os\n"
+        "def test_executed():\n"
+        "    assert os.environ.get('PYTEST_DISABLE_PLUGIN_AUTOLOAD') == '1'\n"
+        "    assert os.getenv('PYTEST_ADDOPTS') is None\n"
+        "    assert os.getenv('PYTEST_PLUGINS') is None\n"
+        "    assert os.getenv('PY_IGNORE_IMPORTMISMATCH') is None\n"
+        "    assert os.getenv('PYTHONOPTIMIZE') is None\n"
+        "    Path('executed').touch()\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ, VENV_PYTHON=Path(sys.executable).as_posix(),
+               PYTEST_ADDOPTS="--collect-only", PYTEST_PLUGINS="", PYTEST_DISABLE_PLUGIN_AUTOLOAD="",
+               PY_IGNORE_IMPORTMISMATCH="1", PYTHONOPTIMIZE="1")
+    result = subprocess.run([BASH, "-eu", "-c", command], cwd=tmp_path, env=env,
+                            text=True, capture_output=True, timeout=30, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "executed").is_file(), result.stdout
+
+
 def test_pythonpath_uses_interpreter_separator_and_canonical_inputs(tmp_path: Path):
     root = tmp_path / "source with spaces"
     (root / "python/norito_py/src").mkdir(parents=True)
@@ -236,10 +269,26 @@ def test_dependencies_checked_across_both_test_modes_and_before_retention():
     assert 'verify_installed_wheels >/dev/null' in source[natural:evidence]
     assert 'verify_installed_dependencies\n' in source[evidence:]
     assert 'env -u PYTHONPATH' in source[installed:natural]
+    assert '--import-mode=prepend --confcutdir=../iroha_torii_client/tests' in source[installed:natural]
 
 
-@pytest.mark.parametrize("mode", ["source", "installed", "shadow", "invalid"])
-def test_torii_helpers_keep_source_packages_out_of_installed_mode(tmp_path: Path, mode: str):
+def test_standalone_pipeline_unittest_finds_helpers_in_isolated_mode():
+    """The standalone entry point cannot assume pytest added its helper directory."""
+    env = dict(os.environ)
+    env.pop("IROHA_PYTHON_TEST_INSTALLED_PACKAGE", None)
+    script = ROOT / "python/iroha_torii_client/tests/mock_pipeline_test.py"
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", script, "-v", "MockRequestTests"],
+        env=env, text=True, capture_output=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "test_malformed_json_keeps_route_specific_errors" in result.stderr
+    assert "test_sumeragi_config_only_replaces_status_with_an_object" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["source", "installed", "shadow", "trailing", "qualified", "invalid"])
+@pytest.mark.parametrize("entry", ["pytest", "standalone"])
+def test_torii_helpers_keep_source_packages_out_of_installed_mode(tmp_path: Path, mode: str, entry: str):
     """A real private interpreter can distinguish the fixture wheel tree from the checkout."""
     conftest = ROOT / "python/iroha_torii_client/tests/conftest.py"
     private = tmp_path / "private"
@@ -249,17 +298,26 @@ def test_torii_helpers_keep_source_packages_out_of_installed_mode(tmp_path: Path
 import runpy, sys, sysconfig
 from pathlib import Path
 conftest = Path(sys.argv[1])
-mode = sys.argv[2]
+mode, entry = sys.argv[2:]
 owner = Path(sysconfig.get_path('purelib')) / 'iroha_torii_client'
 owner.mkdir()
 (owner / '__init__.py').write_text('origin = "private"')
 source = conftest.parents[2]
 if mode == "shadow":
     sys.path.insert(0, str(source))
+elif mode == "trailing":
+    sys.path.append(str(source))
+elif mode == "qualified":
+    sys.modules["python.iroha_torii_client"] = object()
 try:
-    runpy.run_path(str(conftest))
+    if entry == "standalone":
+        sys.path.insert(0, str(conftest.parent))
+        from client_test_support import torii_package_root
+        selected = torii_package_root()
+    else:
+        runpy.run_path(str(conftest))
 except RuntimeError as e:
-    if mode == "shadow":
+    if mode in ("shadow", "trailing", "qualified"):
         assert "installed" in str(e)
     elif mode == "invalid":
         assert "IROHA_PYTHON_TEST_INSTALLED_PACKAGE" in str(e)
@@ -268,7 +326,11 @@ except RuntimeError as e:
 else:
     assert mode in ("source", "installed"), mode
     assert str(conftest.parent) in sys.path
-    assert (str(source) in sys.path) == (mode == "source")
+    if entry == "standalone":
+        assert selected == (conftest.parents[1] if mode == "source" else owner)
+        assert str(source) not in sys.path
+    else:
+        assert (str(source) in sys.path) == (mode == "source")
     if mode == "installed":
         import iroha_torii_client
         assert iroha_torii_client.origin == "private"
@@ -278,6 +340,6 @@ else:
         env.pop("IROHA_PYTHON_TEST_INSTALLED_PACKAGE", None)
     else:
         env["IROHA_PYTHON_TEST_INSTALLED_PACKAGE"] = "invalid" if mode == "invalid" else "1"
-    result = subprocess.run([python, "-I", "-B", "-c", code, conftest, mode],
+    result = subprocess.run([python, "-I", "-B", "-c", code, conftest, mode, entry],
                             env=env, text=True, capture_output=True, check=False, timeout=20)
     assert result.returncode == 0, result.stderr

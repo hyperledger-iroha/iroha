@@ -187,6 +187,34 @@ pub(crate) fn activate(chain: &mut CertifiedTestChain) {
     );
 }
 
+/// Select the paired host independently, after serial receipt activation.
+pub(crate) fn activate_pair(chain: &mut CertifiedTestChain) {
+    let SumeragiRootScope::Dataspace {
+        dataspace_id: home, ..
+    } = chain.root_scope()
+    else {
+        panic!("AXT host upgrade requires the original child authority");
+    };
+    let pair = ivm::IvmProfileId::C10_AXT_PAIR;
+    let selected = |chain: &CertifiedTestChain| {
+        crate::smartcontracts::ivm::profile::resolve_selected(&chain.state().world_view(), pair)
+            .is_some()
+    };
+    assert!(!selected(chain));
+    approve(chain, home, runtime::AXT_PAIR_MODULE, 0x55);
+    assert!(selected(chain));
+    assert_eq!(
+        chain
+            .state()
+            .world_view()
+            .runtime_child_admin_state()
+            .as_ref()
+            .unwrap()
+            .next_nonce,
+        5
+    );
+}
+
 #[test]
 fn signed_child_activates_receipts_at_the_approved_height_and_replays() {
     std::thread::Builder::new()
@@ -195,6 +223,7 @@ fn signed_child_activates_receipts_at_the_approved_height_and_replays() {
             let start = || CertifiedTestChain::start(config(World::new(), HOME)).unwrap();
             let mut chain = start();
             activate(&mut chain);
+            activate_pair(&mut chain);
             let mut replay = start();
             replay.replay_from(&chain).unwrap();
             assert_eq!(replay.height(), chain.height());

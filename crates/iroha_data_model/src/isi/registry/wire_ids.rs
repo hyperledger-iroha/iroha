@@ -176,6 +176,7 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(crate::isi::kaigi_session::ClaimKaigiUsageV1 => "iroha.kaigi.usage.claim.v1", register, tolerant),
     built_in_wire_id!(crate::isi::kaigi_session::RefundKaigiUsageV1 => "iroha.kaigi.usage.refund.v1", register, tolerant),
     built_in_wire_id!(crate::isi::kaigi_session::PruneKaigiV1 => "iroha.kaigi.prune.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::producer_finance::ExecuteEconomicOperationV1 => "iroha.governance.economics.execute.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.governance.referenda.v1` addition.
     built_in_wire_id!(crate::isi::citizen_referendum::CreateCitizenReferendumV1 => "iroha.governance.citizen_referendum.create.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.private_swap.v1` addition.

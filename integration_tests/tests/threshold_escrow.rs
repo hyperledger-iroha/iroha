@@ -92,9 +92,19 @@ async fn wait_for_tx_terminal_status(
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
+/// Preserve the exact signed invocation and its observed height. A rejection
+/// before admission need not have a height.
+struct CallObservation {
+    hash: iroha_crypto::HashOf<SignedTransaction>,
+    height: Option<u64>,
+}
+
 async fn deploy_threshold_escrow(
     client: &Client,
-) -> Result<iroha_data_model::smart_contract::ContractAddress> {
+) -> Result<(
+    iroha_data_model::smart_contract::ContractAddress,
+    CallObservation,
+)> {
     let artifact = load_sample_ivm("threshold_escrow");
     let contract_alias = iroha_data_model::smart_contract::ContractAlias::from_components(
         "threshold_escrow",
@@ -160,7 +170,7 @@ async fn deploy_threshold_escrow(
             )
         }
     }).await.wrap_err("grant exact constructor, scoped role, and subject asset permissions")?;
-    call_contract_expect_status(
+    let constructor = call_contract_expect_status(
         client,
         client.client().account(),
         client.client().key_pair().private_key(),
@@ -171,7 +181,7 @@ async fn deploy_threshold_escrow(
         "initialize threshold escrow",
     )
     .await?;
-    Ok(contract_address)
+    Ok((contract_address, constructor))
 }
 #[expect(
     clippy::too_many_arguments,
@@ -186,7 +196,7 @@ async fn call_contract_expect_status(
     payload: Option<norito::json::Value>,
     expected_status: &str,
     stage: &str,
-) -> Result<()> {
+) -> Result<CallObservation> {
     let intent = threshold_contract_call_intent(contract_address, entrypoint, payload.as_ref())?;
     let hash = submit_contract_call_once(
         client,
@@ -243,7 +253,10 @@ async fn call_contract_expect_status(
             observed.1,
         ));
     }
-    Ok(())
+    Ok(CallObservation {
+        hash,
+        height: observed.2,
+    })
 }
 fn threshold_contract_call_intent(
     contract_address: &iroha_data_model::smart_contract::ContractAddress,
@@ -632,7 +645,7 @@ async fn check_releases_when_fully_funded(network: &sandbox::SerializedNetwork) 
     let http = integration_tests::http::client();
     let asset_definition_id = sample_asset_definition_id();
     setup_ledger_for_sample(&client, &asset_definition_id, 20).await?;
-    let contract_address = deploy_threshold_escrow(&client).await?;
+    let (contract_address, _) = deploy_threshold_escrow(&client).await?;
     call_contract_expect_status(
         &client,
         &ALICE_ID.clone(),
@@ -917,7 +930,7 @@ async fn check_refunds_when_unresolved(network: &sandbox::SerializedNetwork) -> 
     let http = integration_tests::http::client();
     let asset_definition_id = sample_asset_definition_id();
     setup_ledger_for_sample(&client, &asset_definition_id, 20).await?;
-    let contract_address = deploy_threshold_escrow(&client).await?;
+    let (contract_address, _) = deploy_threshold_escrow(&client).await?;
     call_contract_expect_status(
         &client,
         &ALICE_ID.clone(),

@@ -283,8 +283,8 @@ _NORITO_HEADER_BYTES = 40
 def encode_connect_account_public_key(algorithm: str, public_key: _BytesLike) -> bytes:
     """Return the canonical ``PublicKey`` frame an approval names its account key with."""
 
-    from iroha_torii_client._authority_witness import is_structurally_valid_public_key
     from iroha_torii_client._account_id import account_curve_wire_tag
+    from iroha_torii_client._authority_witness import is_structurally_valid_public_key
     from iroha_torii_client.account_id_commitment import account_curve_id
     from iroha_torii_client.norito_frame import encode_norito_frame
 
@@ -313,11 +313,11 @@ def decode_connect_account_public_key(frame: _BytesLike) -> tuple[str, bytes]:
     verifier's check (:func:`verify_connect_approval_signature`).
     """
 
+    from iroha_torii_client._account_id import AccountIdLayoutError, account_curve_for_wire_tag
     from iroha_torii_client._authority_witness import (
         MAX_WITNESS_PUBLIC_KEY_BYTES,
         is_structurally_valid_public_key,
     )
-    from iroha_torii_client._account_id import AccountIdLayoutError, account_curve_for_wire_tag
     from iroha_torii_client.account_id_commitment import algorithm_of_curve_id
     from iroha_torii_client.norito_frame import decode_norito_frame_payload
 

@@ -140,11 +140,15 @@ theorem executed {i : Input} {calls d s}
   have bound := TransferDispatch.bound profile h gen i.widths seen
   have native := DispatchNative.verified bound seen.signed seen.call
   have provenance := DispatchProvenance.verified seen.signed seen.call native
+  have source := DispatchIdentity.identity profile p h raw f calls
+    (q := PlanPayment.request i.request i.census i.record) (cfg := i.budget)
+    (ptr := i.ptr) (tls := i.tls) ok
   exact ⟨admitted,ready,rows,made,(fun _ _ _ _ _ _ hold => FundedBatch.allocated made hold),
     bound,InitialGate.verified bound,native,DispatchMeter.verified seen.signed seen.call native,
     DispatchFeeMir.verified seen.signed seen.call,DispatchConstructor.verified,
     DispatchOrigin.verified seen.signed seen.call,
-    provenance,DispatchGuards.verified seen.call provenance,DispatchSites.verified,DispatchImage.verified⟩
+    provenance,DispatchGuards.verified seen.call provenance source,
+    DispatchSites.verified,DispatchImage.verified⟩
 
 def wins (i : Input) (calls : Oracle.Table) :=
   ∃ d s, execute p h f raw i calls = some (d,s) ∧

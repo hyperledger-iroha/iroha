@@ -17,13 +17,52 @@ use super::*;
 pub(super) struct BuildMemo {
     lists: BTreeSet<DefinitionIds>,
     // A projection usually inherits all its lists. Retain the canonical allocations
-    // in `lists` for the entire build so their nonempty buffers cannot be recycled.
+    // in `lists` for the entire build so their addresses cannot be recycled.
     shared: BTreeSet<usize>,
     // Service profiles differ near the end of the descriptor, after the large
     // access lists. Narrow the search first, then compare the whole descriptor.
     identities: BTreeMap<Option<DefinitionId>, BTreeMap<DefinitionDescriptorV1, DefinitionId>>,
     // A private pool must not initialize the node's global scheduler before it is configured.
     workers: OnceLock<Option<Arc<rayon::ThreadPool>>>,
+}
+
+// The Vec itself lives in an Arc, including for an empty list. Both indexes
+// using this key retain a clone, so mutation detaches and addresses stay unique.
+fn allocation(ids: &DefinitionIds) -> usize {
+    std::ptr::from_ref(&**ids).addr()
+}
+
+/// One service adds the same storage to every owner's access lists. Compute
+/// that union once per shared input and retain the interned result, even
+/// when several different predecessors widen to the same list.
+pub(super) struct AccessProjection {
+    storage: Vec<DefinitionId>,
+    widened: BTreeMap<usize, (DefinitionIds, DefinitionIds)>,
+}
+
+impl AccessProjection {
+    pub(super) fn new(storage: impl Iterator<Item = DefinitionId>) -> Self {
+        Self {
+            storage: storage.collect(),
+            widened: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn project(
+        &mut self,
+        source: &DefinitionIds,
+        memo: &mut Option<BuildMemo>,
+    ) -> DefinitionIds {
+        let (_, result) = self.widened.entry(allocation(source)).or_insert_with(|| {
+            let mut result = source.clone();
+            declare(&mut result, self.storage.iter().copied());
+            if let Some(memo) = memo {
+                memo.share(&mut result);
+            }
+            (source.clone(), result)
+        });
+        result.clone()
+    }
 }
 
 fn profile(descriptor: &DefinitionDescriptorV1) -> Option<DefinitionId> {
@@ -85,7 +124,7 @@ impl BuildMemo {
         }
         let workers = self.workers.get_or_init(|| {
             // Several validator processes can be cold-starting on the same host.
-            let count = std::thread::available_parallelism().ok()?.get().min(6);
+            let count = std::thread::available_parallelism().ok()?.get().min(8);
             (count > 1).then_some(())?;
             rayon::ThreadPoolBuilder::new()
                 .num_threads(count)
@@ -135,15 +174,13 @@ impl BuildMemo {
     pub(super) fn share(&mut self, list: &mut DefinitionIds) {
         // This index only avoids interning a second time. Addresses never
         // determine an identity, descriptor order or the result of validation.
-        if !list.is_empty() && self.shared.contains(&list.as_ptr().addr()) {
+        if self.shared.contains(&allocation(list)) {
             return;
         }
         if let Some(held) = self.lists.get(list) {
             list.clone_from(held);
         } else {
-            if !list.is_empty() {
-                self.shared.insert(list.as_ptr().addr());
-            }
+            self.shared.insert(allocation(list));
             self.lists.insert(list.clone());
         }
     }
@@ -305,6 +342,28 @@ mod tests {
     }
 
     #[test]
+    fn service_access_reuses_exact_unions_and_detaches_on_mutation() {
+        let mut memo = Some(BuildMemo::default());
+        let mut access = AccessProjection::new([id(3), id(1)].into_iter());
+        let mut source = DefinitionIds::default();
+        let empty = source.clone();
+        let first = access.project(&empty, &mut memo);
+        assert_eq!(first, vec![id(1), id(3)]);
+        assert!(first.shares_storage_with(&access.project(&source, &mut memo)));
+        assert_eq!(access.widened.len(), 1);
+        source.push(id(1));
+        assert!(first.shares_storage_with(&access.project(&source, &mut memo)));
+        source.push(id(2));
+        let other = access.project(&source, &mut memo);
+        assert_eq!(other, vec![id(1), id(2), id(3)]);
+        assert_eq!(access.widened.len(), 3);
+        assert!(empty.is_empty());
+        assert_eq!(source, vec![id(1), id(2)]);
+        let mut separate = AccessProjection::new([id(7)].into_iter());
+        assert_eq!(separate.project(&empty, &mut None), vec![id(7)]);
+    }
+
+    #[test]
     fn mixed_services_share_lists_but_keep_their_exact_descriptor_ids() {
         let mut memo = BuildMemo::default();
         let mut template = implementation("iroha.test.shared", &[1, 2, 5]);
@@ -360,7 +419,10 @@ mod tests {
                 count += 1;
             }
         }
-        assert!(count > 512, "exercise more than one publication batch");
+        assert!(
+            count > service_addition::PROJECTION_BATCH,
+            "exercise more than one publication batch"
+        );
     }
 
     #[test]

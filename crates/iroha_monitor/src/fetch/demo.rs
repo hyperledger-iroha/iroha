@@ -51,7 +51,7 @@ pub(crate) fn stub_snapshot(
         }),
         ..StatusPayload::default()
     };
-    status.build.version = env!("CARGO_PKG_VERSION").to_owned();
+    env!("CARGO_PKG_VERSION").clone_into(&mut status.build.version);
     // This small demo catalog happens to route each data space through one lane.
     // All three status collections reference the same explicit pair of IDs.
     for (dataspace_id, alias, lane_id, lane_alias, backlog) in [
@@ -128,6 +128,7 @@ mod tests {
         assert_eq!(status.observed_at_ms, other.observed_at_ms);
         let encoded = norito::json::to_json(&status).unwrap();
         let decoded: StatusPayload = norito::json::from_json(&encoded).unwrap();
+        assert_eq!(decoded.build.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(decoded.uptime.0, Duration::from_millis(87_500));
         assert_eq!(decoded.sumeragi.unwrap().tx_queue_depth, decoded.queue_size);
         assert_eq!(decoded.dataspace_catalog.len(), 2);

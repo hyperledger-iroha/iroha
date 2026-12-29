@@ -485,6 +485,100 @@ fn agrees_with_enumeration_on_bounded_integers() {
     }
 }
 
+/// Lake writes module outputs in the project. A simultaneous formal build
+/// must never race this test for an olean, or supply a cached certificate.
+struct CertificateProject(std::path::PathBuf);
+
+impl Drop for CertificateProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_lean_modules(source: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(dest)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        let copy = dest.join(entry.file_name());
+        if kind.is_dir() {
+            copy_lean_modules(&path, &copy)?;
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "lean") {
+            std::fs::copy(path, copy)?;
+        }
+    }
+    Ok(())
+}
+
+fn certificate_project() -> CertificateProject {
+    use std::fs::{self, DirBuilder};
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/lean");
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let temp = std::env::temp_dir();
+    let pid = std::process::id();
+    // Only take ownership of a directory we exclusively created.
+    let project = (0_u32..)
+        .find_map(|slot| {
+            let root = temp.join(format!("kotodama-lean-{pid}-{slot}"));
+            match builder.create(&root) {
+                Ok(()) => Some(CertificateProject(root)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(err) => panic!("cannot create Lean project: {err}"),
+            }
+        })
+        .expect("available Lean project directory");
+    for file in [
+        "lean-toolchain",
+        "lakefile.toml",
+        "lake-manifest.json",
+        "Kotodama.lean",
+    ] {
+        fs::copy(source.join(file), project.0.join(file)).expect("pinned Lean project inputs");
+    }
+    copy_lean_modules(&source.join("Kotodama"), &project.0.join("Kotodama"))
+        .expect("Kotodama proof sources");
+    project
+}
+
+#[test]
+fn certificate_checks_have_private_lake_projects() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/lean");
+    let first = &certificate_project().0;
+    let second = &certificate_project().0;
+    assert_ne!(
+        first.canonicalize().unwrap(),
+        source.canonicalize().unwrap()
+    );
+    assert_ne!(
+        first.canonicalize().unwrap(),
+        second.canonicalize().unwrap()
+    );
+    for project in [first, second] {
+        assert!(!project.join(".lake").exists());
+        for file in [
+            "lean-toolchain",
+            "lakefile.toml",
+            "lake-manifest.json",
+            "Kotodama.lean",
+            "Kotodama/Checker.lean",
+            "Kotodama/StateRead/AccessLog.lean",
+        ] {
+            let path = project.join(file);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                std::fs::read(source.join(file)).unwrap()
+            );
+            assert_ne!(
+                path.canonicalize().unwrap(),
+                source.join(file).canonicalize().unwrap()
+            );
+        }
+    }
+}
+
 /// Lean's kernel accepts the exported certificate of every obligation above. Skipped when Lean is
 /// not installed.
 #[test]
@@ -502,14 +596,14 @@ fn lean_accepts_the_exported_certificates() {
     let exports = EXPORTS.with_borrow_mut(std::mem::take);
     eprintln!("{} exported certificates", exports.len());
     assert!(exports.len() > 50);
-    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/lean");
+    let project = &certificate_project().0;
     let lake = |arguments: &[&str]| {
         Command::new("lake")
             .args(arguments)
-            .current_dir(&project)
+            .current_dir(project)
             .output()
     };
-    if !project.is_dir() || lake(&["--version"]).is_err() {
+    if lake(&["--version"]).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
         eprintln!("Lean is not installed; the exported certificates were not checked");
         return;
     }
@@ -520,11 +614,9 @@ fn lean_accepts_the_exported_certificates() {
         String::from_utf8_lossy(&built.stdout)
     );
     let check = |name: &str, text: &str| {
-        let file =
-            std::env::temp_dir().join(format!("kotodama_{name}_{}.lean", std::process::id()));
+        let file = project.join(format!("kotodama_{name}.lean"));
         std::fs::write(&file, format!("{}{text}", lean::HEADER)).expect("temporary file");
         let checked = lake(&["env", "lean", file.to_str().expect("a path")]).expect("lake runs");
-        std::fs::remove_file(&file).expect("temporary file");
         let output = String::from_utf8_lossy(&checked.stdout).into_owned();
         (checked.status.success() && output.is_empty(), output)
     };

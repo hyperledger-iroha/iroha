@@ -16,6 +16,12 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from iroha_torii_client.errors import (
+    ToriiBadRequestError,
+    ToriiError,
+    ToriiForbiddenError,
+    ToriiNotFoundError,
+)
 from norito.crc64 import crc64
 
 import iroha_python.client as client_module
@@ -30,12 +36,6 @@ from iroha_python import (
     ToriiCanonicalRequestAuth,
 )
 from iroha_python.client import LocalSigningContext, ToriiClient
-from iroha_torii_client.errors import (
-    ToriiBadRequestError,
-    ToriiError,
-    ToriiForbiddenError,
-    ToriiNotFoundError,
-)
 
 from .helpers import RecordingSession, signed_transaction_fixture
 
@@ -223,9 +223,15 @@ def test_exact12_capability_transport_surfaces_the_norito_error_envelope_once(mo
             url="https://torii.invalid/v1/privacy/capabilities",
             history=[],
             close=lambda: None,
-            iter_content=lambda **_kwargs: [body],
+            iter_content=lambda *, _body=body, **_kwargs: [_body],
         )
-        monkeypatch.setattr(client, "_request", lambda *args, **_kwargs: calls.append(args) or response)
+        monkeypatch.setattr(
+            client,
+            "_request",
+            lambda *args, _calls=calls, _response=response, **_kwargs: (
+                _calls.append(args) or _response
+            ),
+        )
         if typed:
             with pytest.raises(ToriiForbiddenError) as raised:
                 client_module._fetch_authenticated_privacy_capabilities_archive_v1(client, canonical_auth)

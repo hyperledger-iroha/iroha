@@ -206,7 +206,7 @@ fn portable_transfer_export_retains_original_busy_reader_and_retries() {
         })
         .unwrap()
         .join()
-        .unwrap();
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
 
 #[test]

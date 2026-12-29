@@ -352,6 +352,7 @@ impl_direct_instruction_box!(
     crate::isi::kaigi_session::PruneKaigiV1,
 );
 impl_direct_instruction_box!(crate::isi::citizen_referendum::CreateCitizenReferendumV1);
+impl_direct_instruction_box!(crate::isi::producer_finance::ExecuteEconomicOperationV1);
 impl_direct_instruction_box!(
     crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
     crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1,
@@ -2473,6 +2474,8 @@ pub mod bridge;
 /// Shared chain-level due-work maintenance.
 pub mod chain;
 pub mod citizen_referendum;
+/// Governed SORA Parliament economic operations.
+pub mod producer_finance;
 /// Confidential registry management instructions.
 pub mod confidential;
 /// Content lane instructions.

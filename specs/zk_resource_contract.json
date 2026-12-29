@@ -29737,7 +29737,7 @@
       },
       {
         "path": "crates/iroha_torii/src/routing/collection_sources.rs",
-        "reason": "The read-only transaction history path reserves up to 64 KiB of the existing request allocation for a short page and its continuation. Encoding still pays actual costs under the original response cap. This reserve only affects local paging.",
+        "reason": "Response room that a history read holds back from its source decoder, so that a short page still has space for its continuation. The reserve is the smaller of this value and the source frame. It comes out of the original producer's allocation limit and adds none. Larger responses pay their actual encoding charges and obey the collection response cap. The value is no transaction or block limit.",
         "symbols": [
           "HISTORY_CONTINUATION_RESERVE"
         ],
@@ -36036,7 +36036,7 @@
               "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
               "sites": {
                 "descriptors.len() < 8": 1,
-                "std::thread::available_parallelism().ok()?.get().min(6)": 1
+                "std::thread::available_parallelism().ok()?.get().min(8)": 1
               }
             }
           ]

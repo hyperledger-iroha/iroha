@@ -2,12 +2,13 @@ import FastpqDispatchLink
 import FastpqDispatchIterator
 import FastpqDispatchGuardWords
 import FastpqDispatchProviderWords
+import FastpqDispatchDigestWords
 import FastpqDispatchTransit
 
 /-! Simultaneous direct-call relocation for the retained dispatch windows.
 Each symbol gets its own address. Windows in one function keep their
 offsets from that function's start. Repeated references, including the
-twenty memcpy calls, resolve through a single symbol table. External
+twenty memcpy and three memcmp calls, resolve through a single symbol table. External
 destinations denote entry addresses or stubs supplied by the linker.
 
 The output is an ordered relocation table. TODO: obtain its placement
@@ -30,6 +31,8 @@ inductive Symbol where
   | getter | asRef | mapOrigin | originField | setter
   | enable | journalSome | active | instructions | payloadBody | ptrSome | ptrEq | entryHash
   | constDeref | sliceGet | sliceIndex | sealSome | indexNone
+  | entryNe | callNe | txNe | entryEq | callEq | txEq
+  | entryBytes | callBytes | txBytes | fromEntry | txHash | memcmp
   deriving DecidableEq, Repr
 
 structure Window where
@@ -86,6 +89,16 @@ def start : Symbol → Option Nat
   | .sliceIndex => some DispatchProviderWords.sliceIndexPC
   | .indexNone => some DispatchProviderWords.indexNonePC
   | .sealSome => some DispatchProviderWords.sealSomePC
+  | .entryNe => some DispatchDigestWords.entryNePC
+  | .callNe => some DispatchDigestWords.callNePC
+  | .txNe => some DispatchDigestWords.txNePC
+  | .entryEq => some DispatchDigestWords.entryEqPC
+  | .callEq => some DispatchDigestWords.callEqPC
+  | .txEq => some DispatchDigestWords.txEqPC
+  | .entryBytes => some DispatchDigestWords.entryBytesPC
+  | .callBytes => some DispatchDigestWords.callBytesPC
+  | .txBytes => some DispatchDigestWords.txBytesPC
+  | .fromEntry => some DispatchDigestWords.fromEntryPC
   | _ => none
 
 /-- Indices are in words from each window's first instruction. Include
@@ -177,7 +190,20 @@ def windows : List Window :=
    ⟨.sliceGet, DispatchProviderWords.sliceGetPC, DispatchProviderWords.sliceGet, [(9,.sliceIndex)]⟩,
    ⟨.sliceIndex, DispatchProviderWords.sliceIndexPC, DispatchProviderWords.sliceIndex, []⟩,
    ⟨.indexNone, DispatchProviderWords.indexNonePC, DispatchProviderWords.indexNone, []⟩,
-   ⟨.sealSome, DispatchProviderWords.sealSomePC, DispatchProviderWords.sealSome, []⟩]
+   ⟨.sealSome, DispatchProviderWords.sealSomePC, DispatchProviderWords.sealSome, []⟩,
+   ⟨.origin, DispatchDigestWords.entryPrepPC, DispatchDigestWords.entryPrep, [(10,.entryNe)]⟩,
+   ⟨.origin, DispatchDigestWords.callPrepPC, DispatchDigestWords.callPrep, [(11,.fromEntry), (21,.callNe)]⟩,
+   ⟨.origin, DispatchDigestWords.txPrepPC, DispatchDigestWords.txPrep, [(6,.txHash), (16,.txNe)]⟩,
+   ⟨.entryNe, DispatchDigestWords.entryNePC, DispatchDigestWords.entryNe, [(2,.entryEq)]⟩,
+   ⟨.callNe, DispatchDigestWords.callNePC, DispatchDigestWords.callNe, [(2,.callEq)]⟩,
+   ⟨.txNe, DispatchDigestWords.txNePC, DispatchDigestWords.txNe, [(2,.txEq)]⟩,
+   ⟨.entryEq, DispatchDigestWords.entryEqPC, DispatchDigestWords.entryEq, [(27,.entryBytes)]⟩,
+   ⟨.callEq, DispatchDigestWords.callEqPC, DispatchDigestWords.callEq, [(27,.callBytes)]⟩,
+   ⟨.txEq, DispatchDigestWords.txEqPC, DispatchDigestWords.txEq, [(27,.txBytes)]⟩,
+   ⟨.entryBytes, DispatchDigestWords.entryBytesPC, DispatchDigestWords.entryBytes, [(4,.memcmp)]⟩,
+   ⟨.callBytes, DispatchDigestWords.callBytesPC, DispatchDigestWords.callBytes, [(4,.memcmp)]⟩,
+   ⟨.txBytes, DispatchDigestWords.txBytesPC, DispatchDigestWords.txBytes, [(4,.memcmp)]⟩,
+   ⟨.fromEntry, DispatchDigestWords.fromEntryPC, DispatchDigestWords.fromEntry, []⟩]
 
 structure Site where
   owner : Symbol
@@ -208,10 +234,12 @@ def Window.complete (w : Window) : Bool :=
 /-- Check coverage against the instruction streams, including all
 source offsets and the original BL immediate at every relocation. -/
 def Coverage : Prop :=
-    windows.length = 85 ∧ (windows.map fun w => w.words.length).sum = 1069 ∧
-    windows.all Window.complete = true ∧ sites.length = 69 ∧
+    windows.length = 98 ∧ (windows.map fun w => w.words.length).sum = 1265 ∧
+    windows.all Window.complete = true ∧ sites.length = 83 ∧
     (sites.map fun s => (s.owner,s.offset)).Nodup ∧
-    sites.all (fun s => s.raw == some 0x94000000) = true
+    sites.all (fun s => s.raw == some 0x94000000) = true ∧
+    sites.countP (fun s => decide (s.dest = .memcpy)) = 20 ∧
+    sites.countP (fun s => decide (s.dest = .memcmp)) = 3
 
 theorem census : Coverage := by
   unfold Coverage
@@ -232,7 +260,7 @@ def Site.patch (s : Site) (l : Layout) :=
 private theorem range (s : Site) (h : s ∈ sites) (l : Layout) :
     (s.patch l).isSome = true ↔ s.Fits l := by
   have raw : s.raw = some 0x94000000 :=
-    beq_iff_eq.mp (List.all_eq_true.mp census.2.2.2.2.2 s h)
+    beq_iff_eq.mp (List.all_eq_true.mp census.2.2.2.2.2.1 s h)
   simp only [Site.patch,raw,Option.bind_some,DispatchNative.relocate,Site.Fits,
     Bool.and_eq_true,beq_iff_eq,Nat.blt_eq,Nat.ble_eq,and_assoc]
   split <;> simp_all
@@ -298,7 +326,7 @@ private theorem rows_ok (l : Layout) (xs : List Site) {rows : List Row}
     exact ⟨rfl,checked pass,correct⟩
 
 theorem linked {l : Layout} {rows : List Row} (ok : emit l = some rows) :
-    rows.length = 69 ∧ rows.map Row.site = sites ∧ ∀ row ∈ rows, row.Correct l := by
+    rows.length = 83 ∧ rows.map Row.site = sites ∧ ∀ row ∈ rows, row.Correct l := by
   obtain ⟨order,correct⟩ := rows_ok l sites ok
   exact ⟨by rw [← List.length_map (f := Row.site),order,census.2.2.2.1],order,correct⟩
 
@@ -432,7 +460,7 @@ def Verified : Prop :=
     ((emit l).isSome = true ↔ ∀ s ∈ sites, s.Fits l) ∧
     (∀ prior, (∃ text, Installed l prior text) ↔ (∀ s ∈ sites, s.Fits l) ∧ Compatible l) ∧
     ∀ rows, emit l = some rows →
-      (rows.length = 69 ∧ rows.map Row.site = sites ∧ ∀ row ∈ rows, row.Correct l) ∧
+      (rows.length = 83 ∧ rows.map Row.site = sites ∧ ∀ row ∈ rows, row.Correct l) ∧
       (∀ a ∈ rows, ∀ b ∈ rows, a.site.dest = b.site.dest →
         DispatchNative.destination (a.site.pc l) a.word =
           DispatchNative.destination (b.site.pc l) b.word) ∧

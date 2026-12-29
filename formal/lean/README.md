@@ -33,25 +33,38 @@ lake env leanchecker Kotodama.FlowBudget
 lake env leanchecker Kotodama.GuardedWords
 lake env leanchecker Kotodama.GuardedFlow
 lake env leanchecker Kotodama.LoopBudget
+lake env leanchecker Kotodama.LoopProgress
+lake env leanchecker Kotodama.CountedBudget
+lake env leanchecker Kotodama.ReductionBudget
 lake env leanchecker Kotodama.ObserverBudget
 lake env leanchecker Kotodama.QueryBudget
 lake env leanchecker Kotodama.ArgumentInstall
 lake env leanchecker Kotodama.SubscriptionBudget
 lake env leanchecker Kotodama.SubscriptionEntry
+lake env leanchecker Kotodama.SubscriptionReturn
+lake env leanchecker Kotodama.CoreReturn
+lake env leanchecker Kotodama.ReturnBudget
 lake env leanchecker Kotodama.Dispatch
+lake env leanchecker Kotodama.TraceBudget
+lake env leanchecker Kotodama.NativeQueue
+lake env leanchecker Kotodama.OracleTrace
 lake env leanchecker Kotodama.StateRead.Budget
 lake env leanchecker Kotodama.StateRead.AccessLog
 lake env leanchecker Kotodama.StateRead
 lake env leanchecker Kotodama
 lake env python3 -B ../../scripts/formal/kotodama_flow_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_loop_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_counted_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_observer_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_query_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_argument_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_subscription_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_subscription_entry_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_return_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_state_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_dispatch_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_trace_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_oracle_trace_mutations.py
 ```
 
 The [two-guard model](Kotodama/GuardedFlow.lean) checks every edge and price
@@ -60,8 +73,79 @@ of a cheaper path even if the maximum is unchanged. From the repository
 root, run `cargo test --locked -p kotodama_toolchain --bin koto terminal_`
 to compare the emitted words and suffix prices with the Lean input.
 The [loop model](Kotodama/LoopBudget.lean) assumes correct recognition,
-single entry and a counter that increases on every successful iteration.
-Its normal-return theorem alone cannot establish peak reservation or trap costs.
+single entry and a counter that increases on each completed backedge.
+[Counted loops](Kotodama/LoopProgress.lean) track the checked increment
+through register copies and charge the shared continuation once, including
+after a break. This assumes faithful decoding and preservation of saved
+values. [Integer reductions](Kotodama/ReductionBudget.lean) charge the
+final guard and bound completed iterations by fresh input or heap bytes
+per trapping-mode addition. They assume monotone allocation and local
+debit bounds. A normal-return theorem alone cannot establish peak
+reservation or trap costs.
+[Counted-loop entry](Kotodama/CountedBudget.lean) follows the backward
+search over up to 32 decoded words and the caller's direct-edge scan.
+The [counted mutation check](../../scripts/formal/kotodama_counted_mutations.py)
+projects the reviewed Rust tests into Lean. It rejects changes outside
+the projected operands in either Rust file, including test-only edits.
+Review those changes and the translation before updating its source digest.
+Each in-memory Rust mutation must break its named theorem after translation.
+The proof assumes faithful decoding, complete incoming edges, no indirect
+entry and adequate reservation bounds. For a decoded increment it derives
+the trapping addition setup and traces the saved counter through copies to
+the arithmetic reply. A successful addition and counter preservation by
+the surrounding operations give a completed transition. The translation
+still assumes a faithful split into those operations and one increment.
+
+The [finite trace model](Kotodama/TraceBudget.lean) composes ordinary
+debits, reserved dispatch, traps and local refusals. It reconciles a paid row
+against the signed ceiling under the direct fee assumptions. If a successful
+prefix reaches an unmetered body trap after reserving the remaining gas, the
+whole effective budget can be consumed. The model assumes the supplied events
+and callback inputs faithfully describe the execution. Its publication bit
+does not prove rollback of storage in the ledger.
+
+The Rust kernel's certificate test copies the pinned Lake project files and
+Kotodama sources into a private temporary directory for each invocation.
+It builds the proof modules there before checking the exported certificates.
+This keeps concurrent formal builds from racing over shared module outputs.
+
+The [native queue proof](Kotodama/NativeQueue.lean) gives the quote and
+post-SCALL balance for each formula-18 price shape. Its table has 51
+distinct syscall numbers. The Oracle schedule step compares
+`lake env lean --run tools/KotodamaNativeQueue.lean` in this directory with
+the `oracle-native` lines from the compiled `ivm_group_03` schedule tests
+using `--show-output`. It compares rows in ABI order, including the document
+register and rate. A missing document pointer supplies zero bytes.
+The proof assumes successful TLV inspection, correct canonical metadata
+lengths, the stated branch and a faithful instruction meter. The comparison
+does not check instruction construction or settlement.
+
+The [ordered Oracle queue proof](Kotodama/OracleTrace.lean) computes the
+minimum initial balance for a fixed list of completed calls. Each SCALL
+pays five before reserving its quote. Only the measured charge carries into
+the cost of the prefix. The proof also accounts for a sequence of ordinary
+instruction debits between queues. It projects an ordinary body trap after
+a successful prefix and excludes rows for host deferral or a debit above the
+quote. For the two mint and enable orders, `restaged_balance` proves the
+remaining gas and outcome at every initial balance within the cap, including
+traps between the two argument moves. For either underfunded order,
+`restaged_rejection` adds work already paid by the successful prefix,
+excludes all later events and applies the direct rejection rule. A balance
+of 74 before the enable-first body pays for only one move.
+For either order, `restaged_return` gives the exact threshold, final
+balance and direct fee projection including ordinary return debits.
+If the body succeeds but the return runs short, only the affordable
+prefix of the return adds work to the rejection rule.
+The proof assumes the exact native
+prices, callback outcomes, healthy logging and direct fee rules. It does not establish which trace a contract takes.
+
+For batch application, lock opening and asset and recovery controls,
+`dynamic_step` separates the opcode, preparation minimum, empty batch
+rejection, failed gas preflight and measured refund. Under the same
+dispatch assumptions, `dynamic_suffix` makes the refund available to a
+continuation and `dynamic_rejection` excludes any later work. These
+results assume decoded requests, the exact custody payload length, no
+open transfer batch and successful non-gas checks except for emptiness.
 
 The [reserved dispatch model](Kotodama/Dispatch.lean) tracks the internal
 gas balance, the output registers saved for privacy and whether a call
@@ -74,15 +158,33 @@ for recorder, logging and privacy failures.
 The [subscription proofs](Kotodama/SubscriptionBudget.lean) cover the
 Oracle candidate after dispatch checks. They assume the host chooses the
 right action, payment and renewal, measures the final JSON lengths and
-classifies local refusals correctly. A retained prefix after an output
-failure cannot enter certified execution artifacts. Diagnostic draining
-remains possible for deterministic limit violations. The [entry guard](Kotodama/SubscriptionEntry.lean)
+classifies local refusals correctly. On output failure the host truncates
+the appended suffix to its saved length. Only pre-call effects remain
+internally and none can enter certified execution artifacts. The model
+proves sequence restoration and assumes faithful counter restoration.
+Diagnostic draining remains possible for deterministic limit violations. The [entry guard](Kotodama/SubscriptionEntry.lean)
 takes a prior output failure as input. It assumes admitted Oracle reserved
 dispatch, successful privacy and register-log setup and restoration, no
 initial reserve and no other gas movements. It separates insufficient gas
 during preparation from a completed trap or local refusal at dispatch and
 preserves the specific fault after reservation. Both models exclude unwind
 and ledger finality.
+
+The [subscription return proof](Kotodama/SubscriptionReturn.lean)
+covers the selected C10 and lifecycle pricing on a normal return. It assumes
+the host queues and retains the specified effects, constructs each final
+JSON document within its byte limit and reports the measured charge.
+The caller must bound the other instructions, frame and continuation.
+The result gives no bound on peak funding, traps or panic unwinds.
+
+[Core return prices](Kotodama/CoreReturn.lean) cover 15 more operations.
+The [ordered return model](Kotodama/ReturnBudget.lean) combines the
+17 operations and characterizes the least starting balance for a supplied
+successful trace. Each step checks the post-SCALL minimum, reserves the
+remainder and passes the refund to the next step. This assumes correct
+branches, effect and byte counts, public outputs, healthy dispatch and
+no intervening work. Actual branch choice and ledger settlement remain
+separate obligations.
 
 The [state read proofs](Kotodama/StateRead.lean) assume an admitted call,
 a stable snapshot, faithful physical merge and visibility, validated frame
@@ -3025,6 +3127,48 @@ selected result into the buffer at meter SP+6452 passed in X8. The
 meter copies eight bytes and then four bytes to SP+9360 and passes
 that address in X1 to the lifecycle scope.
 
+[DispatchGuards.trace](tools/FastpqDispatchGuards.lean) follows the
+same meter call through the selector and back to the lifecycle setup.
+For an ordinary instruction vector the eight decisions follow from
+registers, memory and successful digest calls on the signed transaction.
+
+* [DispatchFlags](tools/FastpqDispatchFlags.lean) checks the journal
+  first. If it is absent, even a seal containing `Some(false)` enables
+  tracking. The selector reads the direct-body bit from X4 and tests
+  the 16-bit callback depth at State offset 9788. After all three
+  digest matches it checks whether the entrypoint index is present.
+  [DispatchOptions](tools/FastpqDispatchOptions.lean) decodes the seal
+  byte and the index tag at State offset 320.
+* [DispatchSlot](tools/FastpqDispatchSlot.lean) reads the body tag,
+  pointer and length at transaction offsets 160, 168 and 176.
+  [DispatchSlice](tools/FastpqDispatchSlice.lean) proves the lookup
+  for any valid represented slice and 64-bit index. Out of bounds it
+  returns null. Otherwise the candidate must point to the signed
+  16-byte slot itself. This index in X3 is distinct from the entrypoint
+  index. The native proof covers the ordinary vector branch.
+* [DispatchGuardFrame](tools/FastpqDispatchGuardFrame.lean) carries
+  these fields and the journal through fee construction. The world
+  pointer, journal header and origin, seal, depth, index tag and
+  transaction header must lie outside both constructor write regions.
+* [DispatchIdentity](tools/FastpqDispatchIdentity.lean) recovers the
+  digest implementation installed by the charged admission gate.
+  Successful memo replies for that transaction agree on the external
+  payload digest across all modeled interleavings. The proof constructs
+  a cold publication followed by a cache hit.
+* [DispatchDigest](tools/FastpqDispatchDigest.lean) follows the two
+  16-byte transfers and the tag store for each digest option. The
+  selector compares the network entrypoint at State offset 9909, call
+  at 9876 and transaction at 9942, in that order. Conversion from
+  `HashOf` to `Hash` preserves all 32 bytes. The 99 bytes holding these
+  three options must also lie outside the constructor's writes.
+* [DispatchCompare](tools/FastpqDispatchCompare.lean) checks the
+  three instances of option inequality. The native code reads the
+  payloads only if both options are present. The proof works for any
+  `memcmp` whose 32-bit result is zero exactly when the 32 bytes match.
+  Two cross-object branches exceed the signed range if their member
+  offsets are used as absolute addresses. The example places the two
+  data model members at separate bases and uses one `memcmp` stub.
+
 [DispatchJournal](tools/FastpqDispatchJournal.lean) derives the getter's
 tag byte from the journal's representation. A first word of 2 at the
 journal address means the journal is absent. The getter then returns
@@ -3090,16 +3234,250 @@ and no attachments. X5 carries the count and X7 encodes absent custody
 as zero. Both branches preserve the spilled custody word and deliver
 the same references for any 12-byte origin result and tag byte.
 `DispatchProvenance` specializes this result to the selected origin and
-the getter's tag. The native proofs assume that the predicate calls
-return the typed results, that the incoming registers follow the Core
-ABI and that the state layout and borrows are valid. They require
-separate stack storage, preserved private slots across intervening
-calls, normal helper returns and the specified effects of `memcpy`.
+the getter's tag. `DispatchGuards.verified` joins this execution to
+all eight tests for the singleton transfer. The proof assumes
+the Core ABI, valid borrows and field layouts, and agreement between
+the signed vector and the meter's input slice. It requires separate
+stack storage, preservation of live fields and private slots across
+omitted calls, normal helper returns and the copy and comparison
+contracts. The general result uses successful replies from the memo model.
+
+[DispatchWarm.trace](tools/FastpqDispatchWarm.lean) specializes this
+trace to two cache hits. [DispatchMemo](tools/FastpqDispatchMemo.lean)
+follows the order argument through the atomic helper to `LDAPR` at
+transaction offset 504. A nonzero word sends the caller to the cold
+branch without reading the digest. A zero word exposes the 32 bytes
+at offset 472. The successful arm writes tag 255 and the digest.
+`Result::expect` reads the tag and moves the bytes to its caller.
+The two hash methods return the digest at selector stack offsets 133
+and 296. The second method passes it through two type conversions.
+`DispatchMemo.observed_iff` requires the visible bytes to encode the
+external entry digest on a hit.
+
+[DispatchWriter](tools/FastpqDispatchWriter.lean) starts from a successful
+`Try::branch` result or a prepared identity for the same transaction.
+It follows both callbacks through the two 16-byte stores at offsets 472
+and 488. The stores preserve the eight-byte synchronization word. A
+refused computation skips initialization and copies all 96 error bytes.
+[DispatchAtomic](tools/FastpqDispatchAtomic.lean) checks the whole-word
+compare and exchange, waiter registration and the exchange that detaches
+the queue. [DispatchPublication](tools/FastpqDispatchPublication.lean)
+proves exclusive initialization for one immutable transaction. Completion
+requires the stores and freezes the cell. An unwinding initializer leaves
+the cell poisoned and a later caller can retry.
+
+[DispatchAcquire](tools/FastpqDispatchAcquire.lean) lets each byte come
+from any stored version. On observing completion it requires an acyclic
+order from store to release, release to acquire and acquire to load,
+with an edge from a stale load back to the latest store. `order_iff`
+shows this is equivalent to reading the newest version at every byte.
+This supplies the digest condition for a hit without assuming atomic
+16-byte loads. [DispatchCache.selected](tools/FastpqDispatchCache.lean)
+also covers a first miss followed by a successful computation and a
+normal return from `get_or_init`. Even if another writer wins, the
+caller reloads the published value. Both hash methods then supply the
+same digest to the selector. For any valid layout and arbitrary initial
+bytes, [DispatchLookup.available](tools/FastpqDispatchLookup.lean)
+constructs a cold lookup, a hit on the resulting memory and a retry
+after a different owner poisons the cell.
+[PlanPublication.captured_witness](../fastpq_ark/PlanPublication.lean)
+applies this result to the transfer and AIR statement in `PlanBounds`.
+The proofs assume valid frames, the typed writer inputs and these event
+histories. Deriving them from the linked serializer, Rust library and Arm
+memory model remains open, as do waiter lifetimes, parking, wakeup and
+exception delivery. The results concern safety on return.
+
+[DispatchNetwork](tools/FastpqDispatchNetwork.lean) recovers the external
+slot, signed owner, envelope and execution index from the block position
+and authentication evidence. The prepared-owner ordinal counts signed
+inputs. The Network index counts block slots. The single instruction
+has ordinal zero. On the shared-reference path, the model follows the
+index stores and three digest writes in `bind_source`, then the call
+and transaction writes in the executor. It requires preservation of
+the affected fields between writes, a live journal or seal, and zero
+callback depth. It does not infer pointer equality from equal digests.
+
+[DispatchRetention](tools/FastpqDispatchRetention.lean) follows the
+prepared owners after static validation. On a successor block the node
+retains one receipt per signed input if the reservation succeeds. A
+failed reservation leaves the new block's vector empty. Taking the
+vector clears it. [DispatchReceipt](tools/FastpqDispatchReceipt.lean)
+reconstructs the four length-prefixed fields of the bare signed body.
+The 2,048-byte scratch path and the successful streaming path hash the
+same bytes. [DispatchValidation](tools/FastpqDispatchValidation.lean)
+separates encoding this body from encoding the payload for a fresh
+signature check. A matching receipt skips the latter. Both traversals
+distinguish local deferral from invalid encoding. The payment theorem
+derives signature validity independently of the receipt.
+
+[DispatchFreeze](tools/FastpqDispatchFreeze.lean) handles worker
+completion order, serial fallback, timestamps and the physical fraud
+filter. [DispatchOrder](tools/FastpqDispatchOrder.lean) shows that
+permuting reveal positions leaves an External input at its original
+index. Windowing and one resume preserve that order.
+[DispatchAdmission](tools/FastpqDispatchAdmission.lean) connects the
+validator to this traversal. A completed prefix has yet to consume
+the selected reference. A second take fails.
+[DispatchQuarantine](tools/FastpqDispatchQuarantine.lean) orders admitted,
+flagged inputs by the 32-byte entry hash and then by index. The frozen
+prefix determines which can enter the overlay. An absent quarantine
+field takes the ordinary branch.
+
+These results use the block reader's material and gate observations.
+Batch verification, allocator and codec outcomes, JSON conversion,
+worker execution, live policy reads and the guards between admission
+and overlay dispatch still require correspondence with the running node.
+
+The deploy proofs use arm64 code generation units at `e3ab3bf1dc1a`.
+[DeployWorker](tools/FastpqDeployWorker.lean) recovers the engine's
+verification policy, the registry address and the six words passed to
+Rayon by `RealProofEngine::verify` in [Core unit 46](tools/FastpqDeployWorker.ll).
+[DeployPolicy](tools/FastpqDeployPolicy.lean) reads the five
+decode limits from the initialized engine bytes and follows them into
+the Norito context for that captured job. The configured sidecar cap
+only tightens the wire limit. The decode scope retains any stricter
+parent limits. These results leave the scheduler's execution of the
+captured closure open.
+
+[DeployRegistry](tools/FastpqDeployRegistry.lean) follows the worker
+choice in [Core unit 32](tools/FastpqDeployRegistry.ll). A worker on
+the target registry calls the verifier directly. A caller outside
+Rayon uses the [lock latch](tools/FastpqDeployCold.lean). A worker on
+another registry uses the [spin latch](tools/FastpqDeployCross.lean).
+[DeployExecutor](tools/FastpqDeployExecutor.lean) tracks both queued
+jobs. [DeployHandoff](tools/FastpqDeployHandoff.lean) relates the
+three sets of operands, the 224-byte expectation copy and the two job
+slots. It decodes the verifier's first eight bytes to prove that a
+defined result is distinct from the job's empty and panic tags.
+
+[DeployWait](tools/FastpqDeployWait.lean) follows the
+[Rayon wait loop](tools/FastpqDeployWait.ll) through arbitrarily many
+misses. [DeployPublication](tools/FastpqDeployPublication.lean) proves
+that an acquire read of 3 must observe the executor's exchange. None
+of the four sleep transitions can write 3 or change a latch set to 3.
+[DeployLock](tools/FastpqDeployLock.lean) tracks the other queued
+route through mutex acquisition, condition waits and flag reset.
+[DeployLockPublication](tools/FastpqDeployLockPublication.lean) locates
+the executor's unlock before the successful observation, even after
+spurious wakeups. Each publication proof derives agreement on all 472
+result bytes for a normal verifier return and successful cleanup. Both
+use the same ordering and coherence rules. They assume a single live
+job slot, exclusive writers and correct atomic or mutex semantics.
+Queue ownership, progress and the platform implementation remain open.
+
+[DeployPool](tools/FastpqDeployPool.lean) follows the
+[allocation guard](tools/FastpqDeployPool.ll) at the start of the nested
+ordinary-effect verifier. It compares the pool pointers reached through
+the two refund routes. A mismatch returns the refusal without entering
+the decode scope. On a match Lean recovers all seven closure fields
+and the 40 bytes copied from the limits. The
+[return proof](tools/FastpqDeployResult.lean) starts when the nested
+call returns normally. The
+[LLVM excerpt](tools/FastpqDeployResult.ll) includes the caller, the
+callee declaration, layout, range metadata and intrinsics. The projection
+resolves constant pointer offsets, scalar loads, stores, copies and
+lifetime changes. Lean checks all three branch traces, including the
+six unwritten bytes in one scratch path. The proof assumes disjoint
+storage and defined branch operands.
+
+[DeployDecode](tools/FastpqDeployDecode.lean) joins the pool guard to the
+[constructor](tools/FastpqDeployContext.lean), the
+[nine scope blocks](tools/FastpqDeployScopeIR.lean) and their
+[interpreter](tools/FastpqDeployScope.lean). The `starts` theorem
+characterizes entry after a completed allocation attempt and a live depth
+lookup. The two pool addresses must agree, the allocation must succeed
+and the observer cell must be available for a mutable borrow. The
+`summary` theorem reads the cached field, sequence and relative nesting
+limits from offsets 232, 224 and 256 of the original verifier policy.
+The cumulative counter walk follows this initial check.
+
+[DeployLayers](tools/FastpqDeployLayers.lean) tracks the saved thread-local
+node and depth through 67 blocks and 104 edges of the inlined closure.
+Any path to block 355 or 360 restores both. A second panic during
+cleanup can abort. [DeployRelease](tools/FastpqDeployRelease.lean)
+gives the same reference-count operations on return and unwind for the
+same atomic observations. An observer can keep the allocation alive.
+`DeployDecode.rejectedBytes` traces the all-ones decoder error through
+the scope and caller, preserving the six unspecified scratch bytes as
+unspecified. An unwind publishes no result.
+
+These proofs treat the closure's other branch choices as inputs. The
+remaining work includes the artifact decision, parent-chain traversal,
+valid memory and thread-local addresses, actual atomic observations,
+Rust variant layout, lowering through ThinLTO and the final linked code.
+
+From the repository root, replay the projection with the pinned Lean
+toolchain. To check the original archive instead, replace `--ir FILE`
+with `--rlib FILE` and put LLVM 23 on the search path.
+
+```sh
+out=$(mktemp -d)
+python3.12 -B scripts/formal/fastpq_deploy_result.py \
+  --ir formal/lean/tools/FastpqDeployResult.ll --lean "$out/DeployProjection.lean"
+python3.12 -B scripts/formal/fastpq_deploy_result.py --pool \
+  --ir formal/lean/tools/FastpqDeployPool.ll --lean "$out/PoolProjection.lean"
+(cd formal/lean && export LEAN_PATH="$out" &&
+  lean --root=tools -o "$out/FastpqDeployResult.olean" tools/FastpqDeployResult.lean &&
+  lean --root=tools -o "$out/FastpqDeployPool.olean" tools/FastpqDeployPool.lean &&
+  lean --root="$out" -o "$out/DeployProjection.olean" "$out/DeployProjection.lean" &&
+  lean --root="$out" -o "$out/PoolProjection.olean" "$out/PoolProjection.lean" &&
+  leanchecker -v FastpqDeployResult DeployProjection &&
+  leanchecker -v FastpqDeployPool PoolProjection)
+```
+
+Check the paired deploy libraries with LLVM 23.1.8. Set `deps` to
+the pinned build's `target/deploy/deps` and `source` to its source tree.
+The paired-library check covers FASTPQ and Norito. To include the Core
+and Rayon compiler units, run `bash checks/scope/replay.sh controls` at
+the root of the extracted whitepaper archive. It checks the saved
+bitcode, generated Lean equalities and negative controls.
+
+```sh
+python3.12 -B scripts/formal/fastpq_deploy_scope.py --source-root "$source" \
+  --fastpq "$deps/libfastpq_prover-138002cb6cbbd1fe.rlib" \
+  --norito "$deps/libnorito-72944fe65e07e047.rlib"
+(cd formal/lean && export LEAN_PATH="$out" &&
+  for name in Context Release Layers ScopeIR Scope Decode Worker Policy \
+      Registry Cold Cross Executor Handoff Wait Lock Publication LockPublication; do
+    mod="FastpqDeploy$name"
+    lean --root=tools -o "$out/$mod.olean" "tools/$mod.lean" &&
+      leanchecker -v "$mod" || exit 1
+  done)
+```
+
+[DispatchMemcmpLayout](tools/FastpqDispatchMemcmpLayout.lean) checks
+the development archive and the linked arm64 Core test separately.
+The test's network, call and transaction fields begin at 9917, 9884
+and 9950. Only these fields are shifted by eight in the projection.
+[DispatchMemcmpBranches](tools/FastpqDispatchMemcmpBranches.lean) checks
+14 calls and 18 branch islands, preserving the link register at each
+island. [DispatchMemcmpStub](tools/FastpqDispatchMemcmpStub.lean)
+follows both the first binding and a later use of the same pointer.
+[DispatchMemcmpFrame](tools/FastpqDispatchMemcmpFrame.lean) proves
+that the first call returns the same signed word, mismatch position
+and return address as a bound call when the helper's 16 bytes of
+stack space are separate from both operands and the mapped code.
+Its `reused` theorem follows the next branch and stub through the
+slot left by the first call. Any of the three sites can compare a
+new pair of readable digests in that same memory.
+[DispatchMemcmpImage](tools/FastpqDispatchMemcmpImage.lean) constructs
+the caller, helpers, operands and selected platform code in one map.
+
+[DispatchMemcmp](tools/FastpqDispatchMemcmp.lean) proves the return
+word for every pair of bounded 32-byte operands. The first differing
+unsigned bytes determine the signed result. An absent option requires
+only its tag. For two present options the process check requires readable
+operands, executable code and a readable literal, even on paths that
+return early. It does not predict hardware fault order.
+Run `python3.12 -B scripts/formal/fastpq_dispatch_memcmp.py --check`
+for the retained image. Add `--live --llvm` on the matching macOS host
+with `llvm-mc` on PATH to compare the loaded entry and exercise every
+alignment pair modulo 16.
 
 [DispatchLink](tools/FastpqDispatchLink.lean) relates the two arm64
 branch decoders. [DispatchSites](tools/FastpqDispatchSites.lean)
-collects all 56 direct calls in the retained windows, including 20
-`memcpy` sites.
+collects the 83 direct calls in the joint proof, including 20
+`memcpy` and three `memcmp` sites.
 [DispatchImage.image](tools/FastpqDispatchImage.lean) gives the exact
 conditions for installing these calls and both callback address pairs
 in one text image. The placed instructions and targets must fit the
@@ -3111,20 +3489,44 @@ The example places one `ADRP` and its `ADD` on opposite sides of a page
 boundary. Symbol resolution, veneers, the original text and the loaded
 node's executable mappings remain open.
 
-The payment runner compares 67 windows containing 910 arm64 words
-against the adapter, caller, iterator and unwind records. The caller
-check covers 51 windows and 616 words. Of these, 31 windows and 335
-words cover origin selection and journal access. The unwind records
-include two indirect calls and four `PAGE21`/`PAGEOFF12`
+The payment runner compares 148 windows containing 2,238 arm64 words
+and 139 direct calls. The joint proof uses 98 windows and 1,265 words.
+The two-hit corollary adds 15 windows, 163 words and nine direct calls.
+It reuses the five-word conversion already counted in the joint proof.
+The return checker verifies four relocations for diagnostic addresses
+that the successful path leaves unread.
+
+[DispatchWriterWords](tools/FastpqDispatchWriterWords.lean) adds 28
+windows and 576 words. [DispatchAtomicWords](tools/FastpqDispatchAtomicWords.lean)
+adds seven windows and 234 words from Rust's `Once` queue.
+[DispatchPublishLink](tools/FastpqDispatchPublishLink.lean) proves the
+direct branch placement criterion and checks a sample placement for
+these 47 calls, five page pairs and two closure tables. The queue
+invokes the callback at table offset 32.
+
+The caller check covers 64 windows and 731 words, including 335 words
+for origin selection and journal access and 115 for its predicates.
+[DispatchGuardWords](tools/FastpqDispatchGuardWords.lean) records the
+Core predicate windows. [DispatchProviderWords](tools/FastpqDispatchProviderWords.lean)
+records 44 words from five option, vector and slice routines in three
+dependency archives. [DispatchDigestWords](tools/FastpqDispatchDigestWords.lean)
+adds 13 windows and 196 words for the three digest comparisons.
+The unwind records include two indirect calls and four `PAGE21`/`PAGEOFF12`
 relocations. The object replay uses test placements for unlinked symbols.
 Run the retained checks from the repository root.
 
 ```sh
 python3.12 -B scripts/formal/fastpq_dispatch_native.py --check
 python3.12 -B scripts/formal/fastpq_dispatch_caller.py --check
+python3.12 -B scripts/formal/fastpq_dispatch_provider.py --check
+python3.12 -B scripts/formal/fastpq_dispatch_digest.py --check
+python3.12 -B scripts/formal/fastpq_dispatch_memo.py --check
+python3.12 -B scripts/formal/fastpq_dispatch_expect.py --check
+python3.12 -B scripts/formal/fastpq_dispatch_writer.py --check
+python3.12 -B scripts/formal/fastpq_dispatch_atomic.py --check
 python3.12 -B scripts/formal/fastpq_dispatch_iterator.py --check
 python3.12 -B scripts/formal/fastpq_dispatch_unwind.py --check
-python3.12 -B -m pytest -q pytests/scripts/fastpq_dispatch_{native,caller,iterator,unwind,sites}_test.py
+python3.12 -B -m pytest -q pytests/scripts/fastpq_dispatch_{native,caller,provider,digest,memo,expect,writer,atomic,iterator,unwind,sites}_test.py
 ```
 
 For the original object records, export `FASTPQ_DISPATCH_RLIB` and
@@ -3132,14 +3534,43 @@ For the original object records, export `FASTPQ_DISPATCH_RLIB` and
 `iroha_core` and `iroha_data_model` development archives, respectively.
 The payment runner and tests use these variables. The iterator checker
 requires both archives to match the Core calls to the data model symbols.
+Set `FASTPQ_DISPATCH_PROVIDER_DEPS` to the build's dependency directory
+containing the pinned `iroha_data_model`, `toml`, `num_bigint` and `k256`
+archives. The `k256` archive supplies the atomic load routine.
+The queue implementation comes from the arm64 macOS standard library.
 
 ```sh
+export FASTPQ_DISPATCH_STDLIB="$(rustc +1.99.1 --print target-libdir)"
 python3.12 -B scripts/formal/fastpq_dispatch_native.py --check --rlib "$FASTPQ_DISPATCH_RLIB"
 python3.12 -B scripts/formal/fastpq_dispatch_caller.py --check --rlib "$FASTPQ_DISPATCH_RLIB"
+python3.12 -B scripts/formal/fastpq_dispatch_provider.py --check --deps "$FASTPQ_DISPATCH_PROVIDER_DEPS"
+python3.12 -B scripts/formal/fastpq_dispatch_digest.py --check \
+  --rlib "$FASTPQ_DISPATCH_RLIB" --deps "$FASTPQ_DISPATCH_PROVIDER_DEPS"
+python3.12 -B scripts/formal/fastpq_dispatch_memo.py --check \
+  --rlib "$FASTPQ_DISPATCH_RLIB" --deps "$FASTPQ_DISPATCH_PROVIDER_DEPS"
+python3.12 -B scripts/formal/fastpq_dispatch_expect.py --check \
+  --rlib "$FASTPQ_DISPATCH_RLIB" --deps "$FASTPQ_DISPATCH_PROVIDER_DEPS"
+python3.12 -B scripts/formal/fastpq_dispatch_writer.py --check --deps "$FASTPQ_DISPATCH_PROVIDER_DEPS"
+python3.12 -B scripts/formal/fastpq_dispatch_atomic.py --check --stdlib "$FASTPQ_DISPATCH_STDLIB"
 python3.12 -B scripts/formal/fastpq_dispatch_unwind.py --check --rlib "$FASTPQ_DISPATCH_RLIB"
 python3.12 -B scripts/formal/fastpq_dispatch_iterator.py --check \
   --rlib "$FASTPQ_DISPATCH_ITERATOR_RLIB" --core-rlib "$FASTPQ_DISPATCH_RLIB"
+bash scripts/formal/fastpq_dispatch_identity.sh
 ```
+
+The last command checks five direct library digests before compiling
+[the Rust tests](tools/FastpqDispatchIdentityTests.rs). It needs the full
+dependency directory from the pinned build and Rust 1.99.1. The 12 tests
+decode the 607-byte transfer, check the signature on both candidate
+messages and run concurrent identity reads. For each of the three
+option types, they check the payload offset, both absence cases and
+one mismatch at each byte position. The tests use a borrow of a live
+payload. The tag reads are checked against the object code in Lean.
+With Norito's encoding budget set to zero, the tests distinguish a
+prepared value from an installed one and check that a failed lookup
+leaves the cell retryable. They race installers against direct readers,
+check that changing the authority invalidates the identity and confirm
+that even a populated cache cannot supply the signature message.
 
 [PlanPayment.principal](tools/FastpqPlanPayment.lean) derives those
 replay and lookup facts for a successfully materialized transfer. The

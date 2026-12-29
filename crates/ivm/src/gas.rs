@@ -875,18 +875,87 @@ pub fn schedule_hash() -> Hash {
 }
 /// Resolve metering independently of admission. The candidate is never a
 /// fallback for a missing or unknown policy. Its registry is built from the
-/// very same records used to quote calls in the VM.
+/// very same records used to quote calls in the VM. Its identity also
+/// binds the prepared pricing inputs, measured JSON rates and layout limits.
+/// This does not enable a profile or establish a bound for a particular call.
 #[must_use]
 pub fn schedule_hash_for_policy(policy: crate::SyscallPolicy) -> Option<Hash> {
     match policy {
         crate::SyscallPolicy::AbiV1
         | crate::SyscallPolicy::AbiV1GenericCarrier
         | crate::SyscallPolicy::AbiV1RuntimeLifecycle => Some(schedule_hash()),
-        crate::SyscallPolicy::AbiV1Oracle => Some(Hash::new(encode_gas_schedule_descriptor(
-            &oracle_gas_schedule_descriptor()?,
-        ))),
+        crate::SyscallPolicy::AbiV1AxtPair => {
+            // Bind the new byte-linear call without changing any predecessor schedule.
+            let mut descriptor = canonical_gas_schedule_descriptor();
+            // Prepared Blob roots pay the complete record and copy charges.
+            // Entry checks the freshly installed pointer without a second payload hash.
+            descriptor.parameters.push(GasParameter {
+                name: "axt_pair_prepared_single_blob_root_pointer_v1",
+                value: crate::call_gas::pointer(0).ok()?,
+            });
+            let number = crate::syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR;
+            let spec = crate::host::host_syscall_metering_spec(policy, number)?;
+            let index = descriptor
+                .syscalls
+                .binary_search_by_key(&number, |item| item.number)
+                .err()?;
+            descriptor.syscalls.insert(index, metering_record(&spec));
+            Some(Hash::new(encode_gas_schedule_descriptor(&descriptor)))
+        }
+        crate::SyscallPolicy::AbiV1Oracle => {
+            Some(oracle_schedule_hash(&oracle_gas_schedule_descriptor()?))
+        }
     }
 }
+
+// Independent execution rates and resource limits outside the common
+// descriptor and prepared-call inputs. This order is part of the policy.
+const ORACLE_EXTRA_INPUTS: [(&str, u64); 7] = [
+    ("json_build_base", crate::json::JSON_BUILD_GAS_BASE),
+    (
+        "json_typed_getter_base",
+        crate::json::JSON_TYPED_GETTER_GAS_BASE,
+    ),
+    (
+        "max_json_construction_nodes",
+        ivm_abi::json::MAX_JSON_CONSTRUCTION_NODES_V1 as u64,
+    ),
+    (
+        "max_json_construction_schema_bytes",
+        ivm_abi::json::MAX_JSON_CONSTRUCTION_SCHEMA_BYTES_V1 as u64,
+    ),
+    (
+        "max_json_literal_items",
+        ivm_abi::json::MAX_JSON_LITERAL_ITEMS_V1 as u64,
+    ),
+    ("oracle_reading_words", crate::oracle::ORACLE_READING_WORDS),
+    (
+        "host_tlv_envelope_overhead",
+        crate::host::TLV_ENVELOPE_OVERHEAD as u64,
+    ),
+];
+
+fn oracle_metering_hash(tariff: Hash, prices: Hash, extras: &[(&str, u64)]) -> Hash {
+    let mut bytes = Vec::new();
+    for (name, value) in extras {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    Hash::new_from_chunks(&[
+        b"iroha.ivm.oracle-metering.v1\0",
+        tariff.as_ref(),
+        prices.as_ref(),
+        &bytes,
+    ])
+}
+
+fn oracle_schedule_hash(descriptor: &GasScheduleDescriptor) -> Hash {
+    let tariff = Hash::new(encode_gas_schedule_descriptor(descriptor));
+    // The prepared digest is rooted in schedule_hash(), never in this policy.
+    oracle_metering_hash(tariff, prepared::hash(), &ORACLE_EXTRA_INPUTS)
+}
+
 fn oracle_gas_schedule_descriptor() -> Option<GasScheduleDescriptor> {
     let policy = crate::SyscallPolicy::AbiV1Oracle;
     let calls = crate::syscalls::syscalls_for_policy(policy);
@@ -926,6 +995,64 @@ mod tests {
         Hash::new(encode_gas_schedule_descriptor(descriptor))
     }
     #[test]
+    fn oracle_schedule_binds_prepared_and_measured_inputs() {
+        // Independently reconstruct the policy preimage from the published
+        // tariff, prepared-call report and measured JSON pricing functions.
+        let tariff = descriptor_hash(&oracle_gas_schedule_descriptor().unwrap());
+        assert_eq!(
+            tariff.to_string(),
+            "95dee206725e5e1e5edfaa701ce95fabea87877a9ab1f50b0a8fca99e26f3a37"
+        );
+        let mut bytes = b"iroha.ivm.oracle-metering.v1\0".to_vec();
+        bytes.extend_from_slice(tariff.as_ref());
+        bytes.extend_from_slice(prepared::hash().as_ref());
+        for (key, value) in [
+            (
+                "json_build_base",
+                crate::json::build_json_gas(0, 0, 0, 0, 0),
+            ),
+            (
+                "json_typed_getter_base",
+                crate::json::typed_getter_gas(0, 0),
+            ),
+            ("max_json_construction_nodes", 256),
+            ("max_json_construction_schema_bytes", 65_536),
+            ("max_json_literal_items", 64),
+            ("oracle_reading_words", 7),
+            (
+                "host_tlv_envelope_overhead",
+                7 + iroha_crypto::Hash::LENGTH as u64,
+            ),
+        ] {
+            bytes.extend_from_slice(key.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(
+            schedule_hash_for_policy(crate::SyscallPolicy::AbiV1Oracle),
+            Some(Hash::new(bytes))
+        );
+    }
+    #[test]
+    fn oracle_schedule_binds_each_extra_price_and_limit() {
+        let tariff = descriptor_hash(&oracle_gas_schedule_descriptor().unwrap());
+        let prepared_prices = prepared::hash();
+        let expected = schedule_hash_for_policy(crate::SyscallPolicy::AbiV1Oracle).unwrap();
+        let bind = |extra: &[(&str, u64)]| oracle_metering_hash(tariff, prepared_prices, extra);
+        assert_eq!(bind(&ORACLE_EXTRA_INPUTS), expected);
+        for (index, &(key, _)) in ORACLE_EXTRA_INPUTS.iter().enumerate() {
+            let mut changed = ORACLE_EXTRA_INPUTS;
+            changed[index].1 ^= 1;
+            assert_ne!(bind(&changed), expected, "{key}");
+            changed[index] = ("renamed", ORACLE_EXTRA_INPUTS[index].1);
+            assert_ne!(bind(&changed), expected, "{key}");
+        }
+        let mut reordered = ORACLE_EXTRA_INPUTS;
+        reordered.swap(0, 1);
+        assert_ne!(bind(&reordered), expected);
+        assert_ne!(bind(&[]), expected);
+    }
+    #[test]
     fn oracle_schedule_rejects_registry_without_native_prices() {
         let policy = crate::SyscallPolicy::AbiV1Oracle;
         let mut unpriced = canonical_gas_schedule_descriptor();
@@ -937,7 +1064,7 @@ mod tests {
             .collect();
         assert_ne!(
             schedule_hash_for_policy(policy).unwrap(),
-            descriptor_hash(&unpriced),
+            oracle_schedule_hash(&unpriced),
             "Oracle must authenticate more than the register of metering formulas"
         );
     }
@@ -945,14 +1072,14 @@ mod tests {
     fn oracle_schedule_binds_all_native_rates_and_quote_fields() {
         let descriptor = oracle_gas_schedule_descriptor().unwrap();
         let expected = schedule_hash_for_policy(crate::SyscallPolicy::AbiV1Oracle).unwrap();
-        assert_eq!(descriptor_hash(&descriptor), expected);
+        assert_eq!(oracle_schedule_hash(&descriptor), expected);
         assert!(descriptor.parameters.iter().any(|parameter| {
             parameter.name == "oracle_vrf_epoch_seed_present" && parameter.value == 56
         }));
         let check = |mutate: &dyn Fn(&mut GasScheduleDescriptor)| {
             let mut altered = descriptor.clone();
             mutate(&mut altered);
-            assert_ne!(descriptor_hash(&altered), expected);
+            assert_ne!(oracle_schedule_hash(&altered), expected);
         };
         for i in canonical_gas_parameters().len()..descriptor.parameters.len() {
             check(&|d| d.parameters[i].value ^= 1);

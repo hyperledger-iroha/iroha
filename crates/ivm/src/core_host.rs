@@ -2064,7 +2064,8 @@ impl IVMHost for CoreHost {
             syscalls::SYSCALL_AXT_BEGIN => self.handle_axt_begin(vm),
             syscalls::SYSCALL_AXT_TOUCH => self.handle_axt_touch(vm),
             syscalls::SYSCALL_VERIFY_DS_PROOF => self.handle_axt_verify_ds_proof(vm),
-            syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND => {
+            syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND
+            | syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR => {
                 Err(VMError::Trap(VmTrap::PermissionDenied))
             }
             syscalls::SYSCALL_AXT_COMMIT => self.handle_axt_commit(vm),
@@ -3685,6 +3686,48 @@ mod tests {
                 ),
                 "{label} pointer types must fail closed before gas debit"
             );
+        }
+    }
+    #[test]
+    fn oracle_schedule_json_reservation_and_debit_include_the_prepared_option_size() {
+        let slack = crate::gas::prepared::JSON_RESULT_SLACK;
+        let layout = crate::sum::SumLayoutV1::option(1).unwrap();
+        assert_eq!(layout.allocation_bytes().unwrap(), slack as u64);
+        let object = Json::from(norito::json!({ "field": true }));
+        let json = norito::to_bytes(&object).unwrap();
+        for (field, present) in [("missing", false), ("field", true)] {
+            let mut vm = IVM::new(u64::MAX);
+            let key = norito::to_bytes(&field.parse::<Name>().unwrap()).unwrap();
+            let object_ptr = vm
+                .alloc_input_tlv(&make_pointer_tlv(PointerType::Json, &json))
+                .unwrap();
+            let key_ptr = vm
+                .alloc_input_tlv(&make_pointer_tlv(PointerType::Name, &key))
+                .unwrap();
+            vm.set_register(10, object_ptr);
+            vm.set_register(11, key_ptr);
+            let mut host = CoreHost::new();
+            let number = syscalls::SYSCALL_JSON_GET_JSON;
+            let inputs = json.len() + key.len();
+            let region = usize::try_from(Memory::HEAP_SIZE.max(Memory::INPUT_SIZE)).unwrap();
+            let max_output = region - crate::host::TLV_ENVELOPE_OVERHEAD;
+            let quote = host.prepare_syscall(number, vm.syscall_quote()).unwrap();
+            assert_eq!(quote, CoreHost::json_gas(inputs, max_output + slack));
+            let actual = host.syscall(number, &mut vm).unwrap();
+            let (some, words) = crate::sum::read_words(&vm, vm.register(10), layout).unwrap();
+            assert_eq!(some, present);
+            let payload = if some {
+                vm.validate_tlv(words[0]).unwrap().payload.len()
+            } else {
+                assert!(words.is_empty());
+                0
+            };
+            assert_eq!(
+                actual,
+                crate::json::typed_getter_gas(inputs, payload + slack)
+            );
+            assert_eq!(actual, CoreHost::json_gas(inputs, payload + slack));
+            assert!(actual <= quote);
         }
     }
     #[test]

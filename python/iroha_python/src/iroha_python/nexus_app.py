@@ -19,6 +19,8 @@ from .address import (
 )
 from .address import (
     is_asset_balance_scope as _is_asset_balance_scope,
+)
+from .address import (
     require_canonical_asset_definition_id as _strict_exact_asset_definition_id,
 )
 from .crypto import NetworkId, _require_network_id, hash_blake2b_32
@@ -1385,7 +1387,7 @@ class NexusAppClient:
                     "approval_account_mismatch",
                     f"{context} does not match the signable authority",
                 )
-        _require_account_signing_key(
+        signing_public_key = _require_account_signing_key(
             signable.authority,
             self.config.account_chain_discriminant,
             ("signable.signing_public_key", signable.signing_public_key),
@@ -1396,7 +1398,7 @@ class NexusAppClient:
         _require_account_algorithm(signable.signature_algorithm, expected)
         response = self.connect_transport.request_signature(session, signable, self.config)
         signature = _normalize_signature(response, expected)
-        _validate_signature_for_payload(signable.signing_public_key, signable.payload_bytes, signature)
+        _validate_signature_for_payload(signing_public_key, signable.payload_bytes, signature)
         return signature
 
     def finalize_and_submit(
@@ -1487,7 +1489,7 @@ class NexusAppClient:
         except (KeyboardInterrupt, CancelledError) as exc:
             # An interrupt can arrive after POST and before a receipt exists.
             # Preserve cancellation semantics and the identity needed to reconcile.
-            exc.signed_transaction_hash_hex = hash_hex
+            exc.__setattr__("signed_transaction_hash_hex", hash_hex)
             raise
 
     @staticmethod

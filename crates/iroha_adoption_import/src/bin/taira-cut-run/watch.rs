@@ -42,7 +42,7 @@ pub(super) fn log_into(run: &PrivateDirectory) -> Result<()> {
         }))
         .try_init()
         .map_err(|error| refused(&error))?;
-    eprintln!("The log of this run is {}.", run.path().join(LOG).display());
+    diagnostic!("The log of this run is {}.", run.path().join(LOG).display());
     Ok(())
 }
 

@@ -1,7 +1,8 @@
 # First-release IVM host profiles
 
 All installed profiles use [header 1.1](../ivm_header.md), the [same 58 opcodes](../../crates/ivm/docs/opcodes.md),
-32 registers, one 24-bit `SCALL` and one gas schedule. The caller supplies gas.
+32 registers and one 24-bit `SCALL`. Each profile binds its gas schedule.
+The caller supplies gas.
 Only ZK mode declares a nonzero trace length. The committed pipeline policy
 bounds that length. Host acceleration has no effect on the result or charge.
 
@@ -14,9 +15,9 @@ Recompile source and sign a new manifest when changing the ABI.
 ## Host selection
 
 The [profile registry](../../crates/ivm_abi/src/profile.rs) maps each named policy
-to its descriptor. Runtime lifecycle and generic carrier operations require
-the corresponding committed selection. The lifecycle host requires a deployable
-contract with a `CNTR` interface. The generic carrier host accepts only raw
+to its descriptor. Each host requires the corresponding committed selection.
+The lifecycle and AXT pair hosts require a deployable contract with a `CNTR`
+interface. The generic carrier host accepts only raw
 programs without `CNTR` or `DBG1`. Kotodama test harnesses use the ordinary
 host. A declared hash alone grants no permission.
 A nested call requires the same policy at both ends. A prepared cache entry for
@@ -53,6 +54,27 @@ remains necessary while a registered C10 contract or trigger can execute,
 including after closure. An unsupported node stops before publishing the
 block. This check leaves the governed outcome and the committed limits intact.
 
+## Paired AXT spending
+
+`iroha.ivm.axt_pair.v1` requires [separate activation after keyed AXT source
+receipts](../live_runtime_upgrades.md#51-complete-state-selected-by-history).
+Use `koto build --host-profile iroha.ivm.axt_pair.v1` or set Kotodama's
+`CompilerOptions.host_policy` to `SyscallPolicy::AbiV1AxtPair`
+for a contract that stages [two signed spends](../amx.md#remote-spend-availability)
+with one shared proof. The header, `CNTR` and manifest must all bind the
+pair profile's ABI hash.
+
+The [descriptor](../../crates/ivm_abi/src/syscalls/axt_pair.rs) adds one
+contract-only operation to the ordinary surface. `0xB6 AXT_STAGE_ANCHORED_PAIR`
+reads a single `Blob` in `r10`. Its [gas schedule](../../crates/ivm/src/gas.rs)
+charges the full argument record and materialization. For a prepared root with
+one `bytes` argument, the interpreter reuses the validation of the freshly
+installed Blob before any guest instruction runs. It charges the fixed pointer
+cost for checking ownership, address, length, privacy and ABI policy. Captured
+tables, nested calls and results still pay for full validation. Staging checks
+the Blob again and charges 16 plus one per pair payload byte. Output reservations
+cover both expanded spends. Existing profiles reject `0xB6`.
+
 ## Oracle candidate gas
 
 The ABI V1 Oracle candidate remains unavailable for selection. Its separate
@@ -64,6 +86,29 @@ a little-endian u64 and one document flag byte. Flag 0 ends the row. Flag 1
 adds the argument register and gas per payload byte as two little-endian
 u64s. A missing or extraneous native price prevents schedule construction.
 Installed schedules retain their published encodings.
+
+The candidate hashes the following bytes in order using Iroha `Hash::new`.
+
+1. The ASCII domain `iroha.ivm.oracle-metering.v1` followed by one zero byte.
+2. The 32-byte hash of the extended tariff descriptor above.
+3. The 32-byte [prepared pricing hash](../../crates/ivm/src/gas/prepared.rs)
+   rooted in the installed schedule. It commits the argument decoder, value
+   utilities, numeric widths and the other named prepared-call inputs.
+4. The extra [policy inputs](../../crates/ivm/src/gas.rs) in declaration
+   order. Encode each ASCII name, one zero byte and a little-endian u64.
+   The JSON construction and typed getter bases determine measured charges.
+   The host TLV envelope size enters the pointer and input publication
+   quotes. The JSON node, schema and literal limits and the Oracle reading
+   word count are additional admission and memory bounds.
+
+The getter tests compare the quoted and measured Option allowance with
+the prepared pricing input and the ABI layout. Utility tests check the
+private schema limit and output envelope against the prepared bounds.
+State-dependent pricing still requires the committed policy snapshot,
+including confidential rates and public input descriptors.
+
+This identity does not establish a per-call bound. The compiler's gas
+analysis supports non-ZK C10 ABI V1 and C10 runtime lifecycle images.
 
 The VM debits the reservation before dispatch. A flat-price document adds
 64 gas per payload byte to the reservation and refunds all of it on success.

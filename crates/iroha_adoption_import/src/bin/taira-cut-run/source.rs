@@ -42,7 +42,11 @@ use iroha_data_model::sumeragi_finality::{
     taira_history::{TairaOriginV1, TairaSourceAnchorV1},
 };
 use iroha_fs::PrivateDirectory;
-use std::{io::ErrorKind, path::PathBuf, sync::Arc};
+use std::{
+    io::{ErrorKind, Write as _},
+    path::PathBuf,
+    sync::Arc,
+};
 
 /// Folder of the original proofs below ARCHIVE.
 pub(super) const HISTORY: &str = "taira-history";
@@ -320,13 +324,14 @@ pub(super) fn node_directory(node: &Path, archive: &Path) -> Result<()> {
                 .into(),
         );
     }
-    eprintln!(
+    writeln!(
+        std::io::stderr().lock(),
         "\nNODE_DIRECTORY {}\n\
          COMPARE: this must be the WorkingDirectory of this seat's service. The program cannot \
          check it. With the folder of another seat every step passes, and this seat does not \
          start.\n",
         node.display()
-    );
+    )?;
     Ok(())
 }
 

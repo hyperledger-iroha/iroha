@@ -79,6 +79,15 @@ This crate hosts cross-component tests for Iroha.
   process exits separately for the commit, restart, leader replacement and
   delayed observer tests. The final list of passed tests cannot supply a
   missing observation.
+  Run the paid escrow case with
+  `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api threshold_escrow::settlement::paid_progress_and_escrow_settle_on_four_validators -- --exact --show-output --test-threads=1`.
+  It uses two fresh four-validator networks because the sample closes permanently.
+  Each restarts all validators with funds in escrow and again after a charged
+  duplicate close. One releases ten units to the recipient. The other returns
+  three units to the payer through `refund`. Each checks all nine escrow fields,
+  principal balances and exact charges, then replays all four stores from
+  signed genesis. A missing network fails the case. Use the full qualification
+  runner for the deploy binaries, proof binding and transcript checks.
   The Kotodama/IVM V1 release gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test core_api contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart -- --exact --nocapture --test-threads=1`.
   It authenticates the signed NPoS/mandatory-DA genesis contract, requires
@@ -199,8 +208,9 @@ dependencies. The job limit applies to Cargo. The scenarios still run one at a t
 The runner also requires
 `child_runtime_admin::four_validators_activate_amx_and_axt_source_receipts_then_restart`.
 Four validators preserve a paid child's certified prefix while its administrators
-approve the keyed kernel, the commitment cutover, AXT receipts and native AMX
-capture in four separate actions. The test verifies each activated selection,
+approve the keyed kernel, the commitment cutover, AXT receipts, native AMX
+capture and the paired AXT contract host in five separate actions. The test
+verifies each activated selection, the host ABI and metering schedule,
 a paid transfer and its finalized transcript, then rechecks the history and
 approvals after one validator restarts. Core's `axt_governed_` tests exercise
 the other service order, proof verification, atomic redemption and replay refusal.

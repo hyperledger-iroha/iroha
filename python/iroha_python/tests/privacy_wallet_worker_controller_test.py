@@ -726,7 +726,7 @@ def vault_status():
     keys = ("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
             "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
     wallets = []
-    for role, key in zip(("bank_a", "psp"), keys):
+    for role, key in zip(("bank_a", "psp"), keys, strict=True):
         address = AccountAddress.from_account(public_key=bytes.fromhex(key), algorithm="ed25519")
         wallets.append({"wallet_id": role, "role": role, "purpose": "transaction_signing",
                         "account_id": address.to_i105(369)})
@@ -838,8 +838,9 @@ ORCHARD_WIRE = b"\xab\xcd\x00\xef"
 @pytest.fixture
 def orchard_builder(monkeypatch):
     """Stand in for the separate native builder, never the authenticated worker exchange."""
-    import iroha_python
     from unittest.mock import Mock
+
+    import iroha_python
 
     instruction = Mock()
     instruction.to_norito_bytes.return_value = ORCHARD_WIRE
@@ -934,8 +935,9 @@ def setup_request(**changes):
 @pytest.fixture
 def setup_builder(monkeypatch):
     """Leave controller framing and authentication intact, replacing only the native constructor."""
-    import iroha_python
     from unittest.mock import Mock
+
+    import iroha_python
 
     builder = Mock()
     builder.return_value.to_norito_bytes.return_value = SETUP_WIRE

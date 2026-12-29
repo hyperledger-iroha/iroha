@@ -85,10 +85,8 @@ pub(super) fn listed(
     let mut world = parts(&text).unwrap();
     let settled = stakes::settle(&mut state, &mut world, HEIGHT).unwrap();
     module(&reconstruct::archived::Old {
-        state: &state,
         addresses,
         world: &world,
-        height: HEIGHT,
         settled: &settled,
     })
     .unwrap()

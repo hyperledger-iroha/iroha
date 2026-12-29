@@ -21,6 +21,7 @@ use iroha_model_base::{
 use iroha_primitives::addr::SocketAddr;
 use norito::codec::Encode as _;
 use sha2::{Digest as _, Sha256};
+use std::fmt::Write as _;
 use tempfile::TempDir;
 
 /// The chain discriminant of the original network.
@@ -471,14 +472,11 @@ fn accounts_of_the_seats() -> Vec<[String; 2]> {
 
 /// What `sha256sum` says of the list that `sha256sum` writes for the manifests of a folder.
 fn digest_of(folder: &Path) -> String {
-    let list: String = accounts::manifests(folder)
-        .unwrap()
-        .iter()
-        .map(|(name, text)| {
-            let digest = Sha256::digest(text.as_ref().unwrap());
-            format!("{}  {name}\n", hex::encode(digest))
-        })
-        .collect();
+    let mut list = String::new();
+    for (name, text) in accounts::manifests(folder).unwrap() {
+        let digest = Sha256::digest(text.unwrap());
+        writeln!(list, "{}  {name}", hex::encode(digest)).unwrap();
+    }
     hex::encode(Sha256::digest(list))
 }
 
@@ -1051,7 +1049,7 @@ fn no_key_file_is_opened() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&file, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
         }
         let inline = format!("{setting} = \"{}\"", seat.keys[index].1);
         assert!(text.contains(&inline));

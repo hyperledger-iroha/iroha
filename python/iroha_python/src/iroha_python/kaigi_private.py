@@ -282,12 +282,15 @@ class KaigiCallStateV1:
                 _account_id(host, "host_account_id")[1] != _account_id(host_id, "host_id")[1]
             ):
                 raise ValueError("host_id differs from the certified host")
+            sequence = participation.get("sequence")
+            if sequence is None:
+                raise TypeError("KaigiCallStateV1.participation_sequence must be an unsigned 64-bit integer")
             return cls(
                 network_id=network_id,
                 call_id=KaigiIdV1.parse(participation["call_id"]),
                 host_id=host,
                 subject_id=participation["original_account_id"],
-                participation_sequence=participation.get("sequence"),
+                participation_sequence=sequence,
                 authorization_root=_hex_32(participation["roster_root_hex"], "roster_root_hex"),
                 segment_index=participation["segments_recorded"],
                 active_commitment=(
