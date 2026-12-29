@@ -8,9 +8,10 @@ use super::{
 };
 use crate::migration::producer::native::inventory::{self, fixture::pair};
 use iroha_adoption_import::{PredecessorDerivation, retired_literal, taira_cut::ADDRESS_PREFIX};
-use iroha_crypto::Hash;
+use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
-    account::protocol_domains::CONTRACT_SUBJECT, smart_contract::ContractAddress,
+    account::{AccountId, protocol_domains::CONTRACT_SUBJECT},
+    smart_contract::{ContractAddress, ContractLifecycleControlV1},
 };
 use std::{fs, path::Path};
 
@@ -171,15 +172,31 @@ pub(in super::super) fn example(who: &str) -> [List; 2] {
 /// stranger left an upload. Each contract has its number of rows after A. If the flag is set, A
 /// changed its first row.
 pub(in super::super) fn unread(contracts: &[(ContractAddress, usize, bool)]) -> List {
+    // The importer derives each subject from the binding and checks that both the
+    // subject and its owner are accounts of the old State. Seat one owns these contracts.
+    let owner = address(1);
+    let key = KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519);
+    let id = AccountId::new(key.public_key().clone());
+    let control = ContractLifecycleControlV1::direct(id.clone());
+    let lifecycle = json::to_json(&control)
+        .unwrap()
+        .replace(&id.to_string(), &owner);
+    let source = state(&[("contract_code_uploads", r#""x|0":{}"#)]);
+    let original = parts(&source).unwrap();
+    let world = parts(&original["world"]).unwrap();
+    let table = parts(&world["accounts"]).unwrap();
+    let mut blocks: Value = json::from_str(&table["blocks"]).unwrap();
+    let accounts = blocks.as_object_mut().unwrap();
+    let details = accounts[&owner].clone();
     let mut bound = BTreeSet::new();
     let [mut present, mut before] = [BTreeSet::new(), BTreeSet::new()];
     for (address, count, changed) in contracts {
         let subject = PredecessorDerivation::ContractSubject(address.clone());
-        let subject = retired_literal(&subject.retired_id(CONTRACT_SUBJECT), ADDRESS_PREFIX);
+        let subject =
+            retired_literal(&subject.retired_id(CONTRACT_SUBJECT), ADDRESS_PREFIX).unwrap();
+        assert!(accounts.insert(subject.clone(), details.clone()).is_none());
         bound.insert(format!(
-            r#""{address}":{{"subject":"{}","lifecycle":{{"owner":{{"value":"{}"}}}}}}"#,
-            subject.unwrap(),
-            self::address(5)
+            r#""{address}":{{"subject":"{subject}","lifecycle":{lifecycle}}}"#
         ));
         let path = format!("sc/{}", hex::encode(Hash::new(address.as_str()).as_ref()));
         present.extend((0..*count).map(|note| format!(r#""{path}/Note{note}":[1,2,3]"#)));
@@ -187,10 +204,8 @@ pub(in super::super) fn unread(contracts: &[(ContractAddress, usize, bool)]) -> 
     }
     let [bound, present, before] =
         [bound, present, before].map(|rows| rows.into_iter().collect::<Vec<_>>().join(","));
-    let source = state(&[
-        ("contract_code_uploads", r#""x|0":{}"#),
-        ("contract_subject_bindings", &bound),
-    ]);
+    let source = once(&source, &table["blocks"], &json::to_json(&blocks).unwrap());
+    let source = with_table(&source, "contract_subject_bindings", "", &bound);
     let source = with_table(&source, "smart_contract_state", &before, &present);
     rows(&source, HEIGHT).unwrap().list
 }

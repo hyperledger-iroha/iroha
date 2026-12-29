@@ -516,9 +516,9 @@ fn claim(ledger: &Ledger, kind: &str) -> (String, Value) {
         uaid: UniversalAccountId::from_hash(hash),
         account_id: ledger.id("alice"),
         verified_at_ms: 1,
-        expires_at_ms: None,
+        expires_at_ms: Some(60_001),
     };
-    (opaque_id.to_string(), encode(&row))
+    (plain(opaque_id.as_hash()), encode(&row))
 }
 
 /// A game in its original form: this release never reads one.
@@ -1202,8 +1202,8 @@ fn restricted(accounts: &[&str]) -> Value {
 /// Both releases read this map at every movement of the asset, with accounts as its keys.
 #[test]
 fn a_usage_policy_binds_the_same_accounts_under_their_new_ids() {
-    let ledger = Ledger::new();
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let ledger = Ledger::new();
     let new = |old: &str| ledger.addresses.get(old).cloned();
     let (alice, custody) = (ledger.old("alice"), ledger.old("custody"));
     let mut row = restricted(&[alice, custody]);

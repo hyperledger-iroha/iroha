@@ -461,23 +461,30 @@ fn assemble(
     let mut state = reconstruct::parts(input).map_err(refused)?;
     let source_world = state.remove("world").ok_or("the snapshot has no World")?;
     let mut world = reconstruct::parts(&source_world).map_err(refused)?;
-    // This is only a warning. It comes first, so that it also reaches the operator if a later
-    // step refuses. The refusal stands in the preparation and in the trial of the cut.
-    let watched = reconstruct::source_accounts(&world).map_err(|code| {
-        // One such account stops every conversion, and anybody can register it.
-        let accounts = reconstruct::too_large(&world);
-        if accounts.is_empty() {
-            refused(code)
-        } else {
-            format!("{}: {}", refused(code), accounts.join("; "))
+    // Check the cut first. Still report any triggers to the operator on a refused cut,
+    // but do not let a malformed account or trigger table mask the original refusal.
+    let offline = refuse_cut(&world, accepted);
+    let report = reconstruct::source_accounts(&world)
+        .map_err(|code| {
+            // One such account stops every conversion, and anybody can register it.
+            let accounts = reconstruct::too_large(&world);
+            if accounts.is_empty() {
+                refused(code)
+            } else {
+                format!("{}: {}", refused(code), accounts.join("; "))
+            }
+        })
+        .and_then(|watched| {
+            triggers::report::lines(&state, &world, &watched.addresses)
+                .map_err(|refusal| format!("source_state_refused={refusal}"))
+        });
+    if let Ok(lines) = &report {
+        for line in lines {
+            eprintln!("{line}");
         }
-    })?;
-    for line in triggers::report::lines(&state, &world, &watched.addresses)
-        .map_err(|refusal| format!("source_state_refused={refusal}"))?
-    {
-        eprintln!("{line}");
     }
-    let offline = refuse_cut(&world, accepted)?;
+    let offline = offline?;
+    report?;
     // From here on `state` and `world` are the settled State. `input` stays the original text.
     let returned = stakes::settle(&mut state, &mut world, seat.height)
         .map_err(|refusal| format!("stakes_refused={refusal}"))?;
