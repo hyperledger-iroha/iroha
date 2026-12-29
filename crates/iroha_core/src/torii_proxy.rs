@@ -115,7 +115,10 @@ pub struct QueuePlanAdmissionRegistryKeyV1 {
     pub entrypoint_hash: HashOf<TransactionEntrypoint>,
 }
 /// Immutable value claimed by a QueuePlan global-admission registry key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::torii_proxy::QueuePlanAdmissionRegistryValueV1")]
 pub struct QueuePlanAdmissionRegistryValueV1 {
     /// Registry-value layout version.
     pub version: u16,
@@ -128,7 +131,8 @@ pub struct QueuePlanAdmissionRegistryValueV1 {
 /// journal digest covers the exact transaction wire, routing plan, context, canonical ingress
 /// timestamp, network digest, and deterministic request identity. Authorities never substitute a
 /// locally sampled timestamp or independently reconstructed claim.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::torii_proxy::QueuePlanAdmissionBindingV1")]
 pub struct QueuePlanAdmissionBindingV1 {
     /// Binding layout version.
     pub version: u16,
@@ -436,7 +440,8 @@ pub struct QueuePlanAdmissionAttestationV1 {
     pub signature: Signature,
 }
 /// Coordinator-authority evidence that one exact QueuePlan journal claim is durably replicated.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::torii_proxy::QueuePlanAdmissionCertificateV1")]
 pub struct QueuePlanAdmissionCertificateV1 {
     /// Certificate layout version.
     pub version: u16,
@@ -480,7 +485,8 @@ pub struct ValidatedQueuePlanAdmissionCertificateV1 {
     /// Number of distinct attestations required for durable availability.
     pub durability_threshold: usize,
 }
-#[derive(Encode)]
+#[derive(Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::torii_proxy::QueuePlanAdmissionAttestationPayloadV1")]
 struct QueuePlanAdmissionAttestationPayloadV1 {
     version: u16,
     binding_hash: Hash,
@@ -1337,7 +1343,8 @@ pub enum ToriiProxyRequestKindV1 {
     HostedHttp(ToriiHostedHttpProxyRequestV1),
 }
 /// First-release P2P Torii proxy request sent from ingress to an authoritative peer.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::torii_proxy::ToriiProxyRequestV1")]
 pub struct ToriiProxyRequestV1 {
     /// Version of the proxy request envelope.
     pub schema_version: u16,
@@ -1388,6 +1395,161 @@ pub struct ToriiProxyResponseV1 {
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn declared_frame_identities_are_explicit_and_distinct() {
+        fn check<T: norito::NoritoSchema>(name: &str, hash: [u8; 16]) {
+            assert_eq!(T::nominal_name(), name);
+            assert_eq!(T::frame_name(), name);
+            assert_eq!(norito::schema::identity::frame_hash::<T>(), hash);
+        }
+        check::<QueuePlanAdmissionCertificateV1>(
+            "iroha_core::torii_proxy::QueuePlanAdmissionCertificateV1",
+            [
+                0xda, 0x9f, 0x30, 0x9b, 0x01, 0x8b, 0x3c, 0x47, 0x67, 0x09, 0x44, 0x15, 0x6a, 0x82,
+                0xcb, 0xf9,
+            ],
+        );
+        check::<QueuePlanAdmissionRegistryValueV1>(
+            "iroha_core::torii_proxy::QueuePlanAdmissionRegistryValueV1",
+            [
+                0x3d, 0x30, 0xea, 0xcd, 0x86, 0x67, 0x23, 0x60, 0x10, 0x8c, 0xbe, 0xe7, 0x52, 0x18,
+                0x96, 0x94,
+            ],
+        );
+        check::<QueuePlanAdmissionBindingV1>(
+            "iroha_core::torii_proxy::QueuePlanAdmissionBindingV1",
+            [
+                0xa5, 0x60, 0xb1, 0x44, 0xae, 0x84, 0xde, 0x9c, 0x6b, 0x7d, 0xf3, 0x55, 0xdf, 0x76,
+                0x5a, 0x71,
+            ],
+        );
+        check::<QueuePlanAdmissionAttestationPayloadV1>(
+            "iroha_core::torii_proxy::QueuePlanAdmissionAttestationPayloadV1",
+            [
+                0xc8, 0x04, 0x77, 0x85, 0x87, 0x88, 0xa0, 0x3c, 0x40, 0x3a, 0x07, 0xe5, 0xfe, 0xf2,
+                0xa7, 0x32,
+            ],
+        );
+        check::<ToriiProxyRequestV1>(
+            "iroha_core::torii_proxy::ToriiProxyRequestV1",
+            [
+                0xe0, 0x87, 0x5b, 0x00, 0x29, 0x79, 0x6c, 0x3a, 0x46, 0xf2, 0x02, 0x5e, 0x46, 0xd4,
+                0xc8, 0x16,
+            ],
+        );
+    }
+
+    fn schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = norito::encode_canonical(value).expect("canonical frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("canonical header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("typed canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("reencode frame"),
+            bytes
+        );
+        // Mutate only the schema field in the source-owned 40-byte V1 header.
+        let mut wrong_root = bytes.clone();
+        let other_root = norito::schema::identity::frame_hash::<u8>();
+        assert_ne!(header.schema, other_root);
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_eq!(
+            norito::encode_canonical(value).expect("ambient-independent frame"),
+            bytes
+        );
+        norito::decode_canonical::<T>(&bytes).expect("ambient-independent decode");
+        decoded
+    }
+
+    #[test]
+    fn admission_and_proxy_frames_bind_only_their_declared_roots() {
+        let (network_id, _, _, binding, validator) = single_route_admission_fixture();
+        assert_eq!(schema_frame_roundtrip(&binding), binding);
+        let binding_hash = binding.canonical_hash();
+        let signing_bytes =
+            queue_plan_admission_attestation_signing_bytes_v1(binding_hash, 0).unwrap();
+        let payload = QueuePlanAdmissionAttestationPayloadV1 {
+            version: QUEUE_PLAN_ADMISSION_ATTESTATION_VERSION_V1,
+            binding_hash,
+            validator_index: 0,
+        };
+        let frame = norito::encode_canonical(&payload).unwrap();
+        assert_eq!(
+            norito::core::Header::read(frame.as_slice()).unwrap().schema,
+            norito::schema::identity::frame_hash::<QueuePlanAdmissionAttestationPayloadV1>()
+        );
+        assert_eq!(
+            &signing_bytes[..QUEUE_PLAN_ADMISSION_ATTESTATION_DOMAIN_V1.len()],
+            QUEUE_PLAN_ADMISSION_ATTESTATION_DOMAIN_V1
+        );
+        assert_eq!(
+            &signing_bytes[QUEUE_PLAN_ADMISSION_ATTESTATION_DOMAIN_V1.len()..],
+            frame.as_slice()
+        );
+        let certificate = QueuePlanAdmissionCertificateV1 {
+            version: QUEUE_PLAN_ADMISSION_CERTIFICATE_VERSION_V1,
+            binding,
+            attestations: vec![QueuePlanAdmissionAttestationV1 {
+                version: QUEUE_PLAN_ADMISSION_ATTESTATION_VERSION_V1,
+                validator_index: 0,
+                signature: Signature::try_new(validator.private_key(), &signing_bytes)
+                    .expect("valid fixture attestation"),
+            }],
+        };
+        assert_eq!(schema_frame_roundtrip(&certificate), certificate);
+        let canonical = norito::encode_canonical(&certificate).unwrap();
+        let validated =
+            decode_and_validate_queue_plan_admission_certificate_v1(&network_id, &canonical)
+                .expect("authenticated certificate boundary");
+        assert_eq!(
+            schema_frame_roundtrip(&validated.registry_value),
+            validated.registry_value
+        );
+        let mut wrong = canonical;
+        wrong[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<
+            QueuePlanAdmissionBindingV1,
+        >());
+        assert!(
+            decode_and_validate_queue_plan_admission_certificate_v1(&network_id, &wrong).is_err()
+        );
+        let request = ToriiProxyRequestV1 {
+            schema_version: TORII_PROXY_REQUEST_VERSION_V1,
+            request_id: Hash::new(b"frame proxy request"),
+            deadline_unix_ms: 1_900_000_000_000,
+            hop_count: 1,
+            max_hops: 3,
+            visited_peer_ids: Vec::new(),
+            request: ToriiProxyRequestKindV1::Read(ToriiReadProxyRequestV1 {
+                endpoint: ToriiReadEndpointV1::AccountsList,
+                route_scope: ToriiFanoutRouteScopeV1::AllDataspaces,
+                expected_route: ToriiRouteHintV1 {
+                    lane_id: LaneId::new(3),
+                    dataspace_id: DataSpaceId::new(9),
+                },
+                path_args: Vec::new(),
+                query_string: None,
+                body: Vec::new(),
+                response_format: ToriiProxyResponseFormatV1::Json,
+            }),
+        };
+        assert_eq!(schema_frame_roundtrip(&request), request);
+    }
+
     use super::*;
     use crate::queue::{RouteLeg, RouteLegRole, RoutingDecision, RoutingPlan};
     fn torii_proxy_test_network_id(seed: &[u8]) -> iroha_data_model::NetworkId {

@@ -70,7 +70,19 @@ const STATE_LIMITS: DecodeLimits = DecodeLimits::new(
     STATE_MAX_BYTES * 2,
     64,
 );
-#[derive(Clone, Copy, Debug, PartialEq, Eq, norito::NoritoSerialize, norito::NoritoDeserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    norito::NoritoSerialize,
+    norito::NoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::smartcontracts::isi::sorafs_reputation::ReputationJournalHeadStateV1"
+)]
 struct ReputationJournalHeadStateV1 {
     last_sequence: u64,
     last_target_block_height: u64,
@@ -2596,6 +2608,7 @@ impl ValidSingularQuery for FindSorafsReputationJournalEvents {
 }
 #[cfg(test)]
 mod tests {
+    include!("sorafs_reputation/schema_identity_tests.rs");
     use super::*;
     use crate::{
         kura::Kura,

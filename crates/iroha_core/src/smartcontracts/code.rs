@@ -39,7 +39,9 @@ use thiserror::Error;
     norito::derive::JsonDeserialize,
     norito::derive::NoritoSerialize,
     norito::derive::NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::smartcontracts::code::ContractSubjectBinding")]
 pub struct ContractSubjectBinding {
     /// Exact account authority used while this contract executes.
     pub(crate) subject: AccountId,
@@ -403,7 +405,17 @@ pub(crate) enum PendingContractLifecycle {
         code_hash: Hash,
     },
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, norito::codec::Decode, norito::codec::Encode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    norito::codec::Decode,
+    norito::codec::Encode,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::smartcontracts::code::ContractLifecycleRecordV1")]
 struct ContractLifecycleRecordV1 {
     domain: [u8; 4],
     pending: PendingContractLifecycle,
@@ -967,6 +979,98 @@ pub fn snapshot_bound_contract_records_by_subject(
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn declared_frame_identities_are_explicit_and_distinct() {
+        fn check<T: norito::NoritoSchema>(name: &str, hash: [u8; 16]) {
+            assert_eq!(T::nominal_name(), name);
+            assert_eq!(T::frame_name(), name);
+            assert_eq!(norito::schema::identity::frame_hash::<T>(), hash);
+        }
+        check::<ContractLifecycleRecordV1>(
+            "iroha_core::smartcontracts::code::ContractLifecycleRecordV1",
+            [
+                0xe0, 0x96, 0xbb, 0x4f, 0xcf, 0x04, 0x51, 0xdd, 0xc1, 0xaa, 0x74, 0x24, 0x4f, 0x96,
+                0x71, 0xb2,
+            ],
+        );
+        check::<ContractSubjectBinding>(
+            "iroha_core::smartcontracts::code::ContractSubjectBinding",
+            [
+                0xd7, 0x7f, 0xa9, 0x1c, 0x9b, 0xc0, 0x0b, 0xe2, 0xc0, 0x87, 0x63, 0x56, 0x9d, 0xd2,
+                0xeb, 0xdc,
+            ],
+        );
+    }
+
+    fn schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = norito::encode_canonical(value).expect("canonical frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("canonical header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("typed canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("reencode frame"),
+            bytes
+        );
+        // Mutate only the schema field in the source-owned 40-byte V1 header.
+        let mut wrong_root = bytes.clone();
+        let other_root = norito::schema::identity::frame_hash::<u8>();
+        assert_ne!(header.schema, other_root);
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_eq!(
+            norito::encode_canonical(value).expect("ambient-independent frame"),
+            bytes
+        );
+        norito::decode_canonical::<T>(&bytes).expect("ambient-independent decode");
+        decoded
+    }
+
+    #[test]
+    fn contract_subject_and_lifecycle_frames_bind_production_owners() {
+        let deployer = (*iroha_test_samples::ALICE_ID).clone();
+        let network = "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+            .parse()
+            .expect("canonical network identity");
+        let address = ContractAddress::derive(&network, &deployer, 0, DataSpaceId::UNIVERSAL)
+            .expect("derived address");
+        let binding = ContractSubjectBinding::new_direct(&address, deployer);
+        binding
+            .validate_for(&address)
+            .expect("direct lifecycle binding");
+        schema_frame_roundtrip(&binding)
+            .validate_for(&address)
+            .expect("restored subject binding");
+        let pending = PendingContractLifecycle::Hajimari {
+            transition_id: Hash::new(b"frame transition"),
+            code_hash: Hash::new(b"frame code"),
+        };
+        let bytes = pending.encode();
+        let record = norito::decode_from_bytes::<ContractLifecycleRecordV1>(&bytes)
+            .expect("production lifecycle frame");
+        assert_eq!(record.domain, CONTRACT_LIFECYCLE_RECORD_MAGIC);
+        assert_eq!(schema_frame_roundtrip(&record).pending, pending);
+        assert_eq!(PendingContractLifecycle::decode(&bytes).unwrap(), pending);
+        let mut substituted = bytes;
+        substituted[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<
+            ContractSubjectBinding,
+        >());
+        assert!(PendingContractLifecycle::decode(&substituted).is_err());
+    }
+
     use super::*;
     use crate::{
         kura::Kura,

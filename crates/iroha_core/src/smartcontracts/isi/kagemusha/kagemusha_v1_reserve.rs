@@ -244,7 +244,20 @@ impl KagemushaReservePoolKeyV1 {
 }
 
 /// Durable totals for one pooled Kagemusha reserve.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, JsonDeserialize, JsonSerialize)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    JsonDeserialize,
+    JsonSerialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::smartcontracts::isi::kagemusha::kagemusha_v1_reserve::KagemushaReservePoolV1"
+)]
 pub struct KagemushaReservePoolV1 {
     /// Reserve-state version.
     pub version: u16,
@@ -408,7 +421,20 @@ impl KagemushaTopUpIssuanceIntentV1 {
 /// the result. It cannot authenticate itself during snapshot hydration.
 /// This attachment model exercises finality binding in reserve unit tests.
 #[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, JsonDeserialize, JsonSerialize)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    JsonDeserialize,
+    JsonSerialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::smartcontracts::isi::kagemusha::kagemusha_v1_reserve::KagemushaMintFinalityAttachmentV1"
+)]
 pub struct KagemushaMintFinalityAttachmentV1 {
     /// Attachment layout version.
     pub version: u16,
@@ -595,8 +621,21 @@ impl KagemushaRedemptionRecordV1 {
 }
 
 /// Durable status record for either reserve operation kind.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, JsonDeserialize, JsonSerialize)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    JsonDeserialize,
+    JsonSerialize,
+    norito::NoritoSchema,
+)]
 #[norito(tag = "operation_kind", content = "record", deny_unknown_fields)]
+#[norito_schema(
+    name = "iroha_core::smartcontracts::isi::kagemusha::kagemusha_v1_reserve::KagemushaReserveOperationRecordV1"
+)]
 pub enum KagemushaReserveOperationRecordV1 {
     /// Applied top-up, optionally carrying its terminal mint result.
     TopUp(KagemushaTopUpRecordV1),
@@ -936,7 +975,10 @@ where
 /// in separately keyed `mv::Storage` maps. The exact-entry read sets and sealed
 /// plans above keep each operation O(log n); placing this aggregate in one
 /// clone-on-write `mv::Cell` would make each mutation O(total history).
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::smartcontracts::isi::kagemusha::kagemusha_v1_reserve::KagemushaReserveBookV1"
+)]
 pub struct KagemushaReserveBookV1 {
     version: u16,
     pools: BTreeMap<KagemushaReservePoolKeyV1, KagemushaReservePoolV1>,
@@ -3868,6 +3910,176 @@ mod tests {
         assert_eq!(
             plan.record().reserve_receipt.total_topups,
             plan.next_pool().total_topups
+        );
+    }
+
+    // Exercise the real canonical frame owner; successful decoding alone does not
+    // establish reserve accounting or authenticate an external finality anchor.
+    fn reserve_schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        assert_eq!(
+            <T as norito::schema::identity::NoritoSchema>::nominal_name(),
+            std::any::type_name::<T>()
+        );
+        let bytes = norito::encode_canonical(value).expect("canonical reserve frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("reserve frame header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("decode reserve frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("exact reserve reencoding"),
+            bytes
+        );
+        // The schema occupies bytes 6..22 of the source-owned V1 header.
+        let other_root = norito::schema::identity::frame_hash::<u64>();
+        assert_ne!(header.schema, other_root);
+        let mut wrong_root = bytes.clone();
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        decoded
+    }
+
+    #[test]
+    fn reserve_pool_frame_preserves_receipt_bound_totals() {
+        let mut book = KagemushaReserveBookV1::new();
+        commit_top_up(&mut book, &verified_top_up(1, 1, 100), 1);
+        let pool = book
+            .pool(network(), asset(), asset_incarnation(1))
+            .expect("pool lookup")
+            .expect("funded pool");
+        let decoded = reserve_schema_frame_roundtrip(pool);
+        assert_eq!(&decoded, pool);
+        decoded.validate().expect("decoded receipt-bound pool");
+        assert_eq!(decoded.available().expect("reserve balance"), 100);
+
+        let mut tampered = decoded;
+        tampered.total_topups += 1;
+        let bytes = norito::encode_canonical(&tampered).expect("encode inconsistent totals");
+        let decoded: KagemushaReservePoolV1 =
+            norito::decode_canonical(&bytes).expect("syntactically valid pool frame");
+        assert_eq!(
+            decoded.validate(),
+            Err(state_invariant("pool_head_or_totals_mismatch"))
+        );
+    }
+
+    #[test]
+    fn reserve_operation_frame_preserves_both_receipt_linked_variants() {
+        let mut book = KagemushaReserveBookV1::new();
+        let top_up = verified_top_up(1, 1, 100);
+        let redemption = verified_redemption(2, 2, 25);
+        commit_top_up(&mut book, &top_up, 1);
+        commit_redemption(&mut book, &redemption, 2);
+        for operation_id in [top_up.operation_id(), redemption.operation_id()] {
+            let record = book.operation(&operation_id).expect("committed operation");
+            let decoded = reserve_schema_frame_roundtrip(record);
+            assert_eq!(&decoded, record);
+            decoded.validate_basic().expect("receipt-linked operation");
+            assert_eq!(decoded.operation_id(), operation_id);
+
+            let mut tampered = decoded;
+            let expected = match &mut tampered {
+                KagemushaReserveOperationRecordV1::TopUp(record) => {
+                    record.amount += 1;
+                    "top_up_record_intent_or_receipt_mismatch"
+                }
+                KagemushaReserveOperationRecordV1::Redemption(record) => {
+                    record.amount += 1;
+                    "redemption_record_request_or_receipt_mismatch"
+                }
+            };
+            let bytes = norito::encode_canonical(&tampered).expect("encode changed amount");
+            let decoded: KagemushaReserveOperationRecordV1 =
+                norito::decode_canonical(&bytes).expect("syntactically valid operation frame");
+            assert_eq!(decoded.validate_basic(), Err(state_invariant(expected)));
+        }
+    }
+
+    #[test]
+    fn reserve_book_frame_preserves_history_and_reverse_indexes() {
+        let mut book = KagemushaReserveBookV1::new();
+        commit_top_up(&mut book, &verified_top_up(1, 1, 100), 1);
+        commit_redemption(&mut book, &verified_redemption(2, 2, 25), 2);
+        let decoded = reserve_schema_frame_roundtrip(&book);
+        assert_eq!(decoded, book);
+        decoded
+            .validate()
+            .expect("complete decoded reserve history");
+        assert_eq!(decoded.operation_count(), 2);
+        assert_eq!(
+            decoded
+                .available(network(), asset(), asset_incarnation(1))
+                .expect("reserve"),
+            75
+        );
+
+        let mut tampered = decoded;
+        tampered.issuance_operations.clear();
+        let bytes = norito::encode_canonical(&tampered).expect("encode missing reverse index");
+        let decoded: KagemushaReserveBookV1 =
+            norito::decode_canonical(&bytes).expect("syntactically valid book frame");
+        assert_eq!(
+            decoded.validate(),
+            Err(state_invariant("top_up_reverse_index_mismatch"))
+        );
+    }
+
+    #[test]
+    fn reserve_attachment_frame_does_not_authenticate_finality() {
+        let mut book = KagemushaReserveBookV1::new();
+        let top_up = verified_top_up(1, 1, 80);
+        commit_top_up(&mut book, &top_up, 1);
+        let finalization = verified_finalization(&book, &top_up, 4);
+        let anchor = finalization.trusted_anchor_identity();
+        let record = match book.operation(&top_up.operation_id()) {
+            Some(KagemushaReserveOperationRecordV1::TopUp(record)) => record,
+            _ => panic!("committed top-up"),
+        };
+        let attachment = match finalize_mint_credit_record(record, None, &finalization)
+            .expect("derive local finality attachment")
+        {
+            KagemushaMintFinalizationOutcomeV1::Finalized(attachment) => attachment,
+            _ => panic!("new local attachment"),
+        };
+        let decoded = reserve_schema_frame_roundtrip(&attachment);
+        assert_eq!(decoded, attachment);
+        assert_eq!(
+            validate_mint_finality_attachment_with_anchor(
+                record,
+                &decoded,
+                &|_: &KagemushaFinalityTrustAnchorV1| None,
+            ),
+            Err(KagemushaReserveErrorV1::FinalityAnchorUnavailable {
+                operation_id: top_up.operation_id(),
+            })
+        );
+        validate_mint_finality_attachment_with_anchor(
+            record,
+            &decoded,
+            &move |identity: &KagemushaFinalityTrustAnchorV1| {
+                (*identity == anchor).then_some(anchor)
+            },
+        )
+        .expect("external canonical anchor re-authenticates decoded finality");
+
+        let mut tampered = decoded;
+        tampered.result_wire_digest[0] ^= 1;
+        let bytes = norito::encode_canonical(&tampered).expect("encode corrupt result digest");
+        let decoded: KagemushaMintFinalityAttachmentV1 =
+            norito::decode_canonical(&bytes).expect("syntactically valid attachment frame");
+        assert_eq!(
+            validate_mint_finality_attachment(record, &decoded),
+            Err(KagemushaReserveErrorV1::MintFinalizationMismatch {
+                operation_id: top_up.operation_id(),
+            })
         );
     }
 }

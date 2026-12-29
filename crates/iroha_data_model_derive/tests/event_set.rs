@@ -28,14 +28,30 @@ fn event_set_preserves_captured_identity() {
         norito::schema::identity::frame_hash::<TestEventSet>(),
         captured
     );
+    let value = TestEventSet::Event1 | TestEventSet::AnyNestedEvent;
+    let frame = norito::encode_canonical(&value).expect("canonical generated event set");
+    let header = norito::core::Header::read(frame.as_slice()).expect("event set header");
     assert_eq!(
-        <TestEventSet as norito::NoritoSerialize>::schema_hash(),
-        captured
+        header.schema, captured,
+        "actual encoder uses captured identity"
     );
+    let decoded: TestEventSet = norito::decode_canonical(&frame).expect("typed event set frame");
+    assert_eq!(decoded, value);
+    let reencoded = norito::encode_canonical(&decoded).expect("reconstructed event set frame");
+    let decoded_header =
+        norito::core::Header::read(reencoded.as_slice()).expect("reconstructed header");
     assert_eq!(
-        <TestEventSet as norito::NoritoDeserialize>::schema_hash(),
-        captured
+        decoded_header.schema, captured,
+        "actual decoder uses captured identity"
     );
+    assert_eq!(reencoded, frame);
+    let mut foreign = frame;
+    foreign[6] ^= 1;
+    norito::core::from_bytes_view(&foreign).expect("otherwise valid foreign-schema frame");
+    assert!(matches!(
+        norito::decode_canonical::<TestEventSet>(&foreign),
+        Err(norito::Error::SchemaMismatch)
+    ));
 }
 fn array(strings: &[&str]) -> Value {
     json::array(strings.iter().copied()).expect("serialize string array")
@@ -59,16 +75,41 @@ fn production_event_sets_preserve_captured_frames() {
             + PartialEq,
     {
         let bytes = norito::to_bytes(value).expect("frame encoding");
+        let identity_hash = norito::schema::identity::frame_hash::<T>();
+        let header = norito::core::Header::read(bytes.as_slice()).expect("encoded header");
+        assert_eq!(header.schema, identity_hash, "actual encoder identity");
+        assert_eq!(
+            norito::encode_canonical(value).expect("canonical frame"),
+            bytes
+        );
         let decoded = norito::decode_from_bytes::<T>(&bytes).expect("frame decoding");
         assert_eq!(&decoded, value);
+        let canonical: T = norito::decode_canonical(&bytes).expect("canonical typed frame");
+        assert_eq!(&canonical, value);
+        let reencoded = norito::encode_canonical(&decoded).expect("reconstructed frame");
+        let decoded_header =
+            norito::core::Header::read(reencoded.as_slice()).expect("reconstructed header");
+        assert_eq!(
+            decoded_header.schema, identity_hash,
+            "actual decoder identity"
+        );
+        assert_eq!(reencoded, bytes);
+        let mut foreign = bytes.clone();
+        foreign[6] ^= 1;
+        norito::core::from_bytes_view(&foreign).expect("otherwise valid foreign-schema frame");
+        assert!(matches!(
+            norito::decode_canonical::<T>(&foreign),
+            Err(norito::Error::SchemaMismatch)
+        ));
         hex(&bytes)
     }
     let mut rows = Vec::new();
     macro_rules! record {
         ($ty:ty) => {{
+            let identity_hash = norito::schema::identity::frame_hash::<$ty>();
             assert_eq!(
-                norito::schema::identity::frame_hash::<$ty>(),
-                <$ty as norito::NoritoSerialize>::schema_hash(),
+                <$ty as norito::NoritoSchema>::frame_name(),
+                <$ty as norito::NoritoSchema>::nominal_name(),
             );
             let all_json = json::to_value(&<$ty>::all()).expect("all event names");
             let first_json =
@@ -86,20 +127,15 @@ fn production_event_sets_preserve_captured_frames() {
                     .expect("case object")
                 })
                 .collect();
+            // Historical capture labels share the single owner checked by actual frames.
             rows.push(
                 json::object([
                     (
                         "nominal",
                         Value::String(<$ty as norito::NoritoSchema>::nominal_name()),
                     ),
-                    (
-                        "serialize_hash",
-                        Value::String(hex(&<$ty as norito::NoritoSerialize>::schema_hash())),
-                    ),
-                    (
-                        "deserialize_hash",
-                        Value::String(hex(&<$ty as norito::NoritoDeserialize>::schema_hash())),
-                    ),
+                    ("serialize_hash", Value::String(hex(&identity_hash))),
+                    ("deserialize_hash", Value::String(hex(&identity_hash))),
                     ("cases", Value::Array(cases)),
                 ])
                 .expect("type object"),

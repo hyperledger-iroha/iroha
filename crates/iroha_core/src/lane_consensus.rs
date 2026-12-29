@@ -115,7 +115,8 @@ pub(crate) const MAX_LANE_NEW_VIEW_CERTIFICATES: usize = 256;
 /// advances the synthetic retransmission cursor. The producer signature also
 /// excludes only the advisory hint while separately binding the payload hash
 /// to the immutable certification proposal.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::lane_consensus::LaneExecutablePayloadV1")]
 pub struct LaneExecutablePayloadV1 {
     /// Artifact schema version. Only version two is accepted.
     pub version: u8,
@@ -147,7 +148,8 @@ pub struct LaneExecutablePayloadV1 {
     /// BLS-normal signature over the producer-bound payload preimage.
     pub producer_signature: Vec<u8>,
 }
-#[derive(Clone, Debug, Encode)]
+#[derive(Clone, Debug, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::lane_consensus::LaneExecutablePayloadPreimage")]
 struct LaneExecutablePayloadPreimage {
     purpose: String,
     version: u8,
@@ -173,7 +175,8 @@ struct LaneExecutablePayloadPreimage {
     routing_plans: Vec<RoutingPlan>,
     native_amx_receipts: Vec<Option<NativeAmxReceipt>>,
 }
-#[derive(Clone, Debug, Encode)]
+#[derive(Clone, Debug, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::lane_consensus::LaneExecutablePayloadSignaturePreimage")]
 struct LaneExecutablePayloadSignaturePreimage {
     purpose: String,
     version: u8,
@@ -187,7 +190,8 @@ struct LaneExecutablePayloadSignaturePreimage {
 }
 /// Authenticated request to advance one lane height to the next view while
 /// retaining the exact executable payload.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::lane_consensus::LaneBlockNewViewBodyV1")]
 pub struct LaneBlockNewViewBodyV1 {
     /// Certificate schema version. Only version one is accepted.
     pub version: u8,
@@ -254,7 +258,8 @@ pub struct LaneBlockNewViewVoteV1 {
 }
 /// Individual authoritative-lane-committee vote closing an incarnation at an
 /// exact globally merged frontier.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::lane_consensus::LaneDrainVoteV1")]
 pub struct LaneDrainVoteV1 {
     /// Common drain body signed by the committee member.
     pub body: LaneDrainCertificateBodyV1,
@@ -5661,6 +5666,230 @@ fn validate_lane_block_validator_set_fields(
 }
 #[cfg(test)]
 mod tests {
+
+    // Pin framing independently of a successful payload roundtrip. These checks
+    // exercise only local codec roots, not consensus or journal authentication.
+    fn assert_explicit_schema_frame<T: norito::NoritoSerialize>(
+        value: &T,
+        name: &str,
+        digest: [u8; 16],
+    ) -> Vec<u8> {
+        use norito::core::{DecodeFlagsGuard, Header, header_flags};
+        // Observe the compiler name in tests; production identity is always the declaration.
+        assert_eq!(core::any::type_name::<T>(), name);
+        assert_eq!(T::nominal_name(), name);
+        assert_eq!(T::frame_name(), name);
+        assert_eq!(norito::schema::identity::frame_hash::<T>(), digest);
+        let bytes = norito::encode_canonical(value).expect("canonical explicit-schema frame");
+        let header = Header::read(bytes.as_slice()).expect("canonical frame header");
+        assert_eq!(header.schema, digest);
+        assert_eq!(header.compression, norito::core::Compression::None);
+        assert_eq!(
+            norito::canonical_frame_len(value).expect("exact frame length"),
+            bytes.len()
+        );
+        norito::core::from_bytes_view(&bytes).expect("structurally valid canonical frame");
+        let default = {
+            let _layout = DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::to_bytes(value).expect("default-layout frame")
+        };
+        assert_eq!(bytes, default);
+        for flags in [
+            0,
+            header_flags::PACKED_SEQ | header_flags::COMPACT_LEN,
+            header_flags::PACKED_STRUCT | header_flags::COMPACT_LEN,
+        ] {
+            let _ambient = DecodeFlagsGuard::enter(flags);
+            assert_eq!(
+                norito::encode_canonical(value).expect("ambient-independent frame"),
+                bytes
+            );
+            assert_eq!(
+                norito::canonical_frame_len(value).expect("ambient-independent count"),
+                bytes.len()
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(flags));
+        }
+        bytes
+    }
+    fn assert_explicit_schema_roundtrip<T>(value: &T, name: &str, digest: [u8; 16]) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = assert_explicit_schema_frame(value, name, digest);
+        let decoded: T = norito::decode_canonical(&bytes).expect("decode exact canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("canonical roundtrip"),
+            bytes
+        );
+        let alternate =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate);
+            let decoded: T =
+                norito::decode_canonical(&bytes).expect("ambient-independent decoding");
+            assert_eq!(
+                norito::encode_canonical(&decoded).expect("ambient roundtrip"),
+                bytes
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(alternate));
+        }
+        let wrong_digest = norito::schema::identity::frame_hash::<u64>();
+        assert_ne!(wrong_digest, digest);
+        let mut wrong = bytes.clone();
+        wrong[6..22].copy_from_slice(&wrong_digest);
+        norito::core::from_bytes_view(&wrong)
+            .expect("wrong schema retains a structurally valid frame");
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        assert!(norito::decode_canonical::<T>(&bytes[..bytes.len() - 1]).is_err());
+        decoded
+    }
+
+    #[test]
+    fn lane_payload_and_drain_roots_have_explicit_canonical_frames() {
+        let keys = (1..=4).map(checked_bls_keypair).collect::<Vec<_>>();
+        let (network, epoch, payload) = autonomous_payload_fixture(&keys);
+        let decoded = assert_explicit_schema_roundtrip(
+            &payload,
+            "iroha_core::lane_consensus::LaneExecutablePayloadV1",
+            [
+                0xa2, 0x13, 0x1e, 0x5d, 0x8c, 0x45, 0xf5, 0xda, 0xc3, 0xb7, 0x39, 0xb8, 0x6e, 0x84,
+                0xce, 0xc5,
+            ],
+        );
+        decoded
+            .validate(network, epoch)
+            .expect("roundtrip preserves authenticated payload");
+        assert_eq!(decoded, payload);
+        let body = LaneBlockNewViewBodyV1::for_transition(
+            &payload.origin_proposal,
+            &payload,
+            1,
+            network,
+            epoch,
+        )
+        .expect("next lane view");
+        let decoded = assert_explicit_schema_roundtrip(
+            &body,
+            "iroha_core::lane_consensus::LaneBlockNewViewBodyV1",
+            [
+                0x65, 0x8f, 0x96, 0xbb, 0xe3, 0xc3, 0x94, 0xa4, 0x4d, 0xb1, 0x47, 0xfa, 0x9b, 0x04,
+                0x87, 0xd5,
+            ],
+        );
+        assert_eq!(decoded, body);
+        assert_eq!(
+            decoded
+                .signature_preimage()
+                .expect("decoded signature preimage"),
+            body.signature_preimage().expect("signature preimage")
+        );
+        let (drain_body, _) = lane_drain_fixture(&keys);
+        let vote = LaneDrainVoteV1::new_signed(drain_body, peer(&keys[0]), keys[0].private_key())
+            .expect("signed drain vote");
+        let decoded = assert_explicit_schema_roundtrip(
+            &vote,
+            "iroha_core::lane_consensus::LaneDrainVoteV1",
+            [
+                0xd2, 0x96, 0xa0, 0xe9, 0xbe, 0x07, 0x44, 0x50, 0xc0, 0x51, 0x8d, 0x72, 0xb5, 0x94,
+                0x88, 0xeb,
+            ],
+        );
+        assert_eq!(decoded, vote);
+    }
+    #[test]
+    fn lane_hash_preimages_have_distinct_explicit_canonical_frames() {
+        let keys = (1..=4).map(checked_bls_keypair).collect::<Vec<_>>();
+        let (network_id, epoch, payload) = autonomous_payload_fixture(&keys);
+        let descriptor = &payload.origin_proposal.descriptor;
+        let preimage = LaneExecutablePayloadPreimage {
+            purpose: "nexus:lane-executable-payload:v2".to_owned(),
+            version: payload.version,
+            network_id,
+            epoch,
+            lane_id: descriptor.lane_id,
+            dataspace_id: descriptor.dataspace_id,
+            lane_incarnation: descriptor.lane_incarnation,
+            proposal_height: descriptor.proposal_height,
+            previous_lane_block_height: descriptor.previous_lane_block_height,
+            previous_lane_block_descriptor_hash: descriptor.previous_lane_block_descriptor_hash,
+            lane_block_height: descriptor.lane_block_height,
+            accepted_candidate_indices: descriptor.accepted_candidate_indices.clone(),
+            accepted_transaction_hashes: descriptor.accepted_transaction_hashes.clone(),
+            validator_set_hash_version: descriptor.validator_set_hash_version,
+            validator_set_hash: descriptor.validator_set_hash,
+            validator_set: descriptor.validator_set.clone(),
+            validator_count: descriptor.validator_count,
+            min_quorum: descriptor.min_quorum,
+            qc_mode_tag: descriptor.qc_mode_tag.clone(),
+            entrypoints: payload.entrypoints.clone(),
+            reservation_keys: payload.reservation_keys.clone(),
+            routing_plans: payload.routing_plans.clone(),
+            native_amx_receipts: payload.native_amx_receipts.clone(),
+        };
+        let bytes = assert_explicit_schema_frame(
+            &preimage,
+            "iroha_core::lane_consensus::LaneExecutablePayloadPreimage",
+            [
+                0x5a, 0x88, 0x31, 0xa1, 0xba, 0x1a, 0xac, 0xb8, 0xe0, 0xc9, 0x3f, 0xc8, 0xbf, 0xc6,
+                0x5c, 0x27,
+            ],
+        );
+        assert_eq!(
+            Hash::new(&bytes),
+            payload
+                .computed_payload_hash()
+                .expect("production payload hash")
+        );
+        let signature = LaneExecutablePayloadSignaturePreimage {
+            purpose: "nexus:lane-executable-payload-signature:v2".to_owned(),
+            version: payload.version,
+            network_id,
+            epoch,
+            origin_proposal_hash: payload.origin_proposal.proposal_hash,
+            origin_descriptor_hash: descriptor.descriptor_hash,
+            origin_lane_block_view: descriptor.lane_block_view,
+            payload_hash: payload.payload_hash,
+            producer: payload.producer.clone(),
+        };
+        let signed_bytes = assert_explicit_schema_frame(
+            &signature,
+            "iroha_core::lane_consensus::LaneExecutablePayloadSignaturePreimage",
+            [
+                0x98, 0xd7, 0xff, 0x5f, 0x95, 0x67, 0xf4, 0x94, 0x84, 0xce, 0x17, 0x24, 0x05, 0xdc,
+                0x05, 0x4a,
+            ],
+        );
+        assert_eq!(
+            signed_bytes,
+            payload
+                .producer_signature_preimage()
+                .expect("production signing frame")
+        );
+        assert_ne!(
+            norito::schema::identity::frame_hash::<LaneExecutablePayloadPreimage>(),
+            norito::schema::identity::frame_hash::<LaneExecutablePayloadSignaturePreimage>()
+        );
+        let mut changed = preimage.clone();
+        changed.epoch += 1;
+        assert_ne!(
+            norito::encode_canonical(&changed).expect("changed epoch"),
+            bytes
+        );
+        let mut changed = signature.clone();
+        changed.origin_lane_block_view += 1;
+        assert_ne!(
+            norito::encode_canonical(&changed).expect("changed view"),
+            signed_bytes
+        );
+    }
     use super::*;
     use LaneBlockSessionInsertOutcome::{Duplicate, Inserted};
     use iroha_crypto::{Hash, HashOf, KeyPair, PublicKey, bls_normal_pop_prove};

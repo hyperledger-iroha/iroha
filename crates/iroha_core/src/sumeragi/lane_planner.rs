@@ -2221,7 +2221,11 @@ impl AutonomousLaneReservationSlotPlanError {
     }
 }
 
-#[derive(Encode)]
+#[derive(Encode, norito::NoritoSchema)]
+#[cfg_attr(test, derive(norito::Decode))]
+#[norito_schema(
+    name = "iroha_core::sumeragi::lane_planner::AutonomousLaneReservationSlotIdentityV1"
+)]
 struct AutonomousLaneReservationSlotIdentityV1 {
     identity_version: u16,
     network_id: iroha_data_model::NetworkId,
@@ -2240,7 +2244,11 @@ struct AutonomousLaneReservationSlotIdentityV1 {
     min_quorum: u32,
     qc_mode_tag: String,
 }
-#[derive(Encode)]
+#[derive(Encode, norito::NoritoSchema)]
+#[cfg_attr(test, derive(norito::Decode))]
+#[norito_schema(
+    name = "iroha_core::sumeragi::lane_planner::AutonomousLaneReservationOwnerIdentityV1"
+)]
 struct AutonomousLaneReservationOwnerIdentityV1 {
     identity_version: u16,
     proposal_identity_hash: Hash,
@@ -3806,5 +3814,64 @@ fn plan_lane_payload(
         proposal_height,
         lane_block_view,
     )
+}
+// Explicit network schema controls: original lane planner tests stay separate.
+#[cfg(test)]
+mod reservation_schema_tests {
+    use super::*;
+
+    #[test]
+    fn reservation_slot_and_owner_use_distinct_declared_frames_and_exact_hashes() {
+        let author = PeerId::new(iroha_test_samples::ALICE_KEYPAIR.public_key().clone());
+        let slot = AutonomousLaneReservationSlotIdentityV1 {
+            identity_version: AUTONOMOUS_LANE_RESERVATION_SLOT_IDENTITY_VERSION_V1,
+            network_id: iroha_data_model::NetworkId::from_genesis_hash(
+                HashOf::from_untyped_unchecked(Hash::new(b"reservation schema network")),
+            ),
+            height_context_id: wire::HeightContextId(HashOf::from_untyped_unchecked(Hash::new(
+                b"reservation schema context",
+            ))),
+            epoch: 3,
+            proposal_height: 9,
+            lane_id: LaneId::new(4),
+            dataspace_id: DataSpaceId::new(7),
+            lane_incarnation: Hash::new(b"reservation schema incarnation"),
+            previous_lane_block_height: 1,
+            previous_lane_block_descriptor_hash: Some(Hash::new(b"reservation schema predecessor")),
+            lane_block_height: 2,
+            lane_block_view: 1,
+            validator_set_hash: HashOf::new(&vec![author.clone()]),
+            validator_count: 1,
+            min_quorum: 1,
+            qc_mode_tag: "schema-only-fixture".to_owned(),
+        };
+        let decoded = crate::tests::assert_canonical_network_schema(
+            &slot,
+            "iroha_core::sumeragi::lane_planner::AutonomousLaneReservationSlotIdentityV1",
+            [
+                21, 229, 9, 129, 95, 152, 26, 247, 186, 92, 74, 83, 245, 64, 162, 32,
+            ],
+        );
+        let proposal_hash = Hash::new(norito::encode_canonical(&slot).unwrap());
+        let owner = AutonomousLaneReservationOwnerIdentityV1 {
+            identity_version: AUTONOMOUS_LANE_RESERVATION_OWNER_IDENTITY_VERSION_V1,
+            proposal_identity_hash: proposal_hash,
+            author: author.clone(),
+        };
+        let decoded_owner = crate::tests::assert_canonical_network_schema(
+            &owner,
+            "iroha_core::sumeragi::lane_planner::AutonomousLaneReservationOwnerIdentityV1",
+            [
+                8, 237, 228, 2, 198, 46, 68, 22, 99, 134, 66, 249, 205, 24, 216, 221,
+            ],
+        );
+        assert_eq!(decoded_owner.author, author);
+        assert_eq!(decoded_owner.proposal_identity_hash, proposal_hash);
+        let expected_owner_hash = Hash::new(norito::encode_canonical(&owner).unwrap());
+        assert_eq!(
+            encode_autonomous_lane_reservation_identity_hashes(decoded, &author).unwrap(),
+            (expected_owner_hash, proposal_hash)
+        );
+    }
 }
 include!("lane_planner_tests.rs");

@@ -82,14 +82,37 @@ const POTR_RECEIPT_LIMITS: DecodeLimits = DecodeLimits::new(
     2 * PROOF_OUTCOME_MAX_POTR_RECEIPT_BYTES_V1,
     32,
 );
-#[derive(Clone, Debug, PartialEq, Eq, norito::NoritoSerialize, norito::NoritoDeserialize)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    norito::NoritoSerialize,
+    norito::NoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::smartcontracts::isi::sorafs_proof_outcome::ProofOutcomePersistedEventV1"
+)]
 struct ProofOutcomePersistedEventV1 {
     sequence: u64,
     target_block_height: u64,
     event_index: u32,
     outcome: ProofOutcomeRecordV1,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, norito::NoritoSerialize, norito::NoritoDeserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    norito::NoritoSerialize,
+    norito::NoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::smartcontracts::isi::sorafs_proof_outcome::ProofOutcomeEventJournalHeadV1"
+)]
 struct ProofOutcomeEventJournalHeadV1 {
     last_sequence: u64,
     last_target_block_height: u64,
@@ -1676,6 +1699,7 @@ impl ValidSingularQuery for FindSorafsProofOutcomeEvents {
 }
 #[cfg(test)]
 mod tests {
+    include!("sorafs_proof_outcome/schema_identity_tests.rs");
     use super::*;
     include!("sorafs/proof_outcome_permission_token_tests.rs");
     use crate::{

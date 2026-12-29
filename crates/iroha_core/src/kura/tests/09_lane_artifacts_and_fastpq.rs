@@ -768,7 +768,10 @@ fn pipeline_sidecar_exact_candidate_read_preserves_canonical_authority() {
 }
 #[test]
 fn pipeline_sidecar_canonical_boundary_rejects_missing_current_fields() {
-    #[derive(Debug, Clone, Encode, Decode)]
+    #[derive(Debug, Clone, Encode, Decode, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::kura::tests::pipeline_sidecar_canonical_boundary_rejects_missing_current_fields::PreReleasePipelineRecoverySidecar"
+    )]
     struct PreReleasePipelineRecoverySidecar {
         format: PipelineRecoveryFormat,
         height: u64,
@@ -778,6 +781,10 @@ fn pipeline_sidecar_canonical_boundary_rejects_missing_current_fields() {
         #[norito(default)]
         proofs: Vec<PipelineProofSnapshot>,
     }
+    assert_kura_declared_schema::<PreReleasePipelineRecoverySidecar>(
+        "iroha_core::kura::tests::pipeline_sidecar_canonical_boundary_rejects_missing_current_fields::PreReleasePipelineRecoverySidecar",
+        "iroha_core::kura::tests::pipeline_sidecar_canonical_boundary_rejects_missing_current_fields::PreReleasePipelineRecoverySidecar",
+    );
     let block_hash =
         HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(b"pre-release-pipeline-sidecar"));
     let pre_release = PreReleasePipelineRecoverySidecar {
@@ -834,12 +841,19 @@ fn pipeline_tx_snapshot_counts_are_explicit_not_inferred_from_samples() {
 }
 #[test]
 fn pipeline_tx_snapshot_rejects_pre_release_bytes_without_counts() {
-    #[derive(Debug, Clone, Encode, Decode)]
+    #[derive(Debug, Clone, Encode, Decode, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::kura::tests::pipeline_tx_snapshot_rejects_pre_release_bytes_without_counts::PreReleasePipelineTxSnapshot"
+    )]
     struct PreReleasePipelineTxSnapshot {
         hash: HashOf<TransactionEntrypoint>,
         reads: Vec<String>,
         writes: Vec<String>,
     }
+    assert_kura_declared_schema::<PreReleasePipelineTxSnapshot>(
+        "iroha_core::kura::tests::pipeline_tx_snapshot_rejects_pre_release_bytes_without_counts::PreReleasePipelineTxSnapshot",
+        "iroha_core::kura::tests::pipeline_tx_snapshot_rejects_pre_release_bytes_without_counts::PreReleasePipelineTxSnapshot",
+    );
     let pre_release = PreReleasePipelineTxSnapshot {
         hash: HashOf::<TransactionEntrypoint>::from_untyped_unchecked(Hash::new(
             b"pre-release-pipeline-tx-snapshot",

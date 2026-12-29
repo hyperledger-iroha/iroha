@@ -200,7 +200,10 @@ pub enum JdgSdnLoadError {
     AlreadyInitialised,
 }
 /// Manifest entry describing a committee schedule for a single dataspace.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, norito::codec::Decode, IntoSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Encode, norito::codec::Decode, IntoSchema, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::jurisdiction::JdgCommitteeManifest")]
 pub struct JdgCommitteeManifest {
     /// Dataspace covered by the manifest.
     pub dataspace: DataSpaceId,
@@ -1032,6 +1035,29 @@ mod tests {
     };
     use std::io::Cursor;
     use tempfile::tempdir;
+    #[test]
+    fn committee_manifest_frame_roundtrips_nested_members_and_rejects_substitution() {
+        let dataspace = DataSpaceId::new(17);
+        let (committee, _) = committee_with_members(dataspace, 2, 20, 2, 3);
+        let manifest = JdgCommitteeManifest {
+            dataspace,
+            committees: vec![committee],
+        };
+        let frame = norito::encode_canonical(&manifest).expect("committee manifest frame");
+        assert_eq!(
+            norito::decode_canonical::<JdgCommitteeManifest>(&frame).unwrap(),
+            manifest
+        );
+        let header = norito::core::Header::read(Cursor::new(&frame)).unwrap();
+        assert_eq!(
+            header.schema,
+            norito::core::schema_hash_for_name("iroha_core::jurisdiction::JdgCommitteeManifest",)
+        );
+        let mut changed = frame;
+        changed[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<DataSpaceId>());
+        assert!(norito::decode_canonical::<JdgCommitteeManifest>(&changed).is_err());
+    }
+
     fn simple_signature_schemes() -> BTreeSet<JdgSignatureScheme> {
         BTreeSet::from([JdgSignatureScheme::SimpleThreshold])
     }

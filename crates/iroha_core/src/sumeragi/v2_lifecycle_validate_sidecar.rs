@@ -653,8 +653,11 @@ struct DurableValidateSidecarRegistrationV1 {
     reference: CertifiedMergeLedgerReference,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito(deny_unknown_fields)]
+#[norito_schema(
+    name = "iroha_core::sumeragi::v2_lifecycle_coordinator::validate_sidecar::DurableValidateSidecarRegistrationFrameV1"
+)]
 struct DurableValidateSidecarRegistrationFrameV1 {
     registration: DurableValidateSidecarRegistrationV1,
     registration_hash: HashOf<DurableValidateSidecarRegistrationV1>,
@@ -989,6 +992,30 @@ mod tests {
         .expect("construct exact sidecar registration identity")
     }
 
+    // Explicit network schema controls: all prior tests remain below unchanged.
+    #[test]
+    fn durable_sidecar_registration_declares_exact_canonical_frame_and_preserves_binding() {
+        let identity = identity_fixture();
+        let frame = DurableValidateSidecarRegistrationFrameV1::new(&identity);
+        let decoded = crate::tests::assert_canonical_network_schema(
+            &frame,
+            "iroha_core::sumeragi::v2_lifecycle_coordinator::validate_sidecar::DurableValidateSidecarRegistrationFrameV1",
+            [
+                99, 242, 34, 91, 11, 4, 236, 160, 127, 246, 23, 67, 147, 61, 103, 112,
+            ],
+        );
+        assert_eq!(decoded, frame);
+        assert_eq!(
+            decoded.registration_hash,
+            HashOf::new(&decoded.registration)
+        );
+        let bytes = encode_registration_frame(&frame).unwrap();
+        assert_eq!(bytes, norito::encode_canonical(&frame).unwrap());
+        assert_eq!(decode_registration_frame(&bytes).unwrap(), frame);
+        let mut wrong_schema = bytes;
+        wrong_schema[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<u64>());
+        assert!(decode_registration_frame(&wrong_schema).is_err());
+    }
     #[test]
     fn identity_rejects_foreign_context_parent_and_generation() {
         let identity = identity_fixture();

@@ -82,12 +82,15 @@ struct MusubiResolverIndexPageSource<'a> {
     next_cursor: Option<MusubiFinalizedCursorV1>,
     snapshot: MusubiRegistrySnapshotV1,
 }
-impl norito::core::NoritoSerialize for MusubiResolverIndexPageSource<'_> {fn schema_hash() -> [u8; 16] {
-        <MusubiResolverIndexPageV1 as norito::core::NoritoSerialize>::schema_hash()
+impl norito::NoritoSchema for MusubiResolverIndexPageSource<'_> {
+    fn nominal_name() -> String {
+        "iroha_core::smartcontracts::isi::musubi::MusubiResolverIndexPageSource<'_>".into()
+    }
+    fn frame_name() -> String {
+        <MusubiResolverIndexPageV1 as norito::NoritoSchema>::frame_name()
     }
 }
 impl norito::core::SerializePayload for MusubiResolverIndexPageSource<'_> {
-
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
         let borrowed = crate::smartcontracts::isi::query::BorrowedSingularStruct::<
             MusubiResolverIndexPageV1,
@@ -121,12 +124,15 @@ struct MusubiVersionPageSource<'a> {
     next_cursor: Option<MusubiFinalizedCursorV1>,
     snapshot: MusubiRegistrySnapshotV1,
 }
-impl norito::core::NoritoSerialize for MusubiVersionPageSource<'_> {fn schema_hash() -> [u8; 16] {
-        <MusubiVersionPageV1 as norito::core::NoritoSerialize>::schema_hash()
+impl norito::NoritoSchema for MusubiVersionPageSource<'_> {
+    fn nominal_name() -> String {
+        "iroha_core::smartcontracts::isi::musubi::MusubiVersionPageSource<'_>".into()
+    }
+    fn frame_name() -> String {
+        <MusubiVersionPageV1 as norito::NoritoSchema>::frame_name()
     }
 }
 impl norito::core::SerializePayload for MusubiVersionPageSource<'_> {
-
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
         let borrowed = crate::smartcontracts::isi::query::BorrowedSingularStruct::<
             MusubiVersionPageV1,
@@ -148,12 +154,15 @@ struct MusubiMaintainerPageSource<'a> {
     next_cursor: Option<MusubiFinalizedCursorV1>,
     snapshot: MusubiRegistrySnapshotV1,
 }
-impl norito::core::NoritoSerialize for MusubiMaintainerPageSource<'_> {fn schema_hash() -> [u8; 16] {
-        <MusubiMaintainerPageV1 as norito::core::NoritoSerialize>::schema_hash()
+impl norito::NoritoSchema for MusubiMaintainerPageSource<'_> {
+    fn nominal_name() -> String {
+        "iroha_core::smartcontracts::isi::musubi::MusubiMaintainerPageSource<'_>".into()
+    }
+    fn frame_name() -> String {
+        <MusubiMaintainerPageV1 as norito::NoritoSchema>::frame_name()
     }
 }
 impl norito::core::SerializePayload for MusubiMaintainerPageSource<'_> {
-
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
         let borrowed = crate::smartcontracts::isi::query::BorrowedSingularStruct::<
             MusubiMaintainerPageV1,
@@ -176,12 +185,15 @@ struct MusubiArchiveLocationPageSource<'a> {
     next_cursor: Option<MusubiFinalizedCursorV1>,
     snapshot: MusubiRegistrySnapshotV1,
 }
-impl norito::core::NoritoSerialize for MusubiArchiveLocationPageSource<'_> {fn schema_hash() -> [u8; 16] {
-        <MusubiArchiveLocationPageV1 as norito::core::NoritoSerialize>::schema_hash()
+impl norito::NoritoSchema for MusubiArchiveLocationPageSource<'_> {
+    fn nominal_name() -> String {
+        "iroha_core::smartcontracts::isi::musubi::MusubiArchiveLocationPageSource<'_>".into()
+    }
+    fn frame_name() -> String {
+        <MusubiArchiveLocationPageV1 as norito::NoritoSchema>::frame_name()
     }
 }
 impl norito::core::SerializePayload for MusubiArchiveLocationPageSource<'_> {
-
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
         let borrowed = crate::smartcontracts::isi::query::BorrowedSingularStruct::<
             MusubiArchiveLocationPageV1,
@@ -215,12 +227,15 @@ struct MusubiAliasHistoryPageSource<'a> {
     next_cursor: Option<MusubiFinalizedCursorV1>,
     snapshot: MusubiRegistrySnapshotV1,
 }
-impl norito::core::NoritoSerialize for MusubiAliasHistoryPageSource<'_> {fn schema_hash() -> [u8; 16] {
-        <MusubiAliasHistoryPageV1 as norito::core::NoritoSerialize>::schema_hash()
+impl norito::NoritoSchema for MusubiAliasHistoryPageSource<'_> {
+    fn nominal_name() -> String {
+        "iroha_core::smartcontracts::isi::musubi::MusubiAliasHistoryPageSource<'_>".into()
+    }
+    fn frame_name() -> String {
+        <MusubiAliasHistoryPageV1 as norito::NoritoSchema>::frame_name()
     }
 }
 impl norito::core::SerializePayload for MusubiAliasHistoryPageSource<'_> {
-
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
         let borrowed = crate::smartcontracts::isi::query::BorrowedSingularStruct::<
             MusubiAliasHistoryPageV1,
@@ -244,12 +259,15 @@ struct MusubiOrderedPackagePageSource<'a> {
     next_cursor: Option<MusubiFinalizedCursorV1>,
     snapshot: MusubiRegistrySnapshotV1,
 }
-impl norito::core::NoritoSerialize for MusubiOrderedPackagePageSource<'_> {fn schema_hash() -> [u8; 16] {
-        <MusubiOrderedPackagePageV1 as norito::core::NoritoSerialize>::schema_hash()
+impl norito::NoritoSchema for MusubiOrderedPackagePageSource<'_> {
+    fn nominal_name() -> String {
+        "iroha_core::smartcontracts::isi::musubi::MusubiOrderedPackagePageSource<'_>".into()
+    }
+    fn frame_name() -> String {
+        <MusubiOrderedPackagePageV1 as norito::NoritoSchema>::frame_name()
     }
 }
 impl norito::core::SerializePayload for MusubiOrderedPackagePageSource<'_> {
-
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
         let borrowed = crate::smartcontracts::isi::query::BorrowedSingularStruct::<
             MusubiOrderedPackagePageV1,

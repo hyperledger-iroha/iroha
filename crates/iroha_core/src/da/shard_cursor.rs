@@ -345,7 +345,8 @@ pub struct LaneShardCursor {
     pub last_block_height: u64,
 }
 /// Persisted representation of shard cursors.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::da::shard_cursor::PersistedShardCursors")]
 struct PersistedShardCursors {
     /// Journal version for forward compatibility.
     version: u32,
@@ -1236,13 +1237,21 @@ mod tests {
         epoch: u64,
         sequence: u64,
     }
-    #[derive(Encode)]
+    #[derive(Encode, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::da::shard_cursor::tests::PreReleaseJournalWithoutCursorHeight",
+        frame = "iroha_core::da::shard_cursor::PersistedShardCursors"
+    )]
     struct PreReleaseJournalWithoutCursorHeight {
         version: u32,
         canonical_reset_heights: BTreeMap<LaneId, u64>,
         entries: Vec<PreReleaseLaneShardCursor>,
     }
-    #[derive(Encode)]
+    #[derive(Encode, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::da::shard_cursor::tests::PreReleaseJournalWithoutResetHeights",
+        frame = "iroha_core::da::shard_cursor::PersistedShardCursors"
+    )]
     struct PreReleaseJournalWithoutResetHeights {
         version: u32,
         entries: Vec<LaneShardCursor>,
@@ -2387,6 +2396,11 @@ mod tests {
     }
     #[test]
     fn rejects_pre_release_journal_without_cursor_height() {
+        assert_eq!(
+            norito::schema::identity::frame_hash::<PreReleaseJournalWithoutCursorHeight>(),
+            norito::schema::identity::frame_hash::<PersistedShardCursors>(),
+            "malformed payload rejection must not rely on a different frame identity"
+        );
         let dir = tempdir().expect("tempdir");
         let path = DaShardCursorJournal::journal_path(dir.path());
         let config = lane_config_with_mapping(0, 0);
@@ -2415,6 +2429,11 @@ mod tests {
     }
     #[test]
     fn rejects_pre_release_journal_without_reset_heights() {
+        assert_eq!(
+            norito::schema::identity::frame_hash::<PreReleaseJournalWithoutResetHeights>(),
+            norito::schema::identity::frame_hash::<PersistedShardCursors>(),
+            "malformed payload rejection must not rely on a different frame identity"
+        );
         let dir = tempdir().expect("tempdir");
         let path = DaShardCursorJournal::journal_path(dir.path());
         let config = lane_config_with_mapping(0, 0);

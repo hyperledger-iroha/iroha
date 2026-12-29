@@ -62,7 +62,9 @@ pub(crate) fn canonical_receipt_digest_v1(
     Encode,
     JsonDeserialize,
     JsonSerialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::private_settlement::global_state::PrivateSettlementPoolKeyV1")]
 pub(crate) struct PrivateSettlementPoolKeyV1 {
     route: PrivateSettlementRouteV1,
     pool_id: PrivacyPoolIdV1,
@@ -93,7 +95,9 @@ impl PrivateSettlementPoolKeyV1 {
     Encode,
     JsonDeserialize,
     JsonSerialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::private_settlement::global_state::PrivateSettlementRootKeyV1")]
 pub(crate) struct PrivateSettlementRootKeyV1 {
     pub(crate) pool: PrivateSettlementPoolKeyV1,
     pub(crate) epoch: u64,
@@ -112,6 +116,10 @@ pub(crate) struct PrivateSettlementRootKeyV1 {
     Encode,
     JsonDeserialize,
     JsonSerialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::global_state::PrivateSettlementNullifierKeyV1"
 )]
 pub(crate) struct PrivateSettlementNullifierKeyV1 {
     pub(crate) pool: PrivateSettlementPoolKeyV1,
@@ -130,6 +138,10 @@ pub(crate) struct PrivateSettlementNullifierKeyV1 {
     Encode,
     JsonDeserialize,
     JsonSerialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::global_state::PrivateSettlementOutputKeyV1"
 )]
 pub(crate) struct PrivateSettlementOutputKeyV1 {
     pub(crate) pool: PrivateSettlementPoolKeyV1,
@@ -155,6 +167,10 @@ pub(crate) struct PrivateSettlementOutputKeyV1 {
     JsonSerialize,
 )]
 #[norito(tag = "kind", content = "key", deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::global_state::PrivateSettlementStagedLockKeyV1"
+)]
 pub(crate) enum PrivateSettlementStagedLockKeyV1 {
     /// One exact complete-bundle Prepare registration.
     Bundle(Hash),
@@ -178,6 +194,10 @@ pub(crate) enum PrivateSettlementStagedLockKeyV1 {
 /// Canonical value stored under a private-settlement staged-lock key.
 #[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, JsonDeserialize, JsonSerialize)]
 #[norito(tag = "kind", content = "record", deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::global_state::PrivateSettlementStagedLockRecordV1"
+)]
 pub(crate) enum PrivateSettlementStagedLockRecordV1 {
     /// Complete public all-Prepare barrier and its global registration height.
     Bundle {
@@ -251,7 +271,21 @@ impl_private_settlement_json_key_v1!(
 );
 
 /// Public provenance shared by every state item created by one finalized leg.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, JsonDeserialize, JsonSerialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    JsonDeserialize,
+    JsonSerialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::global_state::PrivateSettlementFinalizationReferenceV1"
+)]
 pub(crate) struct PrivateSettlementFinalizationReferenceV1 {
     pub(crate) bundle_id: Hash,
     pub(crate) receipt_digest: Hash,
@@ -261,6 +295,10 @@ pub(crate) struct PrivateSettlementFinalizationReferenceV1 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, JsonDeserialize, JsonSerialize)]
 #[norito(tag = "origin", content = "record", deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::global_state::PrivateSettlementRootProvenanceV1"
+)]
 pub(crate) enum PrivateSettlementRootProvenanceV1 {
     Governance {
         governance_digest: Hash,
@@ -269,7 +307,20 @@ pub(crate) enum PrivateSettlementRootProvenanceV1 {
     Settlement(PrivateSettlementFinalizationReferenceV1),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, JsonDeserialize, JsonSerialize)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    JsonDeserialize,
+    JsonSerialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::global_state::PrivateSettlementOutputRecordV1"
+)]
 pub(crate) struct PrivateSettlementOutputRecordV1 {
     pub(crate) reference: PrivateSettlementFinalizationReferenceV1,
     pub(crate) encrypted_output: PrivacyEncryptedOutputV1,
@@ -277,7 +328,10 @@ pub(crate) struct PrivateSettlementOutputRecordV1 {
 
 /// Test/reference aggregate over the production private-settlement planner maps.
 #[cfg(test)]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::global_state::PrivateSettlementGlobalStateV1"
+)]
 pub(crate) struct PrivateSettlementGlobalStateV1 {
     governance: BTreeMap<PrivateSettlementPoolKeyV1, PrivateSettlementPoolGovernanceProjectionV1>,
     pools: BTreeMap<PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1>,
@@ -1835,6 +1889,164 @@ impl PrivateSettlementGlobalStateErrorV1 {
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    #[test]
+    fn declared_frame_identities_are_explicit_and_distinct() {
+        fn check<T: norito::NoritoSchema>(name: &str, hash: [u8; 16]) {
+            assert_eq!(T::nominal_name(), name);
+            assert_eq!(T::frame_name(), name);
+            assert_eq!(norito::schema::identity::frame_hash::<T>(), hash);
+        }
+        check::<PrivateSettlementPoolKeyV1>(
+            "iroha_core::private_settlement::global_state::PrivateSettlementPoolKeyV1",
+            [
+                0xca, 0x74, 0x6f, 0x4b, 0x1d, 0xaa, 0x60, 0x12, 0x21, 0xab, 0x75, 0x7b, 0x6c, 0x68,
+                0xd4, 0xda,
+            ],
+        );
+        check::<PrivateSettlementRootKeyV1>(
+            "iroha_core::private_settlement::global_state::PrivateSettlementRootKeyV1",
+            [
+                0x52, 0x64, 0x40, 0xb3, 0xd7, 0x78, 0x82, 0xd1, 0x71, 0xe5, 0x4f, 0xcd, 0x30, 0xb1,
+                0xd2, 0x6e,
+            ],
+        );
+        check::<PrivateSettlementNullifierKeyV1>(
+            "iroha_core::private_settlement::global_state::PrivateSettlementNullifierKeyV1",
+            [
+                0xa5, 0x5f, 0x0f, 0x83, 0x05, 0x26, 0x30, 0xf1, 0xa3, 0x6f, 0xd9, 0xdd, 0xaf, 0xb1,
+                0xfe, 0xf5,
+            ],
+        );
+        check::<PrivateSettlementOutputKeyV1>(
+            "iroha_core::private_settlement::global_state::PrivateSettlementOutputKeyV1",
+            [
+                0x3e, 0xde, 0x71, 0xc9, 0x24, 0x7b, 0xca, 0x36, 0x98, 0x98, 0x06, 0x1b, 0x47, 0x71,
+                0x41, 0xd0,
+            ],
+        );
+        check::<PrivateSettlementStagedLockKeyV1>(
+            "iroha_core::private_settlement::global_state::PrivateSettlementStagedLockKeyV1",
+            [
+                0x62, 0xe9, 0x4f, 0xa8, 0x25, 0x0f, 0xfe, 0x6f, 0x5a, 0x6b, 0xd8, 0xfc, 0xde, 0xac,
+                0x84, 0x43,
+            ],
+        );
+        check::<PrivateSettlementRootProvenanceV1>(
+            "iroha_core::private_settlement::global_state::PrivateSettlementRootProvenanceV1",
+            [
+                0x69, 0x8d, 0xc3, 0x1d, 0x11, 0x97, 0x50, 0x57, 0x9c, 0x2e, 0xec, 0x89, 0x79, 0x3b,
+                0x0a, 0xd6,
+            ],
+        );
+        check::<PrivateSettlementFinalizationReferenceV1>(
+            "iroha_core::private_settlement::global_state::PrivateSettlementFinalizationReferenceV1",
+            [
+                0xee, 0xbd, 0x51, 0xe1, 0x9e, 0xa8, 0xfe, 0x80, 0xf9, 0xc8, 0xcb, 0x7b, 0x98, 0x07,
+                0xde, 0xfb,
+            ],
+        );
+        check::<PrivateSettlementOutputRecordV1>(
+            "iroha_core::private_settlement::global_state::PrivateSettlementOutputRecordV1",
+            [
+                0x9f, 0xda, 0x4a, 0x0a, 0xca, 0xc0, 0x6a, 0xd2, 0x6f, 0xb0, 0x88, 0x77, 0xd9, 0x3b,
+                0xfd, 0xee,
+            ],
+        );
+        check::<PrivateSettlementStagedLockRecordV1>(
+            "iroha_core::private_settlement::global_state::PrivateSettlementStagedLockRecordV1",
+            [
+                0x7a, 0x3f, 0x6b, 0xf7, 0xa4, 0x6b, 0xca, 0x77, 0xfb, 0x85, 0xef, 0x71, 0x96, 0x98,
+                0x0a, 0x12,
+            ],
+        );
+        check::<PrivateSettlementGlobalStateV1>(
+            "iroha_core::private_settlement::global_state::PrivateSettlementGlobalStateV1",
+            [
+                0x5b, 0xef, 0xad, 0x1b, 0xae, 0x10, 0x0e, 0x3b, 0x08, 0x27, 0x88, 0xe3, 0xcf, 0x7f,
+                0x54, 0xed,
+            ],
+        );
+    }
+
+    fn schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = norito::encode_canonical(value).expect("canonical frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("canonical header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("typed canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("reencode frame"),
+            bytes
+        );
+        // Mutate only the schema field in the source-owned 40-byte V1 header.
+        let mut wrong_root = bytes.clone();
+        let other_root = norito::schema::identity::frame_hash::<u8>();
+        assert_ne!(header.schema, other_root);
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_eq!(
+            norito::encode_canonical(value).expect("ambient-independent frame"),
+            bytes
+        );
+        norito::decode_canonical::<T>(&bytes).expect("ambient-independent decode");
+        decoded
+    }
+
+    #[test]
+    fn settlement_map_roots_roundtrip_through_prepared_and_finalized_state() {
+        let (mut state, receipt, _) = fixture();
+        schema_frame_roundtrip(&state)
+            .validate()
+            .expect("bootstrap restores");
+        register_receipt_prepare(&mut state, &receipt).expect("valid Prepare barrier");
+        for key in state.pools.keys() {
+            schema_frame_roundtrip(key);
+        }
+        for (key, provenance) in &state.roots {
+            schema_frame_roundtrip(key);
+            schema_frame_roundtrip(provenance);
+        }
+        for (key, record) in &state.staged_locks {
+            schema_frame_roundtrip(key);
+            schema_frame_roundtrip(record);
+        }
+        schema_frame_roundtrip(&state)
+            .validate()
+            .expect("prepared state restores");
+        state
+            .apply_receipt(receipt, 20)
+            .expect("valid finalized receipt");
+        assert!(!state.nullifiers.is_empty());
+        assert!(!state.outputs.is_empty());
+        for (key, reference) in &state.nullifiers {
+            schema_frame_roundtrip(key);
+            schema_frame_roundtrip(reference);
+        }
+        for (key, output) in &state.outputs {
+            schema_frame_roundtrip(key);
+            schema_frame_roundtrip(output);
+        }
+        for provenance in state.roots.values() {
+            schema_frame_roundtrip(provenance);
+        }
+        schema_frame_roundtrip(&state)
+            .validate()
+            .expect("finalized state restores");
+    }
+
     use super::*;
     use crate::private_settlement::{
         protocol::{

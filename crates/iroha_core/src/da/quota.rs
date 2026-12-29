@@ -13,7 +13,8 @@ const QUOTA_USAGE_VERSION_V1: u8 = 1;
 const MAX_QUOTA_USAGE_BYTES: usize = 128;
 /// Transactional smart-contract-state writes prepared for one accepted block.
 pub(crate) type DaIngestQuotaWrites = BTreeMap<StatePath, Vec<u8>>;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::da::quota::DaIngestQuotaUsageV1")]
 struct DaIngestQuotaUsageV1 {
     version: u8,
     window: u64,
@@ -236,6 +237,31 @@ mod tests {
             None,
         )
     }
+    #[test]
+    fn quota_persisted_frame_roundtrips_and_wrong_identity_cannot_charge() {
+        let policy = DaPolicy::default();
+        let bundle = DaPinIntentBundle::new(vec![authorized_intent(12, 1, 4)]);
+        let writes =
+            prepare_with_lookup(&bundle, 1, &policy, |_| None).expect("initial quota write");
+        let bytes = writes.values().next().expect("one quota owner");
+        let usage: DaIngestQuotaUsageV1 = decode_from_bytes(bytes).expect("typed quota read");
+        assert_eq!((usage.count, usage.bytes), (1, 4));
+        assert_eq!(to_bytes(&usage).expect("quota reencode"), *bytes);
+        let header = norito::core::Header::read(std::io::Cursor::new(bytes)).expect("quota header");
+        assert_eq!(
+            header.schema,
+            norito::core::schema_hash_for_name("iroha_core::da::quota::DaIngestQuotaUsageV1",)
+        );
+        let mut changed = bytes.clone();
+        changed[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<u64>());
+        let error = prepare_with_lookup(&bundle, 1, &policy, |_| Some(changed.clone()))
+            .expect_err("a different frame owner must not become quota state");
+        assert!(matches!(
+            error,
+            DaPinIntentValidationError::QuotaStateCorrupt { .. }
+        ));
+    }
+
     #[test]
     fn quota_counts_all_intents_for_one_owner_transactionally() {
         let mut policy = DaPolicy::default();

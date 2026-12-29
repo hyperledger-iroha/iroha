@@ -1,5 +1,42 @@
 // Reservation-journal codec, bound, crash, and replay regression tests.
 #[test]
+fn reservation_record_declares_its_canonical_frame_identity() {
+    crate::queue::tests::assert_canonical_queue_frame(
+        &record(19, 3),
+        "iroha_core::queue::LaneQueueReservationRecordV1",
+    );
+}
+#[test]
+fn release_barrier_declares_its_canonical_frame_identity() {
+    let barrier = release_barrier(&[record(19, 3)], 7);
+    crate::queue::tests::assert_canonical_queue_frame(
+        &barrier,
+        "iroha_core::queue::LaneQueueReservationReleaseBarrierV1",
+    );
+}
+#[test]
+fn reservation_group_declares_its_canonical_frame_identity() {
+    let group = crate::queue::LaneQueueReservationGroupIdentityV1::from_key(&record(19, 3).key);
+    crate::queue::tests::assert_canonical_queue_frame(
+        &group,
+        "iroha_core::queue::LaneQueueReservationGroupIdentityV1",
+    );
+}
+#[test]
+fn reservation_operations_share_the_declared_frame_identity() {
+    let record = record(19, 3);
+    for frame in [
+        bootstrap_frame(),
+        LaneQueueReservationJournalFrameV1::PutBatch(vec![record.clone()]),
+        LaneQueueReservationJournalFrameV1::ReleaseBatch(vec![record.key]),
+    ] {
+        crate::queue::tests::assert_canonical_queue_frame(
+            &frame,
+            "iroha_core::queue::reservation_journal::LaneQueueReservationJournalFrameV1",
+        );
+    }
+}
+#[test]
 fn frame_decoder_rejects_an_advertised_alternate_layout() {
     let frame = LaneQueueReservationJournalFrameV1::PutBatch(vec![record(18, 3)]);
     let canonical = norito::encode_canonical(&frame).expect("encode canonical frame payload");

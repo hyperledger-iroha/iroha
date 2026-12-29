@@ -34,7 +34,8 @@ mod zk_asset_tree_frontier_json {
     }
 }
 /// Canonical shielded asset ledger snapshot persisted within the world state.
-#[derive(Clone, Debug, JsonSerialize, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, Debug, JsonSerialize, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::ZkAssetState")]
 pub struct ZkAssetState {
     /// Authenticated commitment-tree construction for this asset.
     pub tree_profile: ConfidentialTreeProfile,
@@ -374,4 +375,86 @@ impl ZkAssetState {
 #[cfg(feature = "telemetry")]
 fn saturating_len_to_u64(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod zk_asset_frame_schema_tests {
+    //! Explicit V1 root identities and canonical owner regressions.
+    use super::*;
+
+    #[test]
+    fn declared_frame_identities_are_explicit_and_distinct() {
+        fn check<T: norito::NoritoSchema>(name: &str, hash: [u8; 16]) {
+            assert_eq!(T::nominal_name(), name);
+            assert_eq!(T::frame_name(), name);
+            assert_eq!(norito::schema::identity::frame_hash::<T>(), hash);
+        }
+        check::<ZkAssetState>(
+            "iroha_core::state::ZkAssetState",
+            [
+                0x1f, 0xe4, 0xb0, 0x88, 0x65, 0x5e, 0x01, 0x74, 0x8d, 0x0d, 0x89, 0x5a, 0x6d, 0x5c,
+                0x87, 0x4b,
+            ],
+        );
+    }
+
+    fn schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = norito::encode_canonical(value).expect("canonical frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("canonical header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("typed canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("reencode frame"),
+            bytes
+        );
+        // Mutate only the schema field in the source-owned 40-byte V1 header.
+        let mut wrong_root = bytes.clone();
+        let other_root = norito::schema::identity::frame_hash::<u8>();
+        assert_ne!(header.schema, other_root);
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_eq!(
+            norito::encode_canonical(value).expect("ambient-independent frame"),
+            bytes
+        );
+        norito::decode_canonical::<T>(&bytes).expect("ambient-independent decode");
+        decoded
+    }
+
+    #[test]
+    fn shielded_asset_frame_preserves_validated_frontier_and_rejects_wrong_root() {
+        let mut state = ZkAssetState::default();
+        state
+            .push_commitment([1; 32], NonZeroUsize::new(8).unwrap())
+            .expect("canonical production commitment append");
+        state
+            .validate_tree_integrity()
+            .expect("populated production frontier");
+        let restored = schema_frame_roundtrip(&state);
+        restored
+            .validate_tree_integrity()
+            .expect("restored frontier");
+        assert_eq!(restored.persisted_root, state.persisted_root);
+        assert_eq!(restored.tree_frontier, state.tree_frontier);
+        assert_eq!(restored.commitments, state.commitments);
+        let mut corrupt = restored;
+        corrupt.persisted_root[0] ^= 1;
+        assert!(
+            corrupt.validate_tree_integrity().is_err(),
+            "typed framing does not authorize an invalid tree"
+        );
+    }
 }

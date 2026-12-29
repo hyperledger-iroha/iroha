@@ -71,7 +71,8 @@ impl LaneCommitVoteLockV1 {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::lane_drain::LaneDrainSigningRecordV1")]
 struct LaneDrainSigningRecordV1 {
     version: u8,
     key: LaneDrainSigningKeyV1,
@@ -661,6 +662,111 @@ fn unsafe_journal(path: &Path, message: impl Into<String>) -> LaneDrainSigningGu
 }
 #[cfg(test)]
 mod tests {
+
+    // Pin framing independently of a successful payload roundtrip. These checks
+    // exercise only local codec roots, not consensus or journal authentication.
+    fn assert_explicit_schema_frame<T: norito::NoritoSerialize>(
+        value: &T,
+        name: &str,
+        digest: [u8; 16],
+    ) -> Vec<u8> {
+        use norito::core::{DecodeFlagsGuard, Header, header_flags};
+        // Observe the compiler name in tests; production identity is always the declaration.
+        assert_eq!(core::any::type_name::<T>(), name);
+        assert_eq!(T::nominal_name(), name);
+        assert_eq!(T::frame_name(), name);
+        assert_eq!(norito::schema::identity::frame_hash::<T>(), digest);
+        let bytes = norito::encode_canonical(value).expect("canonical explicit-schema frame");
+        let header = Header::read(bytes.as_slice()).expect("canonical frame header");
+        assert_eq!(header.schema, digest);
+        assert_eq!(header.compression, norito::core::Compression::None);
+        assert_eq!(
+            norito::canonical_frame_len(value).expect("exact frame length"),
+            bytes.len()
+        );
+        norito::core::from_bytes_view(&bytes).expect("structurally valid canonical frame");
+        let default = {
+            let _layout = DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::to_bytes(value).expect("default-layout frame")
+        };
+        assert_eq!(bytes, default);
+        for flags in [
+            0,
+            header_flags::PACKED_SEQ | header_flags::COMPACT_LEN,
+            header_flags::PACKED_STRUCT | header_flags::COMPACT_LEN,
+        ] {
+            let _ambient = DecodeFlagsGuard::enter(flags);
+            assert_eq!(
+                norito::encode_canonical(value).expect("ambient-independent frame"),
+                bytes
+            );
+            assert_eq!(
+                norito::canonical_frame_len(value).expect("ambient-independent count"),
+                bytes.len()
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(flags));
+        }
+        bytes
+    }
+    fn assert_explicit_schema_roundtrip<T>(value: &T, name: &str, digest: [u8; 16]) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = assert_explicit_schema_frame(value, name, digest);
+        let decoded: T = norito::decode_canonical(&bytes).expect("decode exact canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("canonical roundtrip"),
+            bytes
+        );
+        let alternate =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate);
+            let decoded: T =
+                norito::decode_canonical(&bytes).expect("ambient-independent decoding");
+            assert_eq!(
+                norito::encode_canonical(&decoded).expect("ambient roundtrip"),
+                bytes
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(alternate));
+        }
+        let wrong_digest = norito::schema::identity::frame_hash::<u64>();
+        assert_ne!(wrong_digest, digest);
+        let mut wrong = bytes.clone();
+        wrong[6..22].copy_from_slice(&wrong_digest);
+        norito::core::from_bytes_view(&wrong)
+            .expect("wrong schema retains a structurally valid frame");
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        assert!(norito::decode_canonical::<T>(&bytes[..bytes.len() - 1]).is_err());
+        decoded
+    }
+
+    #[test]
+    fn signing_record_has_an_explicit_canonical_frame() {
+        let vote = commit_vote(5, 5);
+        let mut record =
+            LaneDrainSigningRecordV1::empty(LaneDrainSigningKeyV1::from_commit_vote(&vote));
+        record.highest_commit_vote = Some(LaneCommitVoteLockV1::from_body(&vote));
+        record.drain_body = Some(drain_body(5, 5));
+        let record = record.canonical_for_persistence();
+        let decoded = assert_explicit_schema_roundtrip(
+            &record,
+            "iroha_core::lane_drain::LaneDrainSigningRecordV1",
+            [
+                0xde, 0xfe, 0xa6, 0xf1, 0x18, 0x3f, 0x0f, 0xa5, 0x6f, 0x6a, 0x4b, 0x2f, 0x6c, 0xfe,
+                0x05, 0xa0,
+            ],
+        );
+        assert_eq!(decoded, record);
+        assert_eq!(decoded.integrity_hash, decoded.computed_integrity_hash());
+    }
     use super::*;
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
     use iroha_data_model::{

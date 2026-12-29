@@ -477,7 +477,8 @@ impl KagemushaStateProofReleaseV1 {
 }
 
 /// Stable identity of one hardware lane and asset on one network.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::KagemushaLaneIdV1")]
 pub struct KagemushaLaneIdV1 {
     /// Exact typed network identity used by the public wire statement.
     pub network_id: NetworkId,
@@ -514,7 +515,8 @@ impl KagemushaLaneIdV1 {
 }
 
 /// One attested hardware-key/counter epoch for a stable device lane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::HardwareEpochV1")]
 pub struct HardwareEpochV1 {
     /// Monotonically increasing epoch generation.
     pub generation: u128,
@@ -532,7 +534,10 @@ impl HardwareEpochV1 {
 }
 
 /// Exact device key and governed hardware policy bound to one private state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::DevicePolicyBindingV1")]
 pub struct DevicePolicyBindingV1 {
     /// Domain-separated reference to the currently authorized hardware key.
     pub device_key_reference: DigestV1,
@@ -550,7 +555,10 @@ impl DevicePolicyBindingV1 {
 }
 
 /// Globally unique identity of one inbound mint or peer credit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::CreditIdV1")]
 pub struct CreditIdV1(
     /// Raw domain-separated credit identity digest.
     pub DigestV1,
@@ -569,7 +577,8 @@ impl CreditIdV1 {
 /// Construction of this record does not itself grant monetary authority. Bootstrap and every
 /// successor transition must prove the same values against an authenticated release and a
 /// qualified hardware credential.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::KagemushaStateContextV1")]
 pub struct KagemushaStateContextV1 {
     /// Exact protocol version.
     pub protocol_version: u16,
@@ -606,7 +615,8 @@ impl KagemushaStateContextV1 {
 }
 
 /// Private aggregate balance state for one device lane and asset.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::KagemushaStateV1")]
 pub struct KagemushaStateV1 {
     /// State-machine version.
     pub version: u16,
@@ -799,7 +809,8 @@ impl KagemushaStateV1 {
 }
 
 /// Closed set of aggregate balance transitions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::KagemushaTransitionKindV1")]
 pub enum KagemushaTransitionKindV1 {
     /// Fold a finalized on-chain mint credit into the aggregate.
     MintFold,
@@ -814,7 +825,8 @@ pub enum KagemushaTransitionKindV1 {
 }
 
 /// Public recursive-proof statement derived by Core for one transition.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::TransitionProofStatementV1")]
 pub struct TransitionProofStatementV1 {
     /// State-machine version.
     pub version: u16,
@@ -1215,7 +1227,8 @@ pub struct CreditStageCertificateV1 {
 }
 
 /// One peer credit retained in the authenticated pending inbox.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::StagedCreditV1")]
 pub struct StagedCreditV1 {
     /// Exact signed recipient request which authorized the payment.
     pub request: KagemushaPaymentRequestV1,
@@ -1274,7 +1287,8 @@ impl DurableAcknowledgementV1 {
 }
 
 /// Complete durable replay record needed to reproduce one receiver acknowledgement.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::AcceptedPaymentReceiptV1")]
 pub struct AcceptedPaymentReceiptV1 {
     /// Unique receiver-bound credit identity.
     pub credit_id: CreditIdV1,
@@ -1458,7 +1472,8 @@ impl KagemushaGuardBundleVerifierV1 for RejectAllKagemushaGuardBundleVerifierV1 
 }
 
 /// Exact device bootstrap statement.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::BootstrapStatementV1")]
 pub struct BootstrapStatementV1 {
     /// State-machine version.
     pub version: u16,
@@ -1520,7 +1535,8 @@ pub struct BootstrapAuthorizationV1 {
 }
 
 /// One hardware-sealed recovery statement.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::DurabilityAnchorStatementV1")]
 pub struct DurabilityAnchorStatementV1 {
     /// Stable-wallet metadata revision; never resets on hardware epoch rotation.
     pub metadata_revision: u128,
@@ -1556,7 +1572,8 @@ pub struct DurabilityAnchorV1 {
 }
 
 /// Canonical crash-recovery projection for one aggregate lane.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::KagemushaStateSnapshotV1")]
 pub struct KagemushaStateSnapshotV1 {
     /// Required credential floor and complete recovery-journal checkpoint metadata.
     pub recovery_metadata: KagemushaRecoveryMetadataV1,
@@ -1595,7 +1612,8 @@ pub struct KagemushaStateSnapshotV1 {
     pub snapshot_commitment: DigestV1,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::SnapshotCommitmentPreimageV1")]
 struct SnapshotCommitmentPreimageV1 {
     recovery_metadata: KagemushaRecoveryMetadataV1,
     version: u16,
@@ -1903,7 +1921,10 @@ pub(crate) fn disk_history_lane_binding(
     context: KagemushaStateContextV1,
     lane: &KagemushaLaneIdV1,
 ) -> Result<DigestV1, KagemushaStateErrorV1> {
-    #[derive(Encode)]
+    #[derive(Encode, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::zk::kagemusha_v1_state::disk_history_lane_binding::LaneBinding"
+    )]
     struct LaneBinding {
         version: u16,
         context: KagemushaStateContextV1,
@@ -4614,7 +4635,8 @@ fn required_pending_credit_prefix(
     Err(KagemushaStateErrorV1::InsufficientBalance)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::MintFoldEffectV1")]
 struct MintFoldEffectV1 {
     credit_id: CreditIdV1,
     envelope_digest: DigestV1,
@@ -4624,7 +4646,8 @@ struct MintFoldEffectV1 {
     mint_finality_proof_binding_digest: DigestV1,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::RotateEffectV1")]
 struct RotateEffectV1 {
     predecessor_epoch: HardwareEpochV1,
     successor_epoch: HardwareEpochV1,
@@ -4636,7 +4659,8 @@ struct RotateEffectV1 {
     carried_consumed_credit_root: KagemushaPastaStateCommitmentV1,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::TransitionIntentPreimageV1")]
 struct TransitionIntentPreimageV1 {
     release_id: DigestV1,
     liability_pool_id: DigestV1,
@@ -4644,7 +4668,8 @@ struct TransitionIntentPreimageV1 {
     statement: TransitionProofStatementV1,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::RecoveryRecordPreimageV1")]
 struct RecoveryRecordPreimageV1 {
     transition_intent_digest: DigestV1,
     state_transition_digest: DigestV1,
@@ -4652,7 +4677,8 @@ struct RecoveryRecordPreimageV1 {
     journal_revision_after: u128,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::DurableEffectPreimageV1")]
 struct DurableEffectPreimageV1 {
     kind: KagemushaTransitionKindV1,
     transition_effect_digest: DigestV1,
@@ -4661,7 +4687,8 @@ struct DurableEffectPreimageV1 {
     journal_revision_after: u128,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::LocalTransitionTransportStatementV1")]
 struct LocalTransitionTransportStatementV1 {
     version: u16,
     kind: KagemushaTransitionKindV1,
@@ -4673,13 +4700,15 @@ struct LocalTransitionTransportStatementV1 {
     normalized_guard_statement_digest: DigestV1,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::BootstrapIntentPreimageV1")]
 struct BootstrapIntentPreimageV1 {
     trusted_commit_time_ms: u64,
     statement: BootstrapStatementV1,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::zk::kagemusha_v1_state::BootstrapRecoveryPreimageV1")]
 struct BootstrapRecoveryPreimageV1 {
     transition_intent_digest: DigestV1,
     bootstrap_statement_digest: DigestV1,

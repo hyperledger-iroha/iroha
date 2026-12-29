@@ -15,16 +15,26 @@ where
 {
     let frame = norito::encode_canonical(value).expect("encode canonical capture frame");
     let header = Header::read(frame.as_slice()).expect("read capture header");
-    let encode_hash = <T as NoritoSerialize>::schema_hash();
-    let decode_hash = <T as NoritoDeserialize<'_>>::schema_hash();
-    assert_eq!(norito::schema::identity::frame_hash::<T>(), encode_hash);
-    assert_eq!(header.schema, encode_hash, "{case}: encode frame identity");
-    assert_eq!(header.schema, decode_hash, "{case}: decode frame identity");
+    let identity_hash = norito::schema::identity::frame_hash::<T>();
+    let encode_hash = header.schema;
+    assert_eq!(
+        encode_hash, identity_hash,
+        "{case}: actual encode frame identity"
+    );
     assert_eq!(norito::canonical_frame_len(value).unwrap(), frame.len());
 
     let decoded: T = norito::decode_canonical(&frame).expect("decode canonical capture frame");
     verify(&decoded);
-    assert_eq!(norito::encode_canonical(&decoded).unwrap(), frame);
+    let reencoded = norito::encode_canonical(&decoded).unwrap();
+    let decode_hash = Header::read(reencoded.as_slice())
+        .expect("read reconstructed frame header")
+        .schema;
+    assert_eq!(
+        decode_hash, identity_hash,
+        "{case}: actual decode frame identity"
+    );
+    assert_eq!(header.schema, decode_hash, "{case}: common frame owner");
+    assert_eq!(reencoded, frame);
     let view = norito::core::from_bytes_view(&frame).expect("validate capture archive");
     let archived: T = view
         .decode_exact_with(norito::core::decode_field_canonical::<T>)
@@ -73,6 +83,7 @@ where
         // Compare the declared nominal identity with the compiler-observed capture.
         // Physical source relocation must not change this recorded wire contract.
         "actual_type_name": (T::nominal_name()),
+        // Historical capture labels now record the actual encoded/reconstructed headers.
         "serialize_schema_hash_hex": (hex::encode(encode_hash)),
         "deserialize_schema_hash_hex": (hex::encode(decode_hash)),
         "header_schema_hash_hex": (hex::encode(header.schema)),

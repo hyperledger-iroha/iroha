@@ -3128,3 +3128,157 @@ fn owned_borrowed_musubi_page_sources_preserve_exact_wire_bytes() {
         .encode()
     );
 }
+
+#[test]
+fn owned_borrowed_musubi_page_sources_preserve_declared_frames_and_reject_wrong_roots() {
+    fn assert_frame_eq<S, T>(source: S, owned: T)
+    where
+        S: norito::NoritoSerialize,
+        T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
+    {
+        let actual = norito::encode_canonical(&source).expect("borrowed page frame");
+        let expected = norito::encode_canonical(&owned).expect("owned page frame");
+        assert_eq!(actual, expected);
+        assert_eq!(S::frame_name(), T::frame_name());
+        assert_ne!(S::nominal_name(), T::nominal_name());
+        assert!(S::nominal_name().ends_with("<'_>"));
+        assert_eq!(
+            <Option<S> as norito::NoritoSchema>::nominal_name(),
+            format!("core::option::Option<{}>", S::nominal_name())
+        );
+        let decoded = norito::decode_from_bytes::<T>(&actual).expect("owned page decode");
+        assert_eq!(norito::encode_canonical(&decoded).unwrap(), expected);
+        let wrong_root = norito::encode_canonical(&Some(owned)).unwrap();
+        assert!(norito::decode_from_bytes::<T>(&wrong_root).is_err());
+    }
+    let snapshot = snapshot(19);
+    let archive = retention_archive(0x41);
+    let network_id = archive.staging_receipt.payload.binding.network_id;
+    let resolver_query = MusubiResolverIndexQueryV1 {
+        package: package("bounded-resolver-page"),
+        requirement: Some("^1.2.3".parse().expect("version requirement")),
+        page: MusubiPageRequestV1 {
+            limit: 7,
+            cursor: None,
+        },
+    };
+    assert_frame_eq(
+        MusubiResolverIndexPageSource {
+            query: &resolver_query,
+            network_id,
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+        MusubiResolverIndexPageV1 {
+            query: resolver_query.clone(),
+            network_id,
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+    );
+    let package_query = MusubiPackagePageQueryV1 {
+        package: package("bounded-package-page"),
+        page: MusubiPageRequestV1 {
+            limit: 11,
+            cursor: None,
+        },
+    };
+    assert_frame_eq(
+        MusubiVersionPageSource {
+            query: &package_query,
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+        MusubiVersionPageV1 {
+            query: package_query.clone(),
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+    );
+    assert_frame_eq(
+        MusubiMaintainerPageSource {
+            query: &package_query,
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+        MusubiMaintainerPageV1 {
+            query: package_query.clone(),
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+    );
+    assert_frame_eq(
+        MusubiArchiveLocationPageSource {
+            network_id,
+            archive: &archive,
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+        MusubiArchiveLocationPageV1 {
+            network_id,
+            archive: archive.clone(),
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+    );
+    let alias_query = MusubiAliasQueryV1 {
+        alias: "bounded-page".parse().expect("alias"),
+        page: MusubiPageRequestV1 {
+            limit: 13,
+            cursor: None,
+        },
+    };
+    assert_frame_eq(
+        MusubiAliasHistoryPageSource {
+            query: &alias_query,
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+        MusubiAliasHistoryPageV1 {
+            query: alias_query.clone(),
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+    );
+    let ordered_query = MusubiOrderedPrefixQueryV1 {
+        prefix: MusubiOrderedPrefixV1::new("sora/bounded-").expect("ordered prefix"),
+        page: MusubiPageRequestV1 {
+            limit: 17,
+            cursor: None,
+        },
+    };
+    let namespace_binding = MusubiNamespaceBindingV1 {
+        namespace: "sora".parse().expect("namespace"),
+        home_dataspace: DataSpaceId::new(7),
+        scope: MusubiPackageScopeV1::DataspaceRoot,
+        generation: 1,
+    };
+    assert_frame_eq(
+        MusubiOrderedPackagePageSource {
+            query: &ordered_query,
+            network_id,
+            namespace_binding: &namespace_binding,
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+        MusubiOrderedPackagePageV1 {
+            query: ordered_query.clone(),
+            network_id,
+            namespace_binding: namespace_binding.clone(),
+            items: Vec::new(),
+            next_cursor: None,
+            snapshot,
+        },
+    );
+}

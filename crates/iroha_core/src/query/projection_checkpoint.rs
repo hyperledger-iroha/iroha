@@ -67,7 +67,8 @@ pub struct QueryProjectionCheckpointShard {
     pub blob_hash: BlobDigest,
 }
 /// Top-level checkpoint descriptor tying a set of projection shards to one indexed height.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_checkpoint::QueryProjectionCheckpoint")]
 pub struct QueryProjectionCheckpoint {
     /// Version of this descriptor payload.
     pub version: u16,
@@ -756,6 +757,65 @@ mod tests {
                 asset_definition_id: None,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn checkpoint_frame_and_collection_identity_use_the_declared_nominal_name() {
+        use norito::NoritoSchema as _;
+
+        let identity = "iroha_core::query::projection_checkpoint::QueryProjectionCheckpoint";
+        assert_eq!(QueryProjectionCheckpoint::nominal_name(), identity);
+        assert_eq!(QueryProjectionCheckpoint::frame_name(), identity);
+        assert_eq!(
+            Vec::<QueryProjectionCheckpoint>::nominal_name(),
+            format!("alloc::vec::Vec<{identity}>")
+        );
+        let status = QueryIndexStatus {
+            indexed_height: 91,
+            indexed_block_hash: Some(sample_hash(0x61)),
+        };
+        let plan = QueryProjectionCheckpointPublishPlan::from_uploaded_archives(
+            status,
+            1_714_000_091,
+            [sample_upload(
+                status,
+                QueryProjectionResourceKind::Accounts,
+                7,
+                None,
+            )],
+        )
+        .unwrap();
+        let checkpoint = plan.into_checkpoint();
+        let bytes = norito::encode_canonical(&checkpoint).unwrap();
+        assert_eq!(
+            norito::core::Header::read(bytes.as_slice()).unwrap().schema,
+            norito::core::schema_hash_for_name(identity)
+        );
+        let decoded: QueryProjectionCheckpoint = norito::decode_canonical(&bytes).unwrap();
+        assert_eq!(decoded, checkpoint);
+        assert_eq!(decoded.indexed_height, status.indexed_height);
+        assert_eq!(decoded.indexed_block_hash, status.indexed_block_hash);
+        assert_eq!(decoded.shards.len(), 1);
+        let checkpoints = vec![checkpoint];
+        let collection = norito::encode_canonical(&checkpoints).unwrap();
+        assert_eq!(
+            norito::core::Header::read(collection.as_slice())
+                .unwrap()
+                .schema,
+            norito::core::schema_hash_for_name(&format!("alloc::vec::Vec<{identity}>"))
+        );
+        assert_eq!(
+            norito::decode_canonical::<Vec<QueryProjectionCheckpoint>>(&collection).unwrap(),
+            checkpoints
+        );
+        assert!(matches!(
+            norito::decode_canonical::<QueryProjectionCheckpoint>(&collection),
+            Err(norito::core::Error::SchemaMismatch)
+        ));
+        assert!(matches!(
+            norito::decode_canonical::<Vec<QueryProjectionCheckpoint>>(&bytes),
+            Err(norito::core::Error::SchemaMismatch)
         ));
     }
 }

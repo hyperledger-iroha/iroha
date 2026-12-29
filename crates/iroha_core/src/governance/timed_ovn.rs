@@ -1453,6 +1453,8 @@ pub enum TimedOvnLifecyclePhaseV1 {
     Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
 #[norito(tag = "phase", content = "state", deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::governance::timed_ovn::TimedOvnLifecycleStateV1")]
 pub enum TimedOvnLifecycleStateV1 {
     /// Registration is open; no participant corpus is frozen yet.
     Registered(TimedOvnRegistrationOpenStateV1),
@@ -3136,6 +3138,14 @@ mod tests {
         let decoded: ParliamentTimedOvnCastingContextArchiveV1 =
             norito::decode_from_bytes(&framed).expect("decode canonical casting archive");
         assert_eq!(decoded, frozen_archive);
+        let header = norito::core::Header::read(std::io::Cursor::new(&framed)).unwrap();
+        assert_eq!(
+            header.schema,
+            norito::core::schema_hash_for_name(
+                "iroha_core::tle_release::casting::ParliamentTimedOvnCastingContextArchiveV1",
+            )
+        );
+
         assert!(decoded.validate_v1().is_ok());
         assert!(matches!(
             ParliamentTimedOvnCastingContextArchiveV1::try_from_parts_v1(
@@ -3210,6 +3220,18 @@ mod tests {
                 .expect("authenticated registration");
         }
         assert_eq!(lifecycle.registration_records(), registration_records);
+        let frame = norito::encode_canonical(&lifecycle).expect("complete public lifecycle frame");
+        let framed = norito::decode_canonical::<TimedOvnLifecycleStateV1>(&frame).unwrap();
+        assert_eq!(framed, lifecycle);
+        assert!(framed.validate(&tle.key).is_ok());
+        let header = norito::core::Header::read(std::io::Cursor::new(&frame)).unwrap();
+        assert_eq!(
+            header.schema,
+            norito::core::schema_hash_for_name(
+                "iroha_core::governance::timed_ovn::TimedOvnLifecycleStateV1",
+            )
+        );
+
         let expected_registration_commitment =
             ParliamentTimedOvnRegistrationCorpusCommitmentV1::from_records(&registration_records)
                 .expect("bounded registration corpus commitment");

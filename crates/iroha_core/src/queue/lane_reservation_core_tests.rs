@@ -105,6 +105,7 @@ fn reservation_key_fixture() -> LaneQueueReservationKeyV1 {
 fn lane_reservation_key_current_layout_roundtrips() {
     let key = reservation_key_fixture();
     assert_eq!(key.validate(), Ok(()));
+    assert_canonical_queue_frame(&key, "iroha_core::queue::LaneQueueReservationKeyV1");
     let key_digest = key.digest();
     let framed = norito::encode_canonical(&key).expect("encode current reservation key");
     assert_eq!(
@@ -136,6 +137,11 @@ fn lane_reservation_key_current_layout_roundtrips() {
 fn lane_reservation_key_rejects_pre_release_duplicate_identity_layout() {
     #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
     #[norito(deny_unknown_fields)]
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::queue::tests::lane_reservation_key_rejects_pre_release_duplicate_identity_layout::PreReleaseLaneQueueReservationKeyV1",
+        frame = "iroha_core::queue::LaneQueueReservationKeyV1"
+    )]
     struct PreReleaseLaneQueueReservationKeyV1 {
         version: u16,
         signed_transaction_hash: HashOf<iroha_data_model::transaction::SignedTransaction>,
@@ -153,6 +159,10 @@ fn lane_reservation_key_rejects_pre_release_duplicate_identity_layout() {
         proposal_identity_hash: Hash,
     }
 
+    assert_eq!(
+        <PreReleaseLaneQueueReservationKeyV1 as norito::NoritoSchema>::nominal_name(),
+        std::any::type_name::<PreReleaseLaneQueueReservationKeyV1>()
+    );
     let key = reservation_key_fixture();
     let pre_release = PreReleaseLaneQueueReservationKeyV1 {
         version: key.version,
@@ -172,6 +182,13 @@ fn lane_reservation_key_rejects_pre_release_duplicate_identity_layout() {
     };
     let pre_release_framed =
         norito::encode_canonical(&pre_release).expect("encode pre-release reservation key");
+    // Advertise the current identity so rejection proves that the obsolete payload is invalid.
+    assert_eq!(
+        norito::core::Header::read(std::io::Cursor::new(&pre_release_framed))
+            .expect("read negative layout fixture header")
+            .schema,
+        norito::schema::identity::frame_hash::<LaneQueueReservationKeyV1>()
+    );
     assert!(
         norito::decode_canonical::<LaneQueueReservationKeyV1>(&pre_release_framed).is_err(),
         "the duplicate-identity pre-release layout must fail closed"

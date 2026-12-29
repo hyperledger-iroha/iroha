@@ -6293,6 +6293,165 @@ pub(crate) fn validate_header_policy(meta: &ivm::ProgramMetadata) -> Result<(), 
 // (Chunking and limit enforcement driven by caller: see block.rs)
 #[cfg(test)]
 mod tests {
+
+    // Pin framing independently of a successful payload roundtrip. These checks
+    // exercise only local codec roots, not consensus or journal authentication.
+    fn assert_explicit_schema_frame<T: norito::NoritoSerialize>(
+        value: &T,
+        name: &str,
+        digest: [u8; 16],
+    ) -> Vec<u8> {
+        use norito::core::{DecodeFlagsGuard, Header, header_flags};
+        // Observe the compiler name in tests; production identity is always the declaration.
+        assert_eq!(core::any::type_name::<T>(), name);
+        assert_eq!(T::nominal_name(), name);
+        assert_eq!(T::frame_name(), name);
+        assert_eq!(norito::schema::identity::frame_hash::<T>(), digest);
+        let bytes = norito::encode_canonical(value).expect("canonical explicit-schema frame");
+        let header = Header::read(bytes.as_slice()).expect("canonical frame header");
+        assert_eq!(header.schema, digest);
+        assert_eq!(header.compression, norito::core::Compression::None);
+        assert_eq!(
+            norito::canonical_frame_len(value).expect("exact frame length"),
+            bytes.len()
+        );
+        norito::core::from_bytes_view(&bytes).expect("structurally valid canonical frame");
+        let default = {
+            let _layout = DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::to_bytes(value).expect("default-layout frame")
+        };
+        assert_eq!(bytes, default);
+        for flags in [
+            0,
+            header_flags::PACKED_SEQ | header_flags::COMPACT_LEN,
+            header_flags::PACKED_STRUCT | header_flags::COMPACT_LEN,
+        ] {
+            let _ambient = DecodeFlagsGuard::enter(flags);
+            assert_eq!(
+                norito::encode_canonical(value).expect("ambient-independent frame"),
+                bytes
+            );
+            assert_eq!(
+                norito::canonical_frame_len(value).expect("ambient-independent count"),
+                bytes.len()
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(flags));
+        }
+        bytes
+    }
+    fn assert_explicit_schema_roundtrip<T>(value: &T, name: &str, digest: [u8; 16]) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = assert_explicit_schema_frame(value, name, digest);
+        let decoded: T = norito::decode_canonical(&bytes).expect("decode exact canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("canonical roundtrip"),
+            bytes
+        );
+        let alternate =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate);
+            let decoded: T =
+                norito::decode_canonical(&bytes).expect("ambient-independent decoding");
+            assert_eq!(
+                norito::encode_canonical(&decoded).expect("ambient roundtrip"),
+                bytes
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(alternate));
+        }
+        let wrong_digest = norito::schema::identity::frame_hash::<u64>();
+        assert_ne!(wrong_digest, digest);
+        let mut wrong = bytes.clone();
+        wrong[6..22].copy_from_slice(&wrong_digest);
+        norito::core::from_bytes_view(&wrong)
+            .expect("wrong schema retains a structurally valid frame");
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        assert!(norito::decode_canonical::<T>(&bytes[..bytes.len() - 1]).is_err());
+        decoded
+    }
+
+    #[test]
+    fn ivm_trace_root_has_an_explicit_canonical_frame() {
+        let trace = IvmTraceBundleV1 {
+            register_trace: vec![IvmRegisterStateV1 {
+                pc: 4,
+                gpr: vec![0, 7],
+                tags: vec![0, 1],
+            }],
+            constraints: vec![
+                IvmConstraintV1::Zero { reg: 0, cycle: 1 },
+                IvmConstraintV1::Eq {
+                    reg1: 1,
+                    reg2: 2,
+                    cycle: 2,
+                },
+                IvmConstraintV1::Range {
+                    reg: 1,
+                    bits: 8,
+                    cycle: 3,
+                },
+            ],
+            memory_log: vec![
+                IvmMemEventV1::Load {
+                    addr: 16,
+                    value: 7,
+                    size: 8,
+                    path: vec![[1; 32]],
+                    root: [2; 32],
+                },
+                IvmMemEventV1::Store {
+                    addr: 24,
+                    value: 8,
+                    size: 8,
+                    path: vec![[3; 32]],
+                    root: [4; 32],
+                },
+            ],
+            register_log: vec![
+                IvmRegEventV1::Read {
+                    index: 1,
+                    value: 7,
+                    tag: true,
+                    path: vec![[5; 32]],
+                    root: [6; 32],
+                },
+                IvmRegEventV1::Write {
+                    index: 2,
+                    value: 8,
+                    tag: false,
+                    path: vec![[7; 32]],
+                    root: [8; 32],
+                },
+            ],
+            step_log: vec![IvmStepEntryV1 {
+                pc: 4,
+                reg_root: [9; 32],
+                mem_root: [10; 32],
+            }],
+        };
+        let decoded = assert_explicit_schema_roundtrip(
+            &trace,
+            "iroha_core::pipeline::overlay::IvmTraceBundleV1",
+            [
+                0xe5, 0xd9, 0x22, 0xb1, 0x2a, 0x4e, 0xce, 0x06, 0xa0, 0x1e, 0x10, 0x4a, 0x90, 0x01,
+                0xaf, 0x12,
+            ],
+        );
+        assert_eq!(decoded, trace);
+        assert_eq!(
+            expected_ivm_trace_hash(&decoded).expect("decoded trace hash"),
+            expected_ivm_trace_hash(&trace).expect("trace hash")
+        );
+    }
     use super::test_support::{execution_block, seed_active_contract};
     use super::*;
     use crate::state::State;
@@ -10145,8 +10304,15 @@ fn sha256_to_hash(bytes: &[u8]) -> Hash {
     Hash::prehashed(arr)
 }
 #[derive(
-    Debug, Clone, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    norito::derive::NoritoSerialize,
+    norito::derive::NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::pipeline::overlay::IvmTraceBundleV1")]
 struct IvmTraceBundleV1 {
     register_trace: Vec<IvmRegisterStateV1>,
     constraints: Vec<IvmConstraintV1>,

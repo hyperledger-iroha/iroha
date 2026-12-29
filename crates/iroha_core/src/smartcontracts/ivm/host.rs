@@ -19971,20 +19971,28 @@ seiyaku OpaqueInstructionSubmission {
         }
         #[derive(norito::Encode)]
         struct ForgedTransferAssetBatchEntry {
+            leg_id: String,
             from: AccountId,
             to: AccountId,
             asset_definition: AssetDefinitionId,
             amount: NonCanonicalNumeric,
         }
-        #[derive(norito::Encode)]
+        #[derive(norito::Encode, norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_core::smartcontracts::ivm::host::tests::fastpq_batch_apply_rejects_noncanonical_amount::ForgedTransferAssetBatch",
+            frame = "iroha_data_model::isi::transfer::TransferAssetBatch"
+        )]
         struct ForgedTransferAssetBatch {
+            mode: iroha_data_model::isi::transfer::BatchMode,
             entries: Vec<ForgedTransferAssetBatchEntry>,
         }
         let authority: AccountId = fixture_account("alice");
         let mut host = CoreHost::new(authority.clone());
         let mut vm = IVM::new(1_000);
-        let batch = ForgedTransferAssetBatch {
+        let mut batch = ForgedTransferAssetBatch {
+            mode: iroha_data_model::isi::transfer::BatchMode::Atomic,
             entries: vec![ForgedTransferAssetBatchEntry {
+                leg_id: "noncanonical-amount".to_owned(),
                 from: authority,
                 to: fixture_account("bob"),
                 asset_definition: AssetDefinitionId::derive_from_components(
@@ -19997,7 +20005,33 @@ seiyaku OpaqueInstructionSubmission {
                 },
             }],
         };
+        assert_eq!(
+            norito::schema::identity::frame_hash::<ForgedTransferAssetBatch>(),
+            norito::schema::identity::frame_hash::<TransferAssetBatch>(),
+            "the malformed amount must reach the canonical batch decoder"
+        );
+        let canonical = TransferAssetBatch::new(vec![TransferAssetBatchEntry::with_leg_id(
+            batch.entries[0].leg_id.clone(),
+            batch.entries[0].from.clone(),
+            batch.entries[0].to.clone(),
+            batch.entries[0].asset_definition.clone(),
+            1_u64,
+        )]);
+        let valid = norito::to_bytes(&canonical).unwrap();
+        assert!(norito::decode_from_bytes::<TransferAssetBatch>(&valid).is_ok());
         let payload = norito::to_bytes(&batch).expect("encode batch");
+        // The same forged field layout must succeed when its amount is canonical.
+        // This keeps missing fields or an unrelated codec mismatch from satisfying
+        // the noncanonical-amount rejection below.
+        batch.entries[0].amount.mantissa = 1_u32.into();
+        batch.entries[0].amount.scale = 0;
+        let canonical_forged = norito::to_bytes(&batch).expect("canonical forged layout");
+        assert_eq!(canonical_forged, valid);
+        assert_eq!(
+            norito::decode_from_bytes::<TransferAssetBatch>(&canonical_forged).unwrap(),
+            canonical
+        );
+        assert!(norito::decode_from_bytes::<TransferAssetBatch>(&payload).is_err());
         let ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &payload);
         vm.set_register(10, ptr);
         assert!(matches!(

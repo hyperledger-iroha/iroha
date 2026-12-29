@@ -152,7 +152,10 @@ pub enum ProviderIngestCheckpointExternalErrorV1 {
     Ambiguous,
 }
 /// Canonical external authority record for one provider-ingest checkpoint.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "sorafs_node::provider_ingest_outbox::ProviderIngestSealedCheckpointRecordV1"
+)]
 pub struct ProviderIngestSealedCheckpointRecordV1 {
     /// Fixed provider-ingest checkpoint namespace.
     pub namespace: [u8; 32],
@@ -497,7 +500,10 @@ impl ProviderIngestClaimOwnerV1 {
     }
 }
 /// Exact finalized network and archive identity retained for one Musubi ingest job.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "sorafs_node::provider_ingest_outbox::FinalizedProviderIngestMusubiContextV1"
+)]
 pub struct FinalizedProviderIngestMusubiContextV1 {
     network_id: NetworkId,
     archive_id: ArchiveId,
@@ -542,7 +548,10 @@ impl FinalizedProviderIngestMusubiContextV1 {
     }
 }
 /// Immutable authorization derived from exact finalized ledger state.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "sorafs_node::provider_ingest_outbox::FinalizedProviderIngestAuthorizationV1"
+)]
 pub struct FinalizedProviderIngestAuthorizationV1 {
     job_id: [u8; 32],
     admission_finalized_cursor: ProviderIngestFinalizedCursorV1,
@@ -1058,7 +1067,10 @@ struct StoredFinalizedCompletionAuthorityObservationV1 {
     signer_policy: ProviderIngestSignerPolicyObservationV1,
 }
 /// Exact finalized and fee-quoted payload handed to an isolated signer.
-#[derive(Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "sorafs_node::provider_ingest_outbox::ProviderIngestCompletionSigningContextV1"
+)]
 pub struct ProviderIngestCompletionSigningContextV1 {
     /// Finalized baseline preceding payload construction and signing.
     pub baseline_finalized_cursor: ProviderIngestFinalizedCursorV1,
@@ -1309,7 +1321,8 @@ struct StoredTerminalProviderIngestV1 {
     authorization: FinalizedProviderIngestAuthorizationV1,
     outcome: StoredProviderIngestTerminalOutcomeV1,
 }
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::provider_ingest_outbox::ProviderIngestOutboxCheckpointV1")]
 struct ProviderIngestOutboxCheckpointV1 {
     magic: [u8; 16],
     version: u8,
@@ -6618,39 +6631,7 @@ mod tests {
     }
     include!("provider_ingest_outbox/tests/sealed_checkpoint_lifecycle.rs");
     include!("provider_ingest_outbox/tests/canonical_authorization.rs");
-    #[test]
-    fn sealed_record_rejects_byte_digest_revision_and_lineage_tamper() {
-        let checkpoint_bytes = encode_provider_ingest_checkpoint(
-            &ProviderIngestOutboxCheckpointV1::default(),
-            policy(),
-        )
-        .expect("checkpoint bytes");
-        let record = ProviderIngestSealedCheckpointRecordV1::new(1, None, None, checkpoint_bytes);
-        let mut tampered_bytes = record.clone();
-        tampered_bytes.checkpoint_bytes[0] ^= 0x80;
-        assert_eq!(
-            tampered_bytes.validate(policy().checkpoint_max_bytes),
-            Err(ProviderIngestOutboxError::InvalidSealedCheckpoint)
-        );
-        let mut tampered_digest = record.clone();
-        tampered_digest.checkpoint_digest[0] ^= 0x80;
-        assert_eq!(
-            tampered_digest.validate(policy().checkpoint_max_bytes),
-            Err(ProviderIngestOutboxError::InvalidSealedCheckpoint)
-        );
-        let mut tampered_revision = record.clone();
-        tampered_revision.revision[0] ^= 0x80;
-        assert_eq!(
-            tampered_revision.validate(policy().checkpoint_max_bytes),
-            Err(ProviderIngestOutboxError::InvalidSealedCheckpoint)
-        );
-        let mut tampered_lineage = record;
-        tampered_lineage.predecessor_revision = Some([0xA5; 32]);
-        assert_eq!(
-            tampered_lineage.validate(policy().checkpoint_max_bytes),
-            Err(ProviderIngestOutboxError::InvalidSealedCheckpoint)
-        );
-    }
+    include!("provider_ingest_outbox/tests/sealed_record_schema.rs");
     #[test]
     fn provider_drift_substitution_and_test_markers_fail_closed() {
         let directory = tempdir().expect("checkpoint directory");

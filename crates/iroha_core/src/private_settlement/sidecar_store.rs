@@ -96,7 +96,10 @@ pub const PRIVATE_SETTLEMENT_RECONCILIATION_MAX_PAGE_RECORDS_V1: usize = 256;
 /// Exact staged-lock counts bound by the non-shipping private-settlement
 /// sidecar commitment used in adversarial real-process tests.
 #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::sidecar_store::PrivateSettlementStagedLockCountsV1"
+)]
 pub struct PrivateSettlementStagedLockCountsV1 {
     /// Reserved opaque pool heads.
     pub pool_heads: u64,
@@ -699,7 +702,10 @@ pub enum PrivateSettlementSidecarStoreErrorV1 {
     UnsupportedPlatform,
 }
 
-#[derive(Clone, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::sidecar_store::DurablePrivateSettlementSidecarV1"
+)]
 struct DurablePrivateSettlementSidecarV1 {
     magic: [u8; 4],
     version: u8,
@@ -715,7 +721,10 @@ struct DurablePrivateSettlementSidecarV1 {
     lifecycle_evidence_digest: Option<Hash>,
 }
 
-#[derive(Clone, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::sidecar_store::PrivateSettlementRestrictedSidecarWireV1"
+)]
 struct PrivateSettlementRestrictedSidecarWireV1 {
     manifest: AtomicPrivateSettlementV1,
     policy: PrivateSettlementAuditPolicyV1,
@@ -724,7 +733,10 @@ struct PrivateSettlementRestrictedSidecarWireV1 {
     stored_at_height: u64,
 }
 
-#[derive(Clone, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::sidecar_store::DurablePrivateSettlementProvisionalSidecarV1"
+)]
 struct DurablePrivateSettlementProvisionalSidecarV1 {
     magic: [u8; 4],
     version: u8,
@@ -3751,6 +3763,115 @@ fn acquire_sidecar_store_lease_v1(
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    #[test]
+    fn declared_frame_identities_are_explicit_and_distinct() {
+        fn check<T: norito::NoritoSchema>(name: &str, hash: [u8; 16]) {
+            assert_eq!(T::nominal_name(), name);
+            assert_eq!(T::frame_name(), name);
+            assert_eq!(norito::schema::identity::frame_hash::<T>(), hash);
+        }
+        check::<DurablePrivateSettlementProvisionalSidecarV1>(
+            "iroha_core::private_settlement::sidecar_store::DurablePrivateSettlementProvisionalSidecarV1",
+            [
+                0xb4, 0x32, 0xda, 0x08, 0x2d, 0xc4, 0x1d, 0x96, 0xc3, 0x18, 0xb9, 0x8a, 0x18, 0xa9,
+                0x5e, 0xab,
+            ],
+        );
+        check::<DurablePrivateSettlementSidecarV1>(
+            "iroha_core::private_settlement::sidecar_store::DurablePrivateSettlementSidecarV1",
+            [
+                0xaa, 0xd5, 0x7e, 0xda, 0xe5, 0xe0, 0x04, 0xe6, 0xea, 0xce, 0xbd, 0xdd, 0x7d, 0x83,
+                0xc4, 0x02,
+            ],
+        );
+        check::<PrivateSettlementRestrictedSidecarWireV1>(
+            "iroha_core::private_settlement::sidecar_store::PrivateSettlementRestrictedSidecarWireV1",
+            [
+                0x5a, 0x08, 0xee, 0xd1, 0x04, 0xd9, 0x48, 0xed, 0x6e, 0x21, 0x15, 0xfc, 0xd4, 0x2f,
+                0xf1, 0x58,
+            ],
+        );
+        check::<PrivateSettlementStagedLockCountsV1>(
+            "iroha_core::private_settlement::sidecar_store::PrivateSettlementStagedLockCountsV1",
+            [
+                0xd5, 0x54, 0x21, 0x7d, 0xfc, 0xfd, 0xea, 0xea, 0x3f, 0x63, 0x60, 0xac, 0x2c, 0x6d,
+                0x97, 0xa1,
+            ],
+        );
+    }
+
+    fn schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = norito::encode_canonical(value).expect("canonical frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("canonical header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("typed canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("reencode frame"),
+            bytes
+        );
+        // Mutate only the schema field in the source-owned 40-byte V1 header.
+        let mut wrong_root = bytes.clone();
+        let other_root = norito::schema::identity::frame_hash::<u8>();
+        assert_ne!(header.schema, other_root);
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_eq!(
+            norito::encode_canonical(value).expect("ambient-independent frame"),
+            bytes
+        );
+        norito::decode_canonical::<T>(&bytes).expect("ambient-independent decode");
+        decoded
+    }
+
+    #[test]
+    fn durable_sidecar_frames_preserve_constructor_validation() {
+        let fixture = sidecar_fixture();
+        let durable = DurablePrivateSettlementSidecarV1::new(fixture.sidecar.clone());
+        durable.validate().expect("production durable constructor");
+        schema_frame_roundtrip(&durable)
+            .validate()
+            .expect("restored durable sidecar");
+        let wire = PrivateSettlementRestrictedSidecarWireV1::from(fixture.sidecar.clone());
+        assert!(schema_frame_roundtrip(&wire) == wire);
+        let provisional = DurablePrivateSettlementProvisionalSidecarV1::new(
+            provisional_material_fixture(&fixture),
+            fixture.sidecar.stored_at_height,
+        );
+        provisional
+            .validate()
+            .expect("production provisional constructor");
+        schema_frame_roundtrip(&provisional)
+            .validate()
+            .expect("restored provisional sidecar");
+        let counts = PrivateSettlementStagedLockCountsV1 {
+            pool_heads: 1,
+            nullifiers: 2,
+            output_commitments: 3,
+            total: 6,
+        };
+        assert_eq!(schema_frame_roundtrip(&counts), counts);
+        let mut corrupt = durable;
+        corrupt.magic[0] ^= 1;
+        assert!(
+            corrupt.validate().is_err(),
+            "a type identity does not replace durable-record validation"
+        );
+    }
+
     use super::*;
     use crate::privacy_engines::{
         atomic_private_settlement::{

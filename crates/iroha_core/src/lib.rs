@@ -740,7 +740,7 @@ fn inbound_consensus_v2_decode_limits(
 }
 fn inbound_sumeragi_enum_field(framed: &[u8]) -> Result<(u32, &[u8], u8), norito::core::Error> {
     let view = norito::core::from_bytes_view(framed)?;
-    if view.schema() != <BlockMessage as norito::NoritoSerialize>::schema_hash() {
+    if view.schema() != norito::schema::identity::frame_hash::<BlockMessage>() {
         return Err(norito::core::Error::SchemaMismatch);
     }
     let align = norito::core::archived_payload_align::<BlockMessage>();
@@ -837,7 +837,8 @@ pub type Peers = UniqueVec<PeerId>;
 /// Type of `Sender<EventBox>` which should be used for channels of `Event` messages.
 pub type EventsSender = broadcast::Sender<EventBox>;
 /// Network message envelope exchanged between peers.
-#[derive(Clone, Debug, Decode, Encode)]
+#[derive(Clone, Debug, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::NetworkMessage")]
 pub enum NetworkMessage {
     /// Live Sumeragi v2, lane-local, or authenticated auxiliary consensus data.
     #[codec(index = 0)]
@@ -1409,6 +1410,88 @@ mod tests {
     use iroha_test_samples::gen_account_in;
     use norito::{codec::Encode, core as ncore};
     use std::{cmp::Ordering, collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Duration};
+    // Explicit network schema controls: all prior tests remain below unchanged.
+    /// Check an actual framed root independently of its Rust source location.
+    pub(crate) fn assert_canonical_network_schema<T>(
+        value: &T,
+        name: &str,
+        expected_hash: [u8; 16],
+    ) -> T
+    where
+        T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
+    {
+        use norito::schema::identity::frame_hash;
+        assert_eq!(std::any::type_name::<T>(), name);
+        assert_eq!(T::nominal_name(), name);
+        assert_eq!(T::frame_name(), name);
+        assert_eq!(frame_hash::<T>(), expected_hash);
+        let frame = norito::encode_canonical(value).expect("encode declared canonical root");
+        let header = ncore::Header::read(frame.as_slice()).expect("read canonical header");
+        assert_eq!(header.magic, ncore::MAGIC);
+        assert_eq!(header.major, ncore::VERSION_MAJOR);
+        assert_eq!(header.minor, ncore::VERSION_MINOR);
+        assert_eq!(header.schema, expected_hash);
+        assert_eq!(header.compression, ncore::Compression::None);
+        assert_eq!(norito::canonical_frame_len(value).unwrap(), frame.len());
+        let decoded: T = norito::decode_canonical(&frame).expect("decode declared root");
+        assert_eq!(norito::encode_canonical(&decoded).unwrap(), frame);
+        for flags in [
+            0,
+            ncore::header_flags::PACKED_SEQ | ncore::header_flags::COMPACT_LEN,
+        ] {
+            let _ambient = ncore::DecodeFlagsGuard::enter(flags);
+            assert_eq!(norito::encode_canonical(value).unwrap(), frame);
+            let decoded: T = norito::decode_canonical(&frame).unwrap();
+            assert_eq!(norito::encode_canonical(&decoded).unwrap(), frame);
+            assert_eq!(ncore::effective_decode_flags(), Some(flags));
+        }
+        let mut wrong_schema = frame.clone();
+        let other = frame_hash::<u64>();
+        assert_ne!(other, expected_hash);
+        wrong_schema[6..22].copy_from_slice(&other);
+        ncore::from_bytes_view(&wrong_schema)
+            .expect("valid frame with a different declared identity");
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_schema),
+            Err(ncore::Error::SchemaMismatch)
+        ));
+        let mut trailing = frame.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        assert!(norito::decode_canonical::<T>(&frame[..frame.len() - 1]).is_err());
+        decoded
+    }
+    #[test]
+    fn network_message_declares_exact_canonical_root_for_health_and_gossip() {
+        for message in [
+            NetworkMessage::Health,
+            NetworkMessage::TransactionGossiper(Arc::new(TransactionGossip {
+                txs: Vec::new(),
+                routes: Vec::new(),
+                plans: Vec::new(),
+                plane: GossipPlane::Restricted,
+            })),
+        ] {
+            let decoded = assert_canonical_network_schema(
+                &message,
+                "iroha_core::NetworkMessage",
+                [
+                    74, 184, 223, 18, 65, 184, 113, 89, 67, 48, 73, 94, 2, 112, 4, 202,
+                ],
+            );
+            assert_eq!(decoded.topic(), message.topic());
+            assert_eq!(decoded.subscriber_route(), message.subscriber_route());
+            assert_eq!(raw_network_topic(&decoded), raw_network_topic(&message));
+        }
+    }
+    #[test]
+    fn inbound_sumeragi_schema_gate_rejects_a_valid_other_root_before_enum_decode() {
+        let unrelated = norito::encode_canonical(&NetworkMessage::Health).unwrap();
+        assert!(matches!(
+            super::inbound_sumeragi_enum_field(&unrelated),
+            Err(ncore::Error::SchemaMismatch)
+        ));
+    }
     fn test_network_id(label: &[u8]) -> NetworkId {
         NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
             label,
@@ -2367,12 +2450,23 @@ mod tests {
     include!("tests/sumeragi_v2_decode_limits.rs");
     #[test]
     fn torii_proxy_carriers_preserve_request_wire_and_have_explicit_decode_caps() {
-        #[derive(Encode)]
-        #[norito(schema_name = "iroha_core::NetworkMessage")]
+        #[derive(Encode, norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_core::tests::torii_proxy_carriers_preserve_request_wire_and_have_explicit_decode_caps::BoxToriiProxyCarrier",
+            frame = "iroha_core::NetworkMessage"
+        )]
         enum BoxToriiProxyCarrier {
             #[codec(index = 13)]
             Request(Box<ToriiProxyRequestV1>),
         }
+        assert_eq!(
+            <BoxToriiProxyCarrier as norito::NoritoSchema>::nominal_name(),
+            std::any::type_name::<BoxToriiProxyCarrier>()
+        );
+        assert_eq!(
+            <BoxToriiProxyCarrier as norito::NoritoSchema>::frame_name(),
+            <NetworkMessage as norito::NoritoSchema>::frame_name()
+        );
         let request = ToriiProxyRequestV1 {
             schema_version: TORII_PROXY_REQUEST_VERSION_V1,
             request_id: Hash::prehashed([0x24; 32]),

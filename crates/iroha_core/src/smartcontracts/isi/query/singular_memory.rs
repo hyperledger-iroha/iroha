@@ -113,7 +113,11 @@ where
         values,
         marker: PhantomData,
     };
-    bounded_roundtrip::<_, Vec<T>>(&borrowed, limits)
+    let framed = BorrowedSequenceFrame::<T> {
+        payload: &borrowed,
+        marker: PhantomData,
+    };
+    bounded_roundtrip::<_, Vec<T>>(&framed, limits)
 }
 /// Materialize a struct directly from borrowed fields in declaration order.
 ///
@@ -215,9 +219,15 @@ impl<'a, T> BorrowedSingularOption<'a, T> {
         Self(value)
     }
 }
-impl<T: NoritoSerialize> NoritoSerialize for BorrowedSingularOption<'_, T> {
-    fn schema_hash() -> [u8; 16] {
-        Option::<T>::schema_hash()
+impl<T: norito::NoritoSchema> norito::NoritoSchema for BorrowedSingularOption<'_, T> {
+    fn nominal_name() -> String {
+        norito::schema::identity::generic_name(
+            "iroha_core::smartcontracts::isi::query::singular_memory::BorrowedSingularOption",
+            &["'_".into(), T::nominal_name()],
+        )
+    }
+    fn frame_name() -> String {
+        Option::<T>::frame_name()
     }
 }
 impl<T: NoritoSerialize> SerializePayload for BorrowedSingularOption<'_, T> {
@@ -260,12 +270,17 @@ impl<'a, T, const N: usize> BorrowedSingularStruct<'a, T, N> {
         }
     }
 }
-impl<T, const N: usize> NoritoSerialize for BorrowedSingularStruct<'_, T, N>
-where
-    T: NoritoSerialize,
+impl<T: norito::NoritoSchema, const N: usize> norito::NoritoSchema
+    for BorrowedSingularStruct<'_, T, N>
 {
-    fn schema_hash() -> [u8; 16] {
-        T::schema_hash()
+    fn nominal_name() -> String {
+        norito::schema::identity::generic_name(
+            "iroha_core::smartcontracts::isi::query::singular_memory::BorrowedSingularStruct",
+            &["'_".into(), T::nominal_name(), N.to_string()],
+        )
+    }
+    fn frame_name() -> String {
+        T::frame_name()
     }
 }
 impl<T, const N: usize> SerializePayload for BorrowedSingularStruct<'_, T, N>
@@ -295,13 +310,30 @@ where
         })
     }
 }
-impl<'a, I, T> NoritoSerialize for BorrowedSequence<I, T>
-where
-    T: NoritoSerialize + 'a,
-    I: Clone + Iterator<Item = &'a T>,
-{
-    fn schema_hash() -> [u8; 16] {
-        Vec::<T>::schema_hash()
+// Iterator implementations are process-local payload producers. The frame owner
+// borrows that payload without giving iterator types protocol identities or
+// allocating a boxed iterator. Only the element type participates in the frame.
+struct BorrowedSequenceFrame<'a, T> {
+    payload: &'a dyn SerializePayload,
+    marker: PhantomData<T>,
+}
+impl<T: norito::NoritoSchema> norito::NoritoSchema for BorrowedSequenceFrame<'_, T> {
+    fn nominal_name() -> String {
+        norito::schema::identity::generic_name(
+            "iroha_core::smartcontracts::isi::query::singular_memory::BorrowedSequenceFrame",
+            &["'_".into(), T::nominal_name()],
+        )
+    }
+    fn frame_name() -> String {
+        Vec::<T>::frame_name()
+    }
+}
+impl<T> SerializePayload for BorrowedSequenceFrame<'_, T> {
+    fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), norito::core::Error> {
+        self.payload.serialize(writer)
+    }
+    fn encoded_len_exact(&self) -> Option<usize> {
+        self.payload.encoded_len_exact()
     }
 }
 impl<'a, I, T> SerializePayload for BorrowedSequence<I, T>
@@ -944,11 +976,117 @@ mod tests {
     use super::*;
     use norito::core::DeserializePayload;
     use std::cell::Cell;
+
+    #[derive(
+        Debug,
+        PartialEq,
+        norito::derive::NoritoSerialize,
+        norito::derive::NoritoDeserialize,
+        norito::NoritoSchema,
+    )]
+    #[norito_schema(
+        name = "iroha_core::smartcontracts::isi::query::singular_memory::tests::BorrowedFramePair"
+    )]
+    struct BorrowedFramePair {
+        number: u16,
+        text: String,
+    }
+
+    #[test]
+    fn borrowed_option_struct_and_sequence_frames_match_owned_outputs() {
+        fn assert_frame<S, T>(source: &S, owned: &T)
+        where
+            S: NoritoSerialize,
+            T: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
+        {
+            let actual = norito::encode_canonical(source).unwrap();
+            let expected = norito::encode_canonical(owned).unwrap();
+            assert_eq!(actual, expected);
+            let decoded = norito::decode_from_bytes::<T>(&actual).unwrap();
+            assert_eq!(norito::encode_canonical(&decoded).unwrap(), expected);
+            assert_eq!(S::frame_name(), T::frame_name());
+            assert_ne!(S::nominal_name(), T::nominal_name());
+        }
+        let value = 0x1234_u16;
+        assert_frame(&BorrowedSingularOption::new(Some(&value)), &Some(value));
+        assert_frame(&BorrowedSingularOption::<u16>::new(None), &None::<u16>);
+        let owned = BorrowedFramePair {
+            number: value,
+            text: "bounded".into(),
+        };
+        let borrowed =
+            BorrowedSingularStruct::<BorrowedFramePair, 2>::new([&owned.number, &owned.text]);
+        assert_frame(&borrowed, &owned);
+        let values = [1_u16, 2, 3];
+        // This closure-backed iterator deliberately has no NoritoSchema.
+        let payload = BorrowedSequence::<_, u16> {
+            values: values.iter().filter(|value| **value != 2),
+            marker: PhantomData,
+        };
+        let framed = BorrowedSequenceFrame::<u16> {
+            payload: &payload,
+            marker: PhantomData,
+        };
+        assert_frame(&framed, &vec![1_u16, 3]);
+        assert_eq!(framed.encoded_len_exact(), payload.encoded_len_exact());
+        let cap = norito::encode_canonical(&vec![1_u16, 3]).unwrap().len();
+        let result = execute_with_limits(
+            Some(SingularQueryOutputLimits::new(cap as u64, 1024)),
+            || own_singular_query_values(values.iter().filter(|value| **value != 2)),
+        )
+        .unwrap();
+        assert_eq!(result, vec![1_u16, 3]);
+        assert!(
+            execute_with_limits(
+                Some(SingularQueryOutputLimits::new((cap - 1) as u64, 1024)),
+                || own_singular_query_values(values.iter().filter(|value| **value != 2)),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn borrowed_nominal_identities_preserve_type_const_and_lifetime_slots() {
+        use norito::NoritoSchema;
+        type Pair<'a> = BorrowedSingularStruct<'a, BorrowedFramePair, 2>;
+        assert_eq!(
+            Pair::nominal_name(),
+            "iroha_core::smartcontracts::isi::query::singular_memory::BorrowedSingularStruct<'_, iroha_core::smartcontracts::isi::query::singular_memory::tests::BorrowedFramePair, 2>"
+        );
+        assert_ne!(
+            Pair::nominal_name(),
+            BorrowedSingularStruct::<BorrowedFramePair, 3>::nominal_name()
+        );
+        assert_ne!(
+            BorrowedSequenceFrame::<u16>::nominal_name(),
+            BorrowedSequenceFrame::<u32>::nominal_name()
+        );
+        assert_eq!(
+            <Option<Pair<'_>>>::frame_name(),
+            format!("core::option::Option<{}>", Pair::nominal_name())
+        );
+        assert_ne!(
+            <Option<Pair<'_>>>::frame_name(),
+            Option::<BorrowedFramePair>::frame_name()
+        );
+        assert_eq!(
+            BorrowedSingularOption::<u16>::nominal_name(),
+            "iroha_core::smartcontracts::isi::query::singular_memory::BorrowedSingularOption<'_, u16>"
+        );
+        assert_eq!(
+            BorrowedSequenceFrame::<u16>::nominal_name(),
+            "iroha_core::smartcontracts::isi::query::singular_memory::BorrowedSequenceFrame<'_, u16>"
+        );
+    }
     thread_local! {
         static OWNED_SOURCE_DROPPED: Cell<bool> = const { Cell::new(false) };
         static ENCODE_ERROR_SOURCE_DROPPED: Cell<bool> = const { Cell::new(false) };
         static DECODE_ERROR_SOURCE_DROPPED: Cell<bool> = const { Cell::new(false) };
     }
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::smartcontracts::isi::query::singular_memory::tests::DropBeforeDecodeProbe"
+    )]
     struct DropBeforeDecodeProbe {
         source: bool,
         marker: u8,
@@ -961,7 +1099,6 @@ mod tests {
             }
         }
     }
-    impl NoritoSerialize for DropBeforeDecodeProbe {}
     impl SerializePayload for DropBeforeDecodeProbe {
         fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), norito::core::Error> {
             SerializePayload::serialize(&self.marker, encoder)
@@ -970,7 +1107,6 @@ mod tests {
             Some(1)
         }
     }
-    impl NoritoDeserialize<'_> for DropBeforeDecodeProbe {}
     impl<'de> DeserializePayload<'de> for DropBeforeDecodeProbe {
         fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
             Self::try_deserialize(archived).expect("drop-before-decode probe")
@@ -989,24 +1125,30 @@ mod tests {
             })
         }
     }
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::smartcontracts::isi::query::singular_memory::tests::EncodeErrorDropProbe"
+    )]
     struct EncodeErrorDropProbe;
     impl Drop for EncodeErrorDropProbe {
         fn drop(&mut self) {
             ENCODE_ERROR_SOURCE_DROPPED.set(true);
         }
     }
-    impl NoritoSerialize for EncodeErrorDropProbe {}
     impl SerializePayload for EncodeErrorDropProbe {
         fn serialize(&self, _encoder: &mut Encoder<'_>) -> Result<(), norito::core::Error> {
             Err(norito::core::Error::LengthMismatch)
         }
     }
-    impl NoritoDeserialize<'_> for EncodeErrorDropProbe {}
     impl<'de> DeserializePayload<'de> for EncodeErrorDropProbe {
         fn deserialize(_archived: &'de norito::core::Archived<Self>) -> Self {
             Self
         }
     }
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::smartcontracts::isi::query::singular_memory::tests::DecodeErrorDropProbe"
+    )]
     struct DecodeErrorDropProbe {
         source: bool,
     }
@@ -1017,13 +1159,11 @@ mod tests {
             }
         }
     }
-    impl NoritoSerialize for DecodeErrorDropProbe {}
     impl SerializePayload for DecodeErrorDropProbe {
         fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), norito::core::Error> {
             SerializePayload::serialize(&1_u8, encoder)
         }
     }
-    impl NoritoDeserialize<'_> for DecodeErrorDropProbe {}
     impl<'de> DeserializePayload<'de> for DecodeErrorDropProbe {
         fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
             Self::try_deserialize(archived).expect("decode-error probe")

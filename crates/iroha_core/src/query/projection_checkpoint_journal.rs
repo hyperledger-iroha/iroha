@@ -76,7 +76,12 @@ pub enum QueryProjectionCheckpointJournalError {
         reason: String,
     },
 }
-#[derive(Debug, Clone, PartialEq, Eq, norito::codec::Encode, norito::codec::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, norito::codec::Encode, norito::codec::Decode, norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::query::projection_checkpoint_journal::PersistedQueryProjectionCheckpoint"
+)]
 struct PersistedQueryProjectionCheckpoint {
     version: u32,
     checkpoint: Option<QueryProjectionCheckpoint>,
@@ -835,5 +840,68 @@ mod tests {
         assert!(!temporary.exists());
         drop(temporary_guard);
         drop(main_guard);
+    }
+
+    #[test]
+    fn persisted_checkpoint_has_declared_frame_identity_and_rejects_unwrapped_root() {
+        use crate::query::index_status::QueryIndexStatus;
+        use norito::NoritoSchema as _;
+
+        let identity =
+            "iroha_core::query::projection_checkpoint_journal::PersistedQueryProjectionCheckpoint";
+        assert_eq!(PersistedQueryProjectionCheckpoint::nominal_name(), identity);
+        assert_eq!(PersistedQueryProjectionCheckpoint::frame_name(), identity);
+        let _canonical =
+            norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        let checkpoint = QueryProjectionCheckpoint::from_index_status(
+            QueryIndexStatus {
+                indexed_height: 73,
+                indexed_block_hash: Some(sample_hash(0x73)),
+            },
+            1_714_000_073,
+            sample_checkpoint().shards,
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join(QueryProjectionCheckpointJournal::JOURNAL_FILE);
+        let mut journal = QueryProjectionCheckpointJournal::new(&path);
+        for value in [None, Some(checkpoint.clone())] {
+            journal.set_latest(value.clone());
+            journal.persist().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(
+                norito::core::Header::read(bytes.as_slice()).unwrap().schema,
+                norito::core::schema_hash_for_name(identity)
+            );
+            let decoded: PersistedQueryProjectionCheckpoint =
+                decode_from_bytes_with_limits(&bytes, checkpoint_journal_decode_limits()).unwrap();
+            assert_eq!(
+                norito::decode_canonical::<PersistedQueryProjectionCheckpoint>(&bytes).unwrap(),
+                decoded
+            );
+            assert_eq!(
+                decoded.version,
+                QueryProjectionCheckpointJournal::JOURNAL_VERSION
+            );
+            assert_eq!(decoded.checkpoint, value);
+            assert_eq!(
+                QueryProjectionCheckpointJournal::load(&path)
+                    .unwrap()
+                    .snapshot(),
+                value
+            );
+        }
+        let wrong_root = norito::encode_canonical(&checkpoint).unwrap();
+        fs::write(&path, &wrong_root).unwrap();
+        assert!(matches!(
+            QueryProjectionCheckpointJournal::load(&path),
+            Err(QueryProjectionCheckpointJournalError::Decode {
+                source: norito::core::Error::SchemaMismatch,
+                ..
+            })
+        ));
+        assert_eq!(journal.snapshot(), Some(checkpoint));
+        assert_eq!(fs::read(&path).unwrap(), wrong_root);
     }
 }

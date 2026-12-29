@@ -16,9 +16,12 @@ use norito::DecodeLimits;
 
 use super::*;
 
-/// Maximum cumulative allocation requests charged by Norito during one decode.
+/// Retained 32 MiB rejection policy; the final diagnostic fixture exceeds it.
 #[cfg(test)]
 const MAX_DECODE_ALLOCATION_CHARGES: usize = 32 * 1024 * 1024;
+/// Explicit test-only allocation ceiling, independent of production caller policy.
+#[cfg(test)]
+const DIAGNOSTIC_DECODE_ALLOCATION_CHARGES: usize = 64 * 1024 * 1024;
 /// The deepest current field path has nine nested decodes, including arrays.
 const MAX_DECODE_DEPTH: usize = 16;
 
@@ -154,6 +157,27 @@ fn decode_bounded(
     Ok(norito::decode_canonical_with_limits(bytes, decode_limits)?)
 }
 
+// Diagnostic structural decoding uses the same canonical owner and all five
+// caller-derived limits. Its explicit ceiling establishes no production policy.
+#[cfg(test)]
+fn decode_diagnostic_bounded(
+    relation: &impl FixedAir,
+    bytes: &[u8],
+    limits: VerifyLimits,
+    allocation_charges: usize,
+) -> Result<SharedProof> {
+    check_limit("max_proof_bytes", bytes.len(), limits.max_proof_bytes)?;
+    let geometry = Geometry::new(relation)?;
+    let budget = decode_limits_with_allocation(
+        relation,
+        &geometry,
+        bytes.len(),
+        limits,
+        allocation_charges,
+    )?;
+    Ok(norito::decode_canonical_with_limits(bytes, budget)?)
+}
+
 /// Complete checked proof result; its root is copied from the same bounded decode.
 /// Private fields prevent a decoded or partially verified proof from constructing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,23 +197,23 @@ impl VerifiedSharedProof {
     }
 }
 
-/// Return the exact authenticated row root without decoding the frame again.
+/// Return the diagnostic fixture root under its explicit 64 MiB test policy.
+/// This uses the existing complete verifier and does not change production policy.
 #[cfg(test)]
 pub(in crate::backend) fn decode_and_verify_committed(
     relation: &impl FixedAir,
     bytes: &[u8],
     limits: VerifyLimits,
 ) -> Result<VerifiedSharedProof> {
-    let proof = decode_bounded(relation, bytes, limits)?;
-    let mut work = SharedVerificationWork::default();
-    verify_shared_recorded(relation, &proof, limits, &mut work)?;
-    Ok(VerifiedSharedProof {
-        work,
-        row_root: proof.row_root,
-    })
+    decode_and_verify_with_allocation_committed(
+        relation,
+        bytes,
+        limits,
+        DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+    )
 }
 
-/// Decode one bounded canonical frame and verify its complete shared proof.
+/// Decode and verify a diagnostic frame under the explicit 64 MiB test policy.
 ///
 /// The trusted relation supplies schema geometry and authenticated public
 /// inputs. This entry point accepts no private witness or replay material and
@@ -210,7 +234,12 @@ fn decode_and_verify_recorded(
     limits: VerifyLimits,
     work: &mut SharedVerificationWork,
 ) -> Result<()> {
-    let proof = decode_bounded(relation, bytes, limits)?;
+    let proof = decode_diagnostic_bounded(
+        relation,
+        bytes,
+        limits,
+        DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+    )?;
     // Keep the existing typed preflight, transcript, Merkle and FRI checks in
     // one implementation; no successful raw decode bypasses any of them.
     verify_shared_recorded(relation, &proof, limits, work)
@@ -324,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_raw_admission_matches_typed_verification_and_measures_headroom() {
+    fn canonical_diagnostic_admission_matches_typed_verification_and_measures_headroom() {
         let relation = air();
         let proof = &fixture().shared;
         let bytes = encode(proof);
@@ -335,23 +364,230 @@ mod tests {
             expected
         );
         let geometry = Geometry::new(&relation).unwrap();
-        let budget = decode_limits(&relation, &geometry, bytes.len(), limits).unwrap();
+        let budget = decode_limits_with_allocation(
+            &relation,
+            &geometry,
+            bytes.len(),
+            limits,
+            DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+        )
+        .unwrap();
         let (decoded, usage) = norito::core::with_decode_limits_measured(budget, || {
-            decode_bounded(&relation, &bytes, limits)
+            decode_diagnostic_bounded(
+                &relation,
+                &bytes,
+                limits,
+                DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+            )
         });
         assert_eq!(&decoded.unwrap(), proof);
         assert!(usage.total_elements() <= budget.max_total_elements());
-        assert!(usage.total_allocated_bytes() < MAX_DECODE_ALLOCATION_CHARGES);
+        assert!(usage.total_allocated_bytes() < DIAGNOSTIC_DECODE_ALLOCATION_CHARGES);
         // A caller-owned subslice may require different alignment copies.
         let mut unaligned = vec![0; bytes.len() + 8];
         for offset in 0..8 {
             unaligned[offset..offset + bytes.len()].copy_from_slice(&bytes);
             let (decoded, usage) = norito::core::with_decode_limits_measured(budget, || {
-                decode_bounded(&relation, &unaligned[offset..offset + bytes.len()], limits)
+                decode_diagnostic_bounded(
+                    &relation,
+                    &unaligned[offset..offset + bytes.len()],
+                    limits,
+                    DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+                )
             });
             assert_eq!(&decoded.unwrap(), proof);
-            assert!(usage.total_allocated_bytes() < MAX_DECODE_ALLOCATION_CHARGES);
+            assert!(usage.total_allocated_bytes() < DIAGNOSTIC_DECODE_ALLOCATION_CHARGES);
         }
+    }
+
+    #[test]
+    fn valid_final_fixture_exceeds_retained_32_mib_policy_at_every_alignment() {
+        let relation = air();
+        let proof = &fixture().shared;
+        let bytes = encode(proof);
+        assert!(verify_shared(&relation, proof, diagnostic_limits()).is_ok());
+        let mut storage = vec![0; bytes.len() + 8];
+        for offset in 0..8 {
+            storage[offset..offset + bytes.len()].copy_from_slice(&bytes);
+            let input = &storage[offset..offset + bytes.len()];
+            for result in [
+                decode_bounded(&relation, input, diagnostic_limits()).map(|_| ()),
+                decode_and_verify_with_allocation_committed(
+                    &relation,
+                    input,
+                    diagnostic_limits(),
+                    MAX_DECODE_ALLOCATION_CHARGES,
+                )
+                .map(|_| ()),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Error::Encode(norito::Error::TotalAllocationExceeded { attempted, limit }))
+                    if limit == MAX_DECODE_ALLOCATION_CHARGES as u64 && attempted > limit
+                ));
+            }
+        }
+        assert!(matches!(
+            decode_and_verify_with_allocation_committed(
+                &relation,
+                &bytes,
+                VerifyLimits::default(),
+                DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+            ),
+            Err(Error::VerifierLimitExceeded {
+                limit: "max_proof_bytes",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn diagnostic_exact_allocation_cap_and_cap_minus_one_hold_at_every_alignment() {
+        let relation = air();
+        let proof = &fixture().shared;
+        let bytes = encode(proof);
+        let geometry = Geometry::new(&relation).unwrap();
+        let limits = diagnostic_limits();
+        let budget = decode_limits_with_allocation(
+            &relation,
+            &geometry,
+            bytes.len(),
+            limits,
+            DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+        )
+        .unwrap();
+        let mut storage = vec![0; bytes.len() + 8];
+        for offset in 0..8 {
+            storage[offset..offset + bytes.len()].copy_from_slice(&bytes);
+            let input = &storage[offset..offset + bytes.len()];
+            let (decoded, measured) = norito::core::with_decode_limits_measured(budget, || {
+                decode_diagnostic_bounded(
+                    &relation,
+                    input,
+                    limits,
+                    DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+                )
+            });
+            assert_eq!(&decoded.unwrap(), proof);
+            let charges = measured.total_allocated_bytes();
+            assert!(charges > MAX_DECODE_ALLOCATION_CHARGES);
+            assert!(charges <= DIAGNOSTIC_DECODE_ALLOCATION_CHARGES);
+            assert!(measured.total_elements() <= budget.max_total_elements());
+            let exact =
+                decode_limits_with_allocation(&relation, &geometry, bytes.len(), limits, charges)
+                    .unwrap();
+            let (decoded, exact_usage) = norito::core::with_decode_limits_measured(exact, || {
+                decode_diagnostic_bounded(&relation, input, limits, charges)
+            });
+            assert_eq!(&decoded.unwrap(), proof);
+            assert_eq!(exact_usage.total_allocated_bytes(), charges);
+            assert_eq!(exact_usage.total_elements(), measured.total_elements());
+            let (result, usage) = norito::core::with_decode_limits_measured(budget, || {
+                decode_diagnostic_bounded(&relation, input, limits, charges - 1)
+            });
+            assert!(matches!(
+                result,
+                Err(Error::Encode(norito::Error::TotalAllocationExceeded { attempted, limit }))
+                if limit == (charges - 1) as u64 && attempted > limit
+            ));
+            // A looser outer scope may charge the final request before the inner
+            // cap rejects it; only the stricter scope's own counter must stay below it.
+            assert!(usage.total_allocated_bytes() <= charges);
+            let stricter = decode_limits_with_allocation(
+                &relation,
+                &geometry,
+                bytes.len(),
+                limits,
+                charges - 1,
+            )
+            .unwrap();
+            let (result, usage) = norito::core::with_decode_limits_measured(stricter, || {
+                decode_and_verify_with_allocation_committed(
+                    &relation,
+                    input,
+                    limits,
+                    DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+                )
+            });
+            assert!(matches!(
+                result,
+                Err(Error::Encode(norito::Error::TotalAllocationExceeded { attempted, limit }))
+                if limit == (charges - 1) as u64 && attempted > limit
+            ));
+            assert!(usage.total_allocated_bytes() <= charges - 1);
+            eprintln!(
+                "diagnostic_valid_frame_bytes={}; offset={offset}; elements={}; allocation_charges={charges}; diagnostic_cap={}; production_policy_changed=false",
+                bytes.len(),
+                measured.total_elements(),
+                DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_decode_cannot_relax_any_outer_resource_dimension() {
+        let relation = air();
+        let bytes = encode(&fixture().shared);
+        for (dimension, outer) in [
+            (
+                "sequence",
+                DecodeLimits::new(0, usize::MAX, usize::MAX, usize::MAX, usize::MAX),
+            ),
+            (
+                "field",
+                DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX),
+            ),
+            (
+                "elements",
+                DecodeLimits::new(usize::MAX, usize::MAX, 0, usize::MAX, usize::MAX),
+            ),
+            (
+                "allocation",
+                DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+            ),
+            (
+                "depth",
+                DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 0),
+            ),
+        ] {
+            let error = norito::core::with_decode_limits_scope(outer, || {
+                decode_diagnostic_bounded(
+                    &relation,
+                    &bytes,
+                    diagnostic_limits(),
+                    DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+                )
+            })
+            .unwrap_err();
+            assert!(matches!(
+                (dimension, error),
+                (
+                    "sequence",
+                    Error::Encode(norito::Error::SequenceLengthExceeded { limit: 0, .. })
+                ) | (
+                    "field",
+                    Error::Encode(norito::Error::FieldLengthExceeded { limit: 0, .. })
+                ) | (
+                    "elements",
+                    Error::Encode(norito::Error::TotalElementsExceeded { limit: 0, .. })
+                ) | (
+                    "allocation",
+                    Error::Encode(norito::Error::TotalAllocationExceeded { limit: 0, .. })
+                ) | (
+                    "depth",
+                    Error::Encode(norito::Error::NestingDepthExceeded { limit: 0, .. })
+                )
+            ));
+        }
+        assert!(
+            decode_diagnostic_bounded(
+                &relation,
+                &bytes,
+                diagnostic_limits(),
+                DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -378,13 +614,14 @@ mod tests {
             },
         );
         assert!(
-            decode_bounded(
+            decode_diagnostic_bounded(
                 &air(),
                 &bytes,
                 VerifyLimits {
                     max_proof_bytes: bytes.len(),
                     ..diagnostic_limits()
                 },
+                DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
             )
             .is_ok()
         );
@@ -400,8 +637,14 @@ mod tests {
             let count = field(&payload, index).start;
             payload[count..count + 8].copy_from_slice(&u64::MAX.to_le_bytes());
             let bytes = frame(&payload); // Valid schema, flags, length and CRC.
-            let budget =
-                decode_limits(&relation, &geometry, bytes.len(), diagnostic_limits()).unwrap();
+            let budget = decode_limits_with_allocation(
+                &relation,
+                &geometry,
+                bytes.len(),
+                diagnostic_limits(),
+                DIAGNOSTIC_DECODE_ALLOCATION_CHARGES,
+            )
+            .unwrap();
             let (error, usage) = norito::core::with_decode_limits_measured(budget, || {
                 assert_before_transcript(&bytes, diagnostic_limits())
             });
@@ -483,7 +726,15 @@ mod tests {
         ));
         assert_eq!(usage.total_allocated_bytes(), 0);
         // The prior budget is restored after the terminal failure.
-        assert!(decode_bounded(&relation, &bytes, diagnostic_limits()).is_ok());
+        assert!(
+            decode_diagnostic_bounded(
+                &relation,
+                &bytes,
+                diagnostic_limits(),
+                DIAGNOSTIC_DECODE_ALLOCATION_CHARGES
+            )
+            .is_ok()
+        );
         let shallow = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 1);
         let (error, _) = norito::core::with_decode_limits_measured(shallow, || {
             assert_before_transcript(&bytes, diagnostic_limits())
@@ -492,7 +743,15 @@ mod tests {
             error,
             Error::Encode(norito::Error::NestingDepthExceeded { limit: 1, .. })
         ));
-        assert!(decode_bounded(&relation, &bytes, diagnostic_limits()).is_ok());
+        assert!(
+            decode_diagnostic_bounded(
+                &relation,
+                &bytes,
+                diagnostic_limits(),
+                DIAGNOSTIC_DECODE_ALLOCATION_CHARGES
+            )
+            .is_ok()
+        );
         let error = norito::with_decode_limits(budget, || {
             norito::core::reserve_decode_allocation(MAX_DECODE_ALLOCATION_CHARGES + 1)
         })
@@ -546,7 +805,13 @@ mod tests {
         {
             let _ambient = norito::core::DecodeFlagsGuard::enter(flags);
             assert_eq!(
-                decode_bounded(&air(), &canonical, diagnostic_limits()).unwrap(),
+                decode_diagnostic_bounded(
+                    &air(),
+                    &canonical,
+                    diagnostic_limits(),
+                    DIAGNOSTIC_DECODE_ALLOCATION_CHARGES
+                )
+                .unwrap(),
                 *proof
             );
             assert_eq!(norito::core::get_decode_flags(), flags);
@@ -567,7 +832,15 @@ mod tests {
         width.rows[0].values.push(0);
         let bytes = encode(&width);
         // The uniform ceiling deliberately permits this small malformed row.
-        assert!(decode_bounded(&air(), &bytes, diagnostic_limits()).is_ok());
+        assert!(
+            decode_diagnostic_bounded(
+                &air(),
+                &bytes,
+                diagnostic_limits(),
+                DIAGNOSTIC_DECODE_ALLOCATION_CHARGES
+            )
+            .is_ok()
+        );
         assert_before_transcript(&bytes, diagnostic_limits());
         let mut base = baseline.clone();
         base.rows[0].values[0] = GOLDILOCKS_MODULUS;
@@ -675,7 +948,7 @@ mod tests {
         assert_eq!(budget.max_total_elements(), 344_631);
         assert_eq!(budget.max_total_allocated_bytes(), 32 * 1024 * 1024);
         assert_eq!(budget.max_nesting_depth(), 16);
-        // This loose shape exceeds the unchanged 32 MiB default allocation
+        // This loose shape exceeds the retained 32 MiB allocation rejection
         // policy. Keep that rejection explicit before isolating element counts.
         assert!(matches!(
             decode_bounded(&relation, &bytes, diagnostic_limits()),

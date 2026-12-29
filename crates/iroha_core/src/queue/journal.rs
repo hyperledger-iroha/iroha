@@ -208,7 +208,8 @@ impl QueuePlanJournalLimits {
     }
 }
 /// Pending transaction routing-plan journal record.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::queue::journal::QueuePlanJournalRecordV1")]
 pub struct QueuePlanJournalRecordV1 {
     /// Record format version.
     pub version: u16,
@@ -273,7 +274,8 @@ impl QueuePlanJournalRecordV1 {
     }
 }
 /// One append-only queue plan journal operation.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::queue::journal::QueuePlanJournalFrameV1")]
 enum QueuePlanJournalFrameV1 {
     /// Typed file-format marker atomically installed before any ownership operation.
     Bootstrap {
@@ -4379,6 +4381,32 @@ mod tests {
             u64::try_from(raw_bootstrap_frame().len()).expect("bootstrap length"),
             "rejected contexts must not write bytes after the durable bootstrap"
         );
+    }
+    #[test]
+    fn journal_record_declares_its_canonical_frame_identity() {
+        crate::queue::tests::assert_canonical_queue_frame(
+            &record("declared-journal-record"),
+            "iroha_core::queue::journal::QueuePlanJournalRecordV1",
+        );
+    }
+    #[test]
+    fn journal_operations_share_the_declared_frame_identity() {
+        let record = record("declared-journal-operation");
+        let removal = QueuePlanJournalFrameV1::Remove {
+            entrypoint_hash: record.entrypoint_hash,
+            plan_digest: record.plan_digest(),
+            claim_digest: record.claim_digest().expect("canonical record claim"),
+        };
+        for frame in [
+            bootstrap_frame(),
+            QueuePlanJournalFrameV1::Put(record),
+            removal,
+        ] {
+            crate::queue::tests::assert_canonical_queue_frame(
+                &frame,
+                "iroha_core::queue::journal::QueuePlanJournalFrameV1",
+            );
+        }
     }
     fn raw_frame(frame: &QueuePlanJournalFrameV1) -> Vec<u8> {
         let payload = norito::encode_canonical(frame).expect("encode canonical frame payload");

@@ -81,7 +81,10 @@ impl EvidenceViewerTransparencyProducerConfigV1 {
     }
 }
 /// Exact payload-free body installed under one monotonic public head.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "sorafs_node::evidence_viewer::transparency_producer::EvidenceViewerTransparencyHeadBodyV1"
+)]
 pub struct EvidenceViewerTransparencyHeadBodyV1 {
     /// Public-head schema version.
     pub version: u16,
@@ -1253,4 +1256,5 @@ mod tests {
             EvidenceViewerTransparencyProducerErrorV1::PublisherUnavailable
         );
     }
+    include!("transparency_producer_schema_identity_tests.rs");
 }

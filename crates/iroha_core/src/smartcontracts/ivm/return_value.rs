@@ -2449,19 +2449,22 @@ mod tests {
         #[derive(Encode)]
         enum LegacyEntrypointValueAtomV1 {
             Tag(bool),
-            Int(i64),
             Bool(bool),
             Pointer(Vec<u8>),
             List(Vec<Vec<Self>>),
         }
-        #[derive(Encode)]
+        #[derive(Encode, norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_core::smartcontracts::ivm::return_value::tests::retired_recursive_list_record_encoding_is_rejected::LegacyEntrypointReturnRecordV1",
+            frame = "iroha_data_model::smart_contract::entrypoint::EntrypointReturnRecordV1"
+        )]
         struct LegacyEntrypointReturnRecordV1 {
             schema_hash: [u8; 32],
             atoms: Vec<LegacyEntrypointValueAtomV1>,
         }
         let schema = list(1, leaf(EntrypointValueKindV1::Int));
         let schema_hash = schema_hash(&schema).expect("List schema hash");
-        let legacy_items = vec![vec![LegacyEntrypointValueAtomV1::Int(7)]];
+        let legacy_items = vec![vec![LegacyEntrypointValueAtomV1::Pointer(int_envelope(7))]];
         let legacy = LegacyEntrypointReturnRecordV1 {
             schema_hash,
             atoms: vec![LegacyEntrypointValueAtomV1::List(legacy_items)],
@@ -2473,12 +2476,30 @@ mod tests {
             LegacyEntrypointValueAtomV1::Bool(false),
             LegacyEntrypointValueAtomV1::Pointer(Vec::new()),
         );
+        let retired_list_payload = legacy.atoms[0].encode();
+        let canonical_list_payload = EntrypointValueAtomV1::List(1).encode();
+        assert_eq!(
+            &retired_list_payload[..4],
+            &canonical_list_payload[..4],
+            "the malformed recursive payload must reach the current List variant"
+        );
+        assert_eq!(
+            LegacyEntrypointValueAtomV1::Pointer(int_envelope(7)).encode(),
+            int_atom(7).encode(),
+            "the numeric leaf uses the current pointer-ABI payload"
+        );
         let legacy_bytes = norito::to_bytes(&legacy).expect("encode retired recursive shape");
         let canonical_bytes = norito::to_bytes(&EntrypointReturnRecordV1 {
             schema_hash,
             atoms: vec![EntrypointValueAtomV1::List(1), int_atom(7)],
         })
         .expect("encode canonical flat shape");
+        assert_eq!(
+            norito::schema::identity::frame_hash::<LegacyEntrypointReturnRecordV1>(),
+            norito::schema::identity::frame_hash::<EntrypointReturnRecordV1>(),
+            "retired payload rejection must not come from a different root schema"
+        );
+        assert!(decode_entrypoint_return_record(&schema, &canonical_bytes).is_ok());
         assert_ne!(legacy_bytes, canonical_bytes);
         assert!(decode_entrypoint_return_record(&schema, &legacy_bytes).is_err());
     }

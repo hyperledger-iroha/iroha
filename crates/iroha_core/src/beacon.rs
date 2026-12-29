@@ -154,7 +154,9 @@ pub struct GlobalThresholdBeaconSessionBindingV1 {
     NoritoDeserialize,
     JsonSerialize,
     JsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::beacon::GlobalThresholdBeaconPulseLinkV1")]
 pub struct GlobalThresholdBeaconPulseLinkV1 {
     /// Identifier of the latest admitted pulse or genesis origin.
     pub pulse_id: [u8; 32],
@@ -191,8 +193,17 @@ impl GlobalThresholdBeaconPulseLinkV1 {
 /// deliveries and threshold-signature partials have no field in this type and
 /// therefore cannot enter authoritative World persistence.
 #[derive(
-    Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    NoritoSerialize,
+    NoritoDeserialize,
+    JsonSerialize,
+    JsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::beacon::GlobalThresholdBeaconDkgSnapshotV1")]
 pub struct GlobalThresholdBeaconDkgSnapshotV1 {
     /// Immutable DKG session and consensus-height schedule.
     pub session: GlobalThresholdBeaconDkgSessionV1,
@@ -319,8 +330,17 @@ impl GlobalThresholdBeaconDkgSnapshotV1 {
 
 /// Finalized public beacon-key session with activation and retirement metadata.
 #[derive(
-    Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    NoritoSerialize,
+    NoritoDeserialize,
+    JsonSerialize,
+    JsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1")]
 pub struct FinalizedGlobalThresholdBeaconKeySessionRecordV1 {
     /// Canonical finalized threshold-beacon session and full public transcript.
     pub session: GlobalThresholdBeaconKeySessionV1,
@@ -2451,6 +2471,157 @@ pub use fixtures::signed_persisted_pulse_fixture_for_world;
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    // Pin framing independently of a successful payload roundtrip. These checks
+    // exercise only local codec roots, not consensus or journal authentication.
+    fn assert_explicit_schema_frame<T: norito::NoritoSerialize>(
+        value: &T,
+        name: &str,
+        digest: [u8; 16],
+    ) -> Vec<u8> {
+        use norito::core::{DecodeFlagsGuard, Header, header_flags};
+        // Observe the compiler name in tests; production identity is always the declaration.
+        assert_eq!(core::any::type_name::<T>(), name);
+        assert_eq!(T::nominal_name(), name);
+        assert_eq!(T::frame_name(), name);
+        assert_eq!(norito::schema::identity::frame_hash::<T>(), digest);
+        let bytes = norito::encode_canonical(value).expect("canonical explicit-schema frame");
+        let header = Header::read(bytes.as_slice()).expect("canonical frame header");
+        assert_eq!(header.schema, digest);
+        assert_eq!(header.compression, norito::core::Compression::None);
+        assert_eq!(
+            norito::canonical_frame_len(value).expect("exact frame length"),
+            bytes.len()
+        );
+        norito::core::from_bytes_view(&bytes).expect("structurally valid canonical frame");
+        let default = {
+            let _layout = DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::to_bytes(value).expect("default-layout frame")
+        };
+        assert_eq!(bytes, default);
+        for flags in [
+            0,
+            header_flags::PACKED_SEQ | header_flags::COMPACT_LEN,
+            header_flags::PACKED_STRUCT | header_flags::COMPACT_LEN,
+        ] {
+            let _ambient = DecodeFlagsGuard::enter(flags);
+            assert_eq!(
+                norito::encode_canonical(value).expect("ambient-independent frame"),
+                bytes
+            );
+            assert_eq!(
+                norito::canonical_frame_len(value).expect("ambient-independent count"),
+                bytes.len()
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(flags));
+        }
+        bytes
+    }
+    fn assert_explicit_schema_roundtrip<T>(value: &T, name: &str, digest: [u8; 16]) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = assert_explicit_schema_frame(value, name, digest);
+        let decoded: T = norito::decode_canonical(&bytes).expect("decode exact canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("canonical roundtrip"),
+            bytes
+        );
+        let alternate =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate);
+            let decoded: T =
+                norito::decode_canonical(&bytes).expect("ambient-independent decoding");
+            assert_eq!(
+                norito::encode_canonical(&decoded).expect("ambient roundtrip"),
+                bytes
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(alternate));
+        }
+        let wrong_digest = norito::schema::identity::frame_hash::<u64>();
+        assert_ne!(wrong_digest, digest);
+        let mut wrong = bytes.clone();
+        wrong[6..22].copy_from_slice(&wrong_digest);
+        norito::core::from_bytes_view(&wrong)
+            .expect("wrong schema retains a structurally valid frame");
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        assert!(norito::decode_canonical::<T>(&bytes[..bytes.len() - 1]).is_err());
+        decoded
+    }
+
+    #[test]
+    fn local_beacon_roots_have_explicit_canonical_frames() {
+        let crypto = AcceptingAdaptiveDkgCrypto;
+        let mut state =
+            GlobalThresholdBeaconDkgStateV1::new(adaptive_dkg_session_fixture(), &crypto)
+                .expect("valid public DKG state");
+        for dealer in 1..=4 {
+            state
+                .record_dealer_commitment(1, adaptive_dkg_dealer_fixture(dealer), &crypto)
+                .expect("complete public dealer set");
+        }
+        let snapshot = state.public_snapshot().expect("public snapshot");
+        let decoded = assert_explicit_schema_roundtrip(
+            &snapshot,
+            "iroha_core::beacon::GlobalThresholdBeaconDkgSnapshotV1",
+            [
+                0x2f, 0xad, 0xfb, 0xea, 0x14, 0x47, 0x39, 0xe8, 0xbb, 0xb3, 0x52, 0x86, 0xf2, 0x49,
+                0x3b, 0xc3,
+            ],
+        );
+        decoded
+            .validate()
+            .expect("decoded public snapshot validates");
+        assert_eq!(
+            GlobalThresholdBeaconDkgStateV1::from_snapshot(decoded, &crypto)
+                .expect("restore snapshot")
+                .public_snapshot()
+                .expect("restored snapshot"),
+            snapshot
+        );
+        let (validated, _) = validated_threshold_session();
+        let record =
+            FinalizedGlobalThresholdBeaconKeySessionRecordV1::new(validated.record().clone())
+                .expect("finalized public session");
+        let decoded = assert_explicit_schema_roundtrip(
+            &record,
+            "iroha_core::beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1",
+            [
+                0xe1, 0x8d, 0x29, 0xc8, 0x9a, 0xed, 0xfe, 0xb2, 0x4e, 0xe7, 0xc3, 0x15, 0x92, 0xc7,
+                0x5a, 0xba,
+            ],
+        );
+        decoded
+            .validate()
+            .expect("decoded finalized session validates");
+        assert_eq!(decoded, record);
+        let pulse = GlobalThresholdBeaconPulseLinkV1 {
+            pulse_id: [7; 32],
+            seed: [9; 32],
+            height: 11,
+            round: 2,
+        };
+        let decoded = assert_explicit_schema_roundtrip(
+            &pulse,
+            "iroha_core::beacon::GlobalThresholdBeaconPulseLinkV1",
+            [
+                0x4f, 0x45, 0x04, 0x99, 0xb4, 0x14, 0x61, 0xdd, 0x3c, 0xe3, 0x99, 0x42, 0x20, 0x12,
+                0x8c, 0x18,
+            ],
+        );
+        decoded
+            .validate()
+            .expect("decoded ingestion cursor validates");
+        assert_eq!(decoded, pulse);
+    }
     use super::{
         fixtures::{
             AdaptiveBeaconFixture, adaptive_beacon_fixture, adaptive_beacon_fixture_for_session,

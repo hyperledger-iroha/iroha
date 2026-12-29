@@ -222,7 +222,8 @@ pub enum RouteLegRole {
     Participant,
 }
 /// One lane/dataspace leg in a transaction routing plan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::queue::router::RouteLeg")]
 pub struct RouteLeg {
     /// Lane and dataspace selected for this leg.
     pub route: RoutingDecision,
@@ -247,7 +248,8 @@ pub struct NativeAmxRoutingPlan {
     pub participants: Vec<RouteLeg>,
 }
 /// Complete routing plan for a transaction.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::queue::router::RoutingPlan")]
 pub enum RoutingPlan {
     /// The transaction executes on one lane/dataspace route.
     Single(RouteLeg),
@@ -9035,6 +9037,46 @@ mod tests {
     use iroha_test_samples::gen_account_in;
     use nonzero_ext::nonzero;
     use std::collections::{BTreeMap, BTreeSet};
+    #[test]
+    fn route_leg_declares_its_canonical_frame_identity() {
+        for role in [RouteLegRole::Coordinator, RouteLegRole::Participant] {
+            let leg = RouteLeg::new(
+                RoutingDecision::new(LaneId::new(3), DataSpaceId::new(7)),
+                role,
+            );
+            crate::queue::tests::assert_canonical_queue_frame(
+                &leg,
+                "iroha_core::queue::router::RouteLeg",
+            );
+        }
+    }
+    #[test]
+    fn routing_plan_declares_one_frame_for_single_and_native_amx() {
+        let coordinator = RoutingDecision::new(LaneId::new(3), DataSpaceId::new(7));
+        let first = RouteLeg::new(
+            RoutingDecision::new(LaneId::new(5), DataSpaceId::new(9)),
+            RouteLegRole::Participant,
+        );
+        let second = RouteLeg::new(
+            RoutingDecision::new(LaneId::new(4), DataSpaceId::new(8)),
+            RouteLegRole::Participant,
+        );
+        let native = RoutingPlan::native_amx(coordinator, vec![first, second]);
+        assert_eq!(
+            native.legs(),
+            vec![
+                RouteLeg::new(coordinator, RouteLegRole::Coordinator),
+                second,
+                first
+            ]
+        );
+        for plan in [RoutingPlan::single(coordinator), native] {
+            crate::queue::tests::assert_canonical_queue_frame(
+                &plan,
+                "iroha_core::queue::router::RoutingPlan",
+            );
+        }
+    }
     fn sample_transaction(
         authority: &AccountId,
         signer: &iroha_crypto::PrivateKey,

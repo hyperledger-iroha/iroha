@@ -658,7 +658,10 @@ fn lane_block_application_receipt_read_rejects_tampered_sidecar() {
 }
 #[test]
 fn lane_block_application_receipt_reader_rejects_pre_release_omitted_merge_evidence() {
-    #[derive(Encode)]
+    #[derive(Encode, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::kura::tests::lane_block_application_receipt_reader_rejects_pre_release_omitted_merge_evidence::PreReleaseLaneBlockApplicationReceiptArtifact"
+    )]
     struct PreReleaseLaneBlockApplicationReceiptArtifact {
         format: LaneBlockApplicationReceiptArtifactFormat,
         proposal: LaneBlockProposalV1,
@@ -670,6 +673,10 @@ fn lane_block_application_receipt_reader_rejects_pre_release_omitted_merge_evide
         result_hashes: Vec<Hash>,
         results: Vec<TransactionResult>,
     }
+    assert_kura_declared_schema::<PreReleaseLaneBlockApplicationReceiptArtifact>(
+        "iroha_core::kura::tests::lane_block_application_receipt_reader_rejects_pre_release_omitted_merge_evidence::PreReleaseLaneBlockApplicationReceiptArtifact",
+        "iroha_core::kura::tests::lane_block_application_receipt_reader_rejects_pre_release_omitted_merge_evidence::PreReleaseLaneBlockApplicationReceiptArtifact",
+    );
     let (
         (temp_dir, _config, _lane_config),
         (lane_id, lane_entry, lane_block_height),
@@ -966,7 +973,10 @@ fn lane_block_execution_input_read_rejects_tampered_sidecar() {
 }
 #[test]
 fn lane_block_execution_input_reader_rejects_pre_release_correlated_source_layout() {
-    #[derive(Encode)]
+    #[derive(Encode, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::kura::tests::lane_block_execution_input_reader_rejects_pre_release_correlated_source_layout::PreReleaseLaneBlockExecutionInputArtifact"
+    )]
     struct PreReleaseLaneBlockExecutionInputArtifact {
         format: LaneBlockExecutionInputArtifactFormat,
         proposal: LaneBlockProposalV1,
@@ -980,6 +990,10 @@ fn lane_block_execution_input_reader_rejects_pre_release_correlated_source_layou
         routing_plans: Vec<RoutingPlan>,
         native_amx_receipts: Vec<Option<NativeAmxReceipt>>,
     }
+    assert_kura_declared_schema::<PreReleaseLaneBlockExecutionInputArtifact>(
+        "iroha_core::kura::tests::lane_block_execution_input_reader_rejects_pre_release_correlated_source_layout::PreReleaseLaneBlockExecutionInputArtifact",
+        "iroha_core::kura::tests::lane_block_execution_input_reader_rejects_pre_release_correlated_source_layout::PreReleaseLaneBlockExecutionInputArtifact",
+    );
     let (
         (temp_dir, _config, _lane_config),
         (lane_id, lane_entry, lane_block_height),

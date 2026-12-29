@@ -62,7 +62,10 @@ pub use pgc_account_root::{
 };
 const PRIVACY_PGC_POOL_INVARIANT_DIGEST_DOMAIN_V1: &[u8] = b"iroha:privacy:pgc-pool-invariant:v1";
 /// Typed key for the immutable activation registered for one protocol.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyActivationKeyV1")]
 pub struct PrivacyActivationKeyV1 {
     protocol_id: PrivacyProtocolIdV1,
 }
@@ -442,7 +445,10 @@ pub(crate) fn validate_privacy_activations_at_committed_height_v1(
     Ok(())
 }
 /// Exact encrypted-account key in one Anonymous PGC pool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyPgcAccountKeyV1")]
 pub(crate) struct PrivacyPgcAccountKeyV1 {
     namespace: PrivacyNamespaceV1,
     public_key: PrivacyP256PointV1,
@@ -497,7 +503,10 @@ impl PrivacyPgcAccountKeyV1 {
     }
 }
 /// Typed key for the immutable audited invariant of one Anonymous PGC pool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyPgcPoolInvariantKeyV1")]
 pub(crate) struct PrivacyPgcPoolInvariantKeyV1 {
     namespace: PrivacyNamespaceV1,
 }
@@ -526,7 +535,19 @@ impl PrivacyPgcPoolInvariantKeyV1 {
     }
 }
 /// Immutable supply and audit binding established by one verified PGC bootstrap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize, Encode, Decode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    JsonSerialize,
+    JsonDeserialize,
+    Encode,
+    Decode,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyPgcPoolInvariantV1")]
 pub(crate) struct PrivacyPgcPoolInvariantV1 {
     total_supply: u32,
     bootstrap_root: PrivacyRootV1,
@@ -709,7 +730,19 @@ impl PrivacyPgcAccountProvenanceV1 {
     }
 }
 /// Canonical encrypted balance and epoch for one PGC account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize, Encode, Decode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    JsonSerialize,
+    JsonDeserialize,
+    Encode,
+    Decode,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyPgcAccountStateV1")]
 pub(crate) struct PrivacyPgcAccountStateV1 {
     encrypted_balance: PrivacyP256CiphertextV1,
     epoch: u64,
@@ -5807,7 +5840,10 @@ pub(crate) fn load_privacy_orchard_pool_snapshot_v1(
 ///
 /// The enum discriminant is part of canonical Norito key bytes. A ZK-AMS key image therefore cannot
 /// alias a future protocol nullifier carrying the same 32 bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyNullifierKeyV1")]
 pub enum PrivacyNullifierKeyV1 {
     /// One consumed ZK-ACE authorization nullifier in its exact policy lineage.
     ZkAceReplay {
@@ -6154,7 +6190,10 @@ impl PrivacyNullifierKeyV1 {
 ///
 /// Distinct canonical enum variants provide protocol-level domain separation: issuer records, PHC
 /// hashes, and seed keys cannot collide even when their inner 32-byte values happen to be equal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyCommitmentKeyV1")]
 pub enum PrivacyCommitmentKeyV1 {
     /// Authoritative ZK-ACE policy selected by its stable identifier.
     ZkAcePolicy {
@@ -6862,7 +6901,10 @@ fn validate_proof_managed_pool_protocol_v1(
 /// Lexicographic order is namespace, semantic role, epoch, then root bytes.
 /// This gives deterministic oldest-first pruning while preserving exact
 /// `(namespace, role, epoch, root)` membership checks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyRootKeyV1")]
 pub struct PrivacyRootKeyV1 {
     namespace: PrivacyNamespaceV1,
     role: PrivacyRootRoleV1,
@@ -6946,7 +6988,10 @@ impl PrivacyRootKeyV1 {
     }
 }
 /// Exact key for the single current root of one independent history.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyRootHeadKeyV1")]
 pub(crate) struct PrivacyRootHeadKeyV1 {
     namespace: PrivacyNamespaceV1,
     role: PrivacyRootRoleV1,
@@ -6986,6 +7031,8 @@ impl PrivacyRootHeadKeyV1 {
 /// Domain-separated provenance shared by root history and the current head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize, Encode, Decode)]
 #[norito(tag = "origin", content = "record", deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyRootProvenanceV1")]
 pub(crate) enum PrivacyRootProvenanceV1 {
     /// Root published by an authorized governance instruction.
     Governance {
@@ -7749,7 +7796,19 @@ impl PrivacyRootRetentionAnchorV1 {
     }
 }
 /// Current canonical root, its provenance, and exact retained-prefix anchor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize, Encode, Decode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    JsonSerialize,
+    JsonDeserialize,
+    Encode,
+    Decode,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyRootHeadRecordV1")]
 pub(crate) struct PrivacyRootHeadRecordV1 {
     epoch: u64,
     root: PrivacyRootV1,
@@ -7830,6 +7889,8 @@ impl PrivacyRootHeadRecordV1 {
 /// path cannot impersonate the registry bootstrap.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize, Encode, Decode)]
 #[norito(tag = "origin", content = "record", deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::privacy_state::PrivacyStateItemRecordV1")]
 pub enum PrivacyStateItemRecordV1 {
     /// Complete authoritative ZK-ACE policy installed or replaced by governance.
     ZkAcePolicyGovernance {
@@ -9335,6 +9396,163 @@ impl_validated_json_key!(PrivacyPgcAccountKeyV1);
 impl_validated_json_key!(PrivacyPgcPoolInvariantKeyV1);
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn declared_frame_identities_are_explicit_and_distinct() {
+        fn check<T: norito::NoritoSchema>(name: &str, hash: [u8; 16]) {
+            assert_eq!(T::nominal_name(), name);
+            assert_eq!(T::frame_name(), name);
+            assert_eq!(norito::schema::identity::frame_hash::<T>(), hash);
+        }
+        check::<PrivacyActivationKeyV1>(
+            "iroha_core::privacy_state::PrivacyActivationKeyV1",
+            [
+                0xa6, 0xfc, 0x52, 0xd4, 0x00, 0xb1, 0x86, 0x77, 0x80, 0xfe, 0x8c, 0xb5, 0xf5, 0x74,
+                0x6b, 0x18,
+            ],
+        );
+        check::<PrivacyNullifierKeyV1>(
+            "iroha_core::privacy_state::PrivacyNullifierKeyV1",
+            [
+                0x33, 0xf2, 0x62, 0xb1, 0x2e, 0x64, 0x54, 0x8b, 0xdd, 0x34, 0x19, 0x21, 0xf4, 0xd3,
+                0x81, 0xb6,
+            ],
+        );
+        check::<PrivacyCommitmentKeyV1>(
+            "iroha_core::privacy_state::PrivacyCommitmentKeyV1",
+            [
+                0x6d, 0x65, 0x7c, 0x89, 0xee, 0xcc, 0x33, 0xe9, 0xf0, 0xcd, 0xe6, 0x3a, 0xd7, 0x51,
+                0x84, 0x18,
+            ],
+        );
+        check::<PrivacyRootKeyV1>(
+            "iroha_core::privacy_state::PrivacyRootKeyV1",
+            [
+                0xd2, 0x89, 0x58, 0x0b, 0x6f, 0x8c, 0xe8, 0x21, 0xcb, 0xb2, 0xe1, 0x63, 0xd3, 0x78,
+                0xc4, 0xd2,
+            ],
+        );
+        check::<PrivacyRootHeadKeyV1>(
+            "iroha_core::privacy_state::PrivacyRootHeadKeyV1",
+            [
+                0xfc, 0x0a, 0xbd, 0x4f, 0xff, 0x81, 0x81, 0x8f, 0x39, 0x7d, 0xee, 0x3a, 0xb3, 0x85,
+                0xdb, 0x8e,
+            ],
+        );
+        check::<PrivacyPgcAccountKeyV1>(
+            "iroha_core::privacy_state::PrivacyPgcAccountKeyV1",
+            [
+                0xd5, 0x96, 0x5d, 0x7f, 0xcc, 0x20, 0x8b, 0x47, 0x60, 0x6e, 0x31, 0x74, 0x23, 0xfb,
+                0xb2, 0xdb,
+            ],
+        );
+        check::<PrivacyPgcPoolInvariantKeyV1>(
+            "iroha_core::privacy_state::PrivacyPgcPoolInvariantKeyV1",
+            [
+                0x68, 0x1f, 0x26, 0x89, 0x0e, 0x67, 0xd1, 0x7a, 0x68, 0xcf, 0xe5, 0x81, 0x39, 0x27,
+                0xc4, 0x09,
+            ],
+        );
+        check::<PrivacyPgcAccountStateV1>(
+            "iroha_core::privacy_state::PrivacyPgcAccountStateV1",
+            [
+                0x99, 0xea, 0x05, 0x63, 0xcb, 0x18, 0x2e, 0xee, 0xa9, 0xce, 0x14, 0xb5, 0x03, 0x51,
+                0xea, 0xaa,
+            ],
+        );
+        check::<PrivacyPgcPoolInvariantV1>(
+            "iroha_core::privacy_state::PrivacyPgcPoolInvariantV1",
+            [
+                0x3b, 0xe6, 0x33, 0x70, 0xc2, 0x95, 0x0b, 0x18, 0x4e, 0x3b, 0xe5, 0x59, 0xa9, 0x07,
+                0x48, 0x1d,
+            ],
+        );
+        check::<PrivacyStateItemRecordV1>(
+            "iroha_core::privacy_state::PrivacyStateItemRecordV1",
+            [
+                0x97, 0xf9, 0x15, 0x95, 0x93, 0xa3, 0x40, 0xd3, 0x1a, 0x8a, 0x04, 0x66, 0x8c, 0xeb,
+                0x2f, 0x08,
+            ],
+        );
+        check::<PrivacyRootProvenanceV1>(
+            "iroha_core::privacy_state::PrivacyRootProvenanceV1",
+            [
+                0x91, 0x81, 0x1a, 0xa7, 0xcc, 0x6f, 0xc5, 0x42, 0xec, 0x19, 0xd6, 0xa3, 0xa5, 0x86,
+                0xfa, 0x5a,
+            ],
+        );
+        check::<PrivacyRootHeadRecordV1>(
+            "iroha_core::privacy_state::PrivacyRootHeadRecordV1",
+            [
+                0x10, 0x5c, 0xc2, 0x61, 0x6e, 0x82, 0xc2, 0x7a, 0x82, 0x5f, 0xaf, 0x2a, 0x40, 0x65,
+                0x4e, 0x07,
+            ],
+        );
+    }
+
+    fn schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = norito::encode_canonical(value).expect("canonical frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("canonical header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("typed canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("reencode frame"),
+            bytes
+        );
+        // Mutate only the schema field in the source-owned 40-byte V1 header.
+        let mut wrong_root = bytes.clone();
+        let other_root = norito::schema::identity::frame_hash::<u8>();
+        assert_ne!(header.schema, other_root);
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_eq!(
+            norito::encode_canonical(value).expect("ambient-independent frame"),
+            bytes
+        );
+        norito::decode_canonical::<T>(&bytes).expect("ambient-independent decode");
+        decoded
+    }
+
+    #[test]
+    fn privacy_storage_key_frames_preserve_typed_namespace_boundary() {
+        let activation = PrivacyActivationKeyV1::new(PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1);
+        assert_eq!(schema_frame_roundtrip(&activation), activation);
+        let key = PrivacyNullifierKeyV1::zk_ams_key_image(
+            zk_ams_namespace(20),
+            PrivacyZkAmsKeyImageV1::new(nonzero(0xAB)),
+        )
+        .expect("canonical AMS key");
+        assert_eq!(schema_frame_roundtrip(&key), key);
+        let mut json_key = String::new();
+        key.encode_json_key(&mut json_key);
+        let text = norito::json::from_json::<String>(&json_key).expect("JSON storage key");
+        let frame = hex::decode(&text).expect("framed uppercase hex");
+        let header = norito::core::Header::read(frame.as_slice()).expect("storage header");
+        assert_eq!(
+            header.schema,
+            norito::schema::identity::frame_hash::<PrivacyNullifierKeyV1>()
+        );
+        assert_eq!(PrivacyNullifierKeyV1::decode_json_key(&text).unwrap(), key);
+        let mut other = frame;
+        other[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<
+            PrivacyActivationKeyV1,
+        >());
+        assert!(PrivacyNullifierKeyV1::decode_json_key(&hex::encode_upper(other)).is_err());
+    }
+
     use super::*;
     use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
     use iroha_data_model::privacy::{

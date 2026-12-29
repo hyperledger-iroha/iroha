@@ -341,12 +341,51 @@ impl<F> LoadedAction<F> {
     }
 }
 /// Internal retry runtime state for scheduled time triggers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::smartcontracts::isi::triggers::specialized::TimeTriggerRetryState"
+)]
 pub struct TimeTriggerRetryState {
     /// Number of automatic retries already consumed.
     pub retries_used: u32,
     /// Millisecond timestamp when the next retry becomes eligible.
     pub next_retry_at_ms: u64,
+}
+
+#[cfg(test)]
+mod retry_frame_identity_tests {
+    use super::TimeTriggerRetryState;
+    use norito::NoritoSchema;
+
+    #[test]
+    fn retry_state_frame_roundtrips_extremes_and_rejects_a_container_frame() {
+        assert_eq!(
+            TimeTriggerRetryState::nominal_name(),
+            "iroha_core::smartcontracts::isi::triggers::specialized::TimeTriggerRetryState"
+        );
+        assert_eq!(
+            TimeTriggerRetryState::frame_name(),
+            TimeTriggerRetryState::nominal_name()
+        );
+        for state in [
+            TimeTriggerRetryState {
+                retries_used: 0,
+                next_retry_at_ms: 0,
+            },
+            TimeTriggerRetryState {
+                retries_used: u32::MAX,
+                next_retry_at_ms: u64::MAX,
+            },
+        ] {
+            let bytes = norito::encode_canonical(&state).unwrap();
+            assert_eq!(
+                norito::decode_from_bytes::<TimeTriggerRetryState>(&bytes).unwrap(),
+                state
+            );
+            let wrong_root = norito::encode_canonical(&Some(state)).unwrap();
+            assert!(norito::decode_from_bytes::<TimeTriggerRetryState>(&wrong_root).is_err());
+        }
+    }
 }
 #[cfg(feature = "json")]
 impl json::JsonSerialize for TimeTriggerRetryState {

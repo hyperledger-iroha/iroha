@@ -27,7 +27,8 @@ pub struct QueryIndexStatus {
     #[norito(skip_serializing_if = "Option::is_none")]
     pub indexed_block_hash: Option<HashOf<BlockHeader>>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::index_status::PersistedQueryIndexStatus")]
 struct PersistedQueryIndexStatus {
     version: u32,
     status: QueryIndexStatus,
@@ -600,5 +601,52 @@ mod tests {
         assert!(!temporary.exists());
         drop(temporary_guard);
         drop(main_guard);
+    }
+
+    #[test]
+    fn persisted_status_has_declared_frame_identity_and_rejects_checkpoint_root() {
+        use crate::query::projection_checkpoint::QueryProjectionCheckpoint;
+        use norito::NoritoSchema as _;
+
+        let identity = "iroha_core::query::index_status::PersistedQueryIndexStatus";
+        assert_eq!(PersistedQueryIndexStatus::nominal_name(), identity);
+        assert_eq!(PersistedQueryIndexStatus::frame_name(), identity);
+        let _canonical =
+            norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(QueryIndexJournal::JOURNAL_FILE);
+        let mut journal = QueryIndexJournal::new(&path);
+        for block_hash in [None, Some(sample_hash(0x51))] {
+            journal.set_latest(51, block_hash);
+            journal.persist().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(
+                norito::core::Header::read(bytes.as_slice()).unwrap().schema,
+                norito::core::schema_hash_for_name(identity)
+            );
+            let decoded: PersistedQueryIndexStatus = decode_from_bytes(&bytes).unwrap();
+            assert_eq!(
+                norito::decode_canonical::<PersistedQueryIndexStatus>(&bytes).unwrap(),
+                decoded
+            );
+            assert_eq!(decoded.version, QueryIndexJournal::JOURNAL_VERSION);
+            assert_eq!(decoded.status, journal.snapshot());
+            assert_eq!(
+                QueryIndexJournal::load(&path).unwrap().snapshot(),
+                journal.snapshot()
+            );
+        }
+        let before = journal.snapshot();
+        let wrong_root = norito::encode_canonical(&QueryProjectionCheckpoint::default()).unwrap();
+        fs::write(&path, &wrong_root).unwrap();
+        assert!(matches!(
+            QueryIndexJournal::load(&path),
+            Err(QueryIndexJournalError::Decode {
+                source: norito::core::Error::SchemaMismatch,
+                ..
+            })
+        ));
+        assert_eq!(journal.snapshot(), before);
+        assert_eq!(fs::read(&path).unwrap(), wrong_root);
     }
 }

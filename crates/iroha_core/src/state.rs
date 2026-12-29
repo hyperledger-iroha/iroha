@@ -381,7 +381,10 @@ mod committed_transaction_context;
 mod da_hydration;
 mod fastpq_source_inventory;
 mod prepared_transfer_transcript;
-pub use fastpq_source_inventory::FastpqSourceInventoryV1;
+pub use fastpq_source_inventory::{
+    FastpqSourceInventoryV1, FastpqSourceStatementAttemptV1, FastpqSourceStatementBudgetV1,
+    FastpqSourceStatementUsageV1,
+};
 mod lane_authority;
 mod tiered;
 use canonical_history::committed_block_from_kura;
@@ -2178,7 +2181,8 @@ impl VerifiedNexusFeeBurn {
         (self.asset_id, self.amount)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::AppliedMergeExecutionBatchMarker")]
 struct AppliedMergeExecutionBatchMarker {
     version: u8,
     epoch_id: u64,
@@ -2187,7 +2191,8 @@ struct AppliedMergeExecutionBatchMarker {
     execution_root: Hash,
     application_write_set_root: Hash,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::AppliedMergeLaneExecutionMarker")]
 struct AppliedMergeLaneExecutionMarker {
     version: u8,
     epoch_id: u64,
@@ -2197,7 +2202,8 @@ struct AppliedMergeLaneExecutionMarker {
     lane_execution_hash: Hash,
 }
 /// Replicated exact per-lane frontier used by the two-phase autoscale drain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::AppliedMergeLaneFrontierMarker")]
 struct AppliedMergeLaneFrontierMarker {
     version: u8,
     lane_id: LaneId,
@@ -2210,6 +2216,8 @@ struct AppliedMergeLaneFrontierMarker {
 /// QueuePlan work until its canonical carrier commits the entrypoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::QueuePlanPendingObligationRouteV1")]
 struct QueuePlanPendingObligationRouteV1 {
     version: u16,
     lane_id: LaneId,
@@ -2224,6 +2232,8 @@ struct QueuePlanPendingObligationRouteV1 {
 /// binding whenever the marker is decoded.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::QueuePlanPendingObligationV1")]
 struct QueuePlanPendingObligationV1 {
     version: u16,
     network_id_digest: Hash,
@@ -2239,6 +2249,8 @@ struct QueuePlanPendingObligationV1 {
 /// count/XOR summary and keeps drain/removal exact.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::QueuePlanPendingRouteMemberV1")]
 struct QueuePlanPendingRouteMemberV1 {
     version: u16,
     route: QueuePlanPendingObligationRouteV1,
@@ -2254,6 +2266,8 @@ struct QueuePlanPendingRouteMemberV1 {
 /// protocol-bounded prefix scan.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::QueuePlanPendingSignedAliasMemberV1")]
 struct QueuePlanPendingSignedAliasMemberV1 {
     version: u16,
     network_id_digest: Hash,
@@ -2265,6 +2279,8 @@ struct QueuePlanPendingSignedAliasMemberV1 {
 /// one QueuePlan carrier replay-terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::QueuePlanSignedAliasTerminalV1")]
 struct QueuePlanSignedAliasTerminalV1 {
     version: u16,
     network_id_digest: Hash,
@@ -2304,6 +2320,8 @@ impl QueuePlanMarkerStorage for StorageTransaction<'_, '_, StatePath, Vec<u8>> {
 /// Kura application receipt determines whether its effects are published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::AppliedNativeAmxParticipantFrontierMarker")]
 pub(crate) struct AppliedNativeAmxParticipantFrontierMarker {
     /// Exact marker layout version.
     pub(crate) version: u8,
@@ -2342,7 +2360,8 @@ pub(crate) struct AppliedNativeAmxParticipantFrontierMarker {
 /// finally an exact Kura application receipt. Keeping carrier coordinates out
 /// of the identity lets those durable stages coalesce without hiding
 /// same-height participant equivocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::NativeAmxParticipantApplicationDiagnosticIdentity")]
 struct NativeAmxParticipantApplicationDiagnosticIdentity {
     lane_id: LaneId,
     dataspace_id: DataSpaceId,
@@ -2379,7 +2398,8 @@ impl NativeAmxParticipantApplicationDiagnosticIdentity {
 }
 /// Canonical authority pinned for the full lifetime of one autoscale lane
 /// incarnation.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::AutoscaleLaneCommitteeV1")]
 struct AutoscaleLaneCommitteeV1 {
     version: u8,
     validator_set_hash_version: u16,
@@ -4018,7 +4038,9 @@ impl mv::json::JsonKeyCodec for SmartContractCodeUploadChunkKey {
     NoritoDeserialize,
     JsonSerialize,
     JsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::state::SmartContractCodeUploadDescriptor")]
 pub struct SmartContractCodeUploadDescriptor {
     /// Declared byte length of the complete artifact.
     pub total_size: u64,
@@ -9568,7 +9590,8 @@ pub struct WorldView<'world> {
 /// assertion explicit. `replay_markers` counts both finalized receipts and
 /// terminal abort/expiry markers.
 #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::PrivateSettlementLedgerMapCountsV1")]
 pub struct PrivateSettlementLedgerMapCountsV1 {
     /// Governed opaque pool projections.
     pub governance: u64,
@@ -10099,8 +10122,16 @@ impl json::JsonDeserialize for ZkAssetState {
 }
 /// Election state for anonymous voting.
 #[derive(
-    Clone, Debug, Default, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize,
+    Clone,
+    Debug,
+    Default,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::state::ElectionState")]
 pub struct ElectionState {
     /// Number of options (K).
     pub options: u32,
@@ -10132,6 +10163,8 @@ pub struct ElectionState {
 /// Canonical first-release projection of one typed governance proposal.
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::state::GovernanceProposalRecord")]
 pub struct GovernanceProposalRecord {
     /// Account that submitted the proposal.
     pub proposer: iroha_data_model::account::AccountId,
@@ -10540,7 +10573,9 @@ fn update_oracle_change_pipeline(
     JsonDeserialize,
     NoritoSerialize,
     NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::state::GovernanceReferendumRecord")]
 pub struct GovernanceReferendumRecord {
     /// Enactment window start height (inclusive)
     pub h_start: u64,
@@ -10651,8 +10686,16 @@ pub struct GovernanceLockRecord {
 }
 /// Locks for a single referendum keyed by voter account id
 #[derive(
-    Clone, Debug, Default, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize,
+    Clone,
+    Debug,
+    Default,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::state::GovernanceLocksForReferendum")]
 pub struct GovernanceLocksForReferendum {
     /// Map of voter account -> lock record for this referendum.
     #[norito(with = "governance_locks_map_json")]
@@ -10736,8 +10779,17 @@ pub enum AssetDefinitionAliasLeaseStatus {
 }
 /// On-chain alias lease metadata for an asset definition.
 #[derive(
-    Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::state::AssetDefinitionAliasBindingRecord")]
 pub struct AssetDefinitionAliasBindingRecord {
     /// Bound alias literal (`<name>#<domain>.<dataspace>` or `<name>#<dataspace>`).
     pub alias: AssetDefinitionAlias,
@@ -10797,8 +10849,17 @@ pub enum ContractAliasLeaseStatus {
 }
 /// On-chain alias lease metadata for a contract address.
 #[derive(
-    Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::state::ContractAliasBindingRecord")]
 pub struct ContractAliasBindingRecord {
     /// Bound alias literal (`<name>::<domain>.<dataspace>` or `<name>::<dataspace>`).
     pub alias: ContractAlias,
@@ -10930,8 +10991,16 @@ pub struct GovernanceSlashEntry {
 }
 /// Slashing ledger for a single referendum keyed by voter account id.
 #[derive(
-    Clone, Debug, Default, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize,
+    Clone,
+    Debug,
+    Default,
+    JsonSerialize,
+    JsonDeserialize,
+    NoritoSerialize,
+    NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::state::GovernanceSlashLedger")]
 pub struct GovernanceSlashLedger {
     /// Map of voter account -> slashing ledger entry.
     #[norito(with = "governance_slash_map_json")]
@@ -65625,3 +65694,222 @@ mod tests;
 pub(crate) use tests::{
     prove_finalized_lane_relay_for_registration, ton_breaker_hydration_fixture_for_testing,
 };
+
+#[cfg(test)]
+mod state_frame_schema_tests {
+    //! Explicit V1 root identities and canonical owner regressions.
+    use super::*;
+
+    #[test]
+    fn declared_frame_identities_are_explicit_and_distinct() {
+        fn check<T: norito::NoritoSchema>(name: &str, hash: [u8; 16]) {
+            assert_eq!(T::nominal_name(), name);
+            assert_eq!(T::frame_name(), name);
+            assert_eq!(norito::schema::identity::frame_hash::<T>(), hash);
+        }
+        check::<AssetDefinitionAliasBindingRecord>(
+            "iroha_core::state::AssetDefinitionAliasBindingRecord",
+            [
+                0x7b, 0x36, 0x7d, 0x99, 0x24, 0x5d, 0x80, 0x90, 0x38, 0xe4, 0x9f, 0xfc, 0x51, 0xcb,
+                0x87, 0x79,
+            ],
+        );
+        check::<SmartContractCodeUploadDescriptor>(
+            "iroha_core::state::SmartContractCodeUploadDescriptor",
+            [
+                0x4e, 0xf7, 0xf7, 0xda, 0x7b, 0x91, 0x73, 0x07, 0x65, 0x7b, 0xf5, 0x36, 0x21, 0xd6,
+                0x4c, 0x10,
+            ],
+        );
+        check::<ContractAliasBindingRecord>(
+            "iroha_core::state::ContractAliasBindingRecord",
+            [
+                0x9a, 0x11, 0x4e, 0xa2, 0xcd, 0x30, 0x51, 0x6c, 0x64, 0x61, 0xb2, 0xf7, 0xf9, 0x19,
+                0xf1, 0x8a,
+            ],
+        );
+        check::<ElectionState>(
+            "iroha_core::state::ElectionState",
+            [
+                0x49, 0x86, 0x3f, 0xc7, 0xbe, 0xb1, 0xf2, 0xb6, 0xb3, 0x97, 0x27, 0x7b, 0x24, 0x77,
+                0x99, 0x95,
+            ],
+        );
+        check::<GovernanceProposalRecord>(
+            "iroha_core::state::GovernanceProposalRecord",
+            [
+                0x37, 0x70, 0xc6, 0xda, 0x7f, 0x28, 0xad, 0x2d, 0x79, 0x03, 0xbf, 0x5d, 0x6d, 0x15,
+                0xdb, 0x5f,
+            ],
+        );
+        check::<GovernanceReferendumRecord>(
+            "iroha_core::state::GovernanceReferendumRecord",
+            [
+                0x42, 0x95, 0xe0, 0xe7, 0xa4, 0x0c, 0xb2, 0x81, 0xb5, 0x19, 0xd8, 0x26, 0xfc, 0x04,
+                0x3e, 0xc4,
+            ],
+        );
+        check::<GovernanceLocksForReferendum>(
+            "iroha_core::state::GovernanceLocksForReferendum",
+            [
+                0xf4, 0x8f, 0x5f, 0xb2, 0x39, 0x35, 0xdb, 0xed, 0x7d, 0xf5, 0x7a, 0x07, 0xe0, 0xdb,
+                0xaa, 0x2d,
+            ],
+        );
+        check::<GovernanceSlashLedger>(
+            "iroha_core::state::GovernanceSlashLedger",
+            [
+                0x1f, 0x7d, 0xee, 0xab, 0x24, 0x2d, 0x36, 0x1c, 0x0a, 0x0a, 0xc9, 0x5b, 0x1a, 0xe6,
+                0xd6, 0x6f,
+            ],
+        );
+        check::<NativeAmxParticipantApplicationDiagnosticIdentity>(
+            "iroha_core::state::NativeAmxParticipantApplicationDiagnosticIdentity",
+            [
+                0xa6, 0x82, 0x5c, 0xd1, 0x13, 0xe4, 0x26, 0x8d, 0x5b, 0x63, 0x34, 0xf1, 0x86, 0x7e,
+                0xd5, 0xba,
+            ],
+        );
+        check::<QueuePlanPendingObligationV1>(
+            "iroha_core::state::QueuePlanPendingObligationV1",
+            [
+                0x73, 0x6f, 0x85, 0x12, 0xc0, 0x0d, 0xcc, 0x2c, 0xc0, 0x13, 0x98, 0xf0, 0x92, 0x92,
+                0xd3, 0x7e,
+            ],
+        );
+        check::<QueuePlanPendingObligationRouteV1>(
+            "iroha_core::state::QueuePlanPendingObligationRouteV1",
+            [
+                0x19, 0xd2, 0x17, 0x9d, 0x4c, 0xb4, 0xda, 0xbd, 0x6a, 0xb1, 0xd7, 0xa5, 0x97, 0x4a,
+                0x8d, 0x4c,
+            ],
+        );
+        check::<QueuePlanPendingRouteMemberV1>(
+            "iroha_core::state::QueuePlanPendingRouteMemberV1",
+            [
+                0x28, 0xae, 0xe5, 0xcf, 0xe3, 0xab, 0x9e, 0x82, 0xaf, 0x84, 0x26, 0x6a, 0x14, 0xa7,
+                0xc8, 0x7e,
+            ],
+        );
+        check::<QueuePlanPendingSignedAliasMemberV1>(
+            "iroha_core::state::QueuePlanPendingSignedAliasMemberV1",
+            [
+                0xaf, 0x73, 0x33, 0x2b, 0x3b, 0x3b, 0x8f, 0x53, 0x5b, 0xb1, 0x74, 0x12, 0xa4, 0x7f,
+                0xb2, 0x80,
+            ],
+        );
+        check::<QueuePlanSignedAliasTerminalV1>(
+            "iroha_core::state::QueuePlanSignedAliasTerminalV1",
+            [
+                0x3a, 0xbc, 0x5e, 0x7b, 0x5a, 0xe8, 0xa3, 0xcf, 0xbb, 0x76, 0xd8, 0xa8, 0x66, 0x8d,
+                0xd0, 0xcf,
+            ],
+        );
+        check::<AppliedNativeAmxParticipantFrontierMarker>(
+            "iroha_core::state::AppliedNativeAmxParticipantFrontierMarker",
+            [
+                0x03, 0x39, 0xb2, 0x90, 0x78, 0x9c, 0x08, 0xbf, 0xc7, 0xa8, 0x87, 0x84, 0x10, 0x6d,
+                0xbc, 0x0f,
+            ],
+        );
+        check::<AppliedMergeExecutionBatchMarker>(
+            "iroha_core::state::AppliedMergeExecutionBatchMarker",
+            [
+                0xdf, 0x5d, 0x71, 0x50, 0x79, 0x01, 0x58, 0xe0, 0x61, 0x21, 0x2c, 0x44, 0xc3, 0x05,
+                0x41, 0x87,
+            ],
+        );
+        check::<AppliedMergeLaneExecutionMarker>(
+            "iroha_core::state::AppliedMergeLaneExecutionMarker",
+            [
+                0xc8, 0x9f, 0x1b, 0x25, 0xb0, 0xfa, 0x62, 0x39, 0x56, 0x06, 0xf7, 0xc3, 0x2d, 0xe3,
+                0xf6, 0xc5,
+            ],
+        );
+        check::<AppliedMergeLaneFrontierMarker>(
+            "iroha_core::state::AppliedMergeLaneFrontierMarker",
+            [
+                0x39, 0xcd, 0x35, 0x1b, 0xaa, 0x35, 0x6e, 0x9f, 0xa8, 0xe2, 0x49, 0x3c, 0x0b, 0xcd,
+                0x06, 0xe5,
+            ],
+        );
+        check::<AutoscaleLaneCommitteeV1>(
+            "iroha_core::state::AutoscaleLaneCommitteeV1",
+            [
+                0xa6, 0xa3, 0x83, 0xcf, 0xa2, 0x8b, 0x93, 0x6c, 0xa5, 0x1e, 0x3c, 0x2e, 0xf8, 0xdf,
+                0x2e, 0x05,
+            ],
+        );
+        check::<PrivateSettlementLedgerMapCountsV1>(
+            "iroha_core::state::PrivateSettlementLedgerMapCountsV1",
+            [
+                0x1c, 0x96, 0x04, 0x16, 0x5b, 0xb0, 0x97, 0x1b, 0x04, 0xc0, 0xd4, 0xf9, 0x52, 0x7a,
+                0x14, 0xda,
+            ],
+        );
+    }
+
+    fn schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = norito::encode_canonical(value).expect("canonical frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("canonical header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("typed canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("reencode frame"),
+            bytes
+        );
+        // Mutate only the schema field in the source-owned 40-byte V1 header.
+        let mut wrong_root = bytes.clone();
+        let other_root = norito::schema::identity::frame_hash::<u8>();
+        assert_ne!(header.schema, other_root);
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_eq!(
+            norito::encode_canonical(value).expect("ambient-independent frame"),
+            bytes
+        );
+        norito::decode_canonical::<T>(&bytes).expect("ambient-independent decode");
+        decoded
+    }
+
+    #[test]
+    fn state_owned_upload_and_evidence_frames_roundtrip() {
+        let descriptor = SmartContractCodeUploadDescriptor {
+            total_size: 131072,
+            chunk_count: 2,
+        };
+        let decoded = schema_frame_roundtrip(&descriptor);
+        assert_eq!(decoded, descriptor);
+        let counts = PrivateSettlementLedgerMapCountsV1 {
+            governance: 1,
+            pools: 2,
+            roots: 3,
+            nullifiers: 4,
+            commitments: 5,
+            encrypted_outputs: 5,
+            replay_markers: 7,
+            receipts: 3,
+            abort_markers: 4,
+        };
+        assert_eq!(schema_frame_roundtrip(&counts), counts);
+        let mut changed = counts;
+        changed.roots += 1;
+        assert_ne!(
+            norito::encode_canonical(&counts).unwrap(),
+            norito::encode_canonical(&changed).unwrap()
+        );
+    }
+}

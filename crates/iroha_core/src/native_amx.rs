@@ -347,7 +347,8 @@ impl NativeAmxDurableSourceClaimV4 {
             .or_insert(participant);
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::native_amx::NativeAmxHeightBindingV2")]
 struct NativeAmxHeightBindingV2 {
     active_height: u64,
     context_id: HeightContextId,
@@ -366,7 +367,8 @@ impl NativeAmxHeightBindingV2 {
         ]))
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::native_amx::NativeAmxSigningRecordV2")]
 struct NativeAmxSigningRecordV2 {
     version: u8,
     sequence: u32,
@@ -419,7 +421,8 @@ impl NativeAmxSigningRecordV2 {
         ]))
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::native_amx::NativeAmxSigningAnchorV2")]
 struct NativeAmxSigningAnchorV2 {
     version: u8,
     binding: NativeAmxHeightBindingV2,
@@ -3659,6 +3662,156 @@ impl NativeAmxSessionCache {
 }
 #[cfg(test)]
 mod tests {
+
+    // Pin framing independently of a successful payload roundtrip. These checks
+    // exercise only local codec roots, not consensus or journal authentication.
+    fn assert_explicit_schema_frame<T: norito::NoritoSerialize>(
+        value: &T,
+        name: &str,
+        digest: [u8; 16],
+    ) -> Vec<u8> {
+        use norito::core::{DecodeFlagsGuard, Header, header_flags};
+        // Observe the compiler name in tests; production identity is always the declaration.
+        assert_eq!(core::any::type_name::<T>(), name);
+        assert_eq!(T::nominal_name(), name);
+        assert_eq!(T::frame_name(), name);
+        assert_eq!(norito::schema::identity::frame_hash::<T>(), digest);
+        let bytes = norito::encode_canonical(value).expect("canonical explicit-schema frame");
+        let header = Header::read(bytes.as_slice()).expect("canonical frame header");
+        assert_eq!(header.schema, digest);
+        assert_eq!(header.compression, norito::core::Compression::None);
+        assert_eq!(
+            norito::canonical_frame_len(value).expect("exact frame length"),
+            bytes.len()
+        );
+        norito::core::from_bytes_view(&bytes).expect("structurally valid canonical frame");
+        let default = {
+            let _layout = DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::to_bytes(value).expect("default-layout frame")
+        };
+        assert_eq!(bytes, default);
+        for flags in [
+            0,
+            header_flags::PACKED_SEQ | header_flags::COMPACT_LEN,
+            header_flags::PACKED_STRUCT | header_flags::COMPACT_LEN,
+        ] {
+            let _ambient = DecodeFlagsGuard::enter(flags);
+            assert_eq!(
+                norito::encode_canonical(value).expect("ambient-independent frame"),
+                bytes
+            );
+            assert_eq!(
+                norito::canonical_frame_len(value).expect("ambient-independent count"),
+                bytes.len()
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(flags));
+        }
+        bytes
+    }
+    fn assert_explicit_schema_roundtrip<T>(value: &T, name: &str, digest: [u8; 16]) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = assert_explicit_schema_frame(value, name, digest);
+        let decoded: T = norito::decode_canonical(&bytes).expect("decode exact canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("canonical roundtrip"),
+            bytes
+        );
+        let alternate =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate);
+            let decoded: T =
+                norito::decode_canonical(&bytes).expect("ambient-independent decoding");
+            assert_eq!(
+                norito::encode_canonical(&decoded).expect("ambient roundtrip"),
+                bytes
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(alternate));
+        }
+        let wrong_digest = norito::schema::identity::frame_hash::<u64>();
+        assert_ne!(wrong_digest, digest);
+        let mut wrong = bytes.clone();
+        wrong[6..22].copy_from_slice(&wrong_digest);
+        norito::core::from_bytes_view(&wrong)
+            .expect("wrong schema retains a structurally valid frame");
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        assert!(norito::decode_canonical::<T>(&bytes[..bytes.len() - 1]).is_err());
+        decoded
+    }
+
+    #[test]
+    fn signing_journal_roots_have_explicit_canonical_frames() {
+        let (_, signer) = signing_guard_signer(0x6E);
+        let body = body(NativeAmxPhase::Commit);
+        let binding = NativeAmxHeightBindingV2 {
+            active_height: body.authority_context_height,
+            context_id: body.round.context_id,
+            epoch: body.epoch,
+            network_id: body.network_id,
+            signer: signer.clone(),
+            max_records: 8,
+        };
+        let decoded = assert_explicit_schema_roundtrip(
+            &binding,
+            "iroha_core::native_amx::NativeAmxHeightBindingV2",
+            [
+                0x22, 0x47, 0x68, 0xee, 0x86, 0xa3, 0x74, 0x64, 0x42, 0x91, 0x8a, 0x44, 0x53, 0xa3,
+                0xa3, 0xed,
+            ],
+        );
+        assert_eq!(decoded, binding);
+        assert_eq!(
+            decoded.genesis_head().expect("decoded genesis"),
+            binding.genesis_head().expect("genesis")
+        );
+        let record = NativeAmxSigningRecordV2::from_body(
+            1,
+            binding.genesis_head().expect("genesis"),
+            &body,
+            &signer,
+        )
+        .expect("bound signing record");
+        let decoded = assert_explicit_schema_roundtrip(
+            &record,
+            "iroha_core::native_amx::NativeAmxSigningRecordV2",
+            [
+                0xe0, 0xc6, 0xf0, 0x28, 0x86, 0xa9, 0xf4, 0xce, 0x57, 0xc8, 0x63, 0x95, 0x19, 0x03,
+                0xa3, 0xd0,
+            ],
+        );
+        assert_eq!(decoded, record);
+        assert_eq!(
+            decoded.computed_record_hash().expect("decoded record hash"),
+            record.record_hash
+        );
+        assert_eq!(
+            decoded.computed_body_digest().expect("decoded body digest"),
+            record.body_digest
+        );
+        let anchor = NativeAmxSigningAnchorV2::empty(binding).expect("empty signing anchor");
+        let decoded = assert_explicit_schema_roundtrip(
+            &anchor,
+            "iroha_core::native_amx::NativeAmxSigningAnchorV2",
+            [
+                0x7e, 0xe2, 0x9d, 0x87, 0x21, 0xdf, 0x1d, 0xb3, 0xa6, 0xdd, 0x6a, 0x83, 0x10, 0x15,
+                0x27, 0x79,
+            ],
+        );
+        assert_eq!(decoded, anchor);
+        assert_eq!(
+            decoded.head_hash,
+            decoded.binding.genesis_head().expect("anchor genesis")
+        );
+    }
     include!("native_amx/tests.rs");
 }
 #[cfg(test)]

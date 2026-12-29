@@ -484,7 +484,8 @@ struct LegacyKuraPruneCapacityAdmissionV2Fixture {
     roster: RetiredRosterPruneProjectionV2Fixture,
     admitted_peak_bytes: u64,
 }
-#[derive(Encode)]
+#[derive(Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::kura::tests::LegacyKuraPruneIntentV2Fixture")]
 struct LegacyKuraPruneIntentV2Fixture {
     version: u8,
     source_height: u64,

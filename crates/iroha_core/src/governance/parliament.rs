@@ -1028,7 +1028,18 @@ impl ParliamentBallotStateV1 {
 }
 
 /// Deterministic aggregate state for one immutable proposal attempt.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, JsonSerialize, JsonDeserialize)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    JsonSerialize,
+    JsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::governance::parliament::ParliamentAttemptStateV1")]
 pub struct ParliamentAttemptStateV1 {
     attempt: GovernanceAttemptV1,
     /// Proposal-wide redraw units consumed before this attempt was created.
@@ -2640,6 +2651,27 @@ pub(crate) mod tests {
                 GovernanceAttemptId::derive_v1(proposal_content_id, sequence)
             );
         }
+    }
+
+    #[test]
+    fn attempt_frame_roundtrips_complete_reducer_and_rejects_inner_attempt_identity() {
+        let state = policy_only_state();
+        let frame = norito::encode_canonical(&state).expect("complete attempt frame");
+        assert_eq!(
+            norito::decode_canonical::<ParliamentAttemptStateV1>(&frame).unwrap(),
+            state
+        );
+        let header = norito::core::Header::read(std::io::Cursor::new(&frame)).unwrap();
+        assert_eq!(
+            header.schema,
+            norito::core::schema_hash_for_name(
+                "iroha_core::governance::parliament::ParliamentAttemptStateV1",
+            )
+        );
+        let mut changed = frame;
+        changed[6..22]
+            .copy_from_slice(&norito::schema::identity::frame_hash::<GovernanceAttemptV1>());
+        assert!(norito::decode_canonical::<ParliamentAttemptStateV1>(&changed).is_err());
     }
 
     include!("parliament/tests/fixtures.rs");

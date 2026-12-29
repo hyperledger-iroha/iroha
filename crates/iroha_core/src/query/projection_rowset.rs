@@ -164,7 +164,8 @@ pub struct QueryProjectionDomainsShardRowSet {
     pub rows: Vec<QueryProjectionDomainRow>,
 }
 /// Canonical rowset payload variants supported by the projection archive contract today.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_rowset::QueryProjectionShardRowSet")]
 pub enum QueryProjectionShardRowSet {
     /// Rowset for the `accounts` resource family.
     Accounts(QueryProjectionAccountsShardRowSet),
@@ -409,5 +410,64 @@ mod tests {
         assert_eq!(domains.resource(), QueryProjectionResourceKind::Domains);
         assert_eq!(domains.partition_id(), 5);
         assert_eq!(domains.row_count(), 1);
+    }
+
+    #[test]
+    fn rowset_variants_share_declared_frame_identity_and_reject_checkpoint_root() {
+        use crate::query::projection_checkpoint::QueryProjectionCheckpoint;
+        use norito::NoritoSchema as _;
+
+        let identity = "iroha_core::query::projection_rowset::QueryProjectionShardRowSet";
+        assert_eq!(QueryProjectionShardRowSet::nominal_name(), identity);
+        assert_eq!(QueryProjectionShardRowSet::frame_name(), identity);
+        let _canonical =
+            norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        let rowsets = [
+            QueryProjectionShardRowSet::Accounts(QueryProjectionAccountsShardRowSet::new(
+                1,
+                vec![],
+            )),
+            QueryProjectionShardRowSet::AccountAssets(
+                QueryProjectionAccountAssetsShardRowSet::new(2, vec![]),
+            ),
+            QueryProjectionShardRowSet::AssetHolders(QueryProjectionAssetHoldersShardRowSet::new(
+                3,
+                "rose#wonderland".to_owned(),
+                None,
+                vec![],
+            )),
+            QueryProjectionShardRowSet::AssetDefinitions(
+                QueryProjectionAssetDefinitionsShardRowSet::new(4, vec![]),
+            ),
+            QueryProjectionShardRowSet::Domains(QueryProjectionDomainsShardRowSet::new(
+                5,
+                vec![QueryProjectionDomainRow {
+                    id: "wonderland".to_owned(),
+                }],
+            )),
+        ];
+        for rowset in rowsets {
+            let bytes = rowset.encode_payload().unwrap();
+            assert_eq!(bytes, norito::encode_canonical(&rowset).unwrap());
+            assert_eq!(
+                norito::core::Header::read(bytes.as_slice()).unwrap().schema,
+                norito::core::schema_hash_for_name(identity)
+            );
+            let decoded: QueryProjectionShardRowSet = decode_from_bytes(&bytes).unwrap();
+            assert_eq!(
+                norito::decode_canonical::<QueryProjectionShardRowSet>(&bytes).unwrap(),
+                decoded
+            );
+            assert_eq!(decoded, rowset);
+            assert_eq!(decoded.resource(), rowset.resource());
+            assert_eq!(decoded.partition_id(), rowset.partition_id());
+            assert_eq!(decoded.asset_definition_id(), rowset.asset_definition_id());
+            assert_eq!(decoded.row_count(), rowset.row_count());
+        }
+        let wrong_root = norito::encode_canonical(&QueryProjectionCheckpoint::default()).unwrap();
+        assert!(matches!(
+            decode_from_bytes::<QueryProjectionShardRowSet>(&wrong_root),
+            Err(norito::core::Error::SchemaMismatch)
+        ));
     }
 }

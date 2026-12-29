@@ -361,7 +361,16 @@ impl HedgingBillingFinalizedEventV1 {
     }
 }
 /// One bounded contiguous page from the authoritative finalized billing journal.
-#[derive(Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::HedgingBillingFinalizedEventPageV1")]
 pub struct HedgingBillingFinalizedEventPageV1 {
     /// Schema version.
     pub version: u8,
@@ -851,7 +860,16 @@ impl HedgingBillingTransitionAuthorityV1 {
     }
 }
 /// Deterministic resource, billing-cycle, signer, and exposure policy.
-#[derive(Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::HedgingBillingServicePolicyV1")]
 pub struct HedgingBillingServicePolicyV1 {
     /// Schema version.
     pub version: u8,
@@ -1046,7 +1064,16 @@ pub struct HedgingBillingCompactionCountsV1 {
     pub hedge_intents: u64,
 }
 /// Signed audit witness for compaction and an optional signer/feed-policy rotation.
-#[derive(Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::HedgingBillingEpochTransitionV1")]
 pub struct HedgingBillingEpochTransitionV1 {
     /// Schema version.
     pub version: u8,
@@ -1186,7 +1213,16 @@ impl HedgingBillingEpochTransitionV1 {
     }
 }
 /// Sealed immutable recovery record for one authenticated billing epoch.
-#[derive(Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::HedgingBillingEpochWitnessRecordV1")]
 pub struct HedgingBillingEpochWitnessRecordV1 {
     /// Schema version.
     pub version: u8,
@@ -1423,7 +1459,8 @@ impl HedgingBillingFinalizedPeriodCloseV1 {
         )
     }
 }
-#[derive(Debug, Clone, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(Debug, Clone, DeriveNoritoSerialize, DeriveNoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::HedgingBillingPeriodClosePreimageV1")]
 struct HedgingBillingPeriodClosePreimageV1 {
     version: u8,
     network_id: NetworkId,
@@ -1484,8 +1521,16 @@ pub trait BillingStatementRuntimeSigner: HedgingBillingRuntimeProviderV1 {
 }
 /// Signed, governed billing statement returned by a qualified runtime provider.
 #[derive(
-    Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize, DeriveJsonSerialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    DeriveJsonSerialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::SignedGovernedBillingStatementV1")]
 pub struct SignedGovernedBillingStatementV1 {
     /// Schema version.
     pub version: u8,
@@ -1604,7 +1649,8 @@ impl SignedGovernedBillingStatementV1 {
         Ok(bytes)
     }
 }
-#[derive(Debug, Clone, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(Debug, Clone, DeriveNoritoSerialize, DeriveNoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::BillingStatementSignaturePreimageV1")]
 struct BillingStatementSignaturePreimageV1 {
     version: u8,
     network_id: NetworkId,
@@ -1619,7 +1665,17 @@ struct BillingStatementSignaturePreimageV1 {
 }
 /// Durable receipt returned by an authenticated statement publication sink.
 #[derive(
-    Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize, DeriveJsonSerialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    DeriveJsonSerialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "sorafs_node::hedging_billing_service::BillingStatementPublicationReceiptV1"
 )]
 pub struct BillingStatementPublicationReceiptV1 {
     /// Schema version.
@@ -1746,7 +1802,10 @@ pub trait BillingStatementPublisher: HedgingBillingRuntimeProviderV1 {
     ) -> Result<Option<BillingStatementAuthoritativePublicationV1>, HedgingBillingExternalError>;
 }
 /// Durable authenticated account acknowledgement.
-#[derive(Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(
+    Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::BillingStatementAcknowledgementV1")]
 pub struct BillingStatementAcknowledgementV1 {
     /// Schema version.
     pub version: u8,
@@ -2140,8 +2199,16 @@ pub enum HedgeIntentDispositionV1 {
 }
 /// Deterministic intent for a later, separately governed execution adapter.
 #[derive(
-    Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize, DeriveJsonSerialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    DeriveJsonSerialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::HedgeIntentV1")]
 pub struct HedgeIntentV1 {
     /// Schema version.
     pub version: u8,
@@ -2222,7 +2289,16 @@ impl HedgeIntentV1 {
     }
 }
 /// Governed identities and limits for one explicitly authorized hedge venue.
-#[derive(Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::GovernedHedgeExecutionPolicyV1")]
 pub struct GovernedHedgeExecutionPolicyV1 {
     /// Schema version.
     pub version: u8,
@@ -2289,7 +2365,16 @@ impl GovernedHedgeExecutionPolicyV1 {
     }
 }
 /// Explicit operator authorization binding one executable intent to one venue.
-#[derive(Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::HedgeExecutionAuthorizationV1")]
 pub struct HedgeExecutionAuthorizationV1 {
     /// Schema version.
     pub version: u8,
@@ -2390,7 +2475,16 @@ pub struct GovernedHedgeExecutionVenueIdentityV1 {
     pub public_key: [u8; 32],
 }
 /// Immutable venue receipt for one explicitly authorized hedge submission.
-#[derive(Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::HedgeExecutionSubmissionReceiptV1")]
 pub struct HedgeExecutionSubmissionReceiptV1 {
     /// Schema version.
     pub version: u8,
@@ -2537,7 +2631,16 @@ struct StoredStatementV1 {
     signed_statement: Option<SignedGovernedBillingStatementV1>,
     publication_receipt: Option<BillingStatementPublicationReceiptV1>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, DeriveNoritoSerialize, DeriveNoritoDeserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    DeriveNoritoSerialize,
+    DeriveNoritoDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::HedgingBillingCheckpointV1")]
 struct HedgingBillingCheckpointV1 {
     version: u8,
     network_id: NetworkId,
@@ -6909,13 +7012,15 @@ fn runtime_api_service_error(error: HedgingBillingServiceError) -> HedgingBillin
         _ => HedgingBillingRuntimeApiErrorV1::Unavailable,
     }
 }
-#[derive(DeriveNoritoSerialize)]
+#[derive(DeriveNoritoSerialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::BillingSourceReceiptPreimageV1")]
 struct BillingSourceReceiptPreimageV1 {
     network_id: NetworkId,
     source: BillingAccrualSourceV1,
     source_id: String,
 }
-#[derive(DeriveNoritoSerialize)]
+#[derive(DeriveNoritoSerialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::BillingEventReplayPreimageV1")]
 struct BillingEventReplayPreimageV1 {
     network_id: NetworkId,
     event: HedgingBillingFinalizedEventV1,
@@ -7044,7 +7149,8 @@ fn epoch_transition_signature_digest(transition_id: [u8; 32]) -> [u8; 32] {
     hasher.update(&transition_id);
     *hasher.finalize().as_bytes()
 }
-#[derive(DeriveNoritoSerialize)]
+#[derive(DeriveNoritoSerialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::RetainedEpochBaseStateV1")]
 struct RetainedEpochBaseStateV1 {
     checkpoint_version: u8,
     network_id: NetworkId,
@@ -7054,7 +7160,8 @@ struct RetainedEpochBaseStateV1 {
     compacted_through_period_end_unix: u64,
     compacted_account_bases: Vec<GovernedBillingStatementV1>,
 }
-#[derive(DeriveNoritoSerialize)]
+#[derive(DeriveNoritoSerialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::CompactedSourceArchiveV1")]
 struct CompactedSourceArchiveV1 {
     network_id: NetworkId,
     predecessor_compacted_journal_commitment: Option<HedgingBillingJournalCommitmentV1>,
@@ -7064,7 +7171,8 @@ struct CompactedSourceArchiveV1 {
     replay_receipts: Vec<[u8; 32]>,
     event_replay_receipts: Vec<StoredEventReplayReceiptV1>,
 }
-#[derive(DeriveNoritoSerialize)]
+#[derive(DeriveNoritoSerialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::hedging_billing_service::CompactedEconomicArchiveV1")]
 struct CompactedEconomicArchiveV1 {
     network_id: NetworkId,
     predecessor_account_bases: Vec<GovernedBillingStatementV1>,
@@ -7324,6 +7432,7 @@ impl From<CheckpointStoreError> for HedgingBillingServiceError {
 }
 #[cfg(test)]
 mod tests {
+    include!("hedging_billing_service/schema_identity_tests.rs");
     use super::*;
     use ed25519_dalek::{Signer as _, SigningKey};
     use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, numeric::Quantity};
@@ -8641,143 +8750,7 @@ mod tests {
         );
         assert_eq!(store.calls.load(Ordering::Relaxed), 1);
     }
-    #[test]
-    fn finalized_query_reconciliation_is_bounded_and_stops_on_empty_progress() {
-        let root = tempfile::tempdir().expect("state root");
-        let (service, _feed_policy, _reference, _verifier, _publisher, _ack_authority) =
-            ready_service(root.path());
-        let first_query = TestFinalizedQuery::new(vec![
-            Some(page(vec![event(1, "storage:event:1", "10")])),
-            Some(page(vec![event(2, "storage:event:2", "2")])),
-        ]);
-        let first_head = first_query.finalized_head().expect("first query head");
-        assert!(matches!(
-            service.reconcile_finalized_query(&first_query, 0, first_head),
-            Err(HedgingBillingServiceError::InvalidQueryBound)
-        ));
-        assert!(matches!(
-            service.reconcile_finalized_query(
-                &first_query,
-                HEDGING_BILLING_MAX_PAGES_PER_SCAN_V1 + 1,
-                first_head,
-            ),
-            Err(HedgingBillingServiceError::InvalidQueryBound)
-        ));
-        assert_eq!(first_query.calls.load(Ordering::Relaxed), 0);
-        let first = service
-            .reconcile_finalized_query(&first_query, 1, first_head)
-            .expect("bounded first scan");
-        assert_eq!(
-            first,
-            HedgingBillingReconcileOutcomeV1 {
-                pages_applied: 1,
-                events_applied: 1,
-                next_sequence: 2,
-                finalized_cursor: Some(
-                    page(vec![event(1, "storage:event:1", "10")])
-                        .journal_commitment
-                        .finalized_cursor,
-                ),
-            }
-        );
-        assert_eq!(first_query.calls.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            first_query
-                .requested_max_events
-                .lock()
-                .expect("requested max-events state")
-                .as_slice(),
-            &[service_policy().max_events_per_page]
-        );
-        let finality_only_cursor = cursor(12, [0xB2; 32], PERIOD_END + 2);
-        let first_commitment = page(vec![event(1, "storage:event:1", "10")]).journal_commitment;
-        let finality_only_page = HedgingBillingFinalizedEventPageV1 {
-            version: HEDGING_BILLING_FINALIZED_PAGE_VERSION_V1,
-            network_id: test_network_id(b"hedging-billing-test-genesis"),
-            start_sequence: 2,
-            next_sequence: 2,
-            journal_commitment: HedgingBillingJournalCommitmentV1 {
-                version: HEDGING_BILLING_JOURNAL_COMMITMENT_VERSION_V1,
-                network_id: test_network_id(b"hedging-billing-test-genesis"),
-                finalized_cursor: finality_only_cursor,
-                journal_next_sequence: 2,
-                journal_root: first_commitment.journal_root,
-            },
-            append_proof: vec![0xA5],
-            inclusion_proof: vec![0xB6],
-            events: Vec::new(),
-        };
-        let empty_query = TestFinalizedQuery::new(vec![
-            Some(finality_only_page.clone()),
-            Some(finality_only_page),
-        ]);
-        let empty_head = empty_query.finalized_head().expect("empty query head");
-        let empty = service
-            .reconcile_finalized_query(&empty_query, 10, empty_head)
-            .expect("finality-only scan");
-        assert_eq!(
-            empty,
-            HedgingBillingReconcileOutcomeV1 {
-                pages_applied: 1,
-                events_applied: 0,
-                next_sequence: 2,
-                finalized_cursor: Some(finality_only_cursor),
-            }
-        );
-        assert_eq!(
-            empty_query.calls.load(Ordering::Relaxed),
-            1,
-            "a finality-only page must terminate the scan"
-        );
-        assert_eq!(
-            empty_query
-                .positions
-                .lock()
-                .expect("query-position state")
-                .as_slice(),
-            &[HedgingBillingQueryPositionV1 {
-                next_sequence: 2,
-                journal_commitment: Some(first_commitment),
-            }]
-        );
-        assert_eq!(
-            service
-                .reconcile_finalized_query(&empty_query, 10, empty_head)
-                .expect("exact finality-only replay"),
-            HedgingBillingReconcileOutcomeV1 {
-                pages_applied: 0,
-                events_applied: 0,
-                next_sequence: 2,
-                finalized_cursor: Some(finality_only_cursor),
-            }
-        );
-        assert_eq!(empty_query.calls.load(Ordering::Relaxed), 2);
-        let bounded_root = tempfile::tempdir().expect("bounded state root");
-        let (bounded_service, ..) = ready_service(bounded_root.path());
-        let beyond_head_query =
-            TestFinalizedQuery::new(vec![Some(page(vec![event(1, "storage:beyond-head", "1")]))]);
-        let query_head = beyond_head_query
-            .finalized_head()
-            .expect("beyond-head query cursor");
-        let earlier_head = HedgingBillingFinalizedCursorV1 {
-            height: query_head.height - 1,
-            block_hash: [0x31; 32],
-            finalized_at_unix: query_head.finalized_at_unix - 1,
-        };
-        assert_eq!(
-            bounded_service
-                .reconcile_finalized_query(&beyond_head_query, 1, earlier_head)
-                .expect_err("a page beyond the authenticated scan head must fail before ingest"),
-            HedgingBillingServiceError::FinalizedForkOrRollback
-        );
-        assert_eq!(
-            bounded_service
-                .query_position()
-                .expect("unchanged bounded query position")
-                .next_sequence,
-            1
-        );
-    }
+    include!("hedging_billing_service/schema_preserved_tests.rs");
     #[test]
     fn committed_accrual_to_acknowledgement_survives_restart() {
         let root = tempfile::tempdir().expect("state root");

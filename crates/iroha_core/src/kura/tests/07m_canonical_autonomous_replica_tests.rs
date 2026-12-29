@@ -780,7 +780,6 @@ fn canonical_replica_terminal_outcome_uses_nonowning_basis_without_private_custo
         FutureReplica,
     }
     #[derive(Encode)]
-    #[norito(schema_name = "iroha_core::kura::AutonomousLifecycleTerminalOutcomeBodyV1")]
     struct UnknownTerminalOutcomeBodyV1 {
         version: u16,
         binding: AutonomousLifecycleAttemptBindingV1,
@@ -788,12 +787,19 @@ fn canonical_replica_terminal_outcome_uses_nonowning_basis_without_private_custo
         source: AutonomousLifecycleTerminalOutcomeSourceV1,
         stage: AutonomousLifecycleTerminalOutcomeStageV1,
     }
-    #[derive(Encode)]
-    #[norito(schema_name = "iroha_core::kura::AutonomousLifecycleTerminalOutcomeV1")]
+    #[derive(Encode, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::kura::tests::canonical_replica_terminal_outcome_uses_nonowning_basis_without_private_custody::UnknownTerminalOutcomeV1",
+        frame = "iroha_core::kura::AutonomousLifecycleTerminalOutcomeV1"
+    )]
     struct UnknownTerminalOutcomeV1 {
         body: UnknownTerminalOutcomeBodyV1,
         outcome_hash: Hash,
     }
+    assert_kura_declared_schema::<UnknownTerminalOutcomeV1>(
+        "iroha_core::kura::tests::canonical_replica_terminal_outcome_uses_nonowning_basis_without_private_custody::UnknownTerminalOutcomeV1",
+        "iroha_core::kura::AutonomousLifecycleTerminalOutcomeV1",
+    );
     let unknown_basis_bytes = norito::encode_canonical(&UnknownTerminalOutcomeV1 {
         body: UnknownTerminalOutcomeBodyV1 {
             version: AutonomousLifecycleTerminalOutcomeV1::VERSION,
@@ -805,6 +811,11 @@ fn canonical_replica_terminal_outcome_uses_nonowning_basis_without_private_custo
         outcome_hash: pending.outcome_hash,
     })
     .expect("encode unknown terminal basis fixture");
+    assert_eq!(
+        &unknown_basis_bytes[6..22],
+        &norito::schema::identity::frame_hash::<AutonomousLifecycleTerminalOutcomeV1>(),
+        "the unknown-tag fixture must exercise the production frame, not a schema mismatch",
+    );
     assert!(
         AutonomousLifecycleTerminalOutcomeV1::decode_framed(&unknown_basis_bytes).is_err(),
         "Norito must reject an unknown terminal-outcome basis tag",

@@ -262,7 +262,8 @@ pub struct StreamingSnapshotEntry {
     /// Snapshot exported from [`StreamingSession::snapshot_state`].
     pub snapshot: StreamingSessionSnapshot,
 }
-#[derive(Debug, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
+#[derive(Debug, NoritoSerialize, NoritoDeserialize, PartialEq, Eq, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::streaming::StreamingSnapshotFile")]
 struct StreamingSnapshotFile {
     version: u8,
     entries: Vec<StreamingSnapshotEntry>,
@@ -2841,6 +2842,83 @@ impl TransportKeysSnapshot {
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn declared_frame_identities_are_explicit_and_distinct() {
+        fn check<T: norito::NoritoSchema>(name: &str, hash: [u8; 16]) {
+            assert_eq!(T::nominal_name(), name);
+            assert_eq!(T::frame_name(), name);
+            assert_eq!(norito::schema::identity::frame_hash::<T>(), hash);
+        }
+        check::<StreamingSnapshotFile>(
+            "iroha_core::streaming::StreamingSnapshotFile",
+            [
+                0xa9, 0x0e, 0x3f, 0x40, 0xf7, 0x7b, 0x01, 0xe3, 0x02, 0x00, 0xe0, 0x04, 0xb8, 0x60,
+                0x78, 0x54,
+            ],
+        );
+    }
+
+    fn schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = norito::encode_canonical(value).expect("canonical frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("canonical header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("typed canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("reencode frame"),
+            bytes
+        );
+        // Mutate only the schema field in the source-owned 40-byte V1 header.
+        let mut wrong_root = bytes.clone();
+        let other_root = norito::schema::identity::frame_hash::<u8>();
+        assert_ne!(header.schema, other_root);
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_eq!(
+            norito::encode_canonical(value).expect("ambient-independent frame"),
+            bytes
+        );
+        norito::decode_canonical::<T>(&bytes).expect("ambient-independent decode");
+        decoded
+    }
+
+    #[test]
+    fn streaming_snapshot_frame_rejects_substituted_root_at_actual_decoder() {
+        let file = StreamingSnapshotFile {
+            version: SNAPSHOT_VERSION,
+            entries: vec![sample_snapshot_entry(9011)],
+        };
+        validate_snapshot_file_bounds(&file).expect("bounded snapshot fixture");
+        let canonical = norito::encode_canonical(&file).expect("snapshot frame");
+        assert_eq!(schema_frame_roundtrip(&file), file);
+        assert_eq!(
+            decode_snapshot_plaintext(&canonical).expect("actual snapshot decoder"),
+            file
+        );
+        let mut wrong = canonical.clone();
+        wrong[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<u8>());
+        assert!(matches!(
+            decode_snapshot_plaintext(&wrong),
+            Err(StreamingSnapshotError::Codec(NoritoError::SchemaMismatch))
+        ));
+        let mut suffix = canonical;
+        suffix.push(0);
+        assert!(decode_snapshot_plaintext(&suffix).is_err());
+    }
+
     use super::*;
     use iroha_config::parameters::defaults as config_defaults;
     use iroha_crypto::{

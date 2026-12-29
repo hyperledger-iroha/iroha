@@ -11283,7 +11283,8 @@ impl LoadedExecutor {
 pub mod executor_norito {
     use super::*;
     /// Local DTO used for Norito encoding of `Executor`.
-    #[derive(Encode, Decode)]
+    #[derive(Encode, Decode, norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_core::executor::executor_norito::ExecutorDto")]
     enum ExecutorDto {
         Initial,
         UserProvided(iroha_data_model::executor::Executor),
@@ -11325,6 +11326,22 @@ pub mod executor_norito {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn executor_dto_frame_identity_is_checked_before_materialization() {
+            let frame = to_bytes(&Executor::Initial).expect("initial executor frame");
+            let header = norito::core::Header::read(std::io::Cursor::new(&frame)).unwrap();
+            assert_eq!(
+                header.schema,
+                norito::core::schema_hash_for_name(
+                    "iroha_core::executor::executor_norito::ExecutorDto",
+                )
+            );
+            assert!(matches!(from_bytes(&frame).unwrap(), Executor::Initial));
+            let mut changed = frame;
+            changed[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<u8>());
+            assert!(from_bytes(&changed).is_err());
+        }
+
         #[test]
         fn initial_roundtrip() {
             let exec = Executor::Initial;

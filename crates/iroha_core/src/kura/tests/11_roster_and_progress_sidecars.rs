@@ -1,4 +1,5 @@
-#[derive(Debug, Encode, Decode, PartialEq, Eq)]
+#[derive(Debug, Encode, Decode, PartialEq, Eq, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::kura::tests::DummySidecar")]
 struct DummySidecar {
     height: u64,
 }
@@ -1405,7 +1406,10 @@ fn bound_progress_recovery_handles_crash_phases_without_path_escape() {
     // not first-release authority: rejection precedes both rollback and
     // roll-forward mutation and retains the marker for diagnosis.
     {
-        #[derive(Encode)]
+        #[derive(Encode, norito::NoritoSchema)]
+        #[norito_schema(
+            name = "iroha_core::kura::tests::bound_progress_recovery_handles_crash_phases_without_path_escape::PreNamespaceBoundProgressAppendIntentV1"
+        )]
         struct PreNamespaceBoundProgressAppendIntentV1 {
             version: u16,
             data_file: String,
@@ -1422,6 +1426,10 @@ fn bound_progress_recovery_handles_crash_phases_without_path_escape() {
             new_index_bytes: Vec<u8>,
             integrity_hash: Hash,
         }
+        assert_kura_declared_schema::<PreNamespaceBoundProgressAppendIntentV1>(
+            "iroha_core::kura::tests::bound_progress_recovery_handles_crash_phases_without_path_escape::PreNamespaceBoundProgressAppendIntentV1",
+            "iroha_core::kura::tests::bound_progress_recovery_handles_crash_phases_without_path_escape::PreNamespaceBoundProgressAppendIntentV1",
+        );
         let (_temp_dir, kura, data_path, index_path) = fixture();
         let first = norito::to_bytes(&DummySidecar { height: 1 }).expect("encode first");
         let second = norito::to_bytes(&DummySidecar { height: 2 }).expect("encode second");
@@ -1468,8 +1476,7 @@ fn bound_progress_recovery_handles_crash_phases_without_path_escape() {
         };
         let encode_with_current_schema = |intent: &PreNamespaceBoundProgressAppendIntentV1| {
             let mut bytes = norito::to_bytes(intent).expect("encode pre-namespace intent layout");
-            let schema =
-                norito::schema::identity::frame_hash::<BoundProgressAppendIntentV1>();
+            let schema = norito::schema::identity::frame_hash::<BoundProgressAppendIntentV1>();
             let schema_start = MAGIC.len() + 2;
             let schema_end = schema_start + schema.len();
             assert!(bytes.len() >= Header::SIZE);
@@ -2751,4 +2758,328 @@ fn sidecar_append_rejects_max_height_before_creating_files() {
     ));
     assert!(!data_path.exists());
     assert!(!index_path.exists());
+}
+
+// First-release schema declarations are exercised through the actual frame codec.
+fn assert_kura_declared_schema<T: norito::NoritoSchema>(nominal: &str, frame: &str) {
+    assert_eq!(T::nominal_name(), nominal);
+    assert_eq!(T::nominal_name(), std::any::type_name::<T>());
+    assert_eq!(T::frame_name(), frame);
+    assert_eq!(
+        norito::schema::identity::frame_hash::<T>(),
+        norito::core::schema_hash_for_name(frame),
+    );
+}
+
+fn assert_kura_canonical_schema_roundtrip<T>(value: &T)
+where
+    T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
+{
+    let bytes = norito::encode_canonical(value).expect("encode current Kura schema root");
+    assert_eq!(
+        bytes.len(),
+        norito::canonical_frame_len(value).expect("count current frame")
+    );
+    let header = norito::core::Header::read(bytes.as_slice()).expect("read canonical header");
+    assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+    assert_eq!(header.flags, norito::core::default_encode_flags());
+    assert_eq!(header.compression, norito::core::Compression::None);
+    let decoded: T = norito::decode_canonical(&bytes).expect("decode same current schema");
+    assert_eq!(
+        norito::encode_canonical(&decoded).expect("re-encode current schema"),
+        bytes
+    );
+    let mut wrong_schema = bytes.clone();
+    wrong_schema[6] ^= 1;
+    assert_ne!(&wrong_schema[6..22], &bytes[6..22]);
+    assert!(matches!(
+        norito::decode_canonical::<T>(&wrong_schema),
+        Err(norito::Error::SchemaMismatch)
+    ));
+}
+
+#[test]
+fn kura_persisted_schema_roots_declare_exact_current_identity() {
+    assert_kura_declared_schema::<BlockStoreCommitMarker>(
+        "iroha_core::kura::BlockStoreCommitMarker",
+        "iroha_core::kura::BlockStoreCommitMarker",
+    );
+    assert_kura_declared_schema::<DaBlockRewriteStageV1>(
+        "iroha_core::kura::DaBlockRewriteStageV1",
+        "iroha_core::kura::DaBlockRewriteStageV1",
+    );
+    assert_kura_declared_schema::<EvictionCompactionStageV1>(
+        "iroha_core::kura::EvictionCompactionStageV1",
+        "iroha_core::kura::EvictionCompactionStageV1",
+    );
+    assert_kura_declared_schema::<CanonicalAssociationStageV1>(
+        "iroha_core::kura::CanonicalAssociationStageV1",
+        "iroha_core::kura::CanonicalAssociationStageV1",
+    );
+    assert_kura_declared_schema::<VerifiedSnapshotTailMarkerV1>(
+        "iroha_core::kura::VerifiedSnapshotTailMarkerV1",
+        "iroha_core::kura::VerifiedSnapshotTailMarkerV1",
+    );
+    assert_kura_declared_schema::<BoundProgressAppendIntentV1>(
+        "iroha_core::kura::BoundProgressAppendIntentV1",
+        "iroha_core::kura::BoundProgressAppendIntentV1",
+    );
+    assert_kura_declared_schema::<PipelineRecoverySidecar>(
+        "iroha_core::kura::PipelineRecoverySidecar",
+        "iroha_core::kura::PipelineRecoverySidecar",
+    );
+    assert_kura_declared_schema::<PipelineTxSnapshot>(
+        "iroha_core::kura::PipelineTxSnapshot",
+        "iroha_core::kura::PipelineTxSnapshot",
+    );
+    assert_kura_declared_schema::<FastpqProofSnapshot>(
+        "iroha_core::kura::FastpqProofSnapshot",
+        "iroha_core::kura::FastpqProofSnapshot",
+    );
+    assert_kura_declared_schema::<CertifiedLaneBlockArtifact>(
+        "iroha_core::kura::CertifiedLaneBlockArtifact",
+        "iroha_core::kura::CertifiedLaneBlockArtifact",
+    );
+    assert_kura_declared_schema::<LatestCertifiedLaneBlockFrontierV1>(
+        "iroha_core::kura::LatestCertifiedLaneBlockFrontierV1",
+        "iroha_core::kura::LatestCertifiedLaneBlockFrontierV1",
+    );
+    assert_kura_declared_schema::<AutonomousLaneBlockArtifact>(
+        "iroha_core::kura::AutonomousLaneBlockArtifact",
+        "iroha_core::kura::AutonomousLaneBlockArtifact",
+    );
+    assert_kura_declared_schema::<AutonomousLaneBlockLatestAttemptV1>(
+        "iroha_core::kura::AutonomousLaneBlockLatestAttemptV1",
+        "iroha_core::kura::AutonomousLaneBlockLatestAttemptV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleProcessGenerationBodyV1>(
+        "iroha_core::kura::AutonomousLifecycleProcessGenerationBodyV1",
+        "iroha_core::kura::AutonomousLifecycleProcessGenerationBodyV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleProcessGenerationRecordV1>(
+        "iroha_core::kura::AutonomousLifecycleProcessGenerationRecordV1",
+        "iroha_core::kura::AutonomousLifecycleProcessGenerationRecordV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleAttemptBindingV1>(
+        "iroha_core::kura::AutonomousLifecycleAttemptBindingV1",
+        "iroha_core::kura::AutonomousLifecycleAttemptBindingV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleCursorUnsignedV1>(
+        "iroha_core::kura::AutonomousLifecycleCursorUnsignedV1",
+        "iroha_core::kura::AutonomousLifecycleCursorUnsignedV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleCursorV1>(
+        "iroha_core::kura::AutonomousLifecycleCursorV1",
+        "iroha_core::kura::AutonomousLifecycleCursorV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleTerminalOutcomeBodyV1>(
+        "iroha_core::kura::AutonomousLifecycleTerminalOutcomeBodyV1",
+        "iroha_core::kura::AutonomousLifecycleTerminalOutcomeBodyV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleTerminalOutcomeV1>(
+        "iroha_core::kura::AutonomousLifecycleTerminalOutcomeV1",
+        "iroha_core::kura::AutonomousLifecycleTerminalOutcomeV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleLosingRetirementCustodyEvidenceV1>(
+        "iroha_core::kura::AutonomousLifecycleLosingRetirementCustodyEvidenceV1",
+        "iroha_core::kura::AutonomousLifecycleLosingRetirementCustodyEvidenceV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleCanonicalCarrierRepairCustodyEvidenceV1>(
+        "iroha_core::kura::AutonomousLifecycleCanonicalCarrierRepairCustodyEvidenceV1",
+        "iroha_core::kura::AutonomousLifecycleCanonicalCarrierRepairCustodyEvidenceV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleProtectedCarrierReceiveCustodyEvidenceV1>(
+        "iroha_core::kura::AutonomousLifecycleProtectedCarrierReceiveCustodyEvidenceV1",
+        "iroha_core::kura::AutonomousLifecycleProtectedCarrierReceiveCustodyEvidenceV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleHistoricalQcResponseCustodyEvidenceV1>(
+        "iroha_core::kura::AutonomousLifecycleHistoricalQcResponseCustodyEvidenceV1",
+        "iroha_core::kura::AutonomousLifecycleHistoricalQcResponseCustodyEvidenceV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleCanonicalHistoricalRecoveryCustodyEvidenceV1>(
+        "iroha_core::kura::AutonomousLifecycleCanonicalHistoricalRecoveryCustodyEvidenceV1",
+        "iroha_core::kura::AutonomousLifecycleCanonicalHistoricalRecoveryCustodyEvidenceV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleBootstrapBodyV1>(
+        "iroha_core::kura::AutonomousLifecycleBootstrapBodyV1",
+        "iroha_core::kura::AutonomousLifecycleBootstrapBodyV1",
+    );
+    assert_kura_declared_schema::<AutonomousLifecycleBootstrapV1>(
+        "iroha_core::kura::AutonomousLifecycleBootstrapV1",
+        "iroha_core::kura::AutonomousLifecycleBootstrapV1",
+    );
+    assert_kura_declared_schema::<AutonomousLaneEntrypointClaimV1>(
+        "iroha_core::kura::AutonomousLaneEntrypointClaimV1",
+        "iroha_core::kura::AutonomousLaneEntrypointClaimV1",
+    );
+    assert_kura_declared_schema::<AutonomousLaneSlotRetirementV1>(
+        "iroha_core::kura::AutonomousLaneSlotRetirementV1",
+        "iroha_core::kura::AutonomousLaneSlotRetirementV1",
+    );
+    assert_kura_declared_schema::<AutonomousLaneBlockViewState>(
+        "iroha_core::kura::AutonomousLaneBlockViewState",
+        "iroha_core::kura::AutonomousLaneBlockViewState",
+    );
+    assert_kura_declared_schema::<LaneBlockArtifact>(
+        "iroha_core::kura::LaneBlockArtifact",
+        "iroha_core::kura::LaneBlockArtifact",
+    );
+    assert_kura_declared_schema::<LaneBlockExecutionInputArtifact>(
+        "iroha_core::kura::LaneBlockExecutionInputArtifact",
+        "iroha_core::kura::LaneBlockExecutionInputArtifact",
+    );
+    assert_kura_declared_schema::<LaneBlockExecutionPreflightArtifact>(
+        "iroha_core::kura::LaneBlockExecutionPreflightArtifact",
+        "iroha_core::kura::LaneBlockExecutionPreflightArtifact",
+    );
+    assert_kura_declared_schema::<LaneBlockApplicationReceiptArtifact>(
+        "iroha_core::kura::LaneBlockApplicationReceiptArtifact",
+        "iroha_core::kura::LaneBlockApplicationReceiptArtifact",
+    );
+    assert_kura_declared_schema::<LaneMergeApplicationFrontierV1>(
+        "iroha_core::kura::LaneMergeApplicationFrontierV1",
+        "iroha_core::kura::LaneMergeApplicationFrontierV1",
+    );
+    assert_kura_declared_schema::<NativeAmxParticipantApplicationManifestArtifactV1>(
+        "iroha_core::kura::NativeAmxParticipantApplicationManifestArtifactV1",
+        "iroha_core::kura::NativeAmxParticipantApplicationManifestArtifactV1",
+    );
+    assert_kura_declared_schema::<NativeAmxEvidencePruneIntentV2>(
+        "iroha_core::kura::NativeAmxEvidencePruneIntentV2",
+        "iroha_core::kura::NativeAmxEvidencePruneIntentV2",
+    );
+    assert_kura_declared_schema::<NativeAmxParticipantApplicationReceiptArtifact>(
+        "iroha_core::kura::NativeAmxParticipantApplicationReceiptArtifact",
+        "iroha_core::kura::NativeAmxParticipantApplicationReceiptArtifact",
+    );
+    assert_kura_declared_schema::<NativeAmxParticipantReceiptLatestIndexV2>(
+        "iroha_core::kura::NativeAmxParticipantReceiptLatestIndexV2",
+        "iroha_core::kura::NativeAmxParticipantReceiptLatestIndexV2",
+    );
+    assert_kura_declared_schema::<AutonomousLaneMergeBundleV1>(
+        "iroha_core::kura::AutonomousLaneMergeBundleV1",
+        "iroha_core::kura::AutonomousLaneMergeBundleV1",
+    );
+    assert_kura_declared_schema::<CanonicalAutonomousLaneReplicaV1>(
+        "iroha_core::kura::CanonicalAutonomousLaneReplicaV1",
+        "iroha_core::kura::CanonicalAutonomousLaneReplicaV1",
+    );
+    assert_kura_declared_schema::<KuraPruneIntentV3>(
+        "iroha_core::kura::KuraPruneIntentV3",
+        "iroha_core::kura::KuraPruneIntentV3",
+    );
+    assert_kura_declared_schema::<MergeLedgerCarrierRecord>(
+        "iroha_core::kura::MergeLedgerCarrierRecord",
+        "iroha_core::kura::MergeLedgerCarrierRecord",
+    );
+    assert_kura_declared_schema::<DummySidecar>(
+        "iroha_core::kura::tests::DummySidecar",
+        "iroha_core::kura::tests::DummySidecar",
+    );
+    assert_kura_declared_schema::<LegacyKuraPruneIntentV2Fixture>(
+        "iroha_core::kura::tests::LegacyKuraPruneIntentV2Fixture",
+        "iroha_core::kura::tests::LegacyKuraPruneIntentV2Fixture",
+    );
+}
+
+#[test]
+fn kura_journal_schema_frames_roundtrip_and_reject_wrong_identity() {
+    let marker = BlockStoreCommitMarker::new(0, None);
+    assert_kura_canonical_schema_roundtrip(&marker);
+    assert_kura_canonical_schema_roundtrip(&DaBlockRewriteStageV1 {
+        format_version: 1,
+        old_marker: marker.clone(),
+        new_marker: marker.clone(),
+        old_data_len: 0,
+        old_index_count: 0,
+        old_hash_count: 0,
+        old_suffix: Vec::new(),
+        replacement: Vec::new(),
+    });
+    assert_kura_canonical_schema_roundtrip(&EvictionCompactionStageV1 {
+        format_version: 1,
+        marker: marker.clone(),
+        marker_len: 0,
+        marker_digest: Hash::new(b"schema marker"),
+        hashes_len: 0,
+        hashes_digest: Hash::new(b"schema hash journal"),
+        data_temp_name: "schema.data.tmp".into(),
+        data_len: 0,
+        data_digest: Hash::new(b"schema data"),
+        index_temp_name: "schema.index.tmp".into(),
+        index_len: 0,
+        index_digest: Hash::new(b"schema index"),
+        evicted: Vec::new(),
+    });
+    assert_kura_canonical_schema_roundtrip(&CanonicalAssociationStageV1 {
+        format_version: 1,
+        height: 1,
+        block_hash: HashOf::from_untyped_unchecked(Hash::new(b"schema association")),
+        canonical_wire_hash: Hash::new(b"schema canonical wire"),
+        block_wire: Vec::new(),
+        merge_entry: None,
+    });
+    assert_kura_canonical_schema_roundtrip(&VerifiedSnapshotTailMarkerV1::new(
+        0,
+        1,
+        Hash::new(b"schema snapshot journal"),
+        Some(Hash::new(b"schema lineage")),
+    ));
+    assert_kura_canonical_schema_roundtrip(&BoundProgressAppendIntentV1 {
+        version: 1,
+        namespace_components: vec!["schema".into()],
+        data_file: "data.norito".into(),
+        index_file: "index.norito".into(),
+        height: 1,
+        pair_was_present: false,
+        old_data_len: 0,
+        new_data_len: 4,
+        payload_hash: Hash::new(b"schema payload"),
+        old_index_len: 0,
+        new_index_len: 8,
+        index_write_offset: 0,
+        old_index_bytes: Vec::new(),
+        new_index_bytes: vec![0; 8],
+        integrity_hash: Hash::new(b"schema intent"),
+    });
+    assert_kura_canonical_schema_roundtrip(&DummySidecar { height: 7 });
+}
+
+#[test]
+fn kura_pipeline_schema_frames_roundtrip_and_reject_wrong_identity() {
+    let tx = PipelineTxSnapshot::compact(
+        HashOf::from_untyped_unchecked(Hash::new(b"schema pipeline transaction")),
+        3,
+        5,
+    );
+    assert_kura_canonical_schema_roundtrip(&tx);
+    let sidecar = PipelineRecoverySidecar::new(
+        1,
+        HashOf::from_untyped_unchecked(Hash::new(b"schema pipeline block")),
+        PipelineDagSnapshot {
+            fingerprint: [7; 32],
+            key_count: 8,
+        },
+        vec![tx],
+    );
+    assert_kura_canonical_schema_roundtrip(&sidecar);
+}
+
+#[test]
+fn kura_signed_autonomous_schema_frames_roundtrip_and_reject_wrong_identity() {
+    let fixture = canonical_autonomous_replica_fixture();
+    assert_kura_canonical_schema_roundtrip(&fixture.certified);
+    assert_kura_canonical_schema_roundtrip(&fixture.source.bundle.autonomous);
+    assert_kura_canonical_schema_roundtrip(&fixture.source.bundle);
+    assert_kura_canonical_schema_roundtrip(&fixture.source.input);
+    assert_kura_canonical_schema_roundtrip(&AutonomousLaneBlockLatestAttemptV1::from_payload(
+        &fixture.payload,
+    ));
+    assert_kura_canonical_schema_roundtrip(&AutonomousLaneSlotRetirementV1::from_payload(
+        &fixture.payload,
+    ));
+    assert_kura_canonical_schema_roundtrip(&AutonomousLaneEntrypointClaimV1::new(
+        &fixture.payload,
+        fixture.payload.entrypoint_hashes[0],
+    ));
 }

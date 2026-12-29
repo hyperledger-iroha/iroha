@@ -55,7 +55,8 @@ pub enum QueryProjectionShardArchiveError {
     #[error("failed to compress query projection shard archive with zstd: {0}")]
     Compress(#[source] std::io::Error),
 }
-#[derive(Debug, Clone, PartialEq, Eq, Encode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_shard::QueryProjectionShardLocator")]
 struct QueryProjectionShardLocator {
     version: u16,
     schema_version: u32,
@@ -66,7 +67,8 @@ struct QueryProjectionShardLocator {
     indexed_block_hash: Option<HashOf<BlockHeader>>,
 }
 /// Immutable archive describing one query projection shard snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_shard::QueryProjectionShardArchive")]
 pub struct QueryProjectionShardArchive {
     /// Version of the archive payload itself.
     pub version: u16,
@@ -445,5 +447,85 @@ mod tests {
         assert_eq!(checkpoint.manifest_digest, sample_digest(0x22));
         assert_eq!(checkpoint.storage_ticket, sample_ticket(0x33));
         assert_eq!(checkpoint.blob_hash, first_payload.payload_hash);
+    }
+
+    #[test]
+    fn archive_and_locator_frames_bind_distinct_declared_roots_and_blob_identity() {
+        use crate::query::projection_rowset::{
+            QueryProjectionDomainRow, QueryProjectionDomainsShardRowSet, QueryProjectionShardRowSet,
+        };
+        use norito::NoritoSchema as _;
+
+        let archive_identity = "iroha_core::query::projection_shard::QueryProjectionShardArchive";
+        let locator_identity = "iroha_core::query::projection_shard::QueryProjectionShardLocator";
+        assert_eq!(
+            QueryProjectionShardArchive::nominal_name(),
+            archive_identity
+        );
+        assert_eq!(QueryProjectionShardArchive::frame_name(), archive_identity);
+        assert_eq!(
+            QueryProjectionShardLocator::nominal_name(),
+            locator_identity
+        );
+        assert_eq!(QueryProjectionShardLocator::frame_name(), locator_identity);
+        let rowset = QueryProjectionShardRowSet::Domains(QueryProjectionDomainsShardRowSet::new(
+            3,
+            vec![QueryProjectionDomainRow {
+                id: "wonderland".to_owned(),
+            }],
+        ));
+        let archive = QueryProjectionShardArchive::from_index_status(
+            QueryIndexStatus {
+                indexed_height: 83,
+                indexed_block_hash: Some(sample_hash(0x53)),
+            },
+            1_714_000_083,
+            rowset.resource(),
+            rowset.partition_id(),
+            None,
+            rowset.row_count(),
+            norito::encode_canonical(&rowset).unwrap(),
+        );
+        let archive_bytes = archive.encode_archive().unwrap();
+        let locator_bytes = norito::encode_canonical(&archive.locator()).unwrap();
+        let archive_header = norito::core::Header::read(archive_bytes.as_slice()).unwrap();
+        let locator_header = norito::core::Header::read(locator_bytes.as_slice()).unwrap();
+        assert_eq!(
+            archive_header.schema,
+            norito::core::schema_hash_for_name(archive_identity)
+        );
+        assert_eq!(
+            locator_header.schema,
+            norito::core::schema_hash_for_name(locator_identity)
+        );
+        assert_ne!(archive_header.schema, locator_header.schema);
+        assert_eq!(
+            archive.client_blob_id().unwrap(),
+            BlobDigest::from_hash(blake3::hash(&locator_bytes))
+        );
+        let decoded: QueryProjectionShardArchive =
+            norito::decode_canonical(&archive_bytes).unwrap();
+        assert_eq!(decoded, archive);
+        assert_eq!(
+            norito::decode_canonical::<QueryProjectionShardRowSet>(&decoded.payload).unwrap(),
+            rowset
+        );
+        assert!(matches!(
+            norito::decode_canonical::<QueryProjectionShardArchive>(&locator_bytes),
+            Err(norito::core::Error::SchemaMismatch)
+        ));
+        let mut later = archive.clone();
+        later.emitted_at_unix += 1;
+        later.row_count += 1;
+        assert_eq!(
+            later.client_blob_id().unwrap(),
+            archive.client_blob_id().unwrap()
+        );
+        assert_ne!(later.encode_archive().unwrap(), archive_bytes);
+        later.partition_id += 1;
+        assert_ne!(
+            later.client_blob_id().unwrap(),
+            archive.client_blob_id().unwrap()
+        );
     }
 }

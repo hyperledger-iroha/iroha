@@ -114,8 +114,11 @@ fn validate_context_lifecycle(
 }
 
 /// Only public inputs fixed before outgoing preparation. Variant order is wire order.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-public-inputs")]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderPublicInputsV1",
+    frame = "iroha.kagemusha.device.v1.sender-public-inputs"
+)]
 pub enum SenderPublicInputsV1 {
     /// Peer payment with a fixed signed receiver exchange.
     SendSplit {
@@ -172,8 +175,11 @@ impl SenderPublicInputsV1 {
 
 /// Exactly one digest preimage, including the caller's independently generated ID.
 /// IDs must be persisted before the first native call, never derived from an amount/request.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-public-input-preimage")]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderPublicInputPreimageV1",
+    frame = "iroha.kagemusha.device.v1.sender-public-input-preimage"
+)]
 pub struct SenderPublicInputPreimageV1 {
     /// Canonical payload version; currently one.
     pub version: u16,
@@ -200,7 +206,6 @@ impl SenderPublicInputPreimageV1 {
 
 /// An existing native preparation; IDs select retained state, never private inputs.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-preparation-selector")]
 pub struct SenderPreparationSelectorV1 {
     /// Digest of the original caller ID, creation context and public inputs.
     pub inputs_digest: [u8; 32],
@@ -210,7 +215,6 @@ pub struct SenderPreparationSelectorV1 {
 
 /// A page cursor is meaningful only under the exact pinned native index revision.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-recovery-selector")]
 pub enum SenderRecoverySelectorV1 {
     /// Recover one caller-known operation and its exact input binding.
     Lookup {
@@ -235,7 +239,6 @@ pub enum SenderRecoverySelectorV1 {
 /// [`VerifiedKagemushaRedemptionReleaseV1`] constructed by Core from the full
 /// finalized operation status and a caller-pinned trust anchor.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-terminal-receipt")]
 pub enum SenderTerminalReceiptV1 {
     /// Exact durable acknowledgement for the installed peer payment.
     PaymentAcknowledgement(Vec<u8>),
@@ -245,7 +248,6 @@ pub enum SenderTerminalReceiptV1 {
 
 /// Closed purpose of a release-pinned Core-to-hardware authorization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-hardware-authorization-purpose")]
 pub enum SenderHardwareAuthorizationPurposeV1 {
     /// Authorize exact-once commitment of one already verified candidate.
     Commit,
@@ -253,8 +255,11 @@ pub enum SenderHardwareAuthorizationPurposeV1 {
     Release,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-hardware-authorization-preimage")]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderHardwareAuthorizationPreimageV1",
+    frame = "iroha.kagemusha.device.v1.sender-hardware-authorization-preimage"
+)]
 struct SenderHardwareAuthorizationPreimageV1 {
     version: u16,
     purpose: SenderHardwareAuthorizationPurposeV1,
@@ -279,8 +284,11 @@ struct SenderHardwareAuthorizationPreimageV1 {
 /// Publicly reproducing these fields grants no authority. Qualified hardware must authenticate
 /// `authenticator` under the release-pinned Core-to-hardware verifier and consume
 /// `authorization_nonce` exactly once before committing or releasing state.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-hardware-authorization")]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderHardwareAuthorizationV1",
+    frame = "iroha.kagemusha.device.v1.sender-hardware-authorization"
+)]
 pub struct SenderHardwareAuthorizationV1 {
     /// Canonical authorization version.
     pub version: u16,
@@ -462,7 +470,6 @@ fn validate_hardware_authorization_statement(
 
 /// Distinct sender bodies. Variant ordinal is not the ABI operation code.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-command-body")]
 pub enum SenderCommandBodyV1 {
     /// Prepare one new exact outgoing transition under current native authority.
     Prepare {
@@ -538,8 +545,11 @@ impl SenderCommandBodyV1 {
 
 /// Every single-operation request repeats the outer caller-known operation ID.
 /// For a page it is a query ID, while each returned record retains its own ID.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-command")]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderCommandV1",
+    frame = "iroha.kagemusha.device.v1.sender-command"
+)]
 pub struct SenderCommandV1 {
     /// Canonical payload version; currently one.
     pub version: u16,
@@ -701,7 +711,6 @@ impl SenderCommandV1 {
 /// Observed native phase; Missing is represented only by an authenticated absent lookup.
 /// Ordinals are stable wire tags, not permission levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-phase")]
 pub enum SenderPhaseV1 {
     /// Exact preparation and outbox reservation are durably retained.
     Prepared,
@@ -718,7 +727,6 @@ pub enum SenderPhaseV1 {
 /// Public durable-index projection. It contains no sealed inputs or private proof state.
 /// Released records retain immutable replay anchors and discard input bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-record")]
 pub struct SenderRecordV1 {
     /// Independently generated caller ID persisted before the first native call.
     pub operation_id: [u8; 32],
@@ -814,7 +822,6 @@ impl SenderRecordV1 {
 
 /// Exact final bytes exist only in operation 10's Installed result.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-recovery-item")]
 pub struct SenderRecoveryItemV1 {
     /// Authenticated native operation-index projection.
     pub record: SenderRecordV1,
@@ -824,7 +831,6 @@ pub struct SenderRecoveryItemV1 {
 
 /// A tombstone-aware native lookup or exact bounded index page.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-reply-body")]
 pub enum SenderReplyBodyV1 {
     /// None means an authenticated tombstone-aware native lookup found no operation.
     /// Empty transport output and transport errors must never be converted to None.
@@ -839,8 +845,11 @@ pub enum SenderReplyBodyV1 {
 }
 
 /// Canonical reply authenticated under the current native wallet session.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-reply")]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderReplyV1",
+    frame = "iroha.kagemusha.device.v1.sender-reply"
+)]
 pub struct SenderReplyV1 {
     /// Canonical payload version; currently one.
     pub version: u16,
@@ -2303,6 +2312,132 @@ mod tests {
         assert_eq!(
             validate_record_progress_v1(&released, &conflict),
             Err(SenderErrorV1::Conflict)
+        );
+    }
+}
+
+#[cfg(test)]
+mod explicit_schema_identity_tests {
+    use super::*;
+
+    macro_rules! identity {
+        ($root:ty, $nominal:literal, $frame:literal) => {
+            assert_eq!(<$root as norito::NoritoSchema>::nominal_name(), $nominal);
+            assert_eq!(<$root as norito::NoritoSchema>::frame_name(), $frame);
+            assert_eq!(
+                norito::schema::identity::frame_hash::<$root>(),
+                norito::core::schema_hash_for_name($frame)
+            );
+            assert_eq!(
+                <Vec<$root> as norito::NoritoSchema>::nominal_name(),
+                format!("alloc::vec::Vec<{}>", $nominal)
+            );
+        };
+    }
+
+    fn roundtrip<T>(value: &T) -> Vec<u8>
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let frame = norito::encode_canonical(value).expect("canonical fixture frame");
+        let header = norito::core::Header::read(frame.as_slice()).expect("typed frame header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded: T = norito::decode_canonical(&frame).expect("same root canonical replay");
+        assert_eq!(norito::encode_canonical(&decoded).unwrap(), frame);
+        assert!(matches!(
+            norito::decode_canonical::<Vec<T>>(&frame),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = frame.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        frame
+    }
+
+    #[test]
+    fn framed_roots_keep_nominal_and_protocol_identities() {
+        identity!(
+            SenderPublicInputsV1,
+            "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderPublicInputsV1",
+            "iroha.kagemusha.device.v1.sender-public-inputs"
+        );
+        identity!(
+            SenderPublicInputPreimageV1,
+            "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderPublicInputPreimageV1",
+            "iroha.kagemusha.device.v1.sender-public-input-preimage"
+        );
+        identity!(
+            SenderHardwareAuthorizationPreimageV1,
+            "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderHardwareAuthorizationPreimageV1",
+            "iroha.kagemusha.device.v1.sender-hardware-authorization-preimage"
+        );
+        identity!(
+            SenderHardwareAuthorizationV1,
+            "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderHardwareAuthorizationV1",
+            "iroha.kagemusha.device.v1.sender-hardware-authorization"
+        );
+        identity!(
+            SenderCommandV1,
+            "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderCommandV1",
+            "iroha.kagemusha.device.v1.sender-command"
+        );
+        identity!(
+            SenderReplyV1,
+            "connect_norito_bridge::kagemusha_device_bridge_v1::sender_payload::SenderReplyV1",
+            "iroha.kagemusha.device.v1.sender-reply"
+        );
+
+        let bytes = canonical_command_body_for_tests(5).unwrap();
+        let command = SenderCommandV1::decode_canonical_exact(5, [7; 32], &bytes).unwrap();
+        assert_eq!(roundtrip(&command), bytes);
+        let SenderCommandBodyV1::Prepare { inputs } = command.body else {
+            panic!("prepare fixture")
+        };
+        let inputs_frame = roundtrip(&inputs);
+        let core_inputs: iroha_core::zk::kagemusha_v1_state::KagemushaOutgoingPublicInputsV1 =
+            norito::decode_canonical(&inputs_frame).expect("same canonical Core input projection");
+        assert_eq!(
+            norito::encode_canonical(&core_inputs).unwrap(),
+            inputs_frame
+        );
+        assert_ne!(
+            <SenderPublicInputsV1 as norito::NoritoSchema>::nominal_name(),
+            <iroha_core::zk::kagemusha_v1_state::KagemushaOutgoingPublicInputsV1 as norito::NoritoSchema>::nominal_name(),
+        );
+        let preimage = SenderPublicInputPreimageV1 {
+            version: VERSION,
+            operation_id: command.operation_id,
+            context: command.context,
+            inputs,
+        };
+        let frame = roundtrip(&preimage);
+        let core: iroha_core::zk::kagemusha_v1_state::KagemushaOutgoingPublicInputPreimageV1 =
+            norito::decode_canonical(&frame).unwrap();
+        assert_eq!(norito::encode_canonical(&core).unwrap(), frame);
+        assert_eq!(
+            core.canonical_digest().unwrap(),
+            preimage.canonical_digest().unwrap()
+        );
+        let commit = SenderCommandV1::decode_canonical_exact(
+            7,
+            [7; 32],
+            &canonical_command_body_for_tests(7).unwrap(),
+        )
+        .unwrap();
+        let SenderCommandBodyV1::Commit {
+            hardware_authorization,
+            ..
+        } = commit.body
+        else {
+            panic!("commit fixture")
+        };
+        let authorization =
+            SenderHardwareAuthorizationV1::decode_canonical_exact(&hardware_authorization).unwrap();
+        assert_eq!(roundtrip(&authorization), hardware_authorization);
+        assert_eq!(
+            authorization.expected_authorization_id().unwrap(),
+            authorization.authorization_id
         );
     }
 }

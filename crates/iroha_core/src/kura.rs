@@ -255,6 +255,7 @@ fn kagemusha_finality_decode_limits(wire_bytes: usize) -> norito::DecodeLimits {
     )
 }
 include!("kura/startup_finality_support.rs");
+include!("kura/read_only_evidence.rs");
 /// Finality artifact returned by Kura's authenticated, cryptographically verified reader.
 ///
 /// The private field prevents other crate modules from fabricating durable-read
@@ -23258,8 +23259,9 @@ impl BlockIndex {
         })
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito(deny_unknown_fields)]
+#[norito_schema(name = "iroha_core::kura::BlockStoreCommitMarker")]
 struct BlockStoreCommitMarker {
     /// Marker format version (v1).
     version: u32,
@@ -23292,8 +23294,9 @@ impl DaBlockRewriteImageV1 {
     }
 }
 /// Write-ahead record making DA-sidecar and canonical-journal rewrites recoverable.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito(deny_unknown_fields)]
+#[norito_schema(name = "iroha_core::kura::DaBlockRewriteStageV1")]
 struct DaBlockRewriteStageV1 {
     /// Stage format version.
     format_version: u16,
@@ -23326,8 +23329,9 @@ struct EvictionCompactionEntryV1 {
     wire_len: u64,
 }
 /// Roll-forward manifest for the two-file body-eviction compaction publication.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito(deny_unknown_fields)]
+#[norito_schema(name = "iroha_core::kura::EvictionCompactionStageV1")]
 struct EvictionCompactionStageV1 {
     /// Stage format version.
     format_version: u16,
@@ -23371,8 +23375,9 @@ struct LaneArtifactPhysicalTarget {
     blocks_path: PathBuf,
 }
 /// Durable lane/merge association decision resolved only after the canonical marker is known.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito(deny_unknown_fields)]
+#[norito_schema(name = "iroha_core::kura::CanonicalAssociationStageV1")]
 struct CanonicalAssociationStageV1 {
     /// Stage format version.
     format_version: u16,
@@ -23388,7 +23393,8 @@ struct CanonicalAssociationStageV1 {
     merge_entry: Option<MergeLedgerEntry>,
 }
 /// Authenticated metadata for a body-less Kura suffix recovered from a verified local snapshot.
-#[derive(Debug, Clone, Encode, Decode)]
+#[derive(Debug, Clone, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::kura::VerifiedSnapshotTailMarkerV1")]
 struct VerifiedSnapshotTailMarkerV1 {
     /// Marker format version.
     version: u32,
@@ -46616,4 +46622,6 @@ pub(crate) mod tests {
     include!("kura/tests/15_remaining_physical_writer_tests.rs");
     include!("kura/tests/15a_merge_recovery_resource_failure_tests.rs");
     include!("kura/tests/16_resource_file_admission_tests.rs");
+    #[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
+    include!("kura/tests/17_read_only_evidence_tests.rs");
 }

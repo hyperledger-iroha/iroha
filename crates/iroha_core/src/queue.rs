@@ -818,6 +818,8 @@ impl LaneQueueReservationRoutingMode {
 /// Complete exact identity of one durable lane queue reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::queue::LaneQueueReservationKeyV1")]
 pub struct LaneQueueReservationKeyV1 {
     /// Exact encoded reservation-key schema version.
     pub version: u16,
@@ -925,6 +927,8 @@ impl LaneQueueFifoOrderV1 {
 /// batches.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::queue::LaneQueueReservationRecordV1")]
 pub(crate) struct LaneQueueReservationRecordV1 {
     /// Record format version.
     version: u16,
@@ -951,6 +955,8 @@ impl LaneQueueReservationRecordV1 {
 /// attempt before it can touch a live reservation from a recreated lane.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::queue::LaneQueueReservationReleaseBarrierV1")]
 pub(crate) struct LaneQueueReservationReleaseBarrierV1 {
     /// Reservation-journal schema version.
     pub(crate) version: u16,
@@ -1498,6 +1504,8 @@ pub struct LaneQueueReservationReplaySummary {
 /// atomic `PutBatch` frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::queue::LaneQueueReservationGroupIdentityV1")]
 pub(crate) struct LaneQueueReservationGroupIdentityV1 {
     /// Coordinator lane that owns the group.
     pub(crate) lane_id: LaneId,
@@ -22030,6 +22038,47 @@ pub mod tests {
         time::Duration,
     };
     use tempfile::{TempDir, tempdir};
+    /// Check the declared frame identity, canonical roundtrip, and foreign-schema rejection.
+    pub(super) fn assert_canonical_queue_frame<T>(value: &T, expected_name: &str)
+    where
+        T: norito::NoritoSerialize
+            + for<'de> norito::NoritoDeserialize<'de>
+            + PartialEq
+            + std::fmt::Debug,
+    {
+        // Observe the pinned compiler's actual scope; never use it to select a production frame.
+        assert_eq!(std::any::type_name::<T>(), expected_name);
+        assert_eq!(<T as norito::NoritoSchema>::nominal_name(), expected_name);
+        assert_eq!(<T as norito::NoritoSchema>::frame_name(), expected_name);
+        let bytes = norito::encode_canonical(value).expect("encode declared queue frame");
+        let header = norito::core::Header::read(std::io::Cursor::new(&bytes))
+            .expect("read declared queue frame header");
+        assert_eq!(
+            header.schema,
+            norito::core::schema_hash_for_name(expected_name)
+        );
+        assert_eq!(
+            &norito::decode_canonical::<T>(&bytes).expect("decode declared queue frame"),
+            value
+        );
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+            assert_eq!(
+                norito::encode_canonical(value)
+                    .expect("encode canonical queue frame under ambient flags"),
+                bytes
+            );
+        }
+        let mut foreign_schema = bytes;
+        // The V1 header places its schema immediately after magic and major/minor version.
+        foreign_schema[6] ^= 1;
+        assert!(matches!(
+            norito::decode_canonical::<T>(&foreign_schema),
+            Err(norito::Error::SchemaMismatch)
+        ));
+    }
     static NEXT_TEST_DOMAIN_SUFFIX: AtomicU64 = AtomicU64::new(1);
     fn synthetic_queue_plan_admission_context(
         routing_plan: &RoutingPlan,

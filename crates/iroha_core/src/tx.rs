@@ -431,7 +431,8 @@ pub(crate) fn commit_faucet_claim_consumption(
             .insert(path.clone(), record.clone());
     }
 }
-#[derive(Debug, Clone, norito::codec::Decode, norito::codec::Encode)]
+#[derive(Debug, Clone, norito::codec::Decode, norito::codec::Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::tx::PendingSealedTransactionCommitment")]
 struct PendingSealedTransactionCommitment {
     payload: SealedTransactionCommitmentPayload,
     commit_height: u64,
@@ -1527,8 +1528,7 @@ impl<'tx> AcceptedTransaction<'tx> {
     ) -> Result<usize, norito::core::Error> {
         const EXTERNAL_ENTRYPOINT_TAG: u32 = 0;
         let view = norito::core::from_bytes_view(framed)?;
-        if view.schema() != <TransactionEntrypoint as norito::core::NoritoSerialize>::schema_hash()
-        {
+        if view.schema() != norito::schema::identity::frame_hash::<TransactionEntrypoint>() {
             return Err(norito::core::Error::SchemaMismatch);
         }
         let payload = view.as_bytes();
@@ -5409,6 +5409,119 @@ fn expected_band_from_score(score_bps: u16) -> iroha_config::parameters::actual:
 #[cfg(test)]
 /// Tests for transaction acceptance and validation.
 pub mod tests {
+
+    // Pin framing independently of a successful payload roundtrip. These checks
+    // exercise only local codec roots, not consensus or journal authentication.
+    fn assert_explicit_schema_frame<T: norito::NoritoSerialize>(
+        value: &T,
+        name: &str,
+        digest: [u8; 16],
+    ) -> Vec<u8> {
+        use norito::core::{DecodeFlagsGuard, Header, header_flags};
+        // Observe the compiler name in tests; production identity is always the declaration.
+        assert_eq!(core::any::type_name::<T>(), name);
+        assert_eq!(T::nominal_name(), name);
+        assert_eq!(T::frame_name(), name);
+        assert_eq!(norito::schema::identity::frame_hash::<T>(), digest);
+        let bytes = norito::encode_canonical(value).expect("canonical explicit-schema frame");
+        let header = Header::read(bytes.as_slice()).expect("canonical frame header");
+        assert_eq!(header.schema, digest);
+        assert_eq!(header.compression, norito::core::Compression::None);
+        assert_eq!(
+            norito::canonical_frame_len(value).expect("exact frame length"),
+            bytes.len()
+        );
+        norito::core::from_bytes_view(&bytes).expect("structurally valid canonical frame");
+        let default = {
+            let _layout = DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::to_bytes(value).expect("default-layout frame")
+        };
+        assert_eq!(bytes, default);
+        for flags in [
+            0,
+            header_flags::PACKED_SEQ | header_flags::COMPACT_LEN,
+            header_flags::PACKED_STRUCT | header_flags::COMPACT_LEN,
+        ] {
+            let _ambient = DecodeFlagsGuard::enter(flags);
+            assert_eq!(
+                norito::encode_canonical(value).expect("ambient-independent frame"),
+                bytes
+            );
+            assert_eq!(
+                norito::canonical_frame_len(value).expect("ambient-independent count"),
+                bytes.len()
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(flags));
+        }
+        bytes
+    }
+    fn assert_explicit_schema_roundtrip<T>(value: &T, name: &str, digest: [u8; 16]) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = assert_explicit_schema_frame(value, name, digest);
+        let decoded: T = norito::decode_canonical(&bytes).expect("decode exact canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("canonical roundtrip"),
+            bytes
+        );
+        let alternate =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate);
+            let decoded: T =
+                norito::decode_canonical(&bytes).expect("ambient-independent decoding");
+            assert_eq!(
+                norito::encode_canonical(&decoded).expect("ambient roundtrip"),
+                bytes
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(alternate));
+        }
+        let wrong_digest = norito::schema::identity::frame_hash::<u64>();
+        assert_ne!(wrong_digest, digest);
+        let mut wrong = bytes.clone();
+        wrong[6..22].copy_from_slice(&wrong_digest);
+        norito::core::from_bytes_view(&wrong)
+            .expect("wrong schema retains a structurally valid frame");
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        assert!(norito::decode_canonical::<T>(&bytes[..bytes.len() - 1]).is_err());
+        decoded
+    }
+
+    #[test]
+    fn pending_sealed_commitment_has_an_explicit_canonical_frame() {
+        let (authority, _) = gen_account_in("sealed-frame-identity");
+        let record = PendingSealedTransactionCommitment {
+            payload: SealedTransactionCommitmentPayload {
+                network_id: test_network_id(),
+                authority,
+                commitment: Hash::new(b"sealed-frame-commitment"),
+                reveal_after_height: 5,
+                reveal_deadline_height: 9,
+                nonce: std::num::NonZeroU64::new(7),
+            },
+            commit_height: 3,
+            commit_index: 2,
+        };
+        let decoded = assert_explicit_schema_roundtrip(
+            &record,
+            "iroha_core::tx::PendingSealedTransactionCommitment",
+            [
+                0x22, 0x50, 0x27, 0x3c, 0xa5, 0x7c, 0x75, 0x2a, 0x97, 0xd5, 0x3e, 0xb2, 0x89, 0xcb,
+                0x7c, 0x5b,
+            ],
+        );
+        assert_eq!(decoded.payload, record.payload);
+        assert_eq!(decoded.commit_height, record.commit_height);
+        assert_eq!(decoded.commit_index, record.commit_index);
+    }
     use super::*;
     use crate::{
         block::{BlockBuilder, CommittedBlock, ValidBlock},
@@ -8074,6 +8187,47 @@ pub mod tests {
             ensure_metadata_depth(signed.metadata(), 3)
                 .expect_err("direct metadata depth should reject too deep metadata")
         );
+    }
+    #[test]
+    fn external_entrypoint_length_parser_requires_the_declared_frame_identity() {
+        let (authority, keypair) = gen_account_in("wonderland");
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "entrypoint-frame-identity".into())])
+        .sign(keypair.private_key());
+        let frame = norito::encode_canonical(&TransactionEntrypoint::External(signed.clone()))
+            .expect("canonical external entrypoint");
+        let view = norito::core::from_bytes_view(&frame).expect("valid external frame");
+        assert_eq!(
+            view.schema(),
+            norito::schema::identity::frame_hash::<TransactionEntrypoint>()
+        );
+        assert_eq!(
+            AcceptedTransaction::signed_encoded_len_from_external_entrypoint_frame(&frame)
+                .expect("declared external frame identity"),
+            norito::encode_canonical(&signed).unwrap().len()
+        );
+        for schema in [
+            norito::schema::identity::frame_hash::<SignedTransaction>(),
+            norito::schema::identity::frame_hash::<u8>(),
+        ] {
+            assert_ne!(schema, view.schema());
+            let mut wrong_root = frame.clone();
+            // The V1 schema occupies bytes 6..22. Keep the real payload and
+            // checksum intact so the owning parser must reject the root.
+            wrong_root[6..22].copy_from_slice(&schema);
+            let other = norito::core::from_bytes_view(&wrong_root)
+                .expect("wrong root remains a structurally valid Norito frame");
+            assert_eq!(other.as_bytes(), view.as_bytes());
+            assert_eq!(other.schema(), schema);
+            assert!(matches!(
+                AcceptedTransaction::signed_encoded_len_from_external_entrypoint_frame(&wrong_root),
+                Err(norito::core::Error::SchemaMismatch)
+            ));
+        }
     }
     #[test]
     fn gossip_signed_metadata_matches_canonical_preparation() {

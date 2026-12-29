@@ -114,7 +114,9 @@ pub enum TleKeySessionLifecycleValidationErrorV1 {
     NoritoDeserialize,
     JsonSerialize,
     JsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::tle_release::TleKeySessionLifecycleV1")]
 pub struct TleKeySessionLifecycleV1 {
     /// Fixed lifecycle-record version.
     pub version: u16,
@@ -328,8 +330,17 @@ pub struct TleAdaptivePublicShareV1 {
 /// and revalidate the complete cryptographic transcript instead of trusting
 /// cached public-key bytes.
 #[derive(
-    Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    NoritoSerialize,
+    NoritoDeserialize,
+    JsonSerialize,
+    JsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::tle_release::TleKeySessionPublicStateV1")]
 pub struct TleKeySessionPublicStateV1 {
     /// Fixed adapter version.
     pub version: u16,
@@ -1974,6 +1985,18 @@ pub(crate) mod tests {
     #[test]
     fn public_state_roundtrips_and_revalidates_every_proof() {
         let fixture = fixture();
+        let frame = norito::encode_canonical(fixture.validated.public_state())
+            .expect("public key-session root frame");
+        let framed = norito::decode_canonical::<TleKeySessionPublicStateV1>(&frame).unwrap();
+        assert_eq!(&framed, fixture.validated.public_state());
+        assert!(framed.validate().is_ok());
+        let header = norito::core::Header::read(std::io::Cursor::new(&frame)).unwrap();
+        assert_eq!(
+            header.schema,
+            norito::core::schema_hash_for_name(
+                "iroha_core::tle_release::TleKeySessionPublicStateV1",
+            )
+        );
         let encoded = fixture.validated.public_state().encode();
         let decoded = TleKeySessionPublicStateV1::decode_all(&mut encoded.as_slice())
             .expect("decode public state");

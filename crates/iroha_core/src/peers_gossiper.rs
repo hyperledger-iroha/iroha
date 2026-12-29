@@ -1118,7 +1118,8 @@ fn choose_address_with_quorum(
         .find_map(|(address, count)| (count == max_count).then(|| address.clone()))
 }
 /// Message for gossiping peers addresses.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::peers_gossiper::PeersGossip")]
 pub struct PeersGossip {
     /// Peers known to the sender, deduplicated but encoded in insertion order.
     pub peers: UniqueVec<Peer>,
@@ -1132,7 +1133,8 @@ struct PeersGossipWire {
     peer_capabilities: BTreeMap<PeerId, PeerTransportCapabilities>,
 }
 /// Signed trust gossip payload.
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::peers_gossiper::PeerTrustGossip")]
 pub struct PeerTrustGossip {
     /// Exact genesis-derived network identity bound by every enclosed signature.
     pub network_id: NetworkId,
@@ -1240,6 +1242,56 @@ mod tests {
         NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([seed; Hash::LENGTH]),
         ))
+    }
+    // Explicit network schema controls: all prior tests remain below unchanged.
+    #[test]
+    fn peer_and_trust_gossip_declare_distinct_canonical_root_frames() {
+        let key = checked_seed_keypair(&[11, 12, 13, 14]);
+        let peer = Peer::new("127.0.0.1:8091".parse().unwrap(), key.public_key().clone());
+        let gossip = PeersGossip {
+            peers: UniqueVec::from_iter([peer.clone()]),
+            peer_capabilities: BTreeMap::from([(
+                peer.id().clone(),
+                PeerTransportCapabilities {
+                    scion_supported: true,
+                },
+            )]),
+        };
+        let decoded = crate::tests::assert_canonical_network_schema(
+            &gossip,
+            "iroha_core::peers_gossiper::PeersGossip",
+            [
+                91, 37, 79, 196, 148, 142, 228, 198, 130, 124, 214, 96, 240, 197, 196, 104,
+            ],
+        );
+        assert_eq!(
+            decoded.peers.into_iter().collect::<Vec<_>>(),
+            vec![peer.clone()]
+        );
+        assert_eq!(decoded.peer_capabilities, gossip.peer_capabilities);
+        let info = PeerTrustInfo {
+            peer_id: peer.id().clone(),
+            trusted: true,
+            score: 7,
+        };
+        let signature = signed_trust_payload(&key, &info);
+        let trust = PeerTrustGossip {
+            network_id: trust_test_network_id(),
+            trust: vec![SignedPeerTrust { info, signature }],
+        };
+        let decoded = crate::tests::assert_canonical_network_schema(
+            &trust,
+            "iroha_core::peers_gossiper::PeerTrustGossip",
+            [
+                26, 74, 4, 150, 30, 76, 142, 25, 198, 15, 116, 252, 166, 178, 122, 252,
+            ],
+        );
+        assert_eq!(decoded.network_id, trust.network_id);
+        assert_eq!(decoded.trust.len(), 1);
+        assert_eq!(decoded.trust[0].info.peer_id, peer.id().clone());
+        assert_eq!(decoded.trust[0].info.trusted, trust.trust[0].info.trusted);
+        assert_eq!(decoded.trust[0].info.score, trust.trust[0].info.score);
+        assert_eq!(decoded.trust[0].signature, trust.trust[0].signature);
     }
     fn trust_test_network_id() -> NetworkId {
         test_network_id(0x51)

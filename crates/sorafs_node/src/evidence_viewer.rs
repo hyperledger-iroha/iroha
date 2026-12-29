@@ -459,7 +459,8 @@ pub trait EvidenceViewerWebAuthnBoundaryV1: EvidenceViewerRuntimeProviderV1 {
     ) -> Result<EvidenceViewerWebAuthnResultV1, EvidenceViewerExternalErrorV1>;
 }
 /// Claims bound into every rotating grant.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerGrantClaimsV1")]
 pub struct EvidenceViewerGrantClaimsV1 {
     /// Session identifier.
     pub session_id: [u8; 16],
@@ -535,7 +536,8 @@ pub enum EvidenceViewerCheckpointStoreExternalErrorV1 {
 /// form the monotonic lineage, `checkpoint_digest` binds the current payload-free checkpoint,
 /// `revision` is the deterministic CAS identity, and the existing governed receipt signer
 /// authenticates the whole public record.
-#[derive(Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerCheckpointStoreRecordV1")]
 pub struct EvidenceViewerCheckpointStoreRecordV1 {
     /// Record schema version.
     pub version: u16,
@@ -1291,7 +1293,8 @@ pub enum EvidenceViewerReceiptKindV1 {
     ErasureDeniedLegalHold,
 }
 /// Canonical payload-free receipt body.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerReceiptBodyV1")]
 pub struct EvidenceViewerReceiptBodyV1 {
     /// Schema version.
     pub version: u16,
@@ -1327,7 +1330,8 @@ pub struct EvidenceViewerReceiptBodyV1 {
     pub previous_receipt_digest: [u8; 32],
 }
 /// Ed25519-authenticated payload-free receipt.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerSignedReceiptV1")]
 pub struct EvidenceViewerSignedReceiptV1 {
     /// Canonical body.
     pub body: EvidenceViewerReceiptBodyV1,
@@ -1388,7 +1392,8 @@ pub struct EvidenceViewerReceiptCursorV1 {
 /// digest, retained receipt count, exact receipt-chain and compaction-archive
 /// heads, plus the qualified checkpoint-store handle, revision, and policy
 /// digest. Audit GETs return this retained anchor without invoking the signer.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerSignedCheckpointAnchorV1")]
 pub struct EvidenceViewerSignedCheckpointAnchorV1 {
     /// Checkpoint/anchor schema version.
     pub version: u16,
@@ -1492,7 +1497,8 @@ pub struct EvidenceViewerCompactionArchiveRequestV1 {
 /// The head contains only payload-free metadata. The archive artifact contains
 /// the exact expired challenge/session records and is durably installed under
 /// `operation_id` before the authoritative checkpoint may prune them.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerSignedCompactionArchiveHeadV1")]
 pub struct EvidenceViewerSignedCompactionArchiveHeadV1 {
     /// Archive schema version.
     pub version: u16,
@@ -1567,7 +1573,8 @@ impl EvidenceViewerSignedCompactionArchiveHeadV1 {
 /// `receipts` is a contiguous suffix of the authoritative signed checkpoint chain. It contains only
 /// receipt metadata and one-way actor/idempotency digests; evidence bytes, assertions, bearer
 /// grants, holder secrets, and raw viewer identities are never projected.
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerTransparencyProjectionV1")]
 pub struct EvidenceViewerTransparencyProjectionV1 {
     /// Transparency projection schema version.
     pub version: u16,
@@ -1798,13 +1805,15 @@ struct EvidenceViewerErasureIntentV1 {
     request_digest: [u8; 32],
     requested_at_unix_ms: u64,
 }
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerCompactionArchivePayloadV1")]
 struct EvidenceViewerCompactionArchivePayloadV1 {
     version: u16,
     challenges: Vec<ChallengeRecordV1>,
     sessions: Vec<EvidenceViewerSessionSecurityRecordV1>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerCompactionArchiveArtifactV1")]
 struct EvidenceViewerCompactionArchiveArtifactV1 {
     version: u16,
     head: EvidenceViewerSignedCompactionArchiveHeadV1,
@@ -1819,7 +1828,8 @@ struct EvidenceViewerDefaultRetentionFloorV1 {
     basis_session_expires_at_unix_ms: u64,
     retain_until_unix_ms: u64,
 }
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerCheckpointV1")]
 struct EvidenceViewerCheckpointV1 {
     version: u16,
     challenges: Vec<ChallengeRecordV1>,
@@ -1833,7 +1843,8 @@ struct EvidenceViewerCheckpointV1 {
     idempotency: Vec<IdempotencyRecordV1>,
     compaction_archive_head: Option<EvidenceViewerSignedCompactionArchiveHeadV1>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_node::evidence_viewer::EvidenceViewerCheckpointEnvelopeV1")]
 struct EvidenceViewerCheckpointEnvelopeV1 {
     version: u16,
     checkpoint: EvidenceViewerCheckpointV1,
@@ -8154,82 +8165,7 @@ mod tests {
             "object-state failure must precede every external challenge operation"
         );
     }
-    #[test]
-    fn checkpoint_genesis_and_successor_use_cas_with_mandatory_readback() {
-        let fixture = EvidenceViewerFixture::new();
-        let service = fixture.open();
-        let genesis = fixture
-            .checkpoint_store
-            .current()
-            .expect("authoritative genesis");
-        assert_eq!(genesis.generation, 1);
-        assert_eq!(genesis.predecessor_revision, None);
-        assert_eq!(genesis.predecessor_checkpoint_digest, None);
-        assert_eq!(
-            genesis.checkpoint_store_handle,
-            TEST_CHECKPOINT_STORE_HANDLE
-        );
-        assert_eq!(
-            genesis.checkpoint_store_revision,
-            TEST_CHECKPOINT_STORE_QUALIFICATION.revision()
-        );
-        assert_eq!(
-            genesis.checkpoint_store_policy_digest,
-            TEST_CHECKPOINT_STORE_QUALIFICATION.policy_digest()
-        );
-        assert_eq!(genesis.revision, checkpoint_store_record_revision(&genesis));
-        let (_, genesis_anchor) =
-            verify_checkpoint_store_record(&fixture.config, &service.checkpoint_store, &genesis)
-                .expect("genesis record signature and canonical checkpoint");
-        assert_eq!(genesis_anchor.checkpoint_generation, genesis.generation);
-        assert_eq!(genesis_anchor.predecessor_checkpoint_revision, None);
-        assert_eq!(genesis_anchor.predecessor_checkpoint_digest, None);
-        assert_eq!(
-            genesis_anchor.checkpoint_store_handle,
-            TEST_CHECKPOINT_STORE_HANDLE
-        );
-        assert_eq!(
-            genesis_anchor.checkpoint_store_revision,
-            TEST_CHECKPOINT_STORE_QUALIFICATION.revision()
-        );
-        assert_eq!(
-            genesis_anchor.checkpoint_store_policy_digest,
-            TEST_CHECKPOINT_STORE_QUALIFICATION.policy_digest()
-        );
-        assert_eq!(fixture.checkpoint_store.cas_call_count(), 1);
-        assert_eq!(fixture.checkpoint_store.load_call_count(), 4);
-        fixture.issue_challenge(
-            &service,
-            JUROR_ACCOUNT,
-            EvidenceViewerRoleV1::Juror,
-            [0xC0; 32],
-            BASE_UNIX_MS,
-        );
-        let successor = fixture
-            .checkpoint_store
-            .current()
-            .expect("authoritative successor");
-        assert_eq!(successor.generation, 2);
-        assert_eq!(successor.predecessor_revision, Some(genesis.revision));
-        assert_eq!(
-            successor.predecessor_checkpoint_digest,
-            Some(genesis.checkpoint_digest)
-        );
-        let (_, successor_anchor) =
-            verify_checkpoint_store_record(&fixture.config, &service.checkpoint_store, &successor)
-                .expect("successor record signature and canonical checkpoint");
-        assert_eq!(successor_anchor.checkpoint_generation, successor.generation);
-        assert_eq!(
-            successor_anchor.predecessor_checkpoint_revision,
-            Some(genesis.revision)
-        );
-        assert_eq!(
-            successor_anchor.predecessor_checkpoint_digest,
-            Some(genesis.checkpoint_digest)
-        );
-        assert_eq!(fixture.checkpoint_store.cas_call_count(), 2);
-        assert_eq!(fixture.checkpoint_store.load_call_count(), 8);
-    }
+    include!("evidence_viewer_checkpoint_genesis_tests.rs");
     #[test]
     fn stale_replica_fails_closed_until_verified_authoritative_refresh() {
         let fixture = EvidenceViewerFixture::new();
@@ -10662,4 +10598,5 @@ mod tests {
     // test module so their libtest paths and private-helper access remain stable.
     include!("evidence_viewer/canonical_checkpoint_tests.rs");
     include!("evidence_viewer/provider_security_tests.rs");
+    include!("evidence_viewer/schema_identity_tests.rs");
 }

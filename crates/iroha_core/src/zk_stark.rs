@@ -326,7 +326,15 @@ fn two_inv() -> Fq {
 /// irreducible. Every verifier entry point rejects coefficients outside the canonical base-field
 /// range. The Norito payload is exactly four little-endian coefficients (32 bytes), using the
 /// same canonical field codec as FASTPQ without a struct frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+/// Its root frame uses the shared FASTPQ field identity; enclosing containers compose the
+/// distinct Core nominal identity instead of flattening that root projection.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, JsonSerialize, JsonDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::zk_stark::GoldilocksFp4V1",
+    frame = "fastpq_prover::field::GoldilocksFp4V1"
+)]
 pub struct GoldilocksFp4V1 {
     c0: u64,
     c1: u64,
@@ -360,7 +368,6 @@ impl GoldilocksFp4V1 {
         [self.c0, self.c1, self.c2, self.c3]
     }
 }
-impl norito::NoritoSerialize for GoldilocksFp4V1 {}
 impl norito::SerializePayload for GoldilocksFp4V1 {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
         let value = fastpq_prover::GoldilocksFp4V1::new(self.coefficients()).ok_or_else(|| {
@@ -377,7 +384,6 @@ impl norito::SerializePayload for GoldilocksFp4V1 {
         Some(Self::BYTES)
     }
 }
-impl norito::NoritoDeserialize<'_> for GoldilocksFp4V1 {}
 impl<'de> norito::DeserializePayload<'de> for GoldilocksFp4V1 {
     fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
         Self::try_deserialize(archived).expect("canonical GoldilocksFp4V1 decode")
@@ -1020,8 +1026,15 @@ pub struct MerklePath {
 }
 /// Parameters for a binary multi-round FRI check.
 #[derive(
-    Debug, Clone, JsonSerialize, JsonDeserialize, norito::NoritoSerialize, norito::NoritoDeserialize,
+    Debug,
+    Clone,
+    JsonSerialize,
+    JsonDeserialize,
+    norito::NoritoSerialize,
+    norito::NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::zk_stark::StarkFriParamsV1")]
 pub struct StarkFriParamsV1 {
     /// Version tag for format evolution
     pub version: u16,
@@ -1047,8 +1060,15 @@ pub struct StarkFriParamsV1 {
 /// Note: `domain_tag` is **not** part of the verifying key because it is instance-specific
 /// and is derived from the outer [`iroha_data_model::zk::OpenVerifyEnvelope`] metadata.
 #[derive(
-    Debug, Clone, JsonSerialize, JsonDeserialize, norito::NoritoSerialize, norito::NoritoDeserialize,
+    Debug,
+    Clone,
+    JsonSerialize,
+    JsonDeserialize,
+    norito::NoritoSerialize,
+    norito::NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::zk_stark::StarkFriVerifyingKeyV1")]
 pub struct StarkFriVerifyingKeyV1 {
     /// Version tag for format evolution.
     pub version: u16,
@@ -1171,7 +1191,11 @@ pub fn validate_stark_fri_canonical_verifying_key_payload(
 #[cfg(test)]
 mod verifying_key_decode_tests {
     use super::*;
-    #[derive(norito::NoritoSerialize)]
+    #[derive(norito::NoritoSerialize, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::zk_stark::verifying_key_decode_tests::RetiredSelectorVerifyingKeyV0",
+        frame = "iroha_core::zk_stark::StarkFriVerifyingKeyV1"
+    )]
     struct RetiredSelectorVerifyingKeyV0 {
         version: u16,
         circuit_id: String,
@@ -1220,6 +1244,11 @@ mod verifying_key_decode_tests {
     }
     #[test]
     fn bounded_verifying_key_decode_rejects_retired_hash_selector_wire() {
+        assert_eq!(
+            norito::schema::identity::frame_hash::<RetiredSelectorVerifyingKeyV0>(),
+            norito::schema::identity::frame_hash::<StarkFriVerifyingKeyV1>(),
+            "malformed payload rejection must not rely on a different frame identity"
+        );
         let payload = canonical_payload();
         let retired = RetiredSelectorVerifyingKeyV0 {
             version: payload.version,
@@ -1394,8 +1423,15 @@ pub struct StarkProofV1 {
 }
 /// Verification envelope for STARK FRI multi-round (binary) proofs.
 #[derive(
-    Debug, Clone, JsonSerialize, JsonDeserialize, norito::NoritoSerialize, norito::NoritoDeserialize,
+    Debug,
+    Clone,
+    JsonSerialize,
+    JsonDeserialize,
+    norito::NoritoSerialize,
+    norito::NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::zk_stark::StarkVerifyEnvelopeV1")]
 pub struct StarkVerifyEnvelopeV1 {
     /// Parameters used by the prover
     pub params: StarkFriParamsV1,

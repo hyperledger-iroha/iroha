@@ -350,7 +350,10 @@ impl std::io::Write for BoundedLengthWriter {
         Ok(())
     }
 }
-fn bounded_bare_encoded_len<T: NoritoSerialize>(value: &T, limit: u64) -> Result<u64, Error> {
+fn bounded_bare_encoded_len<T: norito::core::SerializePayload>(
+    value: &T,
+    limit: u64,
+) -> Result<u64, Error> {
     if let Some(exact) = value.encoded_len_exact() {
         let exact = u64::try_from(exact).unwrap_or(u64::MAX);
         if exact > limit {
@@ -3951,7 +3954,6 @@ mod tests {
             }
         }
     }
-    impl NoritoSerialize for StatefulLengthHint {}
     impl SerializePayload for StatefulLengthHint {
         fn serialize(
             &self,
@@ -3967,7 +3969,6 @@ mod tests {
         }
     }
     struct ErrorSwallowingSerializer;
-    impl NoritoSerialize for ErrorSwallowingSerializer {}
     impl SerializePayload for ErrorSwallowingSerializer {
         fn serialize(
             &self,
@@ -4274,7 +4275,8 @@ mod tests {
         .expect_err("sorting must meter a value before inserting it into the heap");
         assert!(matches!(error, Error::GasBudgetExceeded));
     }
-    #[derive(norito::derive::NoritoSerialize)]
+    #[derive(norito::derive::NoritoSerialize, norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_core::smartcontracts::isi::query::tests::CountingTiebreakValue")]
     struct CountingTiebreakValue {
         id: u8,
     }

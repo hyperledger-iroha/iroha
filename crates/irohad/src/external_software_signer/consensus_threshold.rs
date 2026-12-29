@@ -162,8 +162,11 @@ impl RuntimeParliamentTleShareProvisioningV1 {
     }
 }
 
-#[derive(NoritoSerialize, NoritoDeserialize)]
-#[norito(schema_name = "iroha.runtime_provider_broker.v1.consensus_threshold.credential_header")]
+#[derive(NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "irohad::external_software_signer::consensus_threshold::RuntimeConsensusThresholdCredentialHeaderWireV1",
+    frame = "iroha.runtime_provider_broker.v1.consensus_threshold.credential_header"
+)]
 struct RuntimeConsensusThresholdCredentialHeaderWireV1 {
     magic: [u8; 8],
     version: u16,
@@ -175,7 +178,6 @@ struct RuntimeConsensusThresholdCredentialHeaderWireV1 {
 }
 
 #[derive(NoritoSerialize, NoritoDeserialize)]
-#[norito(schema_name = "iroha.runtime_provider_broker.v1.consensus_threshold.secret_scalar_triple")]
 struct RuntimeSecretScalarTripleWireV1([[u8; 32]; 3]);
 
 impl RuntimeSecretScalarTripleWireV1 {
@@ -195,18 +197,16 @@ impl Drop for RuntimeSecretScalarTripleWireV1 {
 }
 
 #[derive(NoritoSerialize, NoritoDeserialize)]
-#[norito(
-    schema_name = "iroha.runtime_provider_broker.v1.consensus_threshold.global_beacon_share_credential"
-)]
 struct RuntimeGlobalBeaconShareCredentialWireV1 {
     public_session: GlobalThresholdBeaconKeySessionV1,
     signer_index: u16,
     components: RuntimeSecretScalarTripleWireV1,
 }
 
-#[derive(NoritoSerialize, NoritoDeserialize)]
-#[norito(
-    schema_name = "iroha.runtime_provider_broker.v1.consensus_threshold.global_beacon_signer_credential"
+#[derive(NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "irohad::external_software_signer::consensus_threshold::RuntimeGlobalBeaconSignerCredentialWireV1",
+    frame = "iroha.runtime_provider_broker.v1.consensus_threshold.global_beacon_signer_credential"
 )]
 struct RuntimeGlobalBeaconSignerCredentialWireV1 {
     header: RuntimeConsensusThresholdCredentialHeaderWireV1,
@@ -214,18 +214,16 @@ struct RuntimeGlobalBeaconSignerCredentialWireV1 {
 }
 
 #[derive(NoritoSerialize, NoritoDeserialize)]
-#[norito(
-    schema_name = "iroha.runtime_provider_broker.v1.consensus_threshold.parliament_tle_share_credential"
-)]
 struct RuntimeParliamentTleShareCredentialWireV1 {
     public_session: TleKeySessionPublicStateV1,
     participant_index: u16,
     components: RuntimeSecretScalarTripleWireV1,
 }
 
-#[derive(NoritoSerialize, NoritoDeserialize)]
-#[norito(
-    schema_name = "iroha.runtime_provider_broker.v1.consensus_threshold.parliament_tle_signer_credential"
+#[derive(NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "irohad::external_software_signer::consensus_threshold::RuntimeParliamentTleSignerCredentialWireV1",
+    frame = "iroha.runtime_provider_broker.v1.consensus_threshold.parliament_tle_signer_credential"
 )]
 struct RuntimeParliamentTleSignerCredentialWireV1 {
     header: RuntimeConsensusThresholdCredentialHeaderWireV1,
@@ -233,17 +231,15 @@ struct RuntimeParliamentTleSignerCredentialWireV1 {
 }
 
 #[derive(NoritoSerialize)]
-#[norito(
-    schema_name = "iroha.runtime_provider_broker.v1.consensus_threshold.global_beacon_public_inventory_entry"
-)]
 struct RuntimeGlobalBeaconPublicInventoryEntryWireV1 {
     public_session: GlobalThresholdBeaconKeySessionV1,
     signer_index: u16,
 }
 
-#[derive(NoritoSerialize)]
-#[norito(
-    schema_name = "iroha.runtime_provider_broker.v1.consensus_threshold.global_beacon_public_inventory"
+#[derive(NoritoSerialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "irohad::external_software_signer::consensus_threshold::RuntimeGlobalBeaconPublicInventoryWireV1",
+    frame = "iroha.runtime_provider_broker.v1.consensus_threshold.global_beacon_public_inventory"
 )]
 struct RuntimeGlobalBeaconPublicInventoryWireV1 {
     version: u16,
@@ -253,17 +249,15 @@ struct RuntimeGlobalBeaconPublicInventoryWireV1 {
 }
 
 #[derive(NoritoSerialize)]
-#[norito(
-    schema_name = "iroha.runtime_provider_broker.v1.consensus_threshold.parliament_tle_public_inventory_entry"
-)]
 struct RuntimeParliamentTlePublicInventoryEntryWireV1 {
     public_session: TleKeySessionPublicStateV1,
     participant_index: u16,
 }
 
-#[derive(NoritoSerialize)]
-#[norito(
-    schema_name = "iroha.runtime_provider_broker.v1.consensus_threshold.parliament_tle_public_inventory"
+#[derive(NoritoSerialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "irohad::external_software_signer::consensus_threshold::RuntimeParliamentTlePublicInventoryWireV1",
+    frame = "iroha.runtime_provider_broker.v1.consensus_threshold.parliament_tle_public_inventory"
 )]
 struct RuntimeParliamentTlePublicInventoryWireV1 {
     version: u16,
@@ -1806,6 +1800,53 @@ pub(crate) mod tests {
         (projection, identity)
     }
 
+    fn assert_declared_threshold_frame_v1<T: NoritoSerialize>(
+        encoded: &[u8],
+        nominal_name: &str,
+        frame_name: &str,
+    ) {
+        assert_eq!(<T as norito::NoritoSchema>::nominal_name(), nominal_name);
+        assert_eq!(<T as norito::NoritoSchema>::frame_name(), frame_name);
+        let header = norito::core::Header::read(Cursor::new(encoded))
+            .expect("read actual canonical threshold frame header");
+        assert_eq!(
+            header.schema,
+            norito::core::schema_hash_for_name(frame_name)
+        );
+    }
+
+    fn assert_bounded_credential_frame_roundtrip_v1<T>(encoded: &[u8], wrong_root: [u8; 16])
+    where
+        T: NoritoSerialize,
+        for<'de> T: NoritoDeserialize<'de>,
+    {
+        let decoded: T = norito::decode_canonical_with_limits(
+            encoded,
+            CONSENSUS_THRESHOLD_CREDENTIAL_DECODE_LIMITS_V1,
+        )
+        .expect("decode canonical credential with production limits");
+        let reencoded = encode_secret_credential_v1(&decoded)
+            .expect("reencode decoded credential with bounded zeroizing owner");
+        assert!(
+            reencoded.as_slice() == encoded,
+            "bounded typed decode must retain the complete canonical credential"
+        );
+
+        let header = norito::core::Header::read(Cursor::new(encoded))
+            .expect("read canonical credential header before root substitution");
+        assert_ne!(header.schema, wrong_root);
+        let mut substituted = Zeroizing::new(encoded.to_vec());
+        // Replace only the fixed header's schema with another actual frame owner's hash.
+        substituted[6..22].copy_from_slice(&wrong_root);
+        assert!(matches!(
+            norito::decode_canonical_with_limits::<T>(
+                substituted.as_slice(),
+                CONSENSUS_THRESHOLD_CREDENTIAL_DECODE_LIMITS_V1,
+            ),
+            Err(norito::Error::SchemaMismatch)
+        ));
+    }
+
     #[test]
     fn global_beacon_credential_loads_resolves_and_signs_verified_partial() {
         let network_id = network_id_v1(0xC1);
@@ -1832,6 +1873,15 @@ pub(crate) mod tests {
             provisioning,
         )
         .expect("encode beacon runtime credential");
+        assert_declared_threshold_frame_v1::<RuntimeGlobalBeaconSignerCredentialWireV1>(
+            &credential,
+            "irohad::external_software_signer::consensus_threshold::RuntimeGlobalBeaconSignerCredentialWireV1",
+            GLOBAL_BEACON_SIGNER_CREDENTIAL_SCHEMA_NAME_V1,
+        );
+        assert_bounded_credential_frame_roundtrip_v1::<RuntimeGlobalBeaconSignerCredentialWireV1>(
+            &credential,
+            norito::schema::identity::frame_hash::<RuntimeParliamentTleSignerCredentialWireV1>(),
+        );
         let bundle = encode_consensus_threshold_credential_bundle_v1(Some(&credential), None)
             .expect("frame beacon credential for launchd stdin");
         let bundled =
@@ -1926,6 +1976,15 @@ pub(crate) mod tests {
             provisioning,
         )
         .expect("encode Parliament TLE runtime credential");
+        assert_declared_threshold_frame_v1::<RuntimeParliamentTleSignerCredentialWireV1>(
+            &credential,
+            "irohad::external_software_signer::consensus_threshold::RuntimeParliamentTleSignerCredentialWireV1",
+            PARLIAMENT_TLE_SIGNER_CREDENTIAL_SCHEMA_NAME_V1,
+        );
+        assert_bounded_credential_frame_roundtrip_v1::<RuntimeParliamentTleSignerCredentialWireV1>(
+            &credential,
+            norito::schema::identity::frame_hash::<RuntimeGlobalBeaconSignerCredentialWireV1>(),
+        );
         let bundle = encode_consensus_threshold_credential_bundle_v1(None, Some(&credential))
             .expect("frame Parliament TLE credential for launchd stdin");
         let bundled =
@@ -2263,6 +2322,17 @@ pub(crate) mod tests {
                 .expect("bounded secret credential encoding must force canonical layout")
         };
         assert_eq!(encoded.as_slice(), canonical.as_slice());
+        assert_declared_threshold_frame_v1::<RuntimeConsensusThresholdCredentialHeaderWireV1>(
+            &encoded,
+            "irohad::external_software_signer::consensus_threshold::RuntimeConsensusThresholdCredentialHeaderWireV1",
+            "iroha.runtime_provider_broker.v1.consensus_threshold.credential_header",
+        );
+        assert_bounded_credential_frame_roundtrip_v1::<
+            RuntimeConsensusThresholdCredentialHeaderWireV1,
+        >(
+            &encoded,
+            norito::schema::identity::frame_hash::<RuntimeGlobalBeaconSignerCredentialWireV1>(),
+        );
     }
 
     #[test]
@@ -2271,22 +2341,23 @@ pub(crate) mod tests {
             (
                 GLOBAL_BEACON_SIGNER_CREDENTIAL_SCHEMA_NAME_V1,
                 "0b311f1a10d971b693860f8fb160ed1c",
-                <RuntimeGlobalBeaconSignerCredentialWireV1 as NoritoSerialize>::schema_hash(),
+                norito::schema::identity::frame_hash::<RuntimeGlobalBeaconSignerCredentialWireV1>(),
             ),
             (
                 PARLIAMENT_TLE_SIGNER_CREDENTIAL_SCHEMA_NAME_V1,
                 "4071e4e5876f8a71466b3e94581b710b",
-                <RuntimeParliamentTleSignerCredentialWireV1 as NoritoSerialize>::schema_hash(),
+                norito::schema::identity::frame_hash::<RuntimeParliamentTleSignerCredentialWireV1>(
+                ),
             ),
             (
                 GLOBAL_BEACON_PUBLIC_INVENTORY_SCHEMA_NAME_V1,
                 "ea71fde9b50685c39f6977c4f472ac39",
-                <RuntimeGlobalBeaconPublicInventoryWireV1 as NoritoSerialize>::schema_hash(),
+                norito::schema::identity::frame_hash::<RuntimeGlobalBeaconPublicInventoryWireV1>(),
             ),
             (
                 PARLIAMENT_TLE_PUBLIC_INVENTORY_SCHEMA_NAME_V1,
                 "3087d1f9251cf172e937752119357b34",
-                <RuntimeParliamentTlePublicInventoryWireV1 as NoritoSerialize>::schema_hash(),
+                norito::schema::identity::frame_hash::<RuntimeParliamentTlePublicInventoryWireV1>(),
             ),
         ] {
             assert_eq!(hex::encode(actual_hash), expected_hash_hex);
@@ -2296,16 +2367,42 @@ pub(crate) mod tests {
                 "derived schema hash drifted for {name}"
             );
         }
-        assert_eq!(
-            <RuntimeGlobalBeaconSignerCredentialWireV1 as NoritoDeserialize<'static>>::schema_hash(
-            ),
-            <RuntimeGlobalBeaconSignerCredentialWireV1 as NoritoSerialize>::schema_hash(),
+    }
+
+    #[test]
+    fn public_inventory_frames_advertise_declared_identities() {
+        let network_id = network_id_v1(0xC1);
+        let beacon = beacon_fixture_v1(network_id, 0xB1);
+        let beacon_inventory =
+            global_beacon_public_inventory_wire_v1(network_id, [(beacon.record, 1)])
+                .expect("construct validated beacon public inventory frame fixture");
+        let beacon_encoded = norito::encode_canonical(&beacon_inventory)
+            .expect("encode actual beacon public inventory frame");
+        assert_declared_threshold_frame_v1::<RuntimeGlobalBeaconPublicInventoryWireV1>(
+            &beacon_encoded,
+            "irohad::external_software_signer::consensus_threshold::RuntimeGlobalBeaconPublicInventoryWireV1",
+            GLOBAL_BEACON_PUBLIC_INVENTORY_SCHEMA_NAME_V1,
         );
-        assert_eq!(
-            <RuntimeParliamentTleSignerCredentialWireV1 as NoritoDeserialize<'static>>::schema_hash(
-            ),
-            <RuntimeParliamentTleSignerCredentialWireV1 as NoritoSerialize>::schema_hash(),
+        assert_eq!(beacon_inventory.network_id, network_id);
+        assert_eq!(beacon_inventory.sessions.len(), 1);
+        assert_eq!(beacon_inventory.sessions[0].signer_index, 1);
+
+        let tle = tle_fixture_v1(network_id, 0xB2);
+        let tle_inventory = parliament_tle_public_inventory_wire_v1(
+            network_id,
+            [(tle.validated.public_state().clone(), 1)],
+        )
+        .expect("construct validated Parliament TLE public inventory frame fixture");
+        let tle_encoded = norito::encode_canonical(&tle_inventory)
+            .expect("encode actual Parliament TLE public inventory frame");
+        assert_declared_threshold_frame_v1::<RuntimeParliamentTlePublicInventoryWireV1>(
+            &tle_encoded,
+            "irohad::external_software_signer::consensus_threshold::RuntimeParliamentTlePublicInventoryWireV1",
+            PARLIAMENT_TLE_PUBLIC_INVENTORY_SCHEMA_NAME_V1,
         );
+        assert_eq!(tle_inventory.network_id, network_id);
+        assert_eq!(tle_inventory.sessions.len(), 1);
+        assert_eq!(tle_inventory.sessions[0].participant_index, 1);
     }
 
     #[test]

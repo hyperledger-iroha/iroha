@@ -7772,7 +7772,11 @@ state_test! { sync native_amx_participant_diagnostics_report_same_height_conflic
     assert_eq!(forward.application_block_hash, None);
 }
 state_test! { sync native_amx_participant_frontier_rejects_legacy_hash_only_layout
-    #[derive(Encode)]
+    #[derive(Encode, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::state::tests::native_amx_participant_frontier_rejects_legacy_hash_only_layout::LegacyNativeAmxParticipantFrontierMarkerV1",
+        frame = "iroha_core::state::AppliedNativeAmxParticipantFrontierMarker"
+    )]
     struct LegacyNativeAmxParticipantFrontierMarkerV1 {
         version: u8,
         lane_id: LaneId,
@@ -7792,6 +7796,19 @@ state_test! { sync native_amx_participant_frontier_rejects_legacy_hash_only_layo
     let_row! { key = State::native_amx_participant_frontier_marker_key(lane_id, dataspace_id, incarnation) .expect("canonical v2 marker key") };
     let_row! { legacy = LegacyNativeAmxParticipantFrontierMarkerV1 { version: 1, lane_id, dataspace_id, lane_incarnation: incarnation, lane_block_height: 42, lane_block_descriptor_hash: Hash::new(b"legacy-native-frontier-descriptor"), participant_proposal_hash: Hash::new(b"legacy-native-frontier-proposal"), participant_settlement_hash: HashOf::from_untyped_unchecked(Hash::new( b"legacy-native-frontier-settlement", )), application_block_height: 73, application_block_hash: HashOf::from_untyped_unchecked(Hash::new( b"legacy-native-frontier-application", )), source_count: 1, } };
     let payload = norito::to_bytes(&legacy).expect("encode legacy marker");
+    // This rejected-wire fixture deliberately carries the current root identity:
+    // rejection must inspect the retired payload/version, not merely a different type hash.
+    assert_eq!(
+        norito::core::Header::read(payload.as_slice())
+            .expect("fixture frame header")
+            .schema,
+        norito::schema::identity::frame_hash::<AppliedNativeAmxParticipantFrontierMarker>()
+    );
+    assert_eq!(
+        <LegacyNativeAmxParticipantFrontierMarkerV1 as norito::NoritoSchema>::nominal_name(),
+        std::any::type_name::<LegacyNativeAmxParticipantFrontierMarkerV1>(),
+        "the rejected-wire fixture identity must include its enclosing function"
+    );
     assert!(matches!(
         State::decode_exact_native_amx_participant_frontier_marker(&key, &payload),
         Err(MergeLedgerCommitError::ExecutionMarkerConflict(_))

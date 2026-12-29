@@ -225,7 +225,10 @@ pub fn extract_authority_domains(
     Ok(domains.into_iter().collect())
 }
 /// Deterministic mapping from a UAID to the dataspaces/accounts where it is active.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode, IntoSchema)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::nexus::space_directory::UaidDataspaceBindings")]
 pub struct UaidDataspaceBindings {
     entries: BTreeMap<DataSpaceId, BTreeSet<AccountId>>,
 }
@@ -305,7 +308,10 @@ impl UaidDataspaceBindings {
 }
 /// Deterministic mapping from a canonical account id to the dataspaces and domains where it is
 /// visible for routed read queries.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode, IntoSchema)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::nexus::space_directory::AccountScopeDirectoryEntry")]
 pub struct AccountScopeDirectoryEntry {
     entries: BTreeMap<DataSpaceId, BTreeSet<AccountAliasDomain>>,
 }
@@ -518,6 +524,85 @@ impl SpaceDirectoryManifestSet {
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn declared_frame_identities_are_explicit_and_distinct() {
+        fn check<T: norito::NoritoSchema>(name: &str, hash: [u8; 16]) {
+            assert_eq!(T::nominal_name(), name);
+            assert_eq!(T::frame_name(), name);
+            assert_eq!(norito::schema::identity::frame_hash::<T>(), hash);
+        }
+        check::<UaidDataspaceBindings>(
+            "iroha_core::nexus::space_directory::UaidDataspaceBindings",
+            [
+                0x97, 0x42, 0xd5, 0x3d, 0x1a, 0x81, 0x2d, 0x2d, 0x2f, 0x01, 0xb7, 0x38, 0x4f, 0xef,
+                0xa1, 0xfb,
+            ],
+        );
+        check::<AccountScopeDirectoryEntry>(
+            "iroha_core::nexus::space_directory::AccountScopeDirectoryEntry",
+            [
+                0x68, 0x01, 0x1b, 0x09, 0x1f, 0xb4, 0xb1, 0xde, 0xdc, 0x28, 0xf8, 0xf7, 0x0e, 0xc5,
+                0x99, 0x3f,
+            ],
+        );
+    }
+
+    fn schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = norito::encode_canonical(value).expect("canonical frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("canonical header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("typed canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("reencode frame"),
+            bytes
+        );
+        // Mutate only the schema field in the source-owned 40-byte V1 header.
+        let mut wrong_root = bytes.clone();
+        let other_root = norito::schema::identity::frame_hash::<u8>();
+        assert_ne!(header.schema, other_root);
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_eq!(
+            norito::encode_canonical(value).expect("ambient-independent frame"),
+            bytes
+        );
+        norito::decode_canonical::<T>(&bytes).expect("ambient-independent decode");
+        decoded
+    }
+
+    #[test]
+    fn populated_directory_frames_keep_distinct_account_and_scope_roots() {
+        let mut bindings = UaidDataspaceBindings::default();
+        let (account, _) = gen_account_in("wonderland");
+        bindings.bind_account(DataSpaceId::new(9), account.clone());
+        let restored = schema_frame_roundtrip(&bindings);
+        assert!(restored.is_bound_to(DataSpaceId::new(9), &account));
+        assert!(!restored.is_bound_to(DataSpaceId::new(10), &account));
+        let mut scopes = AccountScopeDirectoryEntry::default();
+        scopes.ensure_dataspace(DataSpaceId::UNIVERSAL);
+        scopes.ensure_dataspace(DataSpaceId::new(12));
+        assert_eq!(schema_frame_roundtrip(&scopes), scopes);
+        let frame = norito::encode_canonical(&bindings).unwrap();
+        assert!(matches!(
+            norito::decode_canonical::<AccountScopeDirectoryEntry>(&frame),
+            Err(norito::Error::SchemaMismatch)
+        ));
+    }
+
     use super::*;
     use crate::state::World;
     use base64::Engine as _;

@@ -22,8 +22,35 @@ where
     T: NoritoSerialize + for<'de> NoritoDeserialize<'de> + Debug + PartialEq,
 {
     let bytes = norito::to_bytes(value).expect("encode generated Musubi frame");
+    let header = norito::core::Header::read(bytes.as_slice()).expect("encoded frame header");
+    let identity_hash = norito::schema::identity::frame_hash::<T>();
+    assert_eq!(
+        header.schema, identity_hash,
+        "actual encoder frame identity"
+    );
+    assert_eq!(
+        norito::encode_canonical(value).expect("canonical frame"),
+        bytes
+    );
     let decoded: T = norito::decode_from_bytes(&bytes).expect("decode generated Musubi frame");
     assert_eq!(&decoded, value);
+    let canonical: T = norito::decode_canonical(&bytes).expect("canonical typed frame");
+    assert_eq!(&canonical, value);
+    let reencoded = norito::encode_canonical(&decoded).expect("decoded canonical frame");
+    let decoded_header =
+        norito::core::Header::read(reencoded.as_slice()).expect("decoded frame header");
+    assert_eq!(
+        decoded_header.schema, identity_hash,
+        "actual decoder frame identity"
+    );
+    assert_eq!(reencoded, bytes, "complete canonical frame bytes");
+    let mut foreign = bytes.clone();
+    foreign[6] ^= 1;
+    norito::core::from_bytes_view(&foreign).expect("otherwise valid foreign-schema frame");
+    assert!(matches!(
+        norito::decode_canonical::<T>(&foreign),
+        Err(norito::Error::SchemaMismatch)
+    ));
     hex(&bytes)
 }
 
@@ -38,8 +65,6 @@ where
         + PartialEq,
 {
     let identity_hash = norito::schema::identity::frame_hash::<T>();
-    assert_eq!(<T as NoritoSerialize>::schema_hash(), identity_hash);
-    assert_eq!(<T as NoritoDeserialize>::schema_hash(), identity_hash);
     assert_eq!(T::frame_name(), T::nominal_name());
     let cases = values
         .into_iter()
@@ -60,16 +85,12 @@ where
             .expect("captured value")
         })
         .collect();
+    // The immutable capture keeps its original directional metadata labels.
+    // Both directions now use one frame owner, checked against actual headers above.
     json::object([
         ("nominal", Value::String(T::nominal_name())),
-        (
-            "serialize_hash",
-            Value::String(hex(&<T as NoritoSerialize>::schema_hash())),
-        ),
-        (
-            "deserialize_hash",
-            Value::String(hex(&<T as NoritoDeserialize>::schema_hash())),
-        ),
+        ("serialize_hash", Value::String(hex(&identity_hash))),
+        ("deserialize_hash", Value::String(hex(&identity_hash))),
         ("cases", Value::Array(cases)),
     ])
     .expect("captured type")

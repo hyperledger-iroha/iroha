@@ -76,8 +76,11 @@ pub type KagemushaOutgoingOperationIndexResultV1<T> =
 /// currently has no credential registry, so the qualified native session must authenticate
 /// `credential_id` and `core_authorization_key_reference` before binding a new operation.
 /// Nonzero shape and a caller-supplied key reference do not establish that authority.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-wallet-context")]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::zk::kagemusha_v1_state::outgoing_operation_index::KagemushaOutgoingOperationContextV1",
+    frame = "iroha.kagemusha.device.v1.sender-wallet-context"
+)]
 pub struct KagemushaOutgoingOperationContextV1 {
     /// Stable network, device lane, asset, and scale.
     pub lane: KagemushaLaneIdV1,
@@ -260,8 +263,11 @@ impl KagemushaOutgoingOperationContextV1 {
 }
 
 /// Public inputs fixed before Core accepts an outgoing preparation.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-public-inputs")]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::zk::kagemusha_v1_state::outgoing_operation_index::KagemushaOutgoingPublicInputsV1",
+    frame = "iroha.kagemusha.device.v1.sender-public-inputs"
+)]
 pub enum KagemushaOutgoingPublicInputsV1 {
     /// Exact canonical receiver request bytes.
     SendSplit {
@@ -384,8 +390,11 @@ impl KagemushaOutgoingPublicInputsV1 {
 }
 
 /// Canonical preimage shared by Core and the ABI-23 sender bridge.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-#[norito(schema_name = "iroha.kagemusha.device.v1.sender-public-input-preimage")]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::zk::kagemusha_v1_state::outgoing_operation_index::KagemushaOutgoingPublicInputPreimageV1",
+    frame = "iroha.kagemusha.device.v1.sender-public-input-preimage"
+)]
 pub struct KagemushaOutgoingPublicInputPreimageV1 {
     /// Sole schema version.
     pub version: u16,
@@ -427,7 +436,10 @@ pub enum KagemushaOutgoingOperationPhaseV1 {
 }
 
 /// Snapshot-owned immutable operation binding and monotonic recovery projection.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::zk::kagemusha_v1_state::outgoing_operation_index::KagemushaOutgoingOperationRecordV1"
+)]
 pub struct KagemushaOutgoingOperationRecordV1 {
     /// Independently generated caller operation ID.
     pub operation_id: DigestV1,
@@ -676,7 +688,10 @@ pub struct KagemushaOutgoingOperationPageV1 {
 /// acknowledgment, never evict an old binding or turn a used caller ID into Missing.
 /// TODO: qualify authenticated external paging for devices whose durable local
 /// storage cannot retain their complete operation history.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::zk::kagemusha_v1_state::outgoing_operation_index::KagemushaOutgoingOperationIndexV1"
+)]
 pub struct KagemushaOutgoingOperationIndexV1 {
     pub(super) revision: u128,
     pub(super) reserved_bytes: u64,
@@ -1285,6 +1300,37 @@ mod tests {
             reserved_bytes: 0,
             records,
         }
+    }
+
+    #[test]
+    fn sender_context_frame_is_exact_and_does_not_grant_authority() {
+        let index = released_redemption_index();
+        let context = &index.records.values().next().unwrap().context;
+        let frame = canonical_bytes(context).expect("Core sender context frame");
+        let decoded: KagemushaOutgoingOperationContextV1 =
+            decode_exact(&frame, frame.len()).expect("bounded sender context roundtrip");
+        assert_eq!(&decoded, context);
+        let header = norito::core::Header::read(std::io::Cursor::new(&frame)).unwrap();
+        assert_eq!(
+            header.schema,
+            norito::core::schema_hash_for_name("iroha.kagemusha.device.v1.sender-wallet-context",)
+        );
+        let mut rebound = decoded;
+        rebound.core_authorization_key_reference[0] ^= 1;
+        let rebound_frame = canonical_bytes(&rebound).expect("shape-valid unauthenticated context");
+        let rebound: KagemushaOutgoingOperationContextV1 =
+            decode_exact(&rebound_frame, rebound_frame.len()).unwrap();
+        assert_eq!(
+            rebound.validate_against_native(context),
+            Err(KagemushaOutgoingOperationIndexErrorV1::InvalidBinding)
+        );
+        let mut changed = frame;
+        changed[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<
+            KagemushaStateContextV1,
+        >());
+        assert!(
+            decode_exact::<KagemushaOutgoingOperationContextV1>(&changed, changed.len()).is_err()
+        );
     }
 
     #[test]

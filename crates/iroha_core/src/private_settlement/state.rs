@@ -129,7 +129,20 @@ impl PrivateSettlementPoolGovernanceRevisionV1 {
 /// The restricted asset identifier and asset-binding opening salt are deliberately
 /// absent. They remain in access-controlled governance/auditor material supplied
 /// when the pool is bootstrapped.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, JsonDeserialize, JsonSerialize)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    JsonDeserialize,
+    JsonSerialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::state::PrivateSettlementPoolGovernanceProjectionV1"
+)]
 pub(crate) struct PrivateSettlementPoolGovernanceProjectionV1 {
     pub(crate) version: u8,
     pub(crate) route: PrivateSettlementRouteV1,
@@ -485,7 +498,18 @@ pub fn fetch_private_settlement_auditor_view_v1(
 }
 
 /// Persisted compact frontier for one explicitly governed settlement pool.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, JsonDeserialize, JsonSerialize)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    JsonDeserialize,
+    JsonSerialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::private_settlement::state::PrivateSettlementPoolStateV1")]
 pub(crate) struct PrivateSettlementPoolStateV1 {
     version: u8,
     route: PrivateSettlementRouteV1,
@@ -843,7 +867,10 @@ pub(super) struct PrivateSettlementSuccessorFrontierV1 {
     pub(super) ommers: Vec<[u8; 32]>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::state::PrivateSettlementVerifiedLegDigestMaterialV1"
+)]
 struct PrivateSettlementVerifiedLegDigestMaterialV1 {
     manifest_digest: Hash,
     statement_digest: Hash,
@@ -1257,6 +1284,119 @@ pub(crate) enum PrivateSettlementStateErrorV1 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn declared_frame_identities_are_explicit_and_distinct() {
+        fn check<T: norito::NoritoSchema>(name: &str, hash: [u8; 16]) {
+            assert_eq!(T::nominal_name(), name);
+            assert_eq!(T::frame_name(), name);
+            assert_eq!(norito::schema::identity::frame_hash::<T>(), hash);
+        }
+        check::<PrivateSettlementVerifiedLegDigestMaterialV1>(
+            "iroha_core::private_settlement::state::PrivateSettlementVerifiedLegDigestMaterialV1",
+            [
+                0x45, 0x46, 0xbf, 0x75, 0x60, 0x38, 0xc0, 0x42, 0xad, 0x39, 0xd6, 0xb6, 0xb0, 0xe6,
+                0x12, 0xdc,
+            ],
+        );
+        check::<PrivateSettlementPoolGovernanceProjectionV1>(
+            "iroha_core::private_settlement::state::PrivateSettlementPoolGovernanceProjectionV1",
+            [
+                0x57, 0xe4, 0xa4, 0xf8, 0xf0, 0x20, 0x56, 0x11, 0x7d, 0x84, 0x23, 0xd1, 0x39, 0x6e,
+                0x7c, 0x3b,
+            ],
+        );
+        check::<PrivateSettlementPoolStateV1>(
+            "iroha_core::private_settlement::state::PrivateSettlementPoolStateV1",
+            [
+                0xd7, 0xaa, 0xb1, 0x37, 0xa5, 0x5d, 0x49, 0x6e, 0xd3, 0xe3, 0xf0, 0xa1, 0xc3, 0x12,
+                0x4a, 0x6e,
+            ],
+        );
+    }
+
+    fn schema_frame_roundtrip<T>(value: &T) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = norito::encode_canonical(value).expect("canonical frame");
+        let header = norito::core::Header::read(bytes.as_slice()).expect("canonical header");
+        assert_eq!(header.schema, norito::schema::identity::frame_hash::<T>());
+        let decoded = norito::decode_canonical::<T>(&bytes).expect("typed canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("reencode frame"),
+            bytes
+        );
+        // Mutate only the schema field in the source-owned 40-byte V1 header.
+        let mut wrong_root = bytes.clone();
+        let other_root = norito::schema::identity::frame_hash::<u8>();
+        assert_ne!(header.schema, other_root);
+        wrong_root[6..22].copy_from_slice(&other_root);
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong_root),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_eq!(
+            norito::encode_canonical(value).expect("ambient-independent frame"),
+            bytes
+        );
+        norito::decode_canonical::<T>(&bytes).expect("ambient-independent decode");
+        decoded
+    }
+
+    #[test]
+    fn governed_pool_and_leg_digest_use_declared_frame_roots() {
+        let fixture = sidecar_fixture();
+        let projection =
+            PrivateSettlementPoolGovernanceProjectionV1::from_restricted(&fixture.pool_governance)
+                .expect("governed public projection");
+        let restored = schema_frame_roundtrip(&projection);
+        restored
+            .validate_against_policy_at(
+                &fixture.sidecar.policy,
+                fixture.sidecar.manifest.authority_context_height,
+            )
+            .expect("restored policy binding");
+        let state = PrivateSettlementPoolStateV1::bootstrap(
+            route(1),
+            PrivacyPoolIdV1::new([0x11; 32]),
+            Hash::new(b"restricted pool policy"),
+            &[commitment(0x21)],
+        )
+        .expect("production pool bootstrap");
+        schema_frame_roundtrip(&state)
+            .validate()
+            .expect("restored frontier");
+        // The existing test helper supplies an internally consistent token; this is a
+        // digest/framing regression, not evidence that any proof gate was satisfied.
+        let verified = verified_for(
+            &state,
+            vec![commitment(0x41), commitment(0x42), commitment(0x43)],
+        );
+        let bytes =
+            norito::encode_canonical(&verified.digest_material()).expect("leg digest material");
+        assert_eq!(
+            norito::core::Header::read(bytes.as_slice()).unwrap().schema,
+            norito::schema::identity::frame_hash::<PrivateSettlementVerifiedLegDigestMaterialV1>()
+        );
+        verified
+            .validate_digest()
+            .expect("digest binds declared material frame");
+        let mut changed = verified.digest_material();
+        changed.statement_digest = Hash::new(b"different statement");
+        assert_ne!(
+            canonical_digest_v1(VERIFIED_LEG_DIGEST_DOMAIN_V1, &changed).unwrap(),
+            verified.verification_digest
+        );
+    }
+
     use super::*;
     use crate::private_settlement::sidecar_store::tests::sidecar_fixture;
     use iroha_data_model::nexus::{DataSpaceId, LaneId};

@@ -719,7 +719,10 @@ fn autonomous_entrypoint_claim_rejects_unknown_state_tag() {
         #[codec(index = 99)]
         Unknown,
     }
-    #[derive(Encode)]
+    #[derive(Encode, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::kura::tests::autonomous_entrypoint_claim_rejects_unknown_state_tag::UnknownClaimFixture"
+    )]
     struct UnknownClaimFixture {
         version: u16,
         network_id: iroha_data_model::NetworkId,
@@ -734,6 +737,10 @@ fn autonomous_entrypoint_claim_rejects_unknown_state_tag() {
         executable_payload_hash: Hash,
         state: UnknownClaimState,
     }
+    assert_kura_declared_schema::<UnknownClaimFixture>(
+        "iroha_core::kura::tests::autonomous_entrypoint_claim_rejects_unknown_state_tag::UnknownClaimFixture",
+        "iroha_core::kura::tests::autonomous_entrypoint_claim_rejects_unknown_state_tag::UnknownClaimFixture",
+    );
     let temp_dir = TempDir::new().expect("temp dir");
     let network_id = test_network_id(b"unknown-claim-state-genesis");
     let entrypoint_hash = Hash::new(b"unknown-claim-state-entrypoint");

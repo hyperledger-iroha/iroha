@@ -18,8 +18,15 @@ use std::{
 };
 use thiserror::Error;
 #[derive(
-    Clone, Debug, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    norito::derive::NoritoSerialize,
+    norito::derive::NoritoDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_core::da::receipts::StoredDaReceipt")]
 struct StoredDaReceipt {
     version: u16,
     sequence: u64,
@@ -1296,6 +1303,30 @@ mod tests {
         assert_eq!(index.highest(reset_epoch1), None);
         assert_eq!(index.highest(reset_epoch2), None);
     }
+    #[test]
+    fn receipt_spool_frame_roundtrips_and_rejects_the_inner_receipt_root() {
+        let stored = StoredDaReceipt {
+            version: STORED_RECEIPT_VERSION,
+            sequence: 3,
+            receipt: sample_receipt(1, 2, 3),
+        };
+        let frame = norito::encode_canonical(&stored).expect("stored receipt frame");
+        assert_eq!(
+            norito::decode_canonical::<StoredDaReceipt>(&frame).unwrap(),
+            stored
+        );
+        let header = norito::core::Header::read(std::io::Cursor::new(&frame)).unwrap();
+        assert_eq!(
+            header.schema,
+            norito::core::schema_hash_for_name("iroha_core::da::receipts::StoredDaReceipt",)
+        );
+        let receipt_frame = norito::encode_canonical(&stored.receipt).unwrap();
+        assert!(norito::decode_canonical::<StoredDaReceipt>(&receipt_frame).is_err());
+        let mut changed = frame;
+        changed[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<DaIngestReceipt>());
+        assert!(norito::decode_canonical::<StoredDaReceipt>(&changed).is_err());
+    }
+
     #[test]
     fn load_receipt_entries_reads_spool() {
         let dir = tempdir().expect("tempdir");

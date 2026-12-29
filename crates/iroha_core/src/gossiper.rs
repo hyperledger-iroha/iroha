@@ -2956,7 +2956,8 @@ pub(crate) fn dataspace_label(dataspace: DataSpaceId) -> String {
     dataspace.as_u64().to_string()
 }
 /// Message for gossiping batches of transactions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::gossiper::TransactionGossip")]
 pub struct TransactionGossip {
     /// Batch of transactions.
     pub txs: Vec<GossipTransaction>,
@@ -3099,7 +3100,8 @@ impl<'a> ncore::DecodeFromSlice<'a> for TransactionGossip {
     }
 }
 /// Gossip payload wrapper for transaction entrypoints.
-#[derive(Debug)]
+#[derive(Debug, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::gossiper::GossipTransaction")]
 pub struct GossipTransaction {
     entrypoint: Arc<OnceLock<Arc<TransactionEntrypoint>>>,
     encoded: Arc<Vec<u8>>,
@@ -3267,7 +3269,7 @@ fn framed_prefix_info<T: NoritoSerialize>(bytes: &[u8]) -> Result<FramedPrefixIn
         });
     }
     let schema = bytes.get(6..22).ok_or(ncore::Error::LengthMismatch)?;
-    if schema != <T as NoritoSerialize>::schema_hash().as_slice() {
+    if schema != norito::schema::identity::frame_hash::<T>().as_slice() {
         return Err(ncore::Error::SchemaMismatch);
     }
     let compression = *bytes.get(22).ok_or(ncore::Error::LengthMismatch)?;
@@ -3561,7 +3563,8 @@ impl<'a> ncore::DecodeFromSlice<'a> for GossipTransaction {
     }
 }
 /// Visibility plane for transaction gossip frames.
-#[derive(Decode, Encode, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Decode, Encode, Debug, Clone, Copy, PartialEq, Eq, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::gossiper::GossipPlane")]
 pub enum GossipPlane {
     /// Public lanes/dataspaces; broadcast is permitted.
     Public,
@@ -3643,7 +3646,8 @@ fn gossip_routes_payload_len(len: usize) -> Option<usize> {
     ncore::seq_len_prefix_len(len).checked_add(elems)
 }
 /// Lane/dataspace tags carried alongside gossiped transactions for visibility gating.
-#[derive(Debug, Clone, Copy, Decode, Encode)]
+#[derive(Debug, Clone, Copy, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::gossiper::GossipRoute")]
 pub struct GossipRoute {
     /// Lane assigned to the transaction at the sender.
     pub lane_id: LaneId,
@@ -6513,6 +6517,86 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             1,
             "stale Native AMX participant plan must drop without suppressing valid gossip entries"
         );
+    }
+    // Explicit network schema controls: all prior tests remain above unchanged.
+    #[test]
+    fn gossip_roots_declare_canonical_identity_and_preserve_original_entrypoint_bytes() {
+        let (signed, accepted) = build_transaction("explicit-schema-root");
+        let item = GossipTransaction::new(accepted);
+        let decoded = crate::tests::assert_canonical_network_schema(
+            &item,
+            "iroha_core::gossiper::GossipTransaction",
+            [
+                7, 160, 217, 96, 111, 166, 241, 92, 87, 220, 122, 181, 165, 211, 46, 87,
+            ],
+        );
+        assert_eq!(decoded.as_signed(), &signed);
+        assert_eq!(decoded.hash_as_entrypoint(), item.hash_as_entrypoint());
+        assert_eq!(decoded.payload(), item.payload());
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        let decoded = crate::tests::assert_canonical_network_schema(
+            &route,
+            "iroha_core::gossiper::GossipRoute",
+            [
+                226, 205, 40, 111, 1, 171, 180, 81, 95, 246, 117, 140, 84, 171, 74, 185,
+            ],
+        );
+        assert_eq!(decoded.lane_id, route.lane_id);
+        assert_eq!(decoded.dataspace_id, route.dataspace_id);
+        for plane in [GossipPlane::Public, GossipPlane::Restricted] {
+            let decoded = crate::tests::assert_canonical_network_schema(
+                &plane,
+                "iroha_core::gossiper::GossipPlane",
+                [
+                    123, 225, 97, 80, 19, 200, 23, 43, 122, 218, 246, 134, 102, 71, 151, 18,
+                ],
+            );
+            assert_eq!(decoded, plane);
+        }
+        let gossip = TransactionGossip {
+            txs: vec![item],
+            routes: vec![route],
+            plans: vec![plan_for_route(route)],
+            plane: GossipPlane::Public,
+        };
+        let decoded = crate::tests::assert_canonical_network_schema(
+            &gossip,
+            "iroha_core::gossiper::TransactionGossip",
+            [
+                141, 9, 124, 230, 50, 249, 87, 161, 40, 119, 112, 34, 61, 176, 40, 151,
+            ],
+        );
+        assert_eq!(decoded.txs.len(), 1);
+        assert_eq!(decoded.txs[0].as_signed(), &signed);
+        assert_eq!(decoded.routes[0].lane_id, route.lane_id);
+        assert_eq!(decoded.routes[0].dataspace_id, route.dataspace_id);
+        assert_eq!(decoded.plans, gossip.plans);
+        assert_eq!(decoded.plane, gossip.plane);
+    }
+    #[test]
+    fn framed_entrypoint_prefix_uses_declared_identity_and_rejects_other_valid_frames() {
+        let (signed, _) = build_transaction("explicit-prefix-schema");
+        let original = TransactionEntrypoint::External(signed);
+        let frame = norito::encode_canonical(&original).unwrap();
+        assert_eq!(
+            framed_prefix_info::<TransactionEntrypoint>(&frame)
+                .unwrap()
+                .consumed,
+            frame.len()
+        );
+        let mut wrong = frame.clone();
+        wrong[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<GossipTransaction>());
+        assert!(matches!(
+            framed_prefix_info::<TransactionEntrypoint>(&wrong),
+            Err(ncore::Error::SchemaMismatch)
+        ));
+        assert!(matches!(
+            decode_framed_transaction_entrypoint(&wrong),
+            Err(ncore::Error::SchemaMismatch)
+        ));
     }
     include!("gossiper_network_domain_tests.rs");
     include!("gossiper_restricted_route_tests.rs");

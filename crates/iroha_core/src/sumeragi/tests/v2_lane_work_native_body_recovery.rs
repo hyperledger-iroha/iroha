@@ -2868,8 +2868,11 @@ fn native_applied_first_slot_cannot_be_reused_at_lane_signing_or_progress() {
     assert!(!adapter.output_guard.restart_required());
 }
 
-#[derive(Clone, norito::Encode, norito::Decode)]
-#[norito(schema_name = "iroha_core::state::AppliedMergeLaneFrontierMarker")]
+#[derive(Clone, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::sumeragi::v2_lane_work::tests::IndependentlyEncodedSharedLaneFrontierForTest",
+    frame = "iroha_core::state::AppliedMergeLaneFrontierMarker"
+)]
 struct IndependentlyEncodedSharedLaneFrontierForTest {
     version: u8,
     lane_id: LaneId,
@@ -2879,6 +2882,52 @@ struct IndependentlyEncodedSharedLaneFrontierForTest {
     lane_block_descriptor_hash: Hash,
 }
 
+// Explicit network schema controls: all prior Native assertions remain below.
+#[test]
+fn independently_encoded_shared_frontier_declares_only_the_explicit_state_frame_projection() {
+    use norito::NoritoSchema as _;
+    let marker = IndependentlyEncodedSharedLaneFrontierForTest {
+        version: 1,
+        lane_id: LaneId::new(4),
+        dataspace_id: DataSpaceId::new(7),
+        lane_incarnation: Hash::new(b"schema frontier incarnation"),
+        lane_block_height: 3,
+        lane_block_descriptor_hash: Hash::new(b"schema frontier descriptor"),
+    };
+    assert_eq!(
+        IndependentlyEncodedSharedLaneFrontierForTest::nominal_name(),
+        "iroha_core::sumeragi::v2_lane_work::tests::IndependentlyEncodedSharedLaneFrontierForTest"
+    );
+    assert_eq!(
+        IndependentlyEncodedSharedLaneFrontierForTest::nominal_name(),
+        std::any::type_name::<IndependentlyEncodedSharedLaneFrontierForTest>()
+    );
+    assert_eq!(
+        IndependentlyEncodedSharedLaneFrontierForTest::frame_name(),
+        "iroha_core::state::AppliedMergeLaneFrontierMarker"
+    );
+    let frame = norito::encode_canonical(&marker).unwrap();
+    let expected = [
+        57, 205, 53, 27, 170, 53, 110, 159, 168, 226, 73, 60, 11, 205, 6, 229,
+    ];
+    assert_eq!(
+        norito::core::Header::read(frame.as_slice()).unwrap().schema,
+        expected
+    );
+    assert_eq!(norito::canonical_frame_len(&marker).unwrap(), frame.len());
+    let decoded: IndependentlyEncodedSharedLaneFrontierForTest =
+        norito::decode_canonical(&frame).unwrap();
+    assert_eq!(norito::encode_canonical(&decoded).unwrap(), frame);
+    assert_eq!(decoded.lane_id, marker.lane_id);
+    assert_eq!(decoded.lane_incarnation, marker.lane_incarnation);
+    assert_eq!(decoded.lane_block_height, marker.lane_block_height);
+    let mut wrong = frame;
+    wrong[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<u64>());
+    assert!(matches!(
+        norito::decode_canonical::<IndependentlyEncodedSharedLaneFrontierForTest>(&wrong),
+        Err(norito::core::Error::SchemaMismatch)
+    ));
+}
 #[test]
 fn native_application_rejects_valid_but_contradictory_shared_frontier() {
     for fault in ["different descriptor", "missing shared marker"] {

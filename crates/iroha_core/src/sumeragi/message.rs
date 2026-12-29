@@ -24,7 +24,8 @@ use std::{
 };
 #[allow(clippy::enum_variant_names, clippy::large_enum_variant)]
 /// Messages used by peers to communicate during the consensus process.
-#[derive(Debug, Clone, Decode, Encode, FromVariant)]
+#[derive(Debug, Clone, Decode, Encode, FromVariant, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::sumeragi::message::BlockMessage")]
 pub enum BlockMessage {
     /// Advertisement that a peer durably retains a canonical committed block body.
     #[codec(index = 0)]
@@ -145,7 +146,8 @@ impl<'a> ncore::DecodeFromSlice<'a> for BlockMessage {
 ///
 /// A network consumer must pair the decoded payload with its transport-authenticated peer
 /// through one of the identity-requiring `SumeragiHandle` entry points.
-#[derive(Clone)]
+#[derive(Clone, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::sumeragi::message::BlockMessageWire")]
 pub struct BlockMessageWire {
     message: Arc<BlockMessage>,
     encoded: Option<Arc<Vec<u8>>>,
@@ -231,7 +233,7 @@ impl BlockMessageWire {
             });
         }
         let schema = bytes.get(6..22).ok_or(ncore::Error::LengthMismatch)?;
-        if schema != <BlockMessage as NoritoSerialize>::schema_hash().as_slice() {
+        if schema != norito::schema::identity::frame_hash::<BlockMessage>().as_slice() {
             return Err(ncore::Error::SchemaMismatch);
         }
         let compression = *bytes.get(22).ok_or(ncore::Error::LengthMismatch)?;
@@ -688,6 +690,54 @@ mod tests {
         };
         (proposal, vote, qc)
     }
+    // Explicit network schema controls: all prior tests remain below unchanged.
+    #[test]
+    fn block_message_and_cached_wrapper_have_distinct_declared_canonical_frames() {
+        let message = sample_v2_message();
+        let decoded = crate::tests::assert_canonical_network_schema(
+            &message,
+            "iroha_core::sumeragi::message::BlockMessage",
+            [
+                137, 117, 109, 53, 18, 111, 81, 204, 4, 201, 116, 46, 186, 70, 39, 78,
+            ],
+        );
+        assert!(matches!(decoded, BlockMessage::V2(_)));
+        let original = norito::encode_canonical(&message).unwrap();
+        let wrapper = BlockMessageWire::try_preencoded(Arc::new(message)).unwrap();
+        let decoded = crate::tests::assert_canonical_network_schema(
+            &wrapper,
+            "iroha_core::sumeragi::message::BlockMessageWire",
+            [
+                210, 52, 160, 247, 119, 25, 119, 226, 86, 31, 80, 164, 138, 202, 175, 20,
+            ],
+        );
+        assert_eq!(decoded.encoded.as_deref().unwrap().as_slice(), original);
+        assert_eq!(
+            norito::encode_canonical(decoded.as_message()).unwrap(),
+            original
+        );
+        assert_ne!(
+            norito::schema::identity::frame_hash::<BlockMessage>(),
+            norito::schema::identity::frame_hash::<BlockMessageWire>()
+        );
+        assert_eq!(
+            BlockMessageWire::framed_prefix_len(&original).unwrap(),
+            original.len()
+        );
+        let outer = norito::encode_canonical(&wrapper).unwrap();
+        assert!(matches!(
+            BlockMessageWire::framed_prefix_len(&outer),
+            Err(ncore::Error::SchemaMismatch)
+        ));
+        assert!(matches!(
+            norito::decode_canonical::<BlockMessage>(&outer),
+            Err(ncore::Error::SchemaMismatch)
+        ));
+        assert!(matches!(
+            norito::decode_canonical::<BlockMessageWire>(&original),
+            Err(ncore::Error::SchemaMismatch)
+        ));
+    }
     fn sample_v2_message() -> BlockMessage {
         use iroha_data_model::block::consensus_v2 as wire;
         BlockMessage::V2(wire::ConsensusMessageV2::new(
@@ -956,7 +1006,7 @@ mod tests {
         assert_eq!(wrapped_encoded[5], norito_core::VERSION_MINOR);
         assert_eq!(
             &wrapped_encoded[6..22],
-            <BlockMessage as NoritoSerialize>::schema_hash().as_slice()
+            norito::schema::identity::frame_hash::<BlockMessage>().as_slice()
         );
         assert_eq!(wrapped_encoded[22], norito_core::Compression::None as u8);
         assert!(LEN_OFF + 8 <= norito_core::Header::SIZE);

@@ -2,7 +2,11 @@
 //
 // Included by `zk_stark::tests` to preserve exact libtest names.
 use super::*;
-#[derive(norito::NoritoSerialize)]
+#[derive(norito::NoritoSerialize, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::zk_stark::tests::RetiredSelectorParamsV0",
+    frame = "iroha_core::zk_stark::StarkFriParamsV1"
+)]
 struct RetiredSelectorParamsV0 {
     version: u16,
     n_log2: u8,
@@ -90,6 +94,11 @@ fn fq_from_canonical_rejects_out_of_range() {
 }
 #[test]
 fn stark_params_decoder_rejects_retired_hash_selector_wire() {
+    assert_eq!(
+        norito::schema::identity::frame_hash::<RetiredSelectorParamsV0>(),
+        norito::schema::identity::frame_hash::<StarkFriParamsV1>(),
+        "malformed payload rejection must not rely on a different frame identity"
+    );
     let retired = RetiredSelectorParamsV0 {
         version: 1,
         n_log2: 6,
@@ -134,6 +143,59 @@ fn fp4_wire_is_exactly_four_little_endian_coefficients() {
     );
 }
 #[test]
+fn fp4_root_frame_forwards_to_shared_field_without_flattening_nominal_containers() {
+    use norito::{NoritoSchema, codec::Encode};
+
+    let coefficients = [1, MOD_P_U64 - 1, 3, 4];
+    let core = GoldilocksFp4V1::new(coefficients).expect("canonical Core field");
+    let shared = fastpq_prover::GoldilocksFp4V1::new(coefficients).expect("canonical shared field");
+    assert_eq!(
+        GoldilocksFp4V1::nominal_name(),
+        "iroha_core::zk_stark::GoldilocksFp4V1"
+    );
+    assert_eq!(
+        GoldilocksFp4V1::frame_name(),
+        "fastpq_prover::field::GoldilocksFp4V1"
+    );
+    let core_frame = norito::encode_canonical(&core).expect("Core root frame");
+    let shared_frame = norito::encode_canonical(&shared).expect("shared root frame");
+    assert_eq!(core_frame, shared_frame);
+    assert_eq!(
+        norito::decode_canonical::<GoldilocksFp4V1>(&shared_frame).unwrap(),
+        core
+    );
+    assert_eq!(
+        norito::decode_canonical::<fastpq_prover::GoldilocksFp4V1>(&core_frame).unwrap(),
+        shared
+    );
+
+    let core_values = vec![core, core];
+    let shared_values = vec![shared, shared];
+    assert_eq!(core_values.encode(), shared_values.encode());
+    let core_sequence = norito::encode_canonical(&core_values).expect("Core nominal sequence");
+    let shared_sequence =
+        norito::encode_canonical(&shared_values).expect("shared nominal sequence");
+    assert_ne!(core_sequence, shared_sequence);
+    assert_eq!(
+        norito::decode_canonical::<Vec<GoldilocksFp4V1>>(&core_sequence).unwrap(),
+        core_values
+    );
+    assert_eq!(
+        norito::decode_canonical::<Vec<fastpq_prover::GoldilocksFp4V1>>(&shared_sequence).unwrap(),
+        shared_values
+    );
+    assert!(norito::decode_canonical::<Vec<GoldilocksFp4V1>>(&shared_sequence).is_err());
+    assert!(
+        norito::decode_canonical::<Vec<fastpq_prover::GoldilocksFp4V1>>(&core_sequence).is_err()
+    );
+
+    let mut retired_root = core_frame;
+    retired_root[6..22].copy_from_slice(&norito::core::schema_hash_for_name(
+        "iroha_core::zk_stark::GoldilocksFp4V1",
+    ));
+    assert!(norito::decode_canonical::<GoldilocksFp4V1>(&retired_root).is_err());
+}
+#[test]
 fn fp4_wire_rejects_every_noncanonical_coefficient() {
     use norito::core::DecodeFromSlice;
 
@@ -157,8 +219,11 @@ fn fp4_wire_rejects_every_noncanonical_coefficient() {
 }
 #[test]
 fn fp4_wire_rejects_the_retired_struct_frame_under_the_same_schema() {
-    #[derive(norito::NoritoSerialize)]
-    #[norito(schema_name = "iroha_core::zk_stark::GoldilocksFp4V1")]
+    #[derive(norito::NoritoSerialize, norito::NoritoSchema)]
+    #[norito_schema(
+        name = "iroha_core::zk_stark::tests::fp4_wire_rejects_the_retired_struct_frame_under_the_same_schema::RetiredStructFrame",
+        frame = "fastpq_prover::field::GoldilocksFp4V1"
+    )]
     struct RetiredStructFrame {
         c0: u64,
         c1: u64,
@@ -166,8 +231,8 @@ fn fp4_wire_rejects_the_retired_struct_frame_under_the_same_schema() {
         c3: u64,
     }
     assert_eq!(
-        <RetiredStructFrame as norito::NoritoSerialize>::schema_hash(),
-        <GoldilocksFp4V1 as norito::NoritoSerialize>::schema_hash(),
+        norito::schema::identity::frame_hash::<RetiredStructFrame>(),
+        norito::schema::identity::frame_hash::<GoldilocksFp4V1>(),
         "payload rejection must not depend on a changed schema name"
     );
     let retired = RetiredStructFrame {

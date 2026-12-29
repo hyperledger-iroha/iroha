@@ -109,11 +109,15 @@ impl<'a, T> BorrowedEnumVariant<'a, T> {
         }
     }
 }
-impl<T: norito::core::NoritoSerialize> norito::core::NoritoSerialize
-    for BorrowedEnumVariant<'_, T>
-{
-    fn schema_hash() -> [u8; 16] {
-        T::schema_hash()
+impl<T: norito::NoritoSchema> norito::NoritoSchema for BorrowedEnumVariant<'_, T> {
+    fn nominal_name() -> String {
+        norito::schema::identity::generic_name(
+            "iroha_core::smartcontracts::isi::triggers::set::BorrowedEnumVariant",
+            &["'_".into(), T::nominal_name()],
+        )
+    }
+    fn frame_name() -> String {
+        T::frame_name()
     }
 }
 impl<T: norito::core::NoritoSerialize> norito::core::SerializePayload
@@ -1159,7 +1163,8 @@ impl json::JsonDeserialize for IvmBytecodeEntry {
     }
 }
 // Norito DTOs for Set serialization
-#[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
+#[derive(Debug, Clone, Encode, Decode, PartialEq, Eq, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::smartcontracts::isi::triggers::set::ExecutableRefDto")]
 enum ExecutableRefDto {
     Ivm(HashOf<IvmBytecode>),
     ContractCall(ContractInvocation),
@@ -2669,6 +2674,37 @@ impl json::JsonDeserialize for ExecutableRef {
 }
 #[cfg(all(test, feature = "json"))]
 mod tests {
+    #[test]
+    fn trigger_dto_frames_and_borrowed_variant_share_their_declared_owner() {
+        use norito::NoritoSchema;
+        let payload: iroha_primitives::const_vec::ConstVec<InstructionBox> = Vec::new().into();
+        let borrowed = super::BorrowedEnumVariant::<super::ExecutableRefDto>::new(2, &payload);
+        let owned = super::ExecutableRefDto::Instructions(payload.clone());
+        let actual = norito::encode_canonical(&borrowed).unwrap();
+        assert_eq!(actual, norito::encode_canonical(&owned).unwrap());
+        assert_eq!(
+            norito::decode_from_bytes::<super::ExecutableRefDto>(&actual).unwrap(),
+            owned
+        );
+        assert_ne!(
+            super::BorrowedEnumVariant::<super::ExecutableRefDto>::nominal_name(),
+            super::ExecutableRefDto::nominal_name()
+        );
+        assert_eq!(
+            super::ExecutableRefDto::nominal_name(),
+            "iroha_core::smartcontracts::isi::triggers::set::ExecutableRefDto"
+        );
+        assert_eq!(
+            super::SetDto::nominal_name(),
+            "iroha_core::smartcontracts::isi::triggers::set::SetDto"
+        );
+        let set = super::SetDto::from(&super::Set::default());
+        let bytes = set.encode().unwrap();
+        let decoded = super::SetDto::decode(&bytes).unwrap();
+        assert_eq!(decoded.encode().unwrap(), bytes);
+        let wrong_root = norito::encode_canonical(&Some(set)).unwrap();
+        assert!(super::SetDto::decode(&wrong_root).is_err());
+    }
     use super::*;
     use crate::smartcontracts::isi::triggers::TRIGGER_ENABLED_METADATA_KEY;
     use core::{num::NonZeroU64, time::Duration};
@@ -3431,7 +3467,8 @@ impl From<ModRepeatsError> for InstructionExecutionError {
 // --- Norito DTO for Set (Phase 1 scaffolding) ---
 /// Norito-encoded Data Transfer Object for serializing/deserializing the `Set` of triggers and
 /// associated entries. Used in scaffolding paths where a compact binary representation is required.
-#[derive(Encode, Decode)]
+#[derive(Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::smartcontracts::isi::triggers::set::SetDto")]
 pub struct SetDto {
     data: Vec<(TriggerId, LoadedActionDto<DataEventFilter>)>,
     pipeline: Vec<(TriggerId, LoadedActionDto<PipelineEventFilterBox>)>,

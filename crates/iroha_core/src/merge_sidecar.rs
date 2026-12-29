@@ -1601,6 +1601,8 @@ struct UnsupportedMergeSidecarLifecyclePayloadV1 {
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::merge_sidecar::UnsupportedMergeSidecarLifecycleSnapshotV1")]
 struct UnsupportedMergeSidecarLifecycleSnapshotV1 {
     payload: UnsupportedMergeSidecarLifecyclePayloadV1,
     payload_hash: HashOf<UnsupportedMergeSidecarLifecyclePayloadV1>,
@@ -1631,6 +1633,8 @@ struct UnsupportedMergeSidecarLifecyclePayloadV2 {
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::merge_sidecar::UnsupportedMergeSidecarLifecycleSnapshotV2")]
 struct UnsupportedMergeSidecarLifecycleSnapshotV2 {
     payload: UnsupportedMergeSidecarLifecyclePayloadV2,
     payload_hash: HashOf<UnsupportedMergeSidecarLifecyclePayloadV2>,
@@ -1674,6 +1678,8 @@ struct MergeSidecarLifecyclePayloadV3 {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::merge_sidecar::MergeSidecarLifecycleSnapshotV3")]
 struct MergeSidecarLifecycleSnapshotV3 {
     payload: MergeSidecarLifecyclePayloadV3,
     payload_hash: HashOf<MergeSidecarLifecyclePayloadV3>,
@@ -1692,6 +1698,8 @@ impl MergeSidecarLifecycleSnapshotV3 {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::merge_sidecar::MergeSidecarLifecycleRootHighWaterV3")]
 struct MergeSidecarLifecycleRootHighWaterV3 {
     version: u8,
     root_generation: u64,
@@ -8841,7 +8849,8 @@ impl MergeSidecarTransport {
     }
 }
 /// Exact context in which a local merge signature is permitted.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::merge_sidecar::MergeSigningContextV1")]
 pub(crate) struct MergeSigningContextV1 {
     /// Merge epoch being signed.
     pub(crate) epoch_id: u64,
@@ -8856,6 +8865,8 @@ pub(crate) struct MergeSigningContextV1 {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::merge_sidecar::MergeSigningGuardRecordV2")]
 struct MergeSigningGuardRecordV2 {
     version: u8,
     context: MergeSigningContextV1,
@@ -8866,6 +8877,8 @@ struct MergeSigningGuardRecordV2 {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::merge_sidecar::MergeSigningHighWaterV2")]
 struct MergeSigningHighWaterV2 {
     version: u8,
     committed_epoch: u64,
@@ -9557,6 +9570,263 @@ fn sync_directory(path: &Path) -> Result<(), MergeSidecarError> {
 }
 #[cfg(test)]
 mod tests {
+
+    // Pin framing independently of a successful payload roundtrip. These checks
+    // exercise only local codec roots, not consensus or journal authentication.
+    fn assert_explicit_schema_frame<T: norito::NoritoSerialize>(
+        value: &T,
+        name: &str,
+        digest: [u8; 16],
+    ) -> Vec<u8> {
+        use norito::core::{DecodeFlagsGuard, Header, header_flags};
+        // Observe the compiler name in tests; production identity is always the declaration.
+        assert_eq!(core::any::type_name::<T>(), name);
+        assert_eq!(T::nominal_name(), name);
+        assert_eq!(T::frame_name(), name);
+        assert_eq!(norito::schema::identity::frame_hash::<T>(), digest);
+        let bytes = norito::encode_canonical(value).expect("canonical explicit-schema frame");
+        let header = Header::read(bytes.as_slice()).expect("canonical frame header");
+        assert_eq!(header.schema, digest);
+        assert_eq!(header.compression, norito::core::Compression::None);
+        assert_eq!(
+            norito::canonical_frame_len(value).expect("exact frame length"),
+            bytes.len()
+        );
+        norito::core::from_bytes_view(&bytes).expect("structurally valid canonical frame");
+        let default = {
+            let _layout = DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::to_bytes(value).expect("default-layout frame")
+        };
+        assert_eq!(bytes, default);
+        for flags in [
+            0,
+            header_flags::PACKED_SEQ | header_flags::COMPACT_LEN,
+            header_flags::PACKED_STRUCT | header_flags::COMPACT_LEN,
+        ] {
+            let _ambient = DecodeFlagsGuard::enter(flags);
+            assert_eq!(
+                norito::encode_canonical(value).expect("ambient-independent frame"),
+                bytes
+            );
+            assert_eq!(
+                norito::canonical_frame_len(value).expect("ambient-independent count"),
+                bytes.len()
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(flags));
+        }
+        bytes
+    }
+    fn assert_explicit_schema_roundtrip<T>(value: &T, name: &str, digest: [u8; 16]) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = assert_explicit_schema_frame(value, name, digest);
+        let decoded: T = norito::decode_canonical(&bytes).expect("decode exact canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("canonical roundtrip"),
+            bytes
+        );
+        let alternate =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate);
+            let decoded: T =
+                norito::decode_canonical(&bytes).expect("ambient-independent decoding");
+            assert_eq!(
+                norito::encode_canonical(&decoded).expect("ambient roundtrip"),
+                bytes
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(alternate));
+        }
+        let wrong_digest = norito::schema::identity::frame_hash::<u64>();
+        assert_ne!(wrong_digest, digest);
+        let mut wrong = bytes.clone();
+        wrong[6..22].copy_from_slice(&wrong_digest);
+        norito::core::from_bytes_view(&wrong)
+            .expect("wrong schema retains a structurally valid frame");
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        assert!(norito::decode_canonical::<T>(&bytes[..bytes.len() - 1]).is_err());
+        decoded
+    }
+
+    #[test]
+    fn lifecycle_roots_have_explicit_canonical_frames() {
+        let temp = tempfile::tempdir().expect("lifecycle root");
+        let transport = MergeSidecarTransport::open_durable(
+            temp.path(),
+            DEFAULT_REPLY_SOURCE_CAPACITY,
+            MergeSidecarLimits::defaults(),
+        )
+        .expect("current durable lifecycle");
+        let snapshot = transport
+            .lifecycle_snapshot()
+            .expect("current lifecycle snapshot");
+        let decoded = assert_explicit_schema_roundtrip(
+            &snapshot,
+            "iroha_core::merge_sidecar::MergeSidecarLifecycleSnapshotV3",
+            [
+                0xa3, 0x8e, 0x78, 0x0c, 0x49, 0xf9, 0x17, 0xb8, 0x30, 0x26, 0x84, 0x28, 0xd4, 0xa3,
+                0x8a, 0xb6,
+            ],
+        );
+        assert_eq!(decoded, snapshot);
+        assert!(decoded.integrity_is_valid());
+        let bootstrap = MergeSidecarLifecycleRootHighWaterV3::bootstrap();
+        assert_eq!(
+            assert_explicit_schema_roundtrip(
+                &bootstrap,
+                "iroha_core::merge_sidecar::MergeSidecarLifecycleRootHighWaterV3",
+                [
+                    0x7f, 0x7c, 0x21, 0x91, 0x45, 0x8e, 0xfc, 0x62, 0xab, 0x45, 0x85, 0xcd, 0x3d,
+                    0x39, 0xa0, 0x33
+                ]
+            ),
+            bootstrap
+        );
+        let mut committed = snapshot.payload;
+        committed.root_generation = 1;
+        let committed = MergeSidecarLifecycleSnapshotV3::new(committed);
+        let marker = MergeSidecarLifecycleRootHighWaterV3::new(&committed);
+        let decoded = assert_explicit_schema_roundtrip(
+            &marker,
+            "iroha_core::merge_sidecar::MergeSidecarLifecycleRootHighWaterV3",
+            [
+                0x7f, 0x7c, 0x21, 0x91, 0x45, 0x8e, 0xfc, 0x62, 0xab, 0x45, 0x85, 0xcd, 0x3d, 0x39,
+                0xa0, 0x33,
+            ],
+        );
+        assert_eq!(decoded, marker);
+        assert!(decoded.matches(&committed));
+    }
+    #[test]
+    fn unsupported_lifecycle_frames_are_distinct_and_rejected_by_current_root() {
+        let current = MergeSidecarTransport::new()
+            .lifecycle_snapshot()
+            .expect("current geometry")
+            .payload;
+        let old_one = UnsupportedMergeSidecarLifecycleSnapshotV1::new(
+            UnsupportedMergeSidecarLifecyclePayloadV1 {
+                version: 1,
+                geometry: current.geometry.runtime.clone(),
+                next_stream_epoch: current.next_stream_epoch,
+                server_service_generation: current.server_service_generation,
+                request_streams: current.request_streams.clone(),
+                server_streams: current.server_streams.clone(),
+                server_request_gates: current.server_request_gates.clone(),
+            },
+        );
+        assert_eq!(
+            assert_explicit_schema_roundtrip(
+                &old_one,
+                "iroha_core::merge_sidecar::UnsupportedMergeSidecarLifecycleSnapshotV1",
+                [
+                    0xd7, 0x11, 0x0a, 0x45, 0xb1, 0xad, 0x9b, 0xb2, 0x20, 0x00, 0xff, 0xab, 0xfb,
+                    0x2f, 0x12, 0xe6
+                ]
+            ),
+            old_one
+        );
+        let old_two = UnsupportedMergeSidecarLifecycleSnapshotV2::new(
+            UnsupportedMergeSidecarLifecyclePayloadV2 {
+                version: 2,
+                geometry: current.geometry,
+                next_stream_epoch: current.next_stream_epoch,
+                server_service_generation: current.server_service_generation,
+                materialization_requester_cursor: current.materialization_requester_cursor,
+                request_streams: current.request_streams,
+                server_streams: current.server_streams,
+                server_request_gates: current.server_request_gates,
+            },
+        );
+        assert_eq!(
+            assert_explicit_schema_roundtrip(
+                &old_two,
+                "iroha_core::merge_sidecar::UnsupportedMergeSidecarLifecycleSnapshotV2",
+                [
+                    0xbb, 0xc0, 0x8d, 0xb4, 0x75, 0xee, 0x2f, 0xec, 0x49, 0x69, 0x83, 0xec, 0x2c,
+                    0xff, 0xb0, 0xa4
+                ]
+            ),
+            old_two
+        );
+        for bytes in [
+            norito::encode_canonical(&old_one).expect("unsupported V1 frame"),
+            norito::encode_canonical(&old_two).expect("unsupported V2 frame"),
+        ] {
+            assert!(matches!(
+                norito::decode_canonical::<MergeSidecarLifecycleSnapshotV3>(&bytes),
+                Err(norito::Error::SchemaMismatch)
+            ));
+        }
+    }
+    #[test]
+    fn merge_signing_roots_have_explicit_canonical_frames() {
+        let context = MergeSigningContextV1 {
+            epoch_id: 7,
+            view: 3,
+            carrier_height: 10,
+            parent_hash: HashOf::from_untyped_unchecked(Hash::new(b"schema-signing-parent")),
+            validator_set_hash: HashOf::new(&(1..=4).map(|n| peer(&[n])).collect::<Vec<_>>()),
+        };
+        assert_eq!(
+            assert_explicit_schema_roundtrip(
+                &context,
+                "iroha_core::merge_sidecar::MergeSigningContextV1",
+                [
+                    0x29, 0x7b, 0x31, 0x6d, 0x1a, 0x47, 0x53, 0x5a, 0x43, 0xaf, 0x42, 0x6a, 0xac,
+                    0x2c, 0x26, 0xe9
+                ]
+            ),
+            context
+        );
+        let candidate = signing_candidate(&context, b"schema-signing-candidate");
+        let candidate_bytes = candidate.canonical_bytes();
+        let record = MergeSigningGuardRecordV2 {
+            version: SIGNING_GUARD_VERSION,
+            context,
+            message_digest: Hash::new(b"schema-signing-message"),
+            candidate_hash: candidate.canonical_hash(),
+            candidate_encoded_len: candidate_bytes.len() as u64,
+            candidate_bytes,
+        };
+        let decoded = assert_explicit_schema_roundtrip(
+            &record,
+            "iroha_core::merge_sidecar::MergeSigningGuardRecordV2",
+            [
+                0xf5, 0xcf, 0xac, 0xfa, 0x4f, 0x4a, 0xe5, 0x52, 0x75, 0x41, 0xb5, 0xb6, 0x93, 0x56,
+                0x9d, 0x06,
+            ],
+        );
+        assert_eq!(decoded, record);
+        assert_eq!(
+            MergeSigningGuard::decode_record_candidate(&decoded)
+                .expect("replay embedded candidate"),
+            candidate
+        );
+        let marker = MergeSigningHighWaterV2 {
+            version: SIGNING_GUARD_VERSION,
+            committed_epoch: 7,
+            committed_carrier_height: 10,
+        };
+        assert_eq!(
+            assert_explicit_schema_roundtrip(
+                &marker,
+                "iroha_core::merge_sidecar::MergeSigningHighWaterV2",
+                [
+                    0xce, 0x40, 0xe4, 0x8d, 0x07, 0x7d, 0x96, 0xff, 0x89, 0x1c, 0x5b, 0xe0, 0x76,
+                    0x2f, 0x24, 0xc6
+                ]
+            ),
+            marker
+        );
+    }
     use super::*;
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::merge::{MergeQuorumCertificate, MergeSignerProof};

@@ -730,7 +730,7 @@ fn canonical_id_decode_profile(bytes: &[u8]) -> Result<CandidateDecodeProfile, E
     }
     let header = norito::core::Header::read(Cursor::new(bytes)).map_err(|_| malformed())?;
     if header.compression != norito::core::Compression::None
-        || header.schema != <QueryOutputBatchBox as NoritoSerialize>::schema_hash()
+        || header.schema != norito::schema::identity::frame_hash::<QueryOutputBatchBox>()
         || header.flags != norito::core::header_flags::COMPACT_LEN
     {
         return Err(malformed());
@@ -801,11 +801,10 @@ fn canonical_id_decode_profile(bytes: &[u8]) -> Result<CandidateDecodeProfile, E
         |total, bytes| total.checked_add(u64::try_from(bytes).ok()?),
     )
     .ok_or(Error::CapacityLimit)?;
-    let max_field_bytes = sequence
-        .len()
-        .max(identifier.len())
-        .max(name_wire.len())
-        .max(name.len());
+    // Canonical decoding checks the complete enum payload as one field before
+    // visiting its sequence and identifier fields. Every inner field above is
+    // a checked subslice of this payload, so its exact length bounds them all.
+    let max_field_bytes = payload.len();
     let limits = norito::DecodeLimits::new(
         1,
         max_field_bytes,
@@ -1232,6 +1231,41 @@ mod tests {
                 .finish(Pagination::default())
                 .expect_err("D - 1 must fail before reserving the output column");
             assert!(matches!(error, Error::CapacityLimit));
+        }
+    }
+    #[test]
+    fn canonical_identifier_profile_requires_the_declared_owned_frame() {
+        for batch in [
+            QueryOutputBatchBox::RoleId(vec!["canonical_role".parse().expect("role ID")]),
+            QueryOutputBatchBox::TriggerId(vec!["canonical_trigger".parse().expect("trigger ID")]),
+        ] {
+            let frame = norito::encode_canonical(&batch).expect("canonical identifier frame");
+            let header = norito::core::Header::read(Cursor::new(&frame)).expect("frame header");
+            assert_eq!(
+                header.schema,
+                norito::schema::identity::frame_hash::<QueryOutputBatchBox>()
+            );
+            let profile = canonical_id_decode_profile(&frame).expect("owned frame profile");
+            assert_eq!(
+                profile.limits.max_field_bytes(),
+                usize::try_from(header.length).expect("payload length")
+            );
+            let decoded =
+                norito::decode_canonical_with_limits::<QueryOutputBatchBox>(&frame, profile.limits)
+                    .expect("profile admits actual identifier decoder");
+            assert_eq!(
+                norito::encode_canonical(&decoded).expect("canonical reencoding"),
+                frame
+            );
+            let foreign = norito::schema::identity::frame_hash::<u64>();
+            assert_ne!(header.schema, foreign);
+            let mut wrong_root = frame;
+            wrong_root[6..22].copy_from_slice(&foreign);
+            norito::core::from_bytes_view(&wrong_root).expect("otherwise valid frame");
+            assert!(matches!(
+                canonical_id_decode_profile(&wrong_root),
+                Err(Error::Conversion(_))
+            ));
         }
     }
     #[test]

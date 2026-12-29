@@ -38,6 +38,8 @@ const MERGE_CANDIDATE_BODY_DOMAIN_TAG: &[u8] = b"iroha:merge:candidate-body:v3\0
 /// Merge-ledger entry data required for signature payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::merge::MergeLedgerCandidate")]
 pub struct MergeLedgerCandidate {
     /// Exact merge-entry layout this candidate will become.
     pub version: u8,
@@ -478,6 +480,124 @@ pub fn reduce_merge_hint_roots(roots: &[Hash]) -> Hash {
 }
 #[cfg(test)]
 mod tests {
+
+    // Pin framing independently of a successful payload roundtrip. These checks
+    // exercise only local codec roots, not consensus or journal authentication.
+    fn assert_explicit_schema_frame<T: norito::NoritoSerialize>(
+        value: &T,
+        name: &str,
+        digest: [u8; 16],
+    ) -> Vec<u8> {
+        use norito::core::{DecodeFlagsGuard, Header, header_flags};
+        // Observe the compiler name in tests; production identity is always the declaration.
+        assert_eq!(core::any::type_name::<T>(), name);
+        assert_eq!(T::nominal_name(), name);
+        assert_eq!(T::frame_name(), name);
+        assert_eq!(norito::schema::identity::frame_hash::<T>(), digest);
+        let bytes = norito::encode_canonical(value).expect("canonical explicit-schema frame");
+        let header = Header::read(bytes.as_slice()).expect("canonical frame header");
+        assert_eq!(header.schema, digest);
+        assert_eq!(header.compression, norito::core::Compression::None);
+        assert_eq!(
+            norito::canonical_frame_len(value).expect("exact frame length"),
+            bytes.len()
+        );
+        norito::core::from_bytes_view(&bytes).expect("structurally valid canonical frame");
+        let default = {
+            let _layout = DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::to_bytes(value).expect("default-layout frame")
+        };
+        assert_eq!(bytes, default);
+        for flags in [
+            0,
+            header_flags::PACKED_SEQ | header_flags::COMPACT_LEN,
+            header_flags::PACKED_STRUCT | header_flags::COMPACT_LEN,
+        ] {
+            let _ambient = DecodeFlagsGuard::enter(flags);
+            assert_eq!(
+                norito::encode_canonical(value).expect("ambient-independent frame"),
+                bytes
+            );
+            assert_eq!(
+                norito::canonical_frame_len(value).expect("ambient-independent count"),
+                bytes.len()
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(flags));
+        }
+        bytes
+    }
+    fn assert_explicit_schema_roundtrip<T>(value: &T, name: &str, digest: [u8; 16]) -> T
+    where
+        T: norito::NoritoSerialize,
+        for<'de> T: norito::NoritoDeserialize<'de>,
+    {
+        let bytes = assert_explicit_schema_frame(value, name, digest);
+        let decoded: T = norito::decode_canonical(&bytes).expect("decode exact canonical frame");
+        assert_eq!(
+            norito::encode_canonical(&decoded).expect("canonical roundtrip"),
+            bytes
+        );
+        let alternate =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate);
+            let decoded: T =
+                norito::decode_canonical(&bytes).expect("ambient-independent decoding");
+            assert_eq!(
+                norito::encode_canonical(&decoded).expect("ambient roundtrip"),
+                bytes
+            );
+            assert_eq!(norito::core::effective_decode_flags(), Some(alternate));
+        }
+        let wrong_digest = norito::schema::identity::frame_hash::<u64>();
+        assert_ne!(wrong_digest, digest);
+        let mut wrong = bytes.clone();
+        wrong[6..22].copy_from_slice(&wrong_digest);
+        norito::core::from_bytes_view(&wrong)
+            .expect("wrong schema retains a structurally valid frame");
+        assert!(matches!(
+            norito::decode_canonical::<T>(&wrong),
+            Err(norito::Error::SchemaMismatch)
+        ));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(norito::decode_canonical::<T>(&trailing).is_err());
+        assert!(norito::decode_canonical::<T>(&bytes[..bytes.len() - 1]).is_err());
+        decoded
+    }
+
+    #[test]
+    fn merge_candidate_has_an_explicit_canonical_frame() {
+        let candidate = MergeLedgerCandidate {
+            version: MergeLedgerCandidate::VERSION,
+            epoch_id: 7,
+            view: 3,
+            carrier_height: 10,
+            carrier_parent_hash: HashOf::from_untyped_unchecked(Hash::new(
+                b"schema-carrier-parent",
+            )),
+            lane_catalog_hash: Hash::new(b"schema-catalog"),
+            active_lanes: Vec::new(),
+            lane_authority_catalog: MergeLaneAuthorityCatalogV1::default(),
+            incarnation_root: Hash::new(b"schema-incarnation"),
+            activation_root: Hash::new(b"schema-activation"),
+            lane_snapshots: Vec::new(),
+            execution_batch: None,
+            lane_drain_certificates: Vec::new(),
+            global_state_root: Hash::new(b"schema-state"),
+        };
+        let decoded = assert_explicit_schema_roundtrip(
+            &candidate,
+            "iroha_core::merge::MergeLedgerCandidate",
+            [
+                0x9a, 0xdd, 0xcb, 0x5f, 0xf9, 0x2d, 0xfa, 0x89, 0x0c, 0xaa, 0xd4, 0xfe, 0x53, 0xef,
+                0x1b, 0x8a,
+            ],
+        );
+        assert_eq!(decoded, candidate);
+        assert_eq!(decoded.canonical_hash(), candidate.canonical_hash());
+        assert_eq!(decoded.canonical_bytes(), candidate.canonical_bytes());
+    }
     use super::*;
     use iroha_data_model::{
         da::{

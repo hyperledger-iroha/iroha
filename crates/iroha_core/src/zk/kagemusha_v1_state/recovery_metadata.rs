@@ -147,7 +147,10 @@ impl KagemushaRecoveryJournalPrefixV1 {
 
 /// Recovery material selected atomically with the complete Core snapshot.
 /// This is a structural proposal, never evidence that files exist or hardware selected a root.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::zk::kagemusha_v1_state::recovery_metadata::KagemushaRecoveryJournalsV1"
+)]
 pub struct KagemushaRecoveryJournalsV1 {
     /// Complete coordinator operation WAL prefix.
     pub coordinator: KagemushaRecoveryJournalPrefixV1,
@@ -285,7 +288,10 @@ impl KagemushaRecoveryCheckpointIdentityV1 {
 
 /// Immutable retail owner selected by the initial hardware checkpoint.
 /// This decoded projection is only a selector until authenticated through the complete snapshot.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::zk::kagemusha_v1_state::recovery_metadata::KagemushaRecoveryEnrollmentBindingV1"
+)]
 pub struct KagemushaRecoveryEnrollmentBindingV1 {
     /// Stable enrollment identity derived from the exact typed owner.
     pub enrollment_id: DigestV1,
@@ -415,7 +421,10 @@ impl KagemushaRecoveryMetadataV1 {
 }
 
 /// Complete statement for one hardware metadata CAS and retained terminal certificate.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::zk::kagemusha_v1_state::recovery_metadata::KagemushaRecoveryCheckpointStatementV1"
+)]
 pub struct KagemushaRecoveryCheckpointStatementV1 {
     /// Nonzero exact retry identity, not authorization by itself.
     pub operation_id: DigestV1,
