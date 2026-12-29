@@ -15959,7 +15959,19 @@ mod asset_transfer_request_tests {
         let (state, queue, chain_id, telemetry) =
             submission_components(&[&authority_keypair, &unknown_keypair]);
         let now_ms = current_time_millis();
-        let creation_time_ms = now_ms.saturating_sub(ASSET_TRANSFER_MAX_TTL_MS + 1);
+        // Admission uses network time, which can trail the route's wall clock.
+        // Both clocks must already be past expiry when the first request is made.
+        let admission_ms = u64::try_from(
+            iroha_core::time::now()
+                .now
+                .duration_since(UNIX_EPOCH)
+                .expect("network time after epoch")
+                .as_millis(),
+        )
+        .expect("network time fits milliseconds");
+        let creation_time_ms = now_ms
+            .min(admission_ms)
+            .saturating_sub(ASSET_TRANSFER_MAX_TTL_MS + 1);
         let (request, transaction_hash, transaction_entrypoint_hash) = signed_fixture_request(
             &authority_keypair,
             &state,

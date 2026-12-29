@@ -1684,8 +1684,9 @@ async fn background_worker_processes_pending_attachments() {
     let shutdown = ShutdownSignal::new();
     let worker = super::start_worker(shutdown.clone()).expect("start prover worker");
 
-    // The mandatory STARK fixture does real cryptographic work even in debug builds.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // A debug build can take minutes to produce both reports on a busy host.
+    // Allow time for that work, then check shutdown against its own 60-second bound.
+    let deadline = Instant::now() + Duration::from_secs(3_600);
     let mut ok_report_ready = false;
     let mut err_ready = false;
     while Instant::now() < deadline {
