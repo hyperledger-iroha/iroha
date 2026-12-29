@@ -145,14 +145,13 @@ TEST_P(GetTransactions, MultipleHaveGetAllTx) {
       .skipProposal()
       .skipBlock();
 
-  std::vector<crypto::Hash> hashes;
-  for (auto const &tx : txs) {
-    hashes.emplace_back(tx.hash());
+  // Commit in a different order from the subsequent hash query.
+  for (auto i : {1, 2, 0}) {
     itf.sendTxAwait(
-        tx, [](auto &block) { ASSERT_EQ(block->transactions().size(), 1); });
+        txs[i], [](auto &block) { ASSERT_EQ(block->transactions().size(), 1); });
   }
 
-  itf.sendQuery(makeQuery(hashes), check);
+  itf.sendQuery(makeQuery({txs[0].hash(), txs[1].hash(), txs[2].hash()}), check);
 }
 
 /**
