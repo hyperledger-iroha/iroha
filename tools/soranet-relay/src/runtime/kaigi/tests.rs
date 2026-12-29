@@ -12,9 +12,9 @@ use bytes::Bytes;
 use futures_util::SinkExt as _;
 use iroha_crypto::soranet::certificate::CapabilityToggle;
 use iroha_data_model::soranet::kaigi_route::{
-    KAIGI_ROUTE_FRAME_MAX_BYTES_V1, KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1, KaigiCircuitBindingV1, KaigiRoutePathV1,
+    KAIGI_ROUTE_FRAME_MAX_BYTES_V1, KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1, KaigiCircuitBindingV1,
     KaigiRouteCloseV1 as Close, KaigiRouteGrantBodyV1, KaigiRouteGrantV1, KaigiRouteOpenV1,
-    KaigiRouteRecordKindV1 as Kind, KaigiRouteTicketV1,
+    KaigiRoutePathV1, KaigiRouteRecordKindV1 as Kind, KaigiRouteTicketV1,
 };
 use norito::json::Value;
 use std::time::Duration;
@@ -86,7 +86,7 @@ async fn a_credential_opens_only_the_route_it_was_signed_for() {
     let good = |binding: &KaigiCircuitBindingV1| prove(&grant, &world.ticket(|_| ()), binding);
 
     type Credential<'a> = Box<dyn Fn(&KaigiCircuitBindingV1) -> KaigiRouteOpenV1 + 'a>;
-    let cases: [(&str, Close, [u8; 32], Credential<'_>); 11] = [
+    let cases: [(&str, Close, [u8; 32], Credential<'_>); 12] = [
         (
             "another relay",
             Close::Refused,
@@ -128,7 +128,24 @@ async fn a_credential_opens_only_the_route_it_was_signed_for() {
             CHANNEL,
             Box::new(|binding| {
                 good(&KaigiCircuitBindingV1 {
-                    path: match binding.path { KaigiRoutePathV1::Stream(id) => KaigiRoutePathV1::Stream(id+4), _ => unreachable!() },
+                    path: match binding.path {
+                        KaigiRoutePathV1::Stream(id) => KaigiRoutePathV1::Stream(id + 4),
+                        _ => unreachable!(),
+                    },
+                    ..*binding
+                })
+            }),
+        ),
+        (
+            "a strict exit with the same identifier as the stream",
+            Close::Refused,
+            CHANNEL,
+            Box::new(|binding| {
+                let KaigiRoutePathV1::Stream(id) = binding.path else {
+                    unreachable!()
+                };
+                good(&KaigiCircuitBindingV1 {
+                    path: KaigiRoutePathV1::StrictExit(id),
                     ..*binding
                 })
             }),
@@ -823,8 +840,14 @@ async fn hub_close_proofs_are_forwarded_once_only_on_their_original_route() {
     let ticket = world.ticket(|_| ());
     let (mut stream, mut peer) = world.join(&member, &ticket).await;
     let proof = KaigiHubCloseV1::sign(
-        &ticket.digest().expect("opening"), [7; 32], Close::Slow, &key(HUB),
-    ).expect("signed close").encode_wire().expect("encoded");
+        &ticket.digest().expect("opening"),
+        [7; 32],
+        Close::Slow,
+        &key(HUB),
+    )
+    .expect("signed close")
+    .encode_wire()
+    .expect("encoded");
     peer.write(Kind::HubClose, &proof).await;
     assert_eq!(stream.record().await, (Kind::HubClose, proof.clone()));
     assert!(stream.read().await.expect("finished").is_none());
@@ -835,7 +858,10 @@ async fn hub_close_proofs_are_forwarded_once_only_on_their_original_route() {
     assert_eq!(stream.closed().await, Close::Unavailable);
     assert_eq!(peer.closed().await, Close::Unavailable);
     let counters = world.stop().await;
-    assert_eq!((counters.active, counters.closed[Close::Slow as usize]), (0, 1));
+    assert_eq!(
+        (counters.active, counters.closed[Close::Slow as usize]),
+        (0, 1)
+    );
 }
 
 #[tokio::test]

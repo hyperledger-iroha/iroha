@@ -233,15 +233,19 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
           padded_study=False, functional_study=False, sealed_study=False, affine_study=False,
           setup_study=False, rank_two_study=False, line_study=False, power_study=False,
           power_sizing=False, monetary_study=False, monetary_sizing=False,
-          point_study=False, point_sizing=False, column_study=False, column_sizing=False):
+          point_study=False, point_sizing=False, column_study=False, column_sizing=False,
+          gap_study=False, gap_sizing=False, quotient_study=False, quotient_sizing=False):
     if sum((path_study, opening_study, direct_study, tensor_study,
             hiding_study, joint_study, fold_study, mask_study, packed_study, cycle_study,
             padded_study, functional_study, sealed_study, affine_study, setup_study,
             rank_two_study, line_study, power_study, power_sizing, monetary_study, monetary_sizing,
-            point_study, point_sizing, column_study, column_sizing)) > 1:
+            point_study, point_sizing, column_study, column_sizing, gap_study, gap_sizing,
+            quotient_study, quotient_sizing)) > 1:
         raise ValueError("Select only one isolated study")
-    point_study = point_study or column_study
-    point_sizing = point_sizing or column_sizing
+    gap_study = gap_study or quotient_study
+    gap_sizing = gap_sizing or quotient_sizing
+    point_study = point_study or column_study or gap_study
+    point_sizing = point_sizing or column_sizing or gap_sizing
     manifest, lock = wallet_cargo()
     power_study = power_study or power_sizing
     line_study = line_study or power_study
@@ -447,6 +451,31 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
                 apply_study_patch(wallet, point / "sizing.patch", env)
                 for name in ("project.rs", "stride.rs"):
                     write_new(folder / name, source(point / name))
+        if gap_study or gap_sizing:
+            gap = overlay / "gap"
+            if gap.is_symlink() or not gap.is_dir():
+                raise ValueError("Expected a regular gap overlay directory")
+            apply_study_patch(wallet, gap / "wallet.patch", env)
+            folder = wallet / "src/recursive/whole"
+            (folder / "gap").mkdir()
+            write_new(folder / "gap.rs", source(gap / "gap.rs"))
+            write_new(folder / "gap/reader.rs", source(gap / "reader.rs"))
+            if gap_sizing:
+                apply_study_patch(wallet, gap / "sizing.patch", env)
+                write_new(folder / "gap/circuit.rs", source(gap / "circuit.rs"))
+                write_new(folder / "monomial.rs", source(gap / "monomial.rs"))
+            if quotient_study or quotient_sizing:
+                quotient = overlay / "quotient"
+                if quotient.is_symlink() or not quotient.is_dir():
+                    raise ValueError("Expected a regular quotient overlay directory")
+                apply_study_patch(wallet, quotient / "wallet.patch", env)
+                write_new(folder / "gap/quotient.rs", source(quotient / "quotient.rs"))
+                if quotient_sizing:
+                    apply_study_patch(wallet, quotient / "sizing.patch", env)
+                    write_new(folder / "known.rs", source(quotient / "known.rs"))
+                    write_new(folder / "gap/boundary.rs", source(quotient / "boundary.rs"))
+                else:
+                    apply_study_patch(wallet, quotient / "study.patch", env)
         if column_study or column_sizing:
             columns = overlay / "columns"
             if columns.is_symlink() or not columns.is_dir():
@@ -507,6 +536,14 @@ def main(argv=None):
                        help="Commit privately to both parents' ten checked targets in each child")
     study.add_argument("--affine-study", action="store_true",
                        help="Verify transposed PLONK and tensor openings in both parent slots")
+    study.add_argument("--quotient-study", action="store_true",
+                       help="Check the shifted divisions and derive both joint reads alongside FRI")
+    study.add_argument("--quotient-sizing", action="store_true",
+                       help="Compare both parent reductions in the verified Receive test")
+    study.add_argument("--gap-study", action="store_true",
+                       help="Check two univariate identities for the private evaluation alongside FRI")
+    study.add_argument("--gap-sizing", action="store_true",
+                       help="Measure both parent reductions including the projection minors and identities")
     study.add_argument("--column-study", action="store_true",
                        help="Check an oversized path-free opening equation alongside FRI")
     study.add_argument("--column-sizing", action="store_true",
@@ -545,7 +582,9 @@ def main(argv=None):
                        power_study=args.power_study, power_sizing=args.power_sizing,
                        monetary_study=args.monetary_study, monetary_sizing=args.monetary_sizing,
                        point_study=args.point_study, point_sizing=args.point_sizing,
-                       column_study=args.column_study, column_sizing=args.column_sizing)
+                       column_study=args.column_study, column_sizing=args.column_sizing,
+                       gap_study=args.gap_study, gap_sizing=args.gap_sizing,
+                       quotient_study=args.quotient_study, quotient_sizing=args.quotient_sizing)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")

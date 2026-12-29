@@ -68,7 +68,9 @@ impl Party {
         let revoked = self.events.iter().position(|event| {
             matches!(
                 event,
-                KaigiLiveEvent::Interrupted(SessionError::Route(RouteError::Closed(Close::Revoked) | RouteError::HubClosed(Close::Revoked)))
+                KaigiLiveEvent::Interrupted(SessionError::Route(
+                    RouteError::Closed(Close::Revoked) | RouteError::HubClosed(Close::Revoked)
+                ))
             )
         })?;
         Some(&self.events[revoked + 1..])
@@ -375,7 +377,10 @@ async fn revoked(channel: &KaigiRelayChannel) {
                 assert!(
                     matches!(
                         error,
-                        SessionError::Route(RouteError::Closed(Close::Revoked) | RouteError::HubClosed(Close::Revoked))
+                        SessionError::Route(
+                            RouteError::Closed(Close::Revoked)
+                                | RouteError::HubClosed(Close::Revoked)
+                        )
                     ),
                     "{error:?}"
                 );

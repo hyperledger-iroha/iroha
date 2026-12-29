@@ -42,8 +42,14 @@ async fn kaigi_qualification_rejects_other_listeners_before_binding() {
     for (listen, admin) in [("0.0.0.0:0", None), ("127.0.0.1:0", Some("127.0.0.1:0"))] {
         config.listen = listen.to_owned();
         config.admin_listen = admin.map(str::to_owned);
-        let result = RelayRuntime::run_kaigi_loopback(config.clone(), |_| panic!("bound!")).await;
-        assert!(matches!(result, Err(RelayError::Config(ConfigError::Routing(message))) if message.contains("qualification")));
+        for strict in [false, true] {
+            let result =
+                RelayRuntime::run_kaigi_loopback(config.clone(), strict, |_| panic!("bound!"))
+                    .await;
+            assert!(
+                matches!(result, Err(RelayError::Config(ConfigError::Routing(message))) if message.contains("qualification"))
+            );
+        }
     }
 }
 

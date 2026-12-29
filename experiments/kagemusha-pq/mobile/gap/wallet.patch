@@ -1,0 +1,59 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -25,3 +25,3 @@
+
+-pub use recursive::{Engine, MAX_SETUP, Verifier};
++pub use recursive::{Engine, MAX_SETUP, Verifier, read_gap};
+
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -249,2 +249,5 @@
+     let arguments = args.iter().map(String::as_str).collect::<Vec<_>>();
++    if arguments.as_slice() == ["derive-gap"] {
++        return kagemusha_pq_recursive::read_gap();
++    }
+     let (engine, counts) = match arguments.as_slice() {
+--- a/src/recursive/whole.rs
++++ b/src/recursive/whole.rs
+@@ -29,3 +29,5 @@
+ use zeroize::{Zeroize, Zeroizing};
++mod gap;
+ mod point;
++pub use gap::read_gap;
+ type E = QuadraticExtension<F>;
+@@ -215,2 +217,3 @@
+ struct Secret {
++    pads: [F; 8],
+     encoded: point::Encoded,
+@@ -221,3 +224,3 @@
+     fn drop(&mut self) {
+-        for w in &mut self.words {
++        for w in self.words.iter_mut().chain(&mut self.pads) {
+             w.0.zeroize();
+@@ -229,2 +232,3 @@
+         let mut secret = Self {
++            pads: [F::ZERO; 8],
+             encoded: point::Encoded(Vec::new()),
+@@ -241,2 +245,3 @@
+         secret.encoded = point::Encoded::sample(&secret.words, &mut rng)?;
++        secret.pads = from_fn(|_| F::sample(&mut rng));
+         Ok(secret)
+@@ -248,3 +253,3 @@
+     fn digest(&self) -> [F; 8] {
+-        self.encoded.digest(&self.salt)
++        gap::source(self.encoded.digest(&self.salt), &self.pads)
+     }
+@@ -544,2 +549,3 @@
+         let (_messages, _claim) = point::audit(&public, &tape, &q, &secret)?;
++        let _gap = gap::audit(&public, &tape, &secret, &_claim)?;
+         #[cfg(test)]
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -32,6 +32,7 @@
+ mod setup;
+ mod whole;
+ pub use setup::MAX_SETUP;
++pub use whole::read_gap;
+
+ type VerificationData = plonky2::plonk::circuit_data::VerifierCircuitData<F, Config, 2>;
+ pub(crate) type Proof = ProofWithPublicInputs<F, Config, 2>;

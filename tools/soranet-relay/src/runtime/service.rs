@@ -69,35 +69,62 @@ impl RelayRuntime {
     #[cfg(any(test, all(feature = "loopback-testing", feature = "dev-tools")))]
     pub async fn run_kaigi_loopback(
         config: RelayConfig,
+        strict: bool,
         ready: impl FnOnce(SocketAddr) -> io::Result<()>,
     ) -> Result<(), RelayError> {
         let address = SocketAddr::from(([127, 0, 0, 1], 0));
-        let hubs = config.exit_routing.kaigi_stream.as_ref().map(|route| &route.hubs);
+        let hubs = config
+            .exit_routing
+            .kaigi_stream
+            .as_ref()
+            .map(|route| &route.hubs);
         if config.listen_addr()? != address
             || config.mode != RelayMode::Exit
             || config.admin_listen.is_some()
             || config.vpn.is_some()
             || config.private_read.is_some()
+            || (strict
+                && (config.constant_rate_capability().is_some()
+                    || config.constant_rate_profile()
+                        != crate::constant_rate::ConstantRateProfileName::Core))
             || !hubs.is_some_and(|hubs| {
-                !hubs.is_empty() && hubs.iter().all(|hub| {
-                    hub.trust_anchor_path.is_some() && local_kaigi_hub(&hub.ws_url)
-                })
+                !hubs.is_empty()
+                    && hubs
+                        .iter()
+                        .all(|hub| hub.trust_anchor_path.is_some() && local_kaigi_hub(&hub.ws_url))
             })
         {
             return Err(ConfigError::Routing(
                 "Kaigi qualification needs 127.0.0.1:0 and only local, pinned Kaigi hubs".into(),
-            ).into());
+            )
+            .into());
         }
-        let relay = Self::new(config)?;
+        let mut relay = Self::new(config)?;
+        let mut context = relay.circuit_context();
+        if strict {
+            // This context is constructed only here, for this fixed local endpoint. The
+            // shipping configuration, preflight and runtime constructor never enable it.
+            relay
+                .server_config
+                .transport_config(Self::quic_transport_config(true));
+            Arc::make_mut(&mut context.server_caps).constant_rate =
+                Some(capability::ConstantRateCapability {
+                    version: 1,
+                    mode: ConstantRateMode::Strict,
+                    cell_bytes: CONSTANT_RATE_CELL_BYTES as u16,
+                });
+            context.strict_kaigi_loopback = true;
+        }
         let endpoint = relay.bind_quic(address)?;
         // Register SIGTERM before announcing readiness, even for an immediate stop.
         let stop = shutdown_signal();
         tokio::pin!(stop);
-        if let std::task::Poll::Ready(result) = futures_util::poll!(&mut stop) {
+        let early = std::future::poll_fn(|cx| std::task::Poll::Ready(stop.as_mut().poll(cx))).await;
+        if let std::task::Poll::Ready(result) = early {
             return result.map_err(RelayError::Io);
         }
         ready(endpoint.local_addr()?)?;
-        relay.serve(endpoint, None, stop).await
+        relay.serve_context(endpoint, None, stop, context).await
     }
 
     /// Serve circuits next to the private-read service. If one of them ends, so does the other.
@@ -151,6 +178,17 @@ impl RelayRuntime {
         admin: Option<TcpListener>,
         stop: impl Future<Output = io::Result<()>>,
     ) -> Result<(), RelayError> {
+        self.serve_context(endpoint, admin, stop, self.circuit_context())
+            .await
+    }
+
+    async fn serve_context(
+        &self,
+        endpoint: Endpoint,
+        admin: Option<TcpListener>,
+        stop: impl Future<Output = io::Result<()>>,
+        context: CircuitContext,
+    ) -> Result<(), RelayError> {
         let mut circuits = Circuits::new();
         let signal = circuits.signal();
         let mut uptime = Worker::spawn(
@@ -186,7 +224,6 @@ impl RelayRuntime {
             .clone()
             .map(|vpn| Worker::spawn("vpn settlement", vpn.run_expiry_sweep()));
 
-        let context = self.circuit_context();
         let pending = preauth::PendingHandshakes::new(
             self.config.congestion_config().max_circuits_per_client,
         );

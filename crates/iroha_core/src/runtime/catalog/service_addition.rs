@@ -313,6 +313,9 @@ impl ReleaseCatalog {
                         let projected = widened.entry(touched.clone()).or_insert_with_key(|ids| {
                             let mut ids = ids.clone();
                             declare(&mut ids, base.storage.values().copied());
+                            if let Some(memo) = &mut self.memo {
+                                memo.share(&mut ids);
+                            }
                             ids
                         });
                         touched.clone_from(projected);
@@ -325,9 +328,11 @@ impl ReleaseCatalog {
                 .zip(self.publish_projections(descriptors)?)
                 .collect();
             // Keep each permission bundle paired with its exact restricted-read
-            // successor through either service order. Delegation still requires
-            // a separate governed rebind of all four permission and role wires.
+            // successor through either service order. Parliament projects both
+            // owners even when the root has not selected delegation. Delegation
+            // still requires a governed rebind of all four permission and role wires.
             if module == additions::NATIVE_AMX_CAPTURE.module
+                || module == additions::PARLIAMENT_ANONYMOUS.module
                 || module == iroha_data_model::runtime::axt_source_receipts::MODULE
             {
                 for (before, addition) in &self.restricted_read_compositions {

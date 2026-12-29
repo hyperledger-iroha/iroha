@@ -42,6 +42,14 @@ def test_all_five_native_targets_run_real_owners_and_installed_release_smoke():
     assert "cargo test --locked --release -p mochi-core -p mochi-ui --features mochi-ui/gui --lib --bins" in commands
     assert "cargo run --locked --release -p xtask --features dev-tools --bin xtask -- mochi-bundle --profile release" in commands
     assert "--matrix target/devex-native/matrix.json --smoke" in commands
+    assert "cargo test --locked --release -p mochi-integration -- --test-threads=1" in commands
+    assert "python scripts/devex_native.py standalone" in commands
+    assert "python scripts/devex_native.py install" in commands
+    assert commands.count("publication_smoke::tests::installed_package_publication_with_storage ") == 2
+    exact = [line for line in workflow.splitlines() if "--exact --ignored " in line]
+    assert len(exact) == 12
+    assert all("python scripts/devex_native.py test cargo test --locked --release" in line for line in exact)
+    assert 'changes="$(git status --porcelain=v1 --untracked-files=all)"' in workflow
     assert "installed_private_root_lifecycle_and_listener_isolation -- --exact --ignored --test-threads=1" in commands
     assert "installed_parent_attachment_private_contracts_and_payload_isolation -- --exact --ignored --test-threads=1" in commands
     assert "import sys; assert sys.version_info >= (3, 10)" in commands
@@ -72,11 +80,17 @@ def test_real_desktop_walkthrough_uses_extracted_native_runtime_and_retains_only
     assert extracted < walkthrough < private
     step = workflow[walkthrough:private]
     assert 'export MOCHI_PREVIEW_RUNTIME="$IROHA_DEVEX_BUNDLE_BIN"' in step
+    assert "unset MOCHI_PREVIEW_STARTUP_TIMEOUT_SECS" in step
+    assert "MOCHI_PREVIEW_STARTUP_TIMEOUT_SECS=" not in workflow
     assert "MOCHI_PREVIEW_OUT: ${{ github.workspace }}/target/devex-native/mochi-preview" in step
     assert "cargo test --locked --release -p mochi-ui --features gui --bin mochi gui::preview_tests::live_walkthrough_with_a_real_generation -- --exact --ignored --test-threads=1 --nocapture" in " ".join(step.split())
+    for case in ("live_mint_walkthrough", "design_previews"):
+        assert f"gui::preview_tests::{case}_with_a_real_generation -- --exact --ignored" in step
     assert "set -euo pipefail" in step
     upload = workflow.split("      - name: Retain public bundle inventory and host report", 1)[1]
     assert "target/devex-native/mochi-preview/live/*.ppm" in upload
+    assert "target/devex-native/mochi-preview/mint/*.ppm" in upload
+    assert "target/devex-native/mochi-preview/*.ppm" in upload
     assert "MOCHI_LIVE_DIAGNOSTICS" not in upload
     assert "RUNNER_TEMP" not in upload
 
@@ -160,7 +174,11 @@ def test_windows_resource_floor_and_runtime_selection(monkeypatch, tmp_path, wor
         ctypes.cast(pointer, ctypes.POINTER(ctypes.c_ulonglong))[0] = ram_gib * 1024**2
         return 1
 
-    kernel = SimpleNamespace(GetPhysicallyInstalledSystemMemory=installed_memory)
+    def native_machine(_, process, native):
+        ctypes.cast(native, ctypes.POINTER(ctypes.c_ushort))[0] = 0x8664
+        return 1
+
+    kernel = SimpleNamespace(GetPhysicallyInstalledSystemMemory=installed_memory, IsWow64Process2=native_machine)
     monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel), raising=False)
     script = compile(_preflight(workflow), str(workflow), "exec")
     if ram_gib is None or ram_gib < 13 or disk_gib < 50:
@@ -191,8 +209,12 @@ def test_macos_native_preflight_selects_the_only_packaged_app_runtime(
     monkeypatch.setenv("GITHUB_ENV", str(environment))
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
     monkeypatch.setattr(platform, "machine", lambda: machine)
-    monkeypatch.setattr(subprocess, "check_output", lambda args, **kwargs:
-        str(32 * 1024**3) if args[0] == "sysctl" else f"rustc 1.93.1\nhost: {target}\n")
+    def check_output(args, **kwargs):
+        if args[0] == "sysctl":
+            return str(32 * 1024**3) if args[-1] == "hw.memsize" else "0"
+        return f"rustc 1.93.1\nhost: {target}\n"
+
+    monkeypatch.setattr(subprocess, "check_output", check_output)
     monkeypatch.setattr(shutil, "disk_usage", lambda _: type("Disk", (), {"free": 100 * 1024**3})())
     exec(compile(_preflight(), str(WORKFLOW), "exec"), {})
     expected = (tmp_path / "target/devex-native" / ("mochi-macos-" + arch + "-release")
@@ -201,3 +223,25 @@ def test_macos_native_preflight_selects_the_only_packaged_app_runtime(
         "IROHA_DEVEX_BUNDLE_BIN=" + str(expected),
         "IROHA_TEST_RUNTIME_DIRECTORY=" + str(expected),
     ]
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Windows"])
+def test_translated_x86_runners_do_not_qualify(monkeypatch, tmp_path, system):
+    monkeypatch.chdir(tmp_path)
+    target = "x86_64-apple-darwin" if system == "Darwin" else "x86_64-pc-windows-msvc"
+    monkeypatch.setenv("EXPECTED_TARGET", target)
+    monkeypatch.setenv("BUNDLE_HOST", "macos-x86_64" if system == "Darwin" else "windows-x86_64")
+    monkeypatch.setattr(platform, "system", lambda: system)
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(subprocess, "check_output", lambda args, **kwargs:
+        "1" if args[0] == "sysctl" else f"host: {target}\n")
+
+    def translated(_, process, native):
+        ctypes.cast(process, ctypes.POINTER(ctypes.c_ushort))[0] = 0x8664
+        ctypes.cast(native, ctypes.POINTER(ctypes.c_ushort))[0] = 0xAA64
+        return 1
+
+    kernel = SimpleNamespace(IsWow64Process2=translated)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel), raising=False)
+    with pytest.raises(SystemExit, match="cannot qualify"):
+        exec(compile(_preflight(), str(WORKFLOW), "exec"), {})

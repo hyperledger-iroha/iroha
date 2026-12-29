@@ -13,10 +13,14 @@ use futures_util::{
     SinkExt as _, StreamExt as _,
     stream::{SplitSink, SplitStream},
 };
+use iroha_crypto::soranet::constant_rate::{
+    CONSTANT_RATE_CELL_BYTES, CONSTANT_RATE_MAX_PAYLOAD_BYTES,
+};
 use iroha_data_model::soranet::{
     Digest32,
     kaigi_route::{
-        KaigiHubCloseV1, KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteOpenV1,
+        KAIGI_ROUTE_RECORD_HEADER_BYTES_V1, KaigiHubCloseV1, KaigiHubOpenV1,
+        KaigiRouteCloseV1 as Close, KaigiRouteOpenV1, KaigiRoutePathV1,
         KaigiRouteRecordKindV1 as Kind, KaigiRouteRevocationV1,
     },
 };
@@ -32,6 +36,33 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest time without any message from the hub. It pings every 15 s, so a longer silence means
 /// that its machine or the network is gone. Nothing else would tell a member that only listens.
 const HUB_SILENCE: Duration = Duration::from_secs(45);
+
+/// The issuer pays for the admitted record. Core reserves whole cell payloads including the
+/// route header. Transport cover, repairs and any extra fragmentation use the circuit's own fixed
+/// schedule and never expand the ticket or create another slot.
+fn ticket_debit(path: KaigiRoutePathV1, bytes: usize) -> Option<u64> {
+    let debit = match path {
+        KaigiRoutePathV1::Stream(_) => bytes,
+        KaigiRoutePathV1::StrictExit(_) => bytes
+            .checked_add(KAIGI_ROUTE_RECORD_HEADER_BYTES_V1)?
+            .div_ceil(CONSTANT_RATE_MAX_PAYLOAD_BYTES)
+            .checked_mul(CONSTANT_RATE_CELL_BYTES)?,
+    };
+    u64::try_from(debit).ok()
+}
+
+#[test]
+fn strict_kaigi_reserves_whole_cells_per_record_and_fails_closed_on_overflow() {
+    let stream = KaigiRoutePathV1::Stream(4);
+    let strict = KaigiRoutePathV1::StrictExit(4);
+    let one = CONSTANT_RATE_MAX_PAYLOAD_BYTES - KAIGI_ROUTE_RECORD_HEADER_BYTES_V1;
+    assert_eq!(ticket_debit(stream, 1024), Some(1024));
+    assert_eq!(ticket_debit(strict, one), Some(1024));
+    assert_eq!(ticket_debit(strict, one + 1), Some(2048));
+    assert_eq!(ticket_debit(strict, 1024), Some(2048));
+    assert_eq!(ticket_debit(strict, usize::MAX), None);
+    assert_eq!(ticket_debit(strict, usize::MAX / 100 * 99), None);
+}
 
 type Consumption = Pin<Box<dyn Future<Output = Result<KaigiRouteOpenV1, End>> + Send>>;
 
@@ -225,12 +256,11 @@ where
 
     /// Charge one record that passes through, in either direction.
     fn charge(&mut self, body: &[u8]) -> Result<u64, End> {
-        let bytes = body.len() as u64;
-        self.remaining = self
-            .remaining
-            .checked_sub(bytes)
+        self.remaining = ticket_debit(self.route.binding.path, body.len())
+            .and_then(|debit| self.remaining.checked_sub(debit))
             .ok_or(End::new(Close::Budget, "byte_budget"))?;
-        Ok(bytes)
+        // Traffic counters describe the padded body, not the ticket's cell reservation.
+        Ok(body.len() as u64)
     }
 
     async fn on_member(&mut self, record: io::Result<Option<Record>>) -> Result<(), End> {
@@ -273,7 +303,9 @@ where
                 self.circuit.routes.metrics.kaigi().record_to_hub(charged?);
                 Ok(())
             }
-            Kind::Close | Kind::Accepted | Kind::HubNonce | Kind::HubOpen | Kind::HubClose => Err(End::PROTOCOL),
+            Kind::Close | Kind::Accepted | Kind::HubNonce | Kind::HubOpen | Kind::HubClose => {
+                Err(End::PROTOCOL)
+            }
         }
     }
 
@@ -320,14 +352,21 @@ where
             )),
             Kind::HubClose if self.live.is_some() => {
                 let proof = KaigiHubCloseV1::decode_wire(body).map_err(|_| End::HUB_PROTOCOL)?;
-                let opening = self.route.open.ticket.digest().map_err(|_| End::HUB_PROTOCOL)?;
+                let opening = self
+                    .route
+                    .open
+                    .ticket
+                    .digest()
+                    .map_err(|_| End::HUB_PROTOCOL)?;
                 // Check the signature and one-use ticket here. Only the holder additionally
                 // binds the challenge to the hello it answered. A relay never parses that frame.
-                let code = proof.verify(
-                    &self.route.open.grant.body.hub_public_key,
-                    &opening,
-                    &proof.challenge,
-                ).map_err(|_| End::HUB_PROTOCOL)?;
+                let code = proof
+                    .verify(
+                        &self.route.open.grant.body.hub_public_key,
+                        &opening,
+                        &proof.challenge,
+                    )
+                    .map_err(|_| End::HUB_PROTOCOL)?;
                 self.hub_close = Some(message.slice(1..));
                 Err(End::new(code, "hub_closed"))
             }
@@ -401,10 +440,7 @@ where
                 None => writer.close(code).await,
             }
         };
-        let (told, _) = tokio::join!(
-            timeout_at(deadline, member),
-            timeout_at(deadline, hub)
-        );
+        let (told, _) = tokio::join!(timeout_at(deadline, member), timeout_at(deadline, hub));
         matches!(told, Ok(Ok(())))
     }
 }

@@ -563,9 +563,15 @@ mod tests {
         stock.extend(spartan_kernel.iter().map(migrate));
         selections.extend(stock);
         selections.extend(spartan_kernel);
-        // Core emits this binding set by upgrading the installed Parliament + keys root.
-        // Composing the same owners in reverse order must yield the identical SDK pin.
-        selections.push(signing_keys);
+        // Core applies Time and Ironwood last. Select them first here, then
+        // require the same exact compact witnesses for all four combinations.
+        let reads = "iroha.dataspace.restricted_read_delegation.v1";
+        let referenda = "iroha.governance.referenda.keyless.v1";
+        let delegated = activate_for_testing(reads, &signing_keys);
+        let keyless = activate_for_testing(referenda, &signing_keys);
+        let both = activate_for_testing(reads, &keyless);
+        assert_eq!(both, activate_for_testing(referenda, &delegated));
+        selections.extend([signing_keys, delegated, keyless, both]);
         assert_eq!(
             SUPPORTED_LIFECYCLE_PAIRS,
             selections.iter().map(pair).collect::<Vec<_>>()
@@ -739,6 +745,41 @@ mod tests {
         crossed.selection.active.sort_unstable();
         assert!(lifecycle_binding_owners(&crossed.selection).is_some());
         assert!(crossed.selected_identity().is_err());
+    }
+
+    #[test]
+    fn lifecycle_activation_pins_delegation_and_keyless_referendum_owners() {
+        pyo3::Python::initialize();
+        let [combined, _] = merged_selections_for_testing();
+        let parliament =
+            activate_for_testing("iroha.governance.parliament.anonymous.v1", &combined);
+        let keys = activate_for_testing("iroha.account.signing_key.v1", &parliament);
+        let reads = activate_for_testing("iroha.dataspace.restricted_read_delegation.v1", &keys);
+        let both = activate_for_testing("iroha.governance.referenda.keyless.v1", &reads);
+        let owners = lifecycle_binding_owners(&both).unwrap();
+        let valid = witness_for_selection(both.clone());
+        assert_eq!(valid.selected_identity().unwrap(), both.id().unwrap());
+        // The alternative custody implementation uses the same wires and tables.
+        let other = activate_for_testing("iroha.governance.referenda.v1", &reads);
+        assert!(witness_for_selection(other).selected_identity().is_err());
+        for owner in [
+            owners.restricted_read.unwrap(),
+            owners.citizen_referenda.unwrap(),
+        ] {
+            let mut wrong = valid.clone();
+            let index = both
+                .bindings
+                .iter()
+                .position(|b| b.implementation == owner)
+                .unwrap();
+            wrong.selection.bindings[index].interface = owners.lifecycle;
+            assert_eq!(lifecycle_binding_owners(&wrong.selection), Some(owners));
+            assert!(wrong.selected_identity().is_err());
+            let mut partial = valid.clone();
+            partial.selection.bindings.remove(index);
+            assert!(lifecycle_binding_owners(&partial.selection).is_none());
+            assert!(partial.selected_identity().is_err());
+        }
     }
 
     #[test]

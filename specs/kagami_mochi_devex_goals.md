@@ -173,6 +173,11 @@ adoption, genesis availability, readiness submission, local Applied evidence and
 peer connectivity. Only a fresh authenticated Ready response establishes success.
 Launcher and daemon content checks overlap within each process. Both complete
 before admission, with independent native custody and launcher-first error reporting.
+The genesis generator, daemon preflight and each validator still build and check
+their own release catalog. Service and Stock projections reuse equal lists within
+one build. A private pool of at most six workers validates and hashes independent
+descriptors. Publication and error selection follow the original owner order,
+including when workers are unavailable and the same checks run serially.
 
 Foreground status and attachment control exchanges share their original caller deadline,
 with at most two seconds per observation including native connection admission and fragmented
