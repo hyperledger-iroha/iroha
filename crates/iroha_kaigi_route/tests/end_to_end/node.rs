@@ -2,7 +2,7 @@
 //!
 //! State tree, proofs and certificates are real. The validators' keys are those of the data model's
 //! fixture, and requests reach the node without a network.
-use crate::{ledger::Ledger, network::now_ms};
+use super::{ledger::Ledger, network::now_ms};
 use iroha::{
     client::{AccountClient, Client},
     config::Config,

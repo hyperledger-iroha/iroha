@@ -49,6 +49,7 @@ fn no_close_code_is_final_and_unusable_credentials_are() {
         Close::Unavailable,
     ] {
         assert!(RouteError::Closed(code).recoverable());
+        assert!(RouteError::HubClosed(code).recoverable());
     }
     assert!(RouteError::Hub.recoverable());
     assert!(RouteError::Timeout("waiting").recoverable());
@@ -123,7 +124,7 @@ async fn closed(route: &KaigiRoute) -> Close {
     loop {
         match soon(route.recv()).await {
             Ok(_) => {}
-            Err(RouteError::Closed(code)) => return code,
+            Err(RouteError::Closed(code) | RouteError::HubClosed(code)) => return code,
             Err(error) => panic!("expected a close code, not {error}"),
         }
     }
@@ -464,7 +465,7 @@ async fn a_revocation_passed_on_by_its_issuer_ends_the_named_session() {
     assert_eq!(closed(&leaves).await, Close::Revoked);
     assert!(matches!(
         leaves.send(Class::Media, None, vec![1]).await,
-        Err(RouteError::Closed(Close::Revoked))
+        Err(RouteError::HubClosed(Close::Revoked))
     ));
     loop {
         if event(&stays).await == RouteEvent::PeerLeft(leaves.label()) {
@@ -996,7 +997,7 @@ async fn a_revoked_member_returns_if_its_issuer_still_admits_it() {
             SessionEvent::Interrupted { error, .. } => {
                 assert!(matches!(
                     error,
-                    SessionError::Route(RouteError::Closed(Close::Revoked))
+                    SessionError::Route(RouteError::HubClosed(Close::Revoked))
                 ));
                 break;
             }
@@ -1089,7 +1090,7 @@ async fn a_closing_session_first_passes_on_a_revocation_that_waits_for_a_route()
 async fn evicted(member: &mut Member) -> Close {
     loop {
         match soon(member.link.next()).await {
-            Some((Kind::Close, body)) => return Close::from_u8(body[0]).expect("close code"),
+            Some((kind @ Kind::HubClose, body)) => return member.link.close_code(kind, &body),
             Some(_) => {}
             None => panic!("the hub closed without a reason"),
         }

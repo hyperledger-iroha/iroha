@@ -1457,7 +1457,7 @@ fn no_request_exists_before_the_offline_money_is_checked() {
         verify_target(
             local,
             &review.source,
-            &review.carried,
+            (&review.carried, &BTreeSet::new()),
             first,
             &review.source.committee,
         )
@@ -1497,7 +1497,7 @@ fn no_request_exists_while_open_money_is_not_accepted_exactly() {
         verify_target(
             &local,
             &review.source,
-            &review.carried,
+            (&review.carried, &BTreeSet::new()),
             first,
             &review.source.committee,
         )
@@ -1537,7 +1537,7 @@ fn a_state_that_changed_after_the_comparison_is_refused() {
         verify_target(
             &local,
             &review.source,
-            &review.carried,
+            (&review.carried, &BTreeSet::new()),
             first,
             &review.source.committee,
         )

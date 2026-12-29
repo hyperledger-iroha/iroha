@@ -1,0 +1,267 @@
+--- a/src/recursive/whole/measure.rs
++++ b/src/recursive/whole/measure.rs
+@@ -13,12 +13,15 @@
+ type RcFs = RecursiveChallenger<F, H, 2>;
+
+ struct Input {
++    messages: [X; 39],
++    weights: [X; 2],
+     public: [Target; P],
+     digest: [Target; 8],
+     rounds: [[X; D]; R],
+     wires: [X; W],
+ }
+ struct Capture {
++    messages: point::Messages,
+     public: Vec<F>,
+     tape: Tape,
+     target: E,
+@@ -26,13 +29,15 @@
+ impl Input {
+     fn allocate(b: &mut B) -> Self {
+         Self {
++            weights: from_fn(|_| b.add_virtual_extension_target()),
++            messages: from_fn(|_| b.add_virtual_extension_target()),
+             public: from_fn(|_| b.add_virtual_target()),
+             digest: from_fn(|_| b.add_virtual_target()),
+             rounds: from_fn(|_| from_fn(|_| b.add_virtual_extension_target())),
+             wires: from_fn(|_| b.add_virtual_extension_target()),
+         }
+     }
+-    fn assign(&self, pw: &mut PartialWitness<F>, c: &Capture) -> Result<()> {
++    fn assign(&self, pw: &mut PartialWitness<F>, c: &Capture, v: &point::Claim) -> Result<()> {
+         ensure!(c.public.len() == P);
+         for (&id, &x) in self
+             .public
+@@ -48,6 +53,8 @@
+             .flatten()
+             .zip(c.tape.rounds.iter().flatten())
+             .chain(self.wires.iter().zip(&c.tape.wires))
++            .chain(self.messages.iter().zip(&c.messages.0))
++            .chain(self.weights.iter().zip(&v.weights))
+         {
+             pw.set_extension_target(id, x)?;
+         }
+@@ -92,7 +99,7 @@
+     *guard = b.mul_extension(*guard, m);
+     x
+ }
+-fn slot(b: &mut B, g: &Plan) -> (Input, X) {
++fn slot(b: &mut B, g: &Plan) -> (Input, X, [X; R], [X; R], [X; W]) {
+     let entry = b.num_gates();
+     let vars = Input::allocate(b);
+     for &(j, id) in &g.aliases {
+@@ -103,7 +110,7 @@
+         b.range_check(x, 48);
+     }
+     let mut fs = RcFs::new(b);
+-    let domain = (*b"KP/ALL-GATES/MASKED/1").map(|v| b.constant(F::from_canonical_u8(v)));
++    let domain = (*b"KP/ALL-GATES/POINT/1").map(|v| b.constant(F::from_canonical_u8(v)));
+     fs.observe_elements(&domain);
+     fs.observe_elements(&vars.public);
+     fs.observe_elements(&vars.digest);
+@@ -175,15 +182,80 @@
+         b.num_gates() - gates,
+         b.num_gates() - entry
+     );
+-    (vars, result)
+-}
++    (vars, result, r, beta, gamma)
++}
++// Continuation from the weighted query. Both projection targets
++// are connected to the fixed routing calculation in two_slots.
++fn terminal(b: &mut B, vars: &Input, result: X) -> ([X; 20], X) {
++    let start = b.num_gates();
++    let mut fs = RcFs::new(b);
++    let domain = (*b"KP/TERMINAL/WEIGHTED/1").map(|v| b.constant(F::from_canonical_u8(v)));
++    fs.observe_elements(&domain);
++    fs.observe_elements(&vars.public);
++    fs.observe_elements(&vars.digest);
++    for row in &vars.rounds {
++        fs.observe_extension_elements(row);
++    }
++    fs.observe_extension_elements(&vars.wires);
++    fs.observe_extension_elements(&[result]);
++    let one = b.one_extension();
++    let mut guard = b.mul_extension(vars.weights[0], vars.weights[1]);
++    let mut point = [b.zero_extension(); 20];
++    let mut y = result;
++    for (i, chunk) in vars.messages.chunks_exact(2).enumerate() {
++        fs.observe_extension_elements(chunk);
++        let r = draw(b, &mut fs, &mut guard);
++        point[i] = r;
++        if i == 0 {
++            let inv = b.inverse(r.0[1]);
++            let unit = b.mul(inv, r.0[1]);
++            b.assert_one(unit);
++        }
++        let a = b.sub_extension(y, chunk[0]);
++        let v = b.sub_extension(a, chunk[0]);
++        let d = b.sub_extension(r, one);
++        let slope = b.mul_add_extension(d, chunk[1], v);
++        y = b.mul_add_extension(r, slope, chunk[0]);
++    }
++    let low = vars.messages[38];
++    fs.observe_extension_elements(&[low]);
++    point[19] = draw(b, &mut fs, &mut guard);
++    let inv = b.inverse_extension(guard);
++    let unit = b.mul_extension(inv, guard);
++    b.connect_extension(unit, one);
++    let a = b.mul_extension(vars.weights[0], low);
++    let v = b.sub_extension(y, a);
++    let inv = b.inverse_extension(vars.weights[1]);
++    let hi = b.mul_extension(v, inv);
++    let delta = b.sub_extension(hi, low);
++    let value = b.mul_add_extension(point[19], delta, low);
++    eprintln!(
++        "terminal_slot extra_gates={} projection_targets=2 authentication_pending=true",
++        b.num_gates() - start
++    );
++    (point, value)
++}
++#[path = "project.rs"]
++mod project;
++pub(super) use project::align;
++#[path = "stride.rs"]
++mod stride;
+ fn two_slots(g: &Plan, captures: [&Capture; 2]) -> Result<()> {
++    let program = project::check(g, captures)?;
+     let mut b = super::super::builder(2);
+     let mut pw = PartialWitness::new();
+     let mut expected = Vec::new();
+     for c in captures {
+-        let (vars, out) = slot(&mut b, g);
+-        vars.assign(&mut pw, c)?;
++        let (vars, out, r, beta, gamma) = slot(&mut b, g);
++        let q = g.query(&c.public, &c.tape)?;
++        ensure!(q.target == c.target);
++        let v = point::reduce(&c.public, &c.tape, &q, &c.messages)?;
++        let (point, value) = terminal(&mut b, &vars, out);
++        let projected = program.render(&mut b, &r, &beta, &gamma, &point);
++        for (x, w) in projected.into_iter().zip(vars.weights) {
++            b.connect_extension(x, w);
++        }
++        vars.assign(&mut pw, c, &v)?;
+         b.register_public_inputs(&vars.public);
+         b.register_public_inputs(&vars.digest);
+         for x in vars.rounds.iter().flatten().chain(&vars.wires) {
+@@ -196,6 +268,25 @@
+             expected.extend(x.0);
+         }
+         expected.extend(c.target.0);
++        for x in vars
++            .messages
++            .iter()
++            .chain(&vars.weights)
++            .chain(&point)
++            .chain([&value])
++        {
++            b.register_public_inputs(&x.0);
++        }
++        for x in c
++            .messages
++            .0
++            .iter()
++            .chain(&v.weights)
++            .chain(&v.point)
++            .chain([&v.value])
++        {
++            expected.extend(x.0);
++        }
+     }
+     let gates = b.num_gates();
+     eprintln!(
+@@ -227,6 +318,7 @@
+     tape: &Tape,
+     target: E,
+     parents: [Option<&super::super::Proof>; 2],
++    messages: &point::Messages,
+ ) -> Result<()> {
+     CAPTURES.with(|state| {
+         let mut state = state.borrow_mut();
+@@ -253,6 +345,7 @@
+                 public: p.to_vec(),
+                 tape: tape.clone(),
+                 target,
++                messages: messages.clone(),
+             });
+         }
+         Ok(())
+--- a/src/recursive/whole/point.rs
++++ b/src/recursive/whole/point.rs
+@@ -129,6 +129,8 @@
+     }
+     pub(super) fn digest(&self, salt: &[u8; 32]) -> [F; 8] {
+         let mut h = Sha384::new();
++        #[cfg(test)]
++        h.update(b"KP/TERMINAL/STRIDED/1");
+         h.update(b"KP/TERMINAL/ENCODED/1");
+         h.update(salt);
+         h.update((SIZE as u64).to_le_bytes());
+@@ -547,3 +549,9 @@
+         assert!(!full_rank(vec![]));
+     }
+ }
++
++#[cfg(test)]
++pub(super) fn source_map() -> Result<Vec<usize>> {
++    let labels = positions().map(|p| p.anchor.map_or(WORDS, |j| A + j));
++    Ok(scatter(&(0..WORDS).collect::<Vec<_>>(), &labels, WORDS)?.0)
++}
+--- a/src/recursive/whole.rs
++++ b/src/recursive/whole.rs
+@@ -183,6 +183,8 @@
+         ensure!(kinds.len() == K);
+         // Group equal selectors. Permutation changes only the public row order.
+         rows.sort_by_key(|row| row.k);
++        #[cfg(test)]
++        measure::align(&kinds, &mut rows, &mut private)?;
+         Ok(Self {
+             kinds,
+             rows,
+@@ -517,7 +519,12 @@
+             target: y - cell.residual(self, t) + dot(&gamma, &tape.wires) - known,
+         })
+     }
+-    pub(super) fn audit(&self, data: &Data, pw: &PartialWitness<F>) -> Result<Vec<F>> {
++    pub(super) fn audit(
++        &self,
++        data: &Data,
++        pw: &PartialWitness<F>,
++        #[cfg(test)] parents: [Option<&super::Proof>; 2],
++    ) -> Result<Vec<F>> {
+         let start = Instant::now();
+         ensure!(
+             data.prover_only.public_inputs == self.public
+@@ -542,6 +549,8 @@
+         let read = start.elapsed().as_micros();
+         q.check_private(&tape, &secret)?;
+         let (_messages, _claim) = point::audit(&public, &tape, &q, &secret)?;
++        #[cfg(test)]
++        measure::observe(self, &public, &tape, q.target, parents, &_messages)?;
+         #[cfg(test)]
+         {
+             // Exercise the full public adjoint on each genuine transition.
+@@ -666,3 +675,6 @@
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod measure;
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -298,7 +298,12 @@
+         pw.set_verifier_data_target(&t.key, &self.data.verifier_only)?;
+         pw.set_proof_with_pis_target(&t.own, previous.unwrap_or(&self.base))?;
+         pw.set_proof_with_pis_target(&t.peer, incoming.unwrap_or(&self.base))?;
+-        let public = self.whole.audit(&self.data, &pw)?;
++        let public = self.whole.audit(
++            &self.data,
++            &pw,
++            #[cfg(test)]
++            [previous, incoming],
++        )?;
+         let proof = self.data.prove(pw)?;
+         ensure!(
+             proof.public_inputs == public,

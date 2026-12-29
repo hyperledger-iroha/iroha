@@ -23,7 +23,7 @@ use iroha_crypto::{
 use iroha_data_model::soranet::{
     Digest32,
     kaigi_route::{
-        KaigiCircuitBindingV1, KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteGrantBodyV1,
+        KaigiCircuitBindingV1, KaigiRoutePathV1, KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteGrantBodyV1,
         KaigiRouteGrantV1, KaigiRouteOpenV1, KaigiRouteRecordKindV1 as Kind,
         KaigiRouteRevocationBodyV1, KaigiRouteRevocationV1, KaigiRouteTicketBodyV1,
         KaigiRouteTicketV1, route_public_key,
@@ -317,7 +317,7 @@ impl Member {
         Stream {
             binding: KaigiCircuitBindingV1 {
                 transcript_hash: self.transcript_hash,
-                stream_id: u64::from(VarInt::from(stream.id)),
+                path: KaigiRoutePathV1::Stream(u64::from(VarInt::from(stream.id))),
             },
             send: stream.send,
             receive: stream.receive,

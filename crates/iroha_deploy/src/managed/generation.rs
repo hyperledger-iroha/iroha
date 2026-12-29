@@ -39,6 +39,7 @@ fn fresh_stage(directory: &PrivateDirectory) -> Result<PrivateDirectory> {
     Ok(directory.create_child(STAGING)?)
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(super) fn prepare(
     directory: &PrivateDirectory,
     request: &LocalnetRequest,
@@ -47,37 +48,25 @@ pub(super) fn prepare(
     daemon: BinaryPin,
     ports: &LocalnetPorts,
 ) -> Result<RetainedLocalnet> {
-    prepare_selected(directory, request, root_kind, launcher, daemon, ports, None)
-}
-
-pub(super) fn prepare_with_amx(
-    directory: &PrivateDirectory,
-    request: &LocalnetRequest,
-    root_kind: RootKind,
-    launcher: BinaryPin,
-    daemon: BinaryPin,
-    ports: &LocalnetPorts,
-    sources: &crate::bootstrap::ParentBootstrapSources,
-) -> Result<RetainedLocalnet> {
     prepare_selected(
         directory,
         request,
         root_kind,
-        launcher,
-        daemon,
+        (launcher, daemon),
         ports,
-        Some(sources),
+        None,
+        &mut |_| {},
     )
 }
 
-fn prepare_selected(
+pub(super) fn prepare_selected(
     directory: &PrivateDirectory,
     request: &LocalnetRequest,
     root_kind: RootKind,
-    launcher: BinaryPin,
-    daemon: BinaryPin,
+    (launcher, daemon): (BinaryPin, BinaryPin),
     ports: &LocalnetPorts,
     amx: Option<&crate::bootstrap::ParentBootstrapSources>,
+    mark: &mut dyn FnMut(&'static str),
 ) -> Result<RetainedLocalnet> {
     if matches!(root_kind, RootKind::Private { .. })
         && request.service_profile != crate::localnet::LocalnetServiceProfile::Standard
@@ -90,12 +79,13 @@ fn prepare_selected(
     let stage = fresh_stage(directory)?;
     let prepared = match &root_kind {
         // Developer networks come from the developer generator; storage is its opt-in layer.
-        RootKind::Global => crate::localnet::prepare_localnet_at(
+        RootKind::Global => crate::localnet::prepare_localnet_with_timing(
             &request.name,
             stage.path(),
             ports,
             request.service_profile,
             Some(&published_path),
+            mark,
         )?,
         RootKind::Private { spec } => match amx {
             Some(sources) => crate::sora_network::prepare_private_root_with_amx_at(
@@ -115,6 +105,7 @@ fn prepare_selected(
             )?,
         },
     };
+    mark("localnet_prepared");
     let retained = RetainedLocalnet {
         root_kind,
         prepared,
@@ -127,6 +118,7 @@ fn prepare_selected(
     crate::custody::sync_private_tree(stage.path()).map_err(|_| {
         Error::Invalid("cannot durably stage the complete managed generation".into())
     })?;
+    mark("generation_synced");
     match stage.rename_to_sibling(DIRECTORY, PublishMode::CreateNew) {
         Ok(published) => {
             published.revalidate()?;

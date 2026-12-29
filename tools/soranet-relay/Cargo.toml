@@ -12,7 +12,7 @@ publish = false
 [features]
 default = ["runtime"]
 dev-tools = []
-# Lets the tests of other crates run a relay on 127.0.0.1. No binary uses it.
+# Lets other crates and the isolated qualification harness run on 127.0.0.1.
 loopback-testing = ["runtime", "sorafs_orchestrator/loopback-testing"]
 runtime = ["dep:sorafs_orchestrator"]
 
@@ -20,6 +20,11 @@ runtime = ["dep:sorafs_orchestrator"]
 name = "soranet-relay"
 path = "src/main.rs"
 required-features = ["runtime"]
+
+[[bin]]
+name = "soranet-relay-loopback"
+path = "src/bin/soranet-relay-loopback.rs"
+required-features = ["loopback-testing", "dev-tools"]
 
 [[bin]]
 name = "directory"

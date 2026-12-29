@@ -102,9 +102,12 @@ impl RelayRuntime {
                         let resources = exit_resources.clone();
                         lanes.open(key, class, move |io| async move {
                             let (mut recv, mut send) = tokio::io::split(io);
-                            // A lane has no QUIC stream to bind a Kaigi credential to.
+                            // The authenticated Exit channel has a distinct proof domain. The
+                            // general Application channel must never authorize a Kaigi ticket.
+                            let path = (key.0 == MuxChannel::Exit)
+                                .then_some(KaigiRoutePathV1::StrictExit(key.1));
                             Self::process_exit_stream(
-                                &resources, &mut send, &mut recv, remote, None,
+                                &resources, &mut send, &mut recv, remote, path,
                             )
                             .await
                             .map_err(|error| {

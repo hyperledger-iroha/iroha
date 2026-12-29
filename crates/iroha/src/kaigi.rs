@@ -26,9 +26,10 @@
 //! or a changed media key starts a new roster epoch, and an old channel answers
 //! [`KaigiMediaError::Rekey`]. Drop all channels when trusted state is no longer available.
 //!
-//! The media key signs a one-use Ed25519 key, which signs an ephemeral X25519 key. This gives
-//! classical confidentiality, also with a post-quantum media key. Media and session secrets stay
-//! off the ledger. The ledger shows which accounts are in a call, in either privacy mode.
+//! Both endpoints sign their ephemeral X25519 and ML-KEM-768 contributions with their
+//! media key and a one-use Ed25519 key. This hybrid agreement protects recorded traffic.
+//! Authentication still depends on the selected media keys and Ed25519 group signatures.
+//! Media and session secrets stay off the ledger. Validators see the members in both modes.
 
 pub mod certified;
 pub mod group;
@@ -43,8 +44,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use iroha_crypto::{
     Algorithm, KeyPair, PublicKey, Signature,
+    hybrid::{self, HybridKemCiphertext, HybridKeyPair, HybridPublicKey, HybridSuite},
     native_commitment::{NativeCommitmentDomainV1, NativeCommitmentFrameV1},
-    streaming::{SessionCadence, StreamingSession},
+    streaming::SessionCadence,
 };
 use iroha_data_model::{
     NetworkId,
@@ -58,9 +60,9 @@ use iroha_data_model::{
 };
 use norito::{
     derive::{Decode, Encode},
-    streaming::{CapabilityRole, EncryptionSuite, KeyUpdate, crypto},
+    streaming::{CapabilityRole, EncryptionSuite, crypto},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum plaintext in one encrypted media frame. Fragment larger inputs first.
 pub const KAIGI_MEDIA_MAX_BYTES: usize = 48 * 1024;
@@ -459,11 +461,25 @@ impl MediaBinding {
     }
 }
 
+const MEDIA_KEM: HybridSuite = HybridSuite::X25519MlKem768ChaCha20Poly1305;
+
+/// The publisher offers a fresh hybrid public key. The viewer encapsulates to it exactly
+/// once per answer. There is no suite negotiation or classical-only key material.
 #[derive(Encode, Decode, norito::NoritoSchema)]
-#[norito_schema(name = "iroha::kaigi::SignedUpdateV1")]
+#[norito_schema(name = "iroha::kaigi::HybridUpdateV1")]
+struct HybridUpdate {
+    offer_id: Digest,
+    answer: bool,
+    x25519: Digest,
+    ml_kem: Vec<u8>,
+}
+
+#[derive(Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha::kaigi::SignedHybridUpdateV1")]
 struct SignedUpdate {
-    update: KeyUpdate,
+    update: HybridUpdate,
     signing_key: PublicKey,
+    proof: Signature,
     seal: Seal,
 }
 
@@ -484,64 +500,51 @@ impl SignedUpdate {
             .map_err(|_| KaigiMediaError::Frame)
     }
 
-    fn certificate(key: &PublicKey, update: &KeyUpdate) -> Result<Digest> {
-        commit(b"media-key-update", &[&encode(key)?, &encode(update)?])
+    fn certificate(key: &PublicKey, update: &HybridUpdate) -> Result<Digest> {
+        commit(
+            b"x25519-mlkem768-update",
+            &[&encode(key)?, &encode(update)?],
+        )
     }
 
-    /// Also returns the one-use key that the media key signed.
-    fn issue(
-        stream: &mut StreamingSession,
-        signer: &KaigiMediaIdentity,
-        id: Digest,
-        counter: u64,
-    ) -> Result<(Self, KeyPair)> {
+    /// The certified media key and the one-use key both sign the full contribution.
+    fn issue(signer: &KaigiMediaIdentity, update: HybridUpdate) -> Result<(Self, KeyPair)> {
         let ephemeral = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
             .map_err(|_| KaigiMediaError::Authentication)?;
-        let update = stream
-            .build_key_update(
-                id,
-                &EncryptionSuite::X25519ChaCha20Poly1305(id),
-                1,
-                counter,
-                ephemeral.private_key(),
-            )
-            .map_err(|_| KaigiMediaError::Authentication)?;
         let signing_key = ephemeral.public_key().clone();
-        let update = Self {
-            seal: signer.seal(&Self::certificate(&signing_key, &update)?)?,
-            update,
-            signing_key,
-        };
-        Ok((update, ephemeral))
+        let digest = Self::certificate(&signing_key, &update)?;
+        let proof = Signature::try_new(ephemeral.private_key(), &digest)
+            .map_err(|_| KaigiMediaError::Authentication)?;
+        let seal = signer.seal(&digest)?;
+        Ok((
+            Self {
+                update,
+                signing_key,
+                proof,
+                seal,
+            },
+            ephemeral,
+        ))
     }
 
-    fn verify(
-        &self,
-        stream: &mut StreamingSession,
-        signer: &KaigiMediaKeyIdV1,
-        id: Digest,
-        counter: u64,
-    ) -> Result<()> {
-        if self.update.protocol_version != 1
-            || self.update.key_counter != counter
-            || self.update.session_id != id
-            || self.update.pub_ephemeral.len() != 32
-            || self.update.suite != EncryptionSuite::X25519ChaCha20Poly1305(id)
+    fn verify(&self, signer: &KaigiMediaKeyIdV1, id: Digest, answer: bool) -> Result<()> {
+        if self.update.offer_id != id
+            || self.update.answer != answer
+            || self.signing_key.algorithm() != Algorithm::Ed25519
         {
             return Err(KaigiMediaError::Authentication);
         }
-        self.seal
-            .verify(signer, &Self::certificate(&self.signing_key, &self.update)?)?;
-        stream
-            .process_remote_key_update(&self.update, &self.signing_key)
-            .map_err(|_| KaigiMediaError::Authentication)?;
-        Ok(())
+        let digest = Self::certificate(&self.signing_key, &self.update)?;
+        self.seal.verify(signer, &digest)?;
+        self.proof
+            .verify(&self.signing_key, &digest)
+            .map_err(|_| KaigiMediaError::Authentication)
     }
 }
 
-/// A single-use publisher handshake. Dropping it discards the ephemeral key.
+/// A single-use publisher handshake. Dropping it discards both ephemeral secrets.
 pub struct KaigiMediaOffer {
-    stream: StreamingSession,
+    recipient: HybridKeyPair,
     binding: MediaBinding,
     ledger_ms: u64,
     id: Digest,
@@ -569,18 +572,24 @@ impl KaigiMediaOffer {
     ) -> Result<(Self, Vec<u8>)> {
         view.local(publisher)?;
         let pair = view.pair(&publisher.owner, viewer)?;
-        let mut stream = StreamingSession::new(CapabilityRole::Publisher);
-        // Only the mechanism matters for generation. Use the resulting fresh
-        // offer ID as the wire fingerprint to avoid a stable peer-pair tag.
-        let public = stream
-            .local_ephemeral_public(&EncryptionSuite::X25519ChaCha20Poly1305([0; 32]))
+        let recipient = HybridKeyPair::try_generate(&mut rand::rngs::SysRng)
             .map_err(|_| KaigiMediaError::Authentication)?;
-        let id = commit(b"offer", &[&pair, &public])?;
-        let (offer, signer) = SignedUpdate::issue(&mut stream, publisher, id, 1)?;
+        let x25519 = recipient.public().x25519_bytes();
+        let ml_kem = recipient.public().kyber_bytes().to_vec();
+        let id = commit(b"hybrid-offer", &[&pair, &x25519, &ml_kem])?;
+        let (offer, signer) = SignedUpdate::issue(
+            publisher,
+            HybridUpdate {
+                offer_id: id,
+                answer: false,
+                x25519,
+                ml_kem,
+            },
+        )?;
         let wire = encode(&offer)?;
         Ok((
             Self {
-                stream,
+                recipient,
                 binding: MediaBinding::new(view),
                 ledger_ms: view.ledger_ms,
                 id,
@@ -605,17 +614,22 @@ impl KaigiMediaOffer {
     ///
     /// # Errors
     /// Rejects stale membership, altered answers and answers for another offer.
-    pub fn finish(mut self, view: KaigiMediaView<'_>, answer: &[u8]) -> Result<KaigiMediaSession> {
+    pub fn finish(self, view: KaigiMediaView<'_>, answer: &[u8]) -> Result<KaigiMediaSession> {
         self.binding.check(view)?;
         if view.ledger_ms < self.ledger_ms {
             return Err(KaigiMediaError::Rekey);
         }
         let answer = SignedUpdate::decode(answer)?;
-        answer.verify(&mut self.stream, &self.ends.peer_key, self.id, 2)?;
+        answer.verify(&self.ends.peer_key, self.id, true)?;
+        let ciphertext =
+            HybridKemCiphertext::from_parts(answer.update.x25519, &answer.update.ml_kem)
+                .map_err(|_| KaigiMediaError::Authentication)?;
+        let secret = hybrid::decapsulate(MEDIA_KEM, &ciphertext, self.recipient.secret())
+            .map_err(|_| KaigiMediaError::Authentication)?;
         KaigiMediaSession::establish(
-            &self.stream,
+            &secret,
             view,
-            &answer.update,
+            &answer,
             self.ends,
             Certifier::Own(self.signer),
         )
@@ -679,44 +693,66 @@ impl KaigiMediaSession {
         view.local(viewer)?;
         let pair = view.pair(publisher, &viewer.owner)?;
         let offer = SignedUpdate::decode(wire)?;
-        let id = commit(b"offer", &[&pair, &offer.update.pub_ephemeral])?;
-        let mut stream = StreamingSession::new(CapabilityRole::Viewer);
-        stream
-            .local_ephemeral_public(&EncryptionSuite::X25519ChaCha20Poly1305(id))
-            .map_err(|_| KaigiMediaError::Authentication)?;
+        let id = commit(
+            b"hybrid-offer",
+            &[&pair, &offer.update.x25519, &offer.update.ml_kem],
+        )?;
         let ends = Ends {
             local: viewer.owner.clone(),
             peer: publisher.clone(),
             peer_key: view.place(publisher)?.key,
         };
-        offer.verify(&mut stream, &ends.peer_key, id, 1)?;
-        let (answer, _) = SignedUpdate::issue(&mut stream, viewer, id, 2)?;
+        offer.verify(&ends.peer_key, id, false)?;
+        let public = HybridPublicKey::from_bytes(offer.update.x25519, &offer.update.ml_kem)
+            .map_err(|_| KaigiMediaError::Authentication)?;
+        let (ciphertext, secret) = hybrid::encapsulate(MEDIA_KEM, &public, &mut rand::rngs::SysRng)
+            .map_err(|_| KaigiMediaError::Authentication)?;
+        let (answer, _) = SignedUpdate::issue(
+            viewer,
+            HybridUpdate {
+                offer_id: id,
+                answer: true,
+                x25519: *ciphertext.ephemeral_public(),
+                ml_kem: ciphertext.kyber_ciphertext().to_vec(),
+            },
+        )?;
         let wire = encode(&answer)?;
         let certifier = Certifier::Peer(offer.signing_key);
-        let session = Self::establish(&stream, view, &answer.update, ends, certifier)?;
+        let session = Self::establish(&secret, view, &answer, ends, certifier)?;
         Ok((session, wire))
     }
 
     fn establish(
-        stream: &StreamingSession,
+        secret: &hybrid::DerivedSecret,
         view: KaigiMediaView<'_>,
-        answer: &KeyUpdate,
+        answer: &SignedUpdate,
         ends: Ends,
         certifier: Certifier,
     ) -> Result<Self> {
-        let keys = stream
-            .transport_keys()
-            .ok_or(KaigiMediaError::Authentication)?;
-        let channel = commit(b"channel", &[&answer.session_id, &answer.pub_ephemeral])?;
+        // The hybrid KDF binds the two public contributions. The signed answer also
+        // binds the offer ID (including the certified pair) into every frame's AAD.
+        let channel = SignedUpdate::certificate(&answer.signing_key, &answer.update)?;
+        let role = match &certifier {
+            Certifier::Own(_) => CapabilityRole::Publisher,
+            Certifier::Peer(_) => CapabilityRole::Viewer,
+        };
+        let shared = Zeroizing::new(secret.encryption_key());
+        let mut keys = crypto::derive_transport_keys_for_role(&shared[..], role)
+            .map_err(|_| KaigiMediaError::Authentication)?;
+        let directional = Zeroizing::new([keys.send, keys.recv]);
+        keys.send.zeroize();
+        keys.recv.zeroize();
         Ok(Self {
             local: ends.local,
             peer: ends.peer,
             certifier,
+            // Only the chunk cipher and nonce size are selected here. Key agreement
+            // is complete and the peer cannot select a suite on the wire.
             epoch: MediaEpoch::new(
                 view,
                 channel,
-                answer.suite,
-                Zeroizing::new([keys.send, keys.recv]),
+                EncryptionSuite::X25519ChaCha20Poly1305(channel),
+                directional,
             ),
         })
     }

@@ -29,6 +29,11 @@ const FAREWELL_DEADLINE: Duration = Duration::from_secs(3);
 const FLUSH_DEADLINE: Duration = Duration::from_secs(5);
 
 impl RelayRuntime {
+    fn bind_quic(&self, address: SocketAddr) -> Result<Endpoint, RelayError> {
+        crate::udp_socket::listen(self.server_config.clone(), address)
+            .map_err(|error| RelayError::Quic(error.to_string()))
+    }
+
     /// Start the relay control/data planes until shutdown is requested.
     ///
     /// # Errors
@@ -41,8 +46,7 @@ impl RelayRuntime {
         let listen_addr = self.config.listen_addr()?;
         let admin = self.bind_admin().await?;
         let reads = private_read::start(&self.config, Arc::clone(self.metrics.private_read()))?;
-        let endpoint = crate::udp_socket::listen(self.server_config.clone(), listen_addr)
-            .map_err(|error| RelayError::Quic(error.to_string()))?;
+        let endpoint = self.bind_quic(listen_addr)?;
         let listen = endpoint
             .local_addr()
             .map_err(|error| RelayError::Quic(error.to_string()))?;
@@ -53,6 +57,47 @@ impl RelayRuntime {
         );
         self.serve_with_reads(endpoint, admin, reads, shutdown_signal())
             .await
+    }
+
+    /// Exercise the production QUIC listener on an ephemeral IPv4 loopback socket.
+    ///
+    /// Only the isolated Kaigi qualification worker uses this entry point. It has no
+    /// admin, VPN or private-read listener, and every hub must be on loopback too.
+    ///
+    /// # Errors
+    /// Refuses a non-local configuration, an invalid identity, or a failed listener.
+    #[cfg(any(test, all(feature = "loopback-testing", feature = "dev-tools")))]
+    pub async fn run_kaigi_loopback(
+        config: RelayConfig,
+        ready: impl FnOnce(SocketAddr) -> io::Result<()>,
+    ) -> Result<(), RelayError> {
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let hubs = config.exit_routing.kaigi_stream.as_ref().map(|route| &route.hubs);
+        if config.listen_addr()? != address
+            || config.mode != RelayMode::Exit
+            || config.admin_listen.is_some()
+            || config.vpn.is_some()
+            || config.private_read.is_some()
+            || !hubs.is_some_and(|hubs| {
+                !hubs.is_empty() && hubs.iter().all(|hub| {
+                    hub.trust_anchor_path.is_some() && local_kaigi_hub(&hub.ws_url)
+                })
+            })
+        {
+            return Err(ConfigError::Routing(
+                "Kaigi qualification needs 127.0.0.1:0 and only local, pinned Kaigi hubs".into(),
+            ).into());
+        }
+        let relay = Self::new(config)?;
+        let endpoint = relay.bind_quic(address)?;
+        // Register SIGTERM before announcing readiness, even for an immediate stop.
+        let stop = shutdown_signal();
+        tokio::pin!(stop);
+        if let std::task::Poll::Ready(result) = futures_util::poll!(&mut stop) {
+            return result.map_err(RelayError::Io);
+        }
+        ready(endpoint.local_addr()?)?;
+        relay.serve(endpoint, None, stop).await
     }
 
     /// Serve circuits next to the private-read service. If one of them ends, so does the other.
@@ -252,6 +297,16 @@ impl RelayRuntime {
             }
         }
     }
+}
+
+#[cfg(any(test, all(feature = "loopback-testing", feature = "dev-tools")))]
+fn local_kaigi_hub(url: &str) -> bool {
+    use tokio_tungstenite::tungstenite::http::Uri;
+    url.parse::<Uri>().is_ok_and(|uri| {
+        uri.scheme_str() == Some("wss")
+            && uri.host() == Some("127.0.0.1")
+            && uri.port_u16().is_some_and(|port| port != 0)
+    })
 }
 
 /// Wait for the operator, or for the supervisor of the process, to stop the relay.

@@ -1,5 +1,5 @@
 //! The committed rows of one call, and what its host and members bring to it.
-use crate::network::{Network, now_ms};
+use super::network::{Fixture, now_ms};
 use iroha::kaigi::{
     KaigiMediaIdentity,
     route::{KaigiRouteIssuer, KaigiRouteLimits},
@@ -117,7 +117,7 @@ impl Ledger {
 }
 
 /// The host's issuer under a fresh grant of the hub, and the issuer's private key.
-pub(crate) fn issuer(network: &Network) -> (KaigiRouteIssuer, Vec<u8>) {
+pub(crate) fn issuer(network: &Fixture) -> (KaigiRouteIssuer, Vec<u8>) {
     let key = random_key();
     let limits = KaigiRouteLimits::default();
     let grant = network
@@ -137,7 +137,7 @@ pub(crate) fn issuer(network: &Network) -> (KaigiRouteIssuer, Vec<u8>) {
     (issuer, secret)
 }
 
-pub(crate) fn session_config(network: &Network, relays: &[RelayTarget]) -> SessionConfig {
+pub(crate) fn session_config(network: &Fixture, relays: &[RelayTarget]) -> SessionConfig {
     SessionConfig {
         hub_public_key: *network.identity.public_key(),
         relays: relays.to_vec(),

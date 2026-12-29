@@ -19,7 +19,8 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Phase {
-    Initialization,
+    // Zero means the proof worker has not entered its first phase.
+    Initialization = 1,
     Genesis,
     Submission,
     Peer0,
@@ -55,15 +56,19 @@ impl Progress {
 
     fn phase(&self) -> Phase {
         match self.0.load(Ordering::Acquire) {
-            1 => Phase::Genesis,
-            2 => Phase::Submission,
-            3 => Phase::Peer0,
-            4 => Phase::Peer1,
-            5 => Phase::Peer2,
-            6 => Phase::Peer3,
-            7 => Phase::Mesh,
+            2 => Phase::Genesis,
+            3 => Phase::Submission,
+            4 => Phase::Peer0,
+            5 => Phase::Peer1,
+            6 => Phase::Peer2,
+            7 => Phase::Peer3,
+            8 => Phase::Mesh,
             _ => Phase::Initialization,
         }
+    }
+
+    pub(super) fn observed_deadline(&self) -> Option<Failure> {
+        (self.0.load(Ordering::Acquire) != 0).then(|| self.deadline())
     }
 
     pub(super) fn deadline(&self) -> Failure {
@@ -415,8 +420,10 @@ fn wait_status(backend: &mut impl Backend, budget: &Budget<'_>, mesh: bool) -> R
 }
 
 fn run<B: Backend>(backend: &mut B, budget: &Budget<'_>) -> Result<B::Hash, Failure> {
+    super::startup_mark(budget.started, "readiness_clients");
     budget.progress.enter(Phase::Genesis);
     wait_status(backend, budget, false)?;
+    super::startup_mark(budget.started, "genesis_on_all_peers");
     // Admission can retain this exact transaction while authenticated links establish. Only
     // final evidence below grants Ready; a paid transaction can apply while startup still fails.
     budget.progress.enter(Phase::Submission);
@@ -424,6 +431,7 @@ fn run<B: Backend>(backend: &mut B, budget: &Budget<'_>) -> Result<B::Hash, Fail
     let hash = backend
         .submit_and_confirm(remaining)
         .map_err(|()| budget.unconfirmed())?;
+    super::startup_mark(budget.started, "readiness_submitted_and_confirmed");
     confirm_all(backend, budget, hash)?;
     Ok(hash)
 }
@@ -459,7 +467,9 @@ fn confirm_all<B: Backend>(
         }
     }
     budget.progress.enter(Phase::Mesh);
+    super::startup_mark(budget.started, "readiness_applied_on_all_peers");
     wait_status(backend, budget, true)?;
+    super::startup_mark(budget.started, "peer_mesh");
     budget.remaining()?;
     Ok(())
 }
@@ -467,6 +477,42 @@ fn confirm_all<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_deadline_retains_the_last_active_readiness_phase_only() {
+        use super::super::progress::{
+            Failure as OwnerFailure, Phase as OwnerPhase, Progress as Owner,
+        };
+        let progress = Owner::default();
+        progress.enter(OwnerPhase::InitialReadiness);
+        assert!(progress.readiness.observed_deadline().is_none());
+        for phase in [
+            Phase::Initialization,
+            Phase::Genesis,
+            Phase::Submission,
+            Phase::Peer0,
+            Phase::Peer1,
+            Phase::Peer2,
+            Phase::Peer3,
+            Phase::Mesh,
+        ] {
+            progress.readiness.enter(phase);
+            let failure = OwnerFailure::Readiness(Failure {
+                phase,
+                cause: Cause::Deadline,
+            });
+            assert_eq!(progress.deadline(), failure);
+            assert!(failure.message().contains(phase.description()));
+        }
+        progress.enter(OwnerPhase::Bootstrap);
+        assert!(matches!(
+            progress.deadline(),
+            OwnerFailure::Activation {
+                phase: OwnerPhase::Bootstrap,
+                ..
+            }
+        ));
+    }
 
     struct FakeClock {
         started: Instant,

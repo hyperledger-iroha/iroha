@@ -5,7 +5,7 @@ use iroha_fs::{PrivateDirectory, PublishMode};
 pub(super) use iroha_managed_ipc::random_token;
 use std::{
     fs::{self, File},
-    io::{Read as _, Seek as _, SeekFrom},
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
     net::{Ipv4Addr, TcpListener},
     path::Path,
     process::{Command, Stdio},
@@ -405,8 +405,19 @@ impl ManagedStore {
         }
         let started = Instant::now();
         let startup_deadline_ns = runtime::startup_deadline(started, request.startup_timeout)?;
+        // Buffer only closed phase labels. Do not create a log or change an existing
+        // supervisor's log before this invocation owns a new worker session.
+        let mut timeline = Vec::new();
+        let mut mark = |phase: &'static str| {
+            let _ = writeln!(
+                timeline,
+                "managed_startup component=foreground phase={phase} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+        };
         let programs = request.admit_programs()?;
         let (launcher, daemon) = programs.pins()?;
+        mark("programs_admitted");
         let directory = self.networks.ensure_child(&request.name)?;
         #[cfg(test)]
         selected_generation_tests::before_operation();
@@ -482,13 +493,16 @@ impl ManagedStore {
                 ));
             }
             let ports = LocalnetPorts::reserve()?;
-            let retained = if let Some(sources) = amx_sources.as_ref() {
-                generation::prepare_with_amx(
-                    &directory, request, root_kind, launcher, daemon, &ports, sources,
-                )?
-            } else {
-                generation::prepare(&directory, request, root_kind, launcher, daemon, &ports)?
-            };
+            mark("ports_reserved");
+            let retained = generation::prepare_selected(
+                &directory,
+                request,
+                root_kind,
+                (launcher, daemon),
+                &ports,
+                amx_sources.as_ref(),
+                &mut mark,
+            )?;
             reservations = Some(ports);
             retained
         };
@@ -503,6 +517,7 @@ impl ManagedStore {
         #[cfg(test)]
         selected_generation_tests::before_startup(&retained.prepared)?;
         retain_context(&retained.prepared)?;
+        mark("generation_validated");
         if reservations.is_some() && matches!(retained.root_kind, RootKind::Global) {
             let refusal = runtime::startup_remaining_until(
                 started,
@@ -533,6 +548,7 @@ impl ManagedStore {
                 discard_generation(&directory)?;
                 return Err(failure);
             }
+            mark("daemon_preflight");
         }
         runtime::startup_remaining_until(started, request.startup_timeout, startup_deadline_ns)?;
         if let Ok(status) = startup_exchange(
@@ -582,7 +598,9 @@ impl ManagedStore {
                 reservations = Some(LocalnetPorts::reserve_prepared(&retained.prepared)?);
             }
             let listener_handoff = listeners::FrontendListeners::bind(&directory)?;
-            let output = directory.open_append("supervisor.log")?;
+            let mut output = directory.open_append("supervisor.log")?;
+            mark("supervisor_open");
+            let _ = output.write_all(&timeline);
             let errors = output.try_clone()?;
             let mut command = Command::new(programs.worker_launcher(&retained.launcher)?);
             command
