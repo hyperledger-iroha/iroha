@@ -2208,6 +2208,8 @@ def test_construction_guard_requires_each_exact_paired_cfg(
     (CONSTRUCTION_HYDRATION_PATH, '.try_read()\n            .is_some_and(|ready|',
      '.read()\n            .is_some_and(|ready|'),
     (CONSTRUCTION_HYDRATION_PATH, 'authenticate_native_da_body(block.as_ref(), height_u64, *expected_hash)?;', ''),
+    (CONSTRUCTION_HYDRATION_PATH, 'self.kura.taira_heights_without_da()', 'Some(u64::MAX)'),
+    (CONSTRUCTION_HYDRATION_PATH, 'if actual != *expected {', 'if false {'),
     (CONSTRUCTION_HYDRATION_PATH, 'if header.da_commitments_hash()',
      'if foreign.header().da_commitments_hash()'),
     (CONSTRUCTION_HYDRATION_PATH, '|| header.da_pin_intents_hash()',
@@ -4273,6 +4275,8 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     for path in (
         SUMERAGI_ROOT, guard.EPOCH_BEACON_PATH, guard.BEACON_PRODUCER_PATH,
         guard.BEACON_READINESS_PATH, LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH,
+        guard.TAIRA_SCCP_SOURCE,
+        "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
     ):
         assert path in modules
     for path in (
@@ -4292,6 +4296,8 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH, guard.BEACON_PRODUCER_PATH,
     guard.BEACON_READINESS_PATH, guard.EPOCH_BEACON_PATH, SUMERAGI_ROOT,
     "crates/iroha_core/src/sumeragi/epoch_beacon/control.rs",
+    guard.TAIRA_SCCP_SOURCE,
+    "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
 ))
 def test_sumeragi_driver_rejects_a_parliament_read_in_any_production_module(path: str) -> None:
     """A governance accessor, field or type in live driver code is refused wherever it is."""
@@ -4361,11 +4367,22 @@ def test_sumeragi_driver_scan_refuses_unresolved_modules_and_textual_includes() 
         guard.require_sumeragi_parliament_isolation(sources)
 
     sources = guard.sumeragi_sources()
+    del sources[guard.TAIRA_SCCP_SOURCE]
+    with pytest.raises(RuntimeError, match="cannot resolve production module"):
+        guard.sumeragi_production_modules(sources)
+
+    sources = guard.sumeragi_sources()
     hidden = "crates/iroha_core/src/sumeragi/hidden/owner.rs"
     sources[hidden] = GOVERNANCE_READ
     sources[SUMERAGI_ROOT] += '\n#[path = "hidden/owner.rs"]\nmod relocated;\n'
     with pytest.raises(RuntimeError, match=re.escape(hidden)):
         guard.require_sumeragi_parliament_isolation(sources)
+
+    sources[SUMERAGI_ROOT] = sources[SUMERAGI_ROOT].replace(
+        "mod relocated;", '#[path = "missing.rs"]\nmod relocated;'
+    )
+    with pytest.raises(RuntimeError, match="multiple paths for production module"):
+        guard.sumeragi_production_modules(sources)
 
     sources = guard.sumeragi_sources()
     sources[LANE_EXECUTOR_PATH] += '\ninclude!("governance_demand.rs");\n'

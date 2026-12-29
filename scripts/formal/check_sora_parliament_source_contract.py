@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -512,6 +513,9 @@ def require_parliament_identifiers(
 
 SUMERAGI_SOURCE_DIR = "crates/iroha_core/src/sumeragi"
 SUMERAGI_MODULE_ROOT = SUMERAGI_SOURCE_DIR + "/mod.rs"
+# The feature-gated SCCP reader is declared by the driver under a relative
+# path in State. Keep the file set closed even for explicit path attributes.
+TAIRA_SCCP_SOURCE = "crates/iroha_core/src/state/taira_successor/source_sccp.rs"
 # Modules compiled only for tests: unit-test modules and the certified test-chain
 # harness. Every other module declaration, gated or not, is production code.
 TEST_ONLY_MODULE_GATES = (
@@ -522,12 +526,14 @@ MODULE_DECLARATION = re.compile(r"(?<![A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*
 
 
 def sumeragi_sources() -> dict[str, str]:
-    """Read every Rust source below the Sumeragi node driver, keyed by repository path."""
+    """Read the driver tree and its external SCCP reader, keyed by repository path."""
     directory = ROOT / SUMERAGI_SOURCE_DIR
-    return {
+    sources = {
         path.relative_to(ROOT).as_posix(): read(path.relative_to(ROOT).as_posix())
         for path in sorted(directory.rglob("*.rs"))
     }
+    sources[TAIRA_SCCP_SOURCE] = read(TAIRA_SCCP_SOURCE)
+    return sources
 
 
 def sumeragi_production_modules(sources: dict[str, str]) -> dict[str, str]:
@@ -580,8 +586,11 @@ def sumeragi_production_modules(sources: dict[str, str]) -> dict[str, str]:
                 re.fullmatch(r'#\[path="([^"]+)"\]', attribute) for attribute in attributes
             ]
             explicit = [match.group(1) for match in explicit if match is not None]
+            if len(explicit) > 1:
+                raise RuntimeError(f"{relative}: multiple paths for production module {name!r}")
             if explicit:
-                candidates = [(location.parent / explicit[0]).as_posix()]
+                # Normalize only the lookup key. Never open a file named by a declaration.
+                candidates = [posixpath.normpath((location.parent / explicit[0]).as_posix())]
             else:
                 candidates = [(base / f"{name}.rs").as_posix(), (base / name / "mod.rs").as_posix()]
             present = [candidate for candidate in candidates if candidate in sources]
@@ -1643,7 +1652,9 @@ def require_block_start_construction(state: str) -> None:
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
         # Proposal readiness uses try_read(). Before projecting intents in wire
         # order, hydration checks both DA bundles against the certified header.
-        (hydration_path, "ed1ec13215249427c171c355af4c9a9a5f978a24e1cd5c63f2969bab0a9eaf0b"),
+        # Without a portable checkpoint, only an audited Taira prefix can skip
+        # body reads. Each skipped height must match its durable journal hash.
+        (hydration_path, "ab715507efde81c16d6fb67c67be6b31967ec14656346361ac5022f70f3b1313"),
     ):
         if rust_token_digest(sources[location]) != expected:
             raise RuntimeError(f"{location}: start construction changed its defining module tokens")

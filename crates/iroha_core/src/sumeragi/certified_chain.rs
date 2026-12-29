@@ -2147,6 +2147,7 @@ impl PrefixVerifierContext {
     }
 }
 
+#[cfg(test)]
 fn verify_boundary_source(
     certified: &CommittedBlock,
     parent: &CommittedBlock,

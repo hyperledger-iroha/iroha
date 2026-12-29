@@ -34,6 +34,7 @@ const PUBLIC_ORIGINALS: [&[u8]; 3] = [
 pub(crate) struct ArchiveFixture {
     _home: tempfile::TempDir,
     root: PrivateDirectory,
+    #[cfg(test)]
     staged: PrivateDirectory,
     origin: TairaOriginV1,
     proofs: Vec<SumeragiFinalityProof>,
@@ -87,6 +88,7 @@ impl ArchiveFixture {
         Self {
             _home: home,
             root,
+            #[cfg(test)]
             staged,
             origin,
             proofs,
@@ -110,6 +112,7 @@ impl ArchiveFixture {
     }
 
     /// Private export directory. Negative tests damage files here.
+    #[cfg(test)]
     pub(crate) fn staged(&self) -> &PrivateDirectory {
         &self.staged
     }

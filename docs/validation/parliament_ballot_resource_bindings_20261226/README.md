@@ -13,7 +13,10 @@ and a Windows dependency edge bringing in the 0.52 target family. Package
 membership alone cannot establish which providers reached a binary.
 The workspace now uses a local Apple Blocks dependency for Metal.
 That patch and the lockfile edits to the CLI and Core leave the
-211-package proof dependency closure unchanged.
+211-package proof dependency closure unchanged. The separate update to
+`zeroize` 1.9.2 changes the closure digest. Its bulk erasure writes into the
+existing slice without allocating. This source review makes no claim about
+compiled erasure or timing.
 
 The primitives and two Norito derive manifests change package metadata
 and formatting. Their dependency declarations and feature lists are
@@ -33,6 +36,9 @@ must consume its entire field. The payload still binds the attachment
 descriptor after the final extent check. These changes preserve the four
 envelope fields, nine payload fields and their order. A shared thread-local
 lookup supplies no evidence about the size of native thread storage.
+Lifetime elision on `read_aos_field` keeps the returned slice tied to the
+mutable receiver. The sponsor module declaration and game metering changes
+leave the registration layout and ballot charges unchanged.
 
 The instruction pair reads the outer name field, the UTF-8 name and
 the framed payload field in order. Its byte vector still charges a

@@ -525,10 +525,12 @@ same rule: a predecessor inventory is custody, never executable input.
 
 ## Snapshots and checkpoints
 
-Ordinary snapshot restoration can resume at height `H >= 2` below the Kura tip.
-It authenticates the native certified prefix, checks the claimed tip and undo,
-and compares a cold capture of the decoded World with `H+1`'s certified
-`parent_world_state_root` before building State. `node::prepare` then replays
+Nonempty World-only snapshots require native certified replay. An ordinary
+node can resume a keyed snapshot at height `H >= 2` below the Kura tip.
+Restoration authenticates the native certified prefix, checks the claimed tip
+and undo, and requires a certified successor. After installing the node
+configuration, `node::prepare` compares a cold capture of the complete selected
+State with `H+1`'s certified `parent_world_state_root`. Only then does it replay
 every stored block after `H` against its certificate. H1-only snapshots and
 positive-height emergency Fast manifests require fresh-State signed-genesis and
 certified-history replay.

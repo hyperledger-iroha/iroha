@@ -933,7 +933,7 @@
     "crates/iroha_data_model/src/transaction/signed.rs::fn decode_codec_field<T>(": "d543b12e54270bab1a5a769bbc5a05443f67979c8c15aaddefaa2a0f1f8f555d",
     "crates/iroha_data_model/src/transaction/signed.rs::fn decode_slice_field<T>(": "5d5f5968d063aaf11326bd567aa456d076b56624234b29b288cee46a376b7521",
     "crates/iroha_data_model/src/transaction/signed.rs::fn finish(self) -> Result<usize": "256c76f068fe0ac0abeeea86b67424e5f60375b34268e34d9263a8827a095ea8",
-    "crates/iroha_data_model/src/transaction/signed.rs::fn read_aos_field<'a>(": "30ad836485a7be4f1cb5c40561725f8a3cfbc85f2049ed7950dfd69a2bc56a2c",
+    "crates/iroha_data_model/src/transaction/signed.rs::fn read_aos_field(": "6d2d43dcbffa26a5eaa9e7f27391b057329ebb5a264e8bc7703de1e99a319873",
     "crates/norito/src/core.rs::fn decode_field_with_slice_decoder<T>(": "bb15c66bcff5200c0e1c32761e24bf1be8c635e078d260143ebcf9ba09c314d7",
     "crates/norito/src/core.rs::fn read_charged_field_len(": "849d78c48880eea2ede3a34cc45db17b13cdb3452a835d2548d575d5241b3bcf",
     "crates/norito/src/core.rs::fn take_prefixed_slice(": "92419b67983ca7cd8efb13313196a96878b11856dcb46ae92fe346096a89037b",
