@@ -1130,8 +1130,7 @@ impl Execute for CommitGameInputsV1 {
         check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::ForcedCommit
             || deadline_passed(&session, st)
-            || input.epoch != session.epoch
-            || input.start_tick != session.next_tick
+            || (input.epoch, input.start_tick) != (session.epoch, session.next_tick)
         {
             return Err(invalid(
                 "session input commitment is stale or outside its phase",
@@ -1177,8 +1176,7 @@ impl Execute for RevealGameInputsV1 {
         check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::ForcedReveal
             || deadline_passed(&session, st)
-            || input.epoch != session.epoch
-            || input.start_tick != session.next_tick
+            || (input.epoch, input.start_tick) != (session.epoch, session.next_tick)
             || input.payload.len() > usize::from(session.manifest.max_input_bytes)
         {
             return Err(invalid(
@@ -2809,6 +2807,22 @@ mod tests {
             commitment: Hash::new(b"forced controls"),
             signature: Signature::from_bytes(&[]),
         };
+        for (epoch, start_tick) in [
+            (input.epoch + 1, input.start_tick),
+            (input.epoch, input.start_tick + 1),
+        ] {
+            let mut stale = GameInputCommitmentV1 {
+                epoch,
+                start_tick,
+                ..input.clone()
+            };
+            let digest = game_input_message_hash_v1(&session.network_id, &stale);
+            stale.signature = Signature::new(stock_key(0).private_key(), digest.as_ref());
+            let error = CommitGameInputsV1::new(stale)
+                .execute(&relayer, &mut st)
+                .unwrap_err();
+            assert!(error.to_string().contains("commitment is stale"), "{error}");
+        }
         let message = game_input_message_hash_v1(&session.network_id, &input);
         for wrong in [key(0), stock_key(1), stock_key(32)] {
             input.signature = Signature::new(wrong.private_key(), message.as_ref());
@@ -4787,6 +4801,20 @@ mod tests {
         session.input_commitments[0] = Some(game_input_commitment_v1(&session.network_id, &reveal));
         seed_session(&mut st, session.clone());
         let relayer = AccountId::new(key(20).public_key().clone());
+        for (epoch, start_tick) in [
+            (reveal.epoch + 1, reveal.start_tick),
+            (reveal.epoch, reveal.start_tick + 1),
+        ] {
+            let stale = GameInputRevealV1 {
+                epoch,
+                start_tick,
+                ..reveal.clone()
+            };
+            let error = RevealGameInputsV1 { reveal: stale }
+                .execute(&relayer, &mut st)
+                .unwrap_err();
+            assert!(error.to_string().contains("reveal is stale"), "{error}");
+        }
         let mut substituted = reveal.clone();
         substituted.payload[0] = 2;
         assert!(

@@ -449,8 +449,8 @@ fn require_exact_heights(folder: &Path, tip: u64) -> Result<(), String> {
     }
     let mut heights = BTreeSet::new();
     for name in names(folder)? {
-        // The store's own lock and an unfinished write that the original release left behind.
-        if name == ".custody.lock" || name.ends_with(".tmp") {
+        // The original store marks unfinished writes with this exact lowercase byte suffix.
+        if name == ".custody.lock" || name.as_bytes().ends_with(b".tmp") {
             continue;
         }
         let height = name

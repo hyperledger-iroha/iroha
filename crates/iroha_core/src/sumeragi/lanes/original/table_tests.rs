@@ -216,7 +216,7 @@ fn a_store_holds_exactly_the_frames_up_to_the_cursor() {
     require_exact_heights(&folder, 0).unwrap();
     assert!(require_exact_heights(&folder, 1).is_err());
     std::fs::create_dir(&folder).unwrap();
-    for name in [".custody.lock", "unfinished.tmp"] {
+    for name in [".custody.lock", ".tmp", "unfinished.tmp"] {
         std::fs::write(folder.join(name), b"").unwrap();
     }
     for height in 1..=3 {
@@ -224,6 +224,11 @@ fn a_store_holds_exactly_the_frames_up_to_the_cursor() {
     }
     require_exact_heights(&folder, 3).unwrap();
     let refused = |tip| require_exact_heights(&folder, tip).unwrap_err();
+    for name in ["other.TMP", "mixed.Tmp", "unfinished.tmp.extra"] {
+        std::fs::write(folder.join(name), b"").unwrap();
+        assert_eq!(refused(3), format!("{name} is no lane block"));
+        std::fs::remove_file(folder.join(name)).unwrap();
+    }
     assert!(refused(2).contains("block 3 lies above the merge cursor 2"));
     assert!(refused(4).contains("block 4 is missing"));
     std::fs::remove_file(folder.join(frame_name(2))).unwrap();
