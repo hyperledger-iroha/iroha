@@ -211,17 +211,17 @@ async fn the_instruction_for_account_metadata_accepts_every_depth_of_the_json_ty
     }
 }
 
-/// The contract argument has its own canonical Norito frame. The typed field consumes
-/// one level and the JSON validator charges each level below the document root.
+/// The contract argument has its own Norito frame. Its root field consumes one
+/// level before the JSON children, with no enclosing transaction or block.
 #[test]
-fn a_contract_argument_counts_its_json_root_toward_the_canonical_depth_limit() {
-    let frame_limit = norito::core::MAX_VALUE_NESTING_DEPTH;
-    let json_limit = iroha_primitives::json::MAX_JSON_NESTING_DEPTH;
-    assert_eq!(json_limit, frame_limit + 1);
+fn a_contract_argument_charges_the_framed_json_depth() {
+    let limit = iroha_primitives::json::MAX_JSON_NESTING_DEPTH;
+    let framed_limit = norito::core::MAX_VALUE_NESTING_DEPTH;
+    assert_eq!(limit, framed_limit + 1);
     let mut vm = ivm::IVM::new(1_000_000);
-    for levels in 1..=json_limit {
+    for levels in 1..=limit {
         let value = Json::from_raw_json(snapshot_nested_value(levels, true)).unwrap();
-        let payload = norito::encode_canonical(&value).unwrap();
+        let payload = norito::to_bytes(&value).unwrap();
         let mut argument = (ivm::PointerType::Json as u16).to_be_bytes().to_vec();
         argument.push(1);
         argument.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
@@ -229,18 +229,14 @@ fn a_contract_argument_counts_its_json_root_toward_the_canonical_depth_limit() {
         argument.extend_from_slice(Hash::new(&payload).as_ref());
         let pointer = vm.alloc_input_tlv(&argument).unwrap();
         let decoded = crate::smartcontracts::ivm::host::CoreHost::decode_tlv_json(&vm, pointer);
-        if levels <= frame_limit {
+        if levels <= framed_limit {
             assert_eq!(decoded.unwrap(), value, "{levels} levels");
         } else {
-            let error = norito::decode_canonical::<Json>(&payload).unwrap_err();
-            assert_eq!(
-                error.decode_resource_error(),
-                Some(norito::core::DecodeResourceError::NestingDepthExceeded {
-                    depth: levels,
-                    limit: frame_limit,
-                    context: "decode budget",
-                })
-            );
+            assert!(matches!(
+                norito::decode_canonical::<Json>(&payload),
+                Err(norito::Error::NestingDepthExceeded { depth, limit, .. })
+                    if depth == levels && limit == framed_limit
+            ));
             assert!(matches!(
                 decoded,
                 Err(ivm::VMError::Trap(ivm::error::VmTrap::DecodeError))

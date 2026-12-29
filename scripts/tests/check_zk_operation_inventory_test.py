@@ -1151,7 +1151,7 @@ class Anchors(Base):
 
     def test_oracle_policy_is_bound_at_each_typed_bridge_anchor(self) -> None:
         path = "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs"
-        policy = "AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle"
+        policy = "AbiV1 | AbiV1AxtPair | AbiV1Oracle | AbiV1RuntimeLifecycle"
         tags = INVENTORY["syscalls"]["instruction_bridge"]["tags"]
         for name in ("SUBMIT_BALLOT", "PRESENT_X509"):
             with self.subTest(tag=name):
@@ -1162,8 +1162,11 @@ class Anchors(Base):
                 self.assertIn(f"{policy}, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_{name},", site["symbol"])
                 record = self.minimal(site=site)
                 self.assert_clean(run("check_anchors", record))
-                dropped = {path: source(path).replace(policy, "AbiV1 | AbiV1RuntimeLifecycle")}
-                self.assert_fails(run("check_anchors", record, dropped), "is not in")
+                for missing in ("AbiV1Oracle", "AbiV1AxtPair"):
+                    with self.subTest(missing=missing):
+                        reduced = policy.replace(f"{missing} | ", "")
+                        dropped = {path: source(path).replace(policy, reduced)}
+                        self.assert_fails(run("check_anchors", record, dropped), "is not in")
 
     def test_a_reaches_link_may_be_a_test_helper(self) -> None:
         helper = {"path": PRIVACY_HANDLERS, "symbol": "fn valid_payment_instruction("}
