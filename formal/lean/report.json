@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3980,
+  "proved": 3982,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -2645,6 +2645,20 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Account.Code.Finalize.paired_requires_receipts",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (d : Iroha.Isi.Account.Code.Descriptor)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.Finalize.exec a k d).run w = Except.ok ((), t) →\n    w.fam.runtime.DistinctHosts →\n      w.fam.verify.advertisedHash (Iroha.Isi.Account.Code.Finalize.finalized w.fam a k d) =\n          some (w.fam.runtime.abiHash Iroha.Isi.Account.Code.Profile.axtPair) →\n        w.fam.runtime.receipts = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Account.finalize_upload_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -2743,6 +2757,12 @@
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_artifact(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn activates(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn is_selected(",
+    "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_selected(",
+    "crates/ivm_abi/src/profile.rs::pub const IMPLEMENTED:",
+    "crates/ivm_abi/src/profile.rs::pub fn of_abi_hash(",
+    "crates/ivm_abi/src/profile.rs::pub fn declared(",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub fn selected(",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub(super) fn selected_in(",
     "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
     "crates/ivm_artifact_admission/src/lib.rs::fn verify_contract_artifact_owned("
@@ -2809,6 +2829,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ (who : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (b : Iroha.Isi.Account.Code.Bytes)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.RegisterBytes.exec who k b).run w = Except.ok ((), t) → t.fam.c10Marked = w.fam.c10Marked",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Code.RegisterBytes.paired_requires_receipts",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (who : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (b : Iroha.Isi.Account.Code.Bytes)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.RegisterBytes.exec who k b).run w = Except.ok ((), t) →\n    w.fam.runtime.DistinctHosts →\n      w.fam.verify.advertisedHash b = some (w.fam.runtime.abiHash Iroha.Isi.Account.Code.Profile.axtPair) →\n        w.fam.runtime.receipts = true",
      "location": null,
      "axioms": [
       "Classical.choice",
