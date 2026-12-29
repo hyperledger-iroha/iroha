@@ -888,7 +888,13 @@ namespace iroha {
               });
             }
 
-            if (counter != q.transactionHashes().size()) {
+            // SQL returns distinct positions. Each requested occurrence still
+            // needs its own transaction in the response, as in RocksDB.
+            std::unordered_map<std::string, std::size_t> remaining;
+            for (const auto &hash : q.transactionHashes()) {
+              ++remaining[hash.hex()];
+            }
+            if (counter != remaining.size()) {
               // TODO [IR-1816] Akvinikym 03.12.18: replace magic number 4
               // with a named constant
               // at least one of the hashes in the query was invalid -
@@ -928,10 +934,16 @@ namespace iroha {
 
             std::vector<std::unique_ptr<shared_model::interface::Transaction>>
                 response_txs;
-            response_txs.reserve(fetched.size());
+            response_txs.reserve(q.transactionHashes().size());
             for (const auto &hash : q.transactionHashes()) {
               if (auto it = fetched.find(hash.hex()); it != fetched.end()) {
-                response_txs.push_back(std::move(it->second));
+                // Move once on the final occurrence. Keep the original alive
+                // for earlier copies and skip every inaccessible occurrence.
+                if (--remaining.at(it->first) == 0) {
+                  response_txs.push_back(std::move(it->second));
+                } else {
+                  response_txs.push_back(clone(*it->second));
+                }
               }
             }
             return query_response_factory_->createTransactionsResponse(
