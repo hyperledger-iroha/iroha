@@ -75,10 +75,10 @@ theorem step_final {w v : World (State A)} (h : Step c net k w v) {i : Nat} {o :
     obtain ⟨s, sl, it, _, _, _, _, _, _, hv, rfl⟩ := stakeItem_ok.1 hr
     exact stored_final hv (by exact ho) hc
   | start h who _ id hr =>
-    obtain ⟨s, r, d, _, _, _, _, hv, rfl⟩ := start_ok.1 hr
+    obtain ⟨s, r, image, d, _, _, _, _, _, hv, rfl⟩ := start_ok.1 hr
     exact stored_final hv ho hc
   | checkpoint h who _ a hr =>
-    obtain ⟨s, d, _, _, _, hv, rfl⟩ := commitCheckpoint_ok.1 hr
+    obtain ⟨s, image, d, _, _, _, _, hv, rfl⟩ := commitCheckpoint_ok.1 hr
     exact stored_final hv ho hc
   | challenge h who _ id e s g hr =>
     obtain ⟨s, d, _, _, _, hv, rfl⟩ := challenge_ok.1 hr

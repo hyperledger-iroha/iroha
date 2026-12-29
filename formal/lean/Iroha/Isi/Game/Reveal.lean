@@ -25,8 +25,8 @@ def anchored (s : Session) : Option (List Anchor) :=
 def batchOf (s : Session) : Batch :=
   ⟨s.epoch, s.nextTick, s.reveals.map (·.getD []), missing s⟩
 
-/-- The successor of one resolved forced batch. -/
-def batchDone (s : Session) (anchors : List Anchor) (d : Deadline) : Session :=
+/-- The newest resolved batch is visible to the race adapter with the prior simulation image. -/
+def batchRecorded (s : Session) (anchors : List Anchor) : Session :=
   { s with
     players := markDnf s
     anchors := anchors
@@ -35,25 +35,45 @@ def batchDone (s : Session) (anchors : List Anchor) (d : Deadline) : Session :=
     epoch := s.epoch + 1
     pending := none
     commitments := s.commitments.map fun _ => none
-    reveals := s.reveals.map fun _ => none
-    deadline := d }
+    reveals := s.reveals.map fun _ => none }
 
-/-- Stock may finish on the track before the tick or participant limits. -/
-def batchTerminal (c : Crypto) (t : Session) : Option Bool :=
-  if t.profile = c.stockProfile then c.advanceStock t
-  else some (decide (t.manifest.maxTicks ≤ t.nextTick ∨ t.active.length < t.manifest.minPlayers))
+/-- Stock may end before the tick cap while every slot still has authority. -/
+def batchResult (c : Crypto) (t : Session) : Option (Bytes × Bool) :=
+  if t.profile = c.stockProfile then c.advanceStockState t
+  else some (t.simulation,
+    decide (t.manifest.maxTicks ≤ t.nextTick ∨ t.active.length < t.manifest.minPlayers))
+
+def batchDone (t : Session) (result : Bytes × Bool) (d : Deadline) : Session :=
+  { t with simulation := result.1, deadline := d, phase := if result.2 then .proof else .commit }
 
 /-- `advance_batch`; `none` is a rejection. -/
 def advanceBatch (ctx : Ctx A) (s : Session) (expired : Bool) : Option Session :=
   if (missing s).isEmpty ∨ expired = true then
     if (missing s).all (fun i => decide (i ≤ 255)) = true ∧
         s.nextTick + s.manifest.batchTicks ≤ u32Max ∧ s.epoch + 1 ≤ u64Max then
-      (anchored s).bind fun an => ctx.inputWindow.bind fun d =>
-        let t := batchDone s an d
-        (batchTerminal ctx.crypto t).map fun over =>
-          { t with phase := if over then .proof else .commit }
+      (anchored s).bind fun an =>
+        let t := batchRecorded s an
+        (batchResult ctx.crypto t).bind fun result =>
+          ctx.inputWindow.map fun d => batchDone t result d
     else none
   else none
+
+/-- Both the new image and the next phase come from the same successful Stock step. -/
+theorem advanceBatch_stock {ctx : Ctx A} {s t : Session} {expired : Bool}
+    (hp : s.profile = ctx.crypto.stockProfile) (h : advanceBatch ctx s expired = some t) :
+    ∃ an over, anchored s = some an ∧
+      ctx.crypto.advanceStockState (batchRecorded s an) = some (t.simulation, over) ∧
+      t.phase = (if over then .proof else .commit) := by
+  unfold advanceBatch at h
+  split at h
+  · split at h
+    · simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+      obtain ⟨an, ha, ⟨image, over⟩, hr, d, _, rfl⟩ := h
+      have hprofile : (batchRecorded s an).profile = ctx.crypto.stockProfile := hp
+      rw [batchResult, if_pos hprofile] at hr
+      exact ⟨an, over, ha, hr, rfl⟩
+    · cases h
+  · cases h
 
 /-! ## Reveal -/
 
@@ -149,7 +169,8 @@ isi "iroha.instruction.v1::game::RevealGameInputsV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for RevealGameInputsV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn advance_stock_state_v1",
-    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn terminal("]
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn terminal(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn drive_batch("]
   model := reveal
   characterization := [reveal_ok]
   effects := [reveal_within]
@@ -241,6 +262,7 @@ isi "iroha.instruction.v1::game::AdvanceGameDeadlineV1" where
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn advance_stock_state_v1",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn terminal(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn drive_batch(",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn open_window",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn input_window",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn checkpoint_window",

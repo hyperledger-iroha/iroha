@@ -1,12 +1,13 @@
 import Iroha.Isi.Governance.ContractProposals
 import Iroha.Isi.Governance.Closed
+import Iroha.Isi.Runtime.ChangeSets
 
 /-!
 # Runtime-upgrade proposals and SCCP route governance
 
 `RT` holds what `change_set::admit_proposal` and `containment::record_review` read and write. The
-successor projection (`change_set::successor` over selection, scheduled change sets and published
-definitions) is the runtime family's own state machine; here it is the predicate `applies`.
+successor projection over the selection, scheduled change sets and published definitions
+is represented by `applies`. Admission supplies the engine rule for the executing block.
 -/
 
 namespace Iroha.Isi.Governance.Proposal
@@ -45,8 +46,7 @@ structure RT where
   /-- `none` malformed; `some none` not committed; else trusted signers and threshold. -/
   provenance : Option (Option (List Nat × Nat))
   scheduled : Nat → Bool
-  /-- Genesis alone checks the projected lifecycle engine instead of the committed one. -/
-  applies : Bool → ChangeSet → Bool
+  applies : Iroha.Isi.Runtime.ChangeSets.EngineRule → ChangeSet → Bool
   /-- Committed width and the projected owner transition at proposal admission.
   Scheduling reads the then-current policy again. Neither value enters the proposal. -/
   window : Nat
@@ -92,7 +92,9 @@ def admitChecks (s : State RT) (x : RAction) (es : Option (List Endorsement)) : 
    (match x with
     | .schedule c => [(c.network == s.network, .policy), (c.universal, .policy),
         (r.policy.all (fun p => decide (s.height + (noticeOf p x).blocks ≤ c.effective)), .policy),
-        (c.id.isSome, .malformed), (r.applies (s.height == 1) c, .policy), (validProposalWindow r c, .policy)]
+        (c.id.isSome, .malformed),
+        (r.applies (Iroha.Isi.Runtime.ChangeSets.admissionEngine s.height) c, .policy),
+        (validProposalWindow r c, .policy)]
     | .cancel id => [(r.scheduled id, .notFound)]))
 
 /-- `record_review`. -/
@@ -198,11 +200,19 @@ theorem provenance_not_checked {c rc a x w w'} (p : Option (Option (List Nat × 
   · cases x <;> exact h₂
 
 isi "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeRuntimeUpgradeProposal",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
     "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule {",
     "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn due_records(",
     "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
-    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(&self) -> bool {", "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(", "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(", "crates/iroha_core/src/runtime/containment.rs::pub fn record_review("]
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_at_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(",
+    "crates/iroha_core/src/runtime/containment.rs::pub fn record_review("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
@@ -247,11 +257,20 @@ theorem endorsed {c rc a k es w w' signers threshold}
   exact of_decide_eq_true this
 
 isi "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeEndorsedRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeEndorsedRuntimeUpgradeProposal",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
     "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule {",
     "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn due_records(",
     "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
-    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(&self) -> bool {", "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(", "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(", "crates/iroha_core/src/runtime/change_set.rs::pub fn check_provenance(", "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_change_set_provenance("]
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_at_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn check_provenance(",
+    "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_change_set_provenance("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

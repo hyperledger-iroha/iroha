@@ -513,9 +513,9 @@ def require_parliament_identifiers(
 
 SUMERAGI_SOURCE_DIR = "crates/iroha_core/src/sumeragi"
 SUMERAGI_MODULE_ROOT = SUMERAGI_SOURCE_DIR + "/mod.rs"
-# The feature-gated SCCP reader is declared by the driver under a relative
-# path in State. Keep the file set closed even for explicit path attributes.
-TAIRA_SCCP_SOURCE = "crates/iroha_core/src/state/taira_successor/source_sccp.rs"
+# The Taira cut's SCCP reader lives with State but is compiled as a child of
+# the Sumeragi archive reader. Remove this input with the cut module.
+SUMERAGI_SCCP_SOURCE = "crates/iroha_core/src/state/taira_successor/source_sccp.rs"
 # Modules compiled only for tests: unit-test modules and the certified test-chain
 # harness. Every other module declaration, gated or not, is production code.
 TEST_ONLY_MODULE_GATES = (
@@ -526,13 +526,13 @@ MODULE_DECLARATION = re.compile(r"(?<![A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*
 
 
 def sumeragi_sources() -> dict[str, str]:
-    """Read the driver tree and its external SCCP reader, keyed by repository path."""
+    """Read the driver and its external SCCP module, keyed by repository path."""
     directory = ROOT / SUMERAGI_SOURCE_DIR
     sources = {
         path.relative_to(ROOT).as_posix(): read(path.relative_to(ROOT).as_posix())
         for path in sorted(directory.rglob("*.rs"))
     }
-    sources[TAIRA_SCCP_SOURCE] = read(TAIRA_SCCP_SOURCE)
+    sources[SUMERAGI_SCCP_SOURCE] = read(SUMERAGI_SCCP_SOURCE)
     return sources
 
 
@@ -577,19 +577,22 @@ def sumeragi_production_modules(sources: dict[str, str]) -> dict[str, str]:
                     index -= 1
                 if index < 1 or code[index - 1] != "#":
                     break
-                attributes.append(re.sub(r"\s+", "", source[index - 1:end]))
+                attributes.append(source[index - 1:end])
                 end = len(code[:index - 1].rstrip())
-            if any(attribute in TEST_ONLY_MODULE_GATES for attribute in attributes):
+            if any(re.sub(r"\s+", "", attribute) in TEST_ONLY_MODULE_GATES for attribute in attributes):
                 continue
             name = declaration.group(1)
-            explicit = [
-                re.fullmatch(r'#\[path="([^"]+)"\]', attribute) for attribute in attributes
-            ]
-            explicit = [match.group(1) for match in explicit if match is not None]
-            if len(explicit) > 1:
-                raise RuntimeError(f"{relative}: multiple paths for production module {name!r}")
+            explicit = []
+            for attribute in attributes:
+                if not re.search(r"\bpath\s*=", attribute):
+                    continue
+                match = re.fullmatch(r'#\[\s*path\s*=\s*"([a-zA-Z0-9_./-]+)"\s*\]', attribute)
+                if not match or explicit or match[1].startswith("/"):
+                    raise RuntimeError(f"{relative}: unsupported production module path for {name!r}")
+                explicit.append(match[1])
             if explicit:
-                # Normalize only the lookup key. Never open a file named by a declaration.
+                # Resolve relative to the declaring file. Only an exact key in
+                # the fixed input inventory is eligible, never a filesystem read.
                 candidates = [posixpath.normpath((location.parent / explicit[0]).as_posix())]
             else:
                 candidates = [(base / f"{name}.rs").as_posix(), (base / name / "mod.rs").as_posix()]
@@ -1650,10 +1653,10 @@ def require_block_start_construction(state: str) -> None:
         (runtime_path, "770e88992257a03184373d5fdcc9099addbc6d16052931e647bb4db8bf535aa0"),
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
-        # Proposal readiness uses try_read(). Before projecting intents in wire
-        # order, hydration checks both DA bundles against the certified header.
-        # Without a portable checkpoint, only an audited Taira prefix can skip
-        # body reads. Each skipped height must match its durable journal hash.
+        # Proposal readiness uses try_read(). Without a portable checkpoint,
+        # only the audited Taira prefix can omit body reads. Kura has ruled
+        # out both DA hashes and hydration still checks every archived hash
+        # against State. Later bodies retain both certified bundle checks.
         (hydration_path, "ab715507efde81c16d6fb67c67be6b31967ec14656346361ac5022f70f3b1313"),
     ):
         if rust_token_digest(sources[location]) != expected:

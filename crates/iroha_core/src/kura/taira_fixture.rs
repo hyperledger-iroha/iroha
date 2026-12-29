@@ -218,6 +218,22 @@ pub(crate) fn configured_kura(
     kura
 }
 
+/// Bind the stopped node's single primary before writing its canonical journal to disk.
+#[cfg(test)]
+pub(crate) fn bind_taira_primary(kura: &Kura, archive: &ArchiveFixture, catalog: &LaneCatalog) {
+    assert_eq!(catalog.lanes().len(), 1);
+    let lanes = LaneConfig::from_catalog(catalog);
+    let incarnation = crate::state::derive_static_lane_incarnations(catalog)[&LaneId::SINGLE];
+    kura.bind_lane_storage_network(archive.anchor().network_id())
+        .unwrap();
+    kura.establish_or_verify_configured_primary_geometry_anchor(
+        lanes.primary(),
+        incarnation,
+        LaneLifecycleParameterV1::catalog_hash(catalog),
+    )
+    .unwrap();
+}
+
 /// Store the archived frames and then the current blocks, as an adopted journal holds them.
 pub(crate) fn store_adopted_journal(
     kura: &Kura,
@@ -426,6 +442,7 @@ mod tests {
         let lanes = LaneConfig::from_catalog(&catalog);
         let (stopped, _) =
             Kura::new_with_configured_lane_catalog(&config, &lanes, &catalog).unwrap();
+        bind_taira_primary(&stopped, &journal.archive, &catalog);
         store_adopted_journal(&stopped, &journal.hashes, &journal.frames, &journal.current);
         drop(stopped);
         // Without its archive the same store does not open.

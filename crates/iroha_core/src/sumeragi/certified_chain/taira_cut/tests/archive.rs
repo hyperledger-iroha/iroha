@@ -188,6 +188,7 @@ impl Seat {
         let (stopped, _) =
             Kura::new_with_configured_lane_catalog(&strict_config(home.path()), &lanes, &catalog)
                 .unwrap();
+        crate::kura::taira_fixture::bind_taira_primary(&stopped, &self.archive, &catalog);
         let (_, blocks) = suffix(self.archive.anchor(), current);
         let blocks = blocks
             .into_iter()

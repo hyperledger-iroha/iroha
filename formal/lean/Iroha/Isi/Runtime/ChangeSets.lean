@@ -2,12 +2,25 @@ import Iroha.Isi.Runtime.Common
 
 /-! Scheduled change sets, containment records and the tables the change-set instructions share.
 Identities, digests and signatures are parameters; so is the projection of a change set on the
-selection it will meet (`successor_from_ordered_records`: the selection algebra of the data model),
-which is a pure decision over exactly the arguments it is given here. -/
+selection it will meet. The projection includes lifecycle support for every due record and
+the proposed successor. The caller determines which selection must supply that engine. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets
 
 inductive Root | universal | dataspace (id : Nat) deriving DecidableEq
+
+/-- The committed engine is required even when a scheduled step could install it.
+Only admission of a genesis plan can use each step's projected predecessor. -/
+inductive EngineRule | committed | met deriving BEq, DecidableEq
+
+/-- `EngineRule::of` uses the executing block's height, never a proposed effective height.
+Attestation, child administration and activation keep the committed rule. -/
+def admissionEngine (height : Nat) : EngineRule :=
+  if height = 1 then .met else .committed
+
+theorem admissionEngine_after_genesis {height : Nat} (later : 1 < height) :
+    admissionEngine height = .committed := by
+  simp [admissionEngine, Nat.ne_of_gt later]
 
 /-- A change set. `named` are the definitions its transitions address directly and `wires` the wire
 identifiers it binds or unbinds; `disables` is `needs_disable_notice`. -/
@@ -158,10 +171,8 @@ structure State where
 
 structure Crypto where
   verify : Attestation → Bool
-  /-- The first argument selects the lifecycle engine rule. Only genesis admission may
-  check the selection the change set will meet. Ordinary admission and child scheduling
-  check the committed selection. The other inputs are selection, due records and change set. -/
-  projects : Bool → Nat → List (Nat × Record) → ChangeSet → Bool
+  /-- `successor_under` and the ordered child projection, including the engine rule. -/
+  projects : EngineRule → Nat → List (Nat × Record) → ChangeSet → Bool
   /-- Taira certificates require the exact chain and network authorized for this activation
   kind, a decision matching all owner pins, and all signatures over a canonical plan. -/
   certified : Activation → Certificate → Bool

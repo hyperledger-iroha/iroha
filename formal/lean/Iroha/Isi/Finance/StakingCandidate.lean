@@ -33,8 +33,8 @@ def preparePeer (s : State) (x : Candidate) (atHeight : Nat) : Except Err Consen
   check ((s.indexByPk peer).all (· == id))
   check ((s.consensusKeys id).all (·.publicKey == peer))
   check (atHeight >= sat64 (s.height+s.keyLead) || (s.genesis && atHeight == s.height))
-  -- Only a bonded global validator may use the authenticated staking rule in
-  -- place of a missing suite in the committed list. Other roles still need the list.
+  -- Only a bonded global validator can use an unlisted suite. The authenticated
+  -- epoch is required for that exception even when bootstrap skips scheduling.
   let allowed := s.allowedSuites.contains suite ||
     (role == 0 && (authenticatedEpoch s (some peer)).isOk)
   check (allowed && s.schedule.possession peer x.pop) .verification

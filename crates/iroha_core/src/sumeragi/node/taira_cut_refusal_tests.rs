@@ -126,6 +126,7 @@ fn a_store_that_ends_at_a_does_not_open_for_a_node() {
     let lanes = LaneConfig::from_catalog(&catalog);
     let config = strict_config(home.path());
     let (stopped, _) = Kura::new_with_configured_lane_catalog(&config, &lanes, &catalog).unwrap();
+    crate::kura::taira_fixture::bind_taira_primary(&stopped, &archive, &catalog);
     let hashes = (1..=A)
         .map(|height| archive.proof(height).block_header.hash())
         .collect::<Vec<_>>();
@@ -156,16 +157,17 @@ fn a_node_start_on_a_state_at_a_is_refused() {
 #[test]
 fn a_node_never_replays_the_adopted_network_from_genesis() {
     let archive = ArchiveFixture::new();
+    // The archive audit needs both the first current block and its certified successor.
     let blocks = SuffixAuthor::after(
         archive.anchor(),
         crate::sumeragi::test_chain::fixture_keys(),
         1_000,
     )
-    .extend(1);
+    .extend(2);
     let pins = archive.pins(blocks[0].block.hash(), blocks[0].result.0);
     let hashes = (1..=A)
         .map(|height| archive.proof(height).block_header.hash())
-        .chain([blocks[0].block.hash()])
+        .chain(blocks.iter().map(|block| block.block.hash()))
         .collect::<Vec<_>>();
     let start = |startup, expected| {
         let commissioned = archive.open(&pins).unwrap();
@@ -226,19 +228,29 @@ fn no_reader_of_a_node_takes_a_as_its_tip() {
 fn no_node_package_enables_the_source_at_a() {
     const SOURCE: &str = "taira-cut";
     const RUN: &str = "cut-run";
-    // Manifest lines without comments and without the program that has the source in its name.
+    // Keep every declaration, including lines that also name a binary.
     fn lines(manifest: &str) -> impl Iterator<Item = &str> {
         manifest
             .lines()
             .map(|line| line.split_once('#').map_or(line, |(code, _)| code))
-            .filter(|line| !line.contains("taira-cut-run"))
     }
     fn naming(manifest: &str, feature: &str) -> usize {
         lines(manifest)
-            .filter(|line| line.contains(feature))
+            .flat_map(|line| {
+                line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+            })
+            .filter(|name| *name == feature)
             .count()
     }
 
+    assert_eq!(naming(r#"name = "taira-cut-transactions""#, SOURCE), 0);
+    assert_eq!(
+        naming(
+            r#"bundle = ["taira-cut-run", "iroha_core/taira-cut", "taira-cut"]"#,
+            SOURCE,
+        ),
+        2
+    );
     let node = include_str!("../../../../irohad/Cargo.toml");
     assert!(node.contains("iroha_core = {"));
     let core = include_str!("../../../Cargo.toml");

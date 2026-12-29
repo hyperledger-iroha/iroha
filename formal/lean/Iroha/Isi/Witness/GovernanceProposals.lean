@@ -96,7 +96,7 @@ witness "iroha.instruction.v1::governance::ProposeValidationFeePayoutLifecycle" 
 def changeSet : ChangeSet := ⟨some 55, 1, true, 200, false, [], []⟩
 
 def rt : RT :=
-  ⟨some (⟨10, 0⟩, ⟨20, 0⟩), some (some ([1, 2, 3], 2)), fun _ => false, fun _ _ => true,
+  ⟨some (⟨10, 0⟩, ⟨20, 0⟩), some (some ([1, 2, 3], 2)), fun _ => false, fun rule _ => rule == .committed,
    10800, fun _ => false, fun _ => [], fun _ => none, 5000⟩
 
 def rc : RuntimeCodec := ⟨fun _ => 1, fun _ => 2⟩
@@ -104,7 +104,8 @@ def rc : RuntimeCodec := ⟨fun _ => 1, fun _ => 2⟩
 def wr : World (State RT) := mk rt
 
 theorem proposal_projected_engine_only_at_genesis :
-    let s := {wr.fam with runtime := {rt with applies := fun met _ => met}}
+    let s := {wr.fam with runtime := {rt with
+      applies := fun rule _ => rule == Iroha.Isi.Runtime.ChangeSets.EngineRule.met}}
     let accepted := fun h => (admitChecks {s with height := h} (.schedule changeSet) none).all Prod.fst
     accepted 1 = true ∧ accepted 2 = false := by decide +kernel
 
