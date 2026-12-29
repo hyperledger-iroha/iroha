@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import itertools
+import time
 import unittest
 from importlib.metadata import version
 from pathlib import Path
@@ -19,8 +20,8 @@ class ToriiTest(unittest.TestCase):
         self.net = IrohaGrpc("node:50051", timeout=30)
         self.counters = itertools.count(1)
 
-    def commit(self, tx):
-        IrohaCrypto.sign_transaction(tx, self.key)
+    def commit(self, tx, key=None):
+        IrohaCrypto.sign_transaction(tx, key or self.key)
         self.net.send_tx(tx)
         statuses = [s[0] for s in self.net.tx_status_stream(tx)]
         self.assertEqual(statuses[-1:], ["COMMITTED"], statuses)
@@ -102,6 +103,59 @@ class ToriiTest(unittest.TestCase):
         # Both transactions attempted positive credits; either surviving
         # independently would change the balance.
         self.assertEqual(balances(), before)
+
+    def test_mst_expiry(self):
+        account = "test@test"
+        # can_add_signatory and can_set_quorum apply to one's own account.
+        self.commit(self.admin.transaction([self.admin.command(
+            "AppendRole", account_id=account, role_name="admin")]))
+        self.commit(self.admin.transaction([
+            self.admin.command("AddSignatory", account_id=account,
+                               public_key=Path("admin@test.pub").read_text().strip()),
+            self.admin.command("SetAccountQuorum", account_id=account, quorum=2),
+        ], creator_account=account), Path("test@test.priv").read_text().strip())
+        # The configured TTL is one minute from created_time. Leave 30s
+        # to observe the positive case rather than sending an expired tx.
+        created = Iroha.now() - 30_000
+        expires = created + 60_000
+        tx = self.admin.transaction([self.admin.command(
+            "SetAccountDetail", account_id=account, key="mst", value="pending")],
+            creator_account=account, created_time=created, quorum=2)
+        IrohaCrypto.sign_transaction(tx, self.key)
+        h = tx_hash(tx)
+        self.net.send_tx(tx)
+
+        def pending():
+            page = self.check_query(self.signed_query(
+                "GetPendingTransactions", creator_account=account, page_size=10),
+                "pending_transactions_page_response")
+            return [pending_tx for pending_tx in page.transactions if tx_hash(pending_tx) == h]
+
+        while True:
+            seen = pending()
+            now = Iroha.now()
+            self.assertLess(now, expires, f"{h} not visible before expiry")
+            if seen:
+                self.assertEqual(len(seen[0].signatures), 1)
+                self.assertEqual(seen[0].payload.reduced_payload.quorum, 2)
+                print(f"MST pending: {h}, {expires - now} ms until expiry", flush=True)
+                break
+            time.sleep(0.25)
+
+        # Allow for the asynchronous 10s cache sweep, but fail if the
+        # transaction disappears early (including an immediate eviction).
+        deadline = time.monotonic() + 60
+        while pending():
+            self.assertLess(time.monotonic(), deadline, f"{h} still pending")
+            time.sleep(0.5)
+        self.assertGreaterEqual(Iroha.now(), expires)
+        while (status := self.net.tx_status(tx)[0]) != "MST_EXPIRED":
+            self.assertLess(time.monotonic(), deadline, f"{h}: {status}")
+            time.sleep(0.25)
+        response = self.check_query(self.signed_query("GetTransactions", tx_hashes=[h]),
+                                    "error_response")
+        self.assertEqual(response.error_code, 4, response)  # no such committed tx
+        print(f"MST expired: {h}, no pending or committed transaction", flush=True)
 
 
 if __name__ == "__main__":

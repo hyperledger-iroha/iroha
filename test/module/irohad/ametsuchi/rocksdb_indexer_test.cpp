@@ -176,16 +176,19 @@ TEST_F(RocksDBIndexerTest, SimpleCheckTxStatus) {
   RocksDbCommon common(tx_context_);
   initDB(common);
 
+  const auto missing = shared_model::crypto::Hash::fromHexString("ff00");
   auto result = forTransactionStatus<kDbOperation::kGet, kDbEntry::kMustExist>(
-      common, shared_model::crypto::Hash::fromHexString("1234"));
+      common, missing);
   ASSERT_TRUE(iroha::expected::hasError(result));
+  EXPECT_THAT(result.assumeError().description,
+              ::testing::HasSubstr(missing.hex()));
 
   result = forTransactionStatus<kDbOperation::kGet, kDbEntry::kMustNotExist>(
-      common, shared_model::crypto::Hash::fromHexString("1234"));
+      common, missing);
   ASSERT_TRUE(iroha::expected::hasValue(result));
 
   result = forTransactionStatus<kDbOperation::kGet, kDbEntry::kCanExist>(
-      common, shared_model::crypto::Hash::fromHexString("1234"));
+      common, missing);
   ASSERT_TRUE(iroha::expected::hasValue(result));
   ASSERT_FALSE(result.assumeValue());
 

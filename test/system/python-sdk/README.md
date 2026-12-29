@@ -24,3 +24,9 @@ the SDK 1.6.0.2 `tx_status_stream()` convenience tuple includes the error code
 but not the hash, command name or command index. Read intermediate
 `STATEFUL_VALIDATION_FAILED` responses; the final `REJECTED` alone does not
 identify the command. `failed_cmd_index` is zero-based *inside* the transaction.
+
+`ToriiTest.test_mst_expiry` sets up a real two-signatory, quorum-two account.
+With MST enabled and a one-minute TTL, it submits a 30-second-old transaction
+with just one signature, observes it via paginated `GetPendingTransactions`
+before the deadline, then checks eviction, `MST_EXPIRED` and the absence of a
+committed transaction with that hash.

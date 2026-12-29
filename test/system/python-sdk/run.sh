@@ -55,7 +55,7 @@ if [[ $backend == postgres ]]; then
 fi
 jq -n --argjson db "$database" '{database:$db, torii_port:50051, internal_port:10001,
   max_proposal_size:10, vote_delay:50, proposal_creation_timeout:250,
-  stale_stream_max_rounds:20, mst_enable:false}' > "$work/data/config"
+  stale_stream_max_rounds:20, mst_enable:true, mst_expiration_time:1}' > "$work/data/config"
 node=$("${run[@]}" -d --network-alias node --user "$user" -w /data \
   -v "$work/data:/data" -v "$work/keys:/keys:ro" -v "$bin/irohad:/irohad:ro" \
   "$runtime" /irohad --config=config --genesis_block=/keys/genesis.block \
