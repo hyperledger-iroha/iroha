@@ -4136,9 +4136,9 @@ fn registered_deferred_validate_ordinary_completion_fixture(decided_recovery: bo
                 publisher
                     .store_block(std::sync::Arc::clone(&parent_block))
                     .expect("persist the same canonical parent at the historical publisher");
-                publisher
-                    .store_v2_finality_artifact(&parent_finality)
-                    .expect("authenticate the same parent CommitQC at the historical publisher");
+                let receipt = publisher.store_v2_finality_artifact(&parent_finality);
+                let receipt = receipt.expect("authenticate the publisher's parent CommitQC");
+                assert_eq!((receipt.height(), receipt.block_hash()), (1, parent));
                 publisher
                     .build_signed_kura_replica_advert(1, key)
                     .expect("validate exact keeper eligibility and complete canonical body")

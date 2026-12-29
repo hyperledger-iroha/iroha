@@ -3,8 +3,7 @@
 use super::*;
 use norito::codec::Encode as _;
 
-#[path = "../../fixture.rs"]
-mod fixture;
+use crate::kura::scaling_evidence::fixture;
 
 fn bindings(f: &fixture::Fixture) -> Vec<HeightInputBinding> {
     vec![

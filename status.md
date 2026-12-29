@@ -1,11 +1,13 @@
 # Status
 
-Last updated: 2026-09-12.
+Last updated: 2026-09-13.
 Iroha 3 is under active first-release implementation. Full release qualification remains open; the deployed basic Taira scope is recorded separately below. Signed source checkpoints do not establish runtime readiness. This page records current findings and bounded local evidence; it is not a substitute for the release gates in [the roadmap](roadmap.md).
 
 The previous dirty working copies are preserved in the [dated historical archive](docs/history/2026-09-06/index.md). Its manifest binds every source occurrence and reconstructs the original bytes. Historical pass counts, plans, dates, and former policies do not attest the current candidate. [Repository ownership](docs/repository_map.md) and the [architecture record](specs/first_release_architecture_redesign.md) provide detail.
 
 ## Current implementation and local evidence
+
+The [server signing policy](specs/server_signing_policy_v1.md) supports software signing across public-chain nodes and permissioned dataspaces. HSM, TPM, TEE, host attestation and key non-exportability are not server or release prerequisites. SoraFS shared custody and final-promotion schemas now carry signer authorization without backend-origin claims; runtime admission accepts software providers under the same rules as optional hardware. The nine-library build passes; its selected runtime run records 5,829 passes, and both stale software-handle rejection failures now pass in a four-case Core rerun. All 233 configuration integration, 11 signer-executable and 13 CLI receipt tests pass. Six existing DataModel fixture printers remain ignored; the standalone signer feature build retains unrelated SoraCloud dead-code warnings. Broader implementation and operational qualification remain open in the [SoraFS goals](specs/sorafs/v1_implementation_goals.md).
 
 Public Taira runs `53ba8d70bddc3c2a6299bd4df5a6412207772c87` on all four validators. The candidate passed 374 basic native checks, including real four-peer application and authenticated snapshot restart. The warm Linux preparation completed in 685.0 seconds and the state-preserving rollout in 291.8 seconds. All four validators restored authenticated snapshots and the public basic doctor passed all ten checks. A fresh public transaction, `c015b62b5f7afb7659b13e5c392004faec234b6c6a4aae1bdbd3eb6153bfcd13`, is state-resolved Applied at height 806 on all four validators and the public endpoint. The DPN contract is deployed and configured; its current native authority check accepts its own signer and rejects a foreign signer. API/frontend replacement and the authenticated application bootstrap on `test.inori.co.il` remain pending. This qualifies the deployed basic Taira path; advanced Inrou and full-workspace qualification remain open. Idle heights are healthy when no work is pending.
 
@@ -186,34 +188,29 @@ have passed together against one immutable source tree.
 
 ## Build and architecture qualification
 
-SoraFS goal execution is tracked in the [V1 implementation goals](specs/sorafs/v1_implementation_goals.md).
-The post-reboot manifest library now passes **908 tests**, zero failures or ignored
-tests, including canonical identities/signatures under alternate caller layouts.
-The new local result and binary/source hashes are retained in ignored
-`target/evidence/sorafs-v1/manifest-reference-04-result.json`.
-The retention-request model selection also passes three tests. Provider/rollout
-source contracts pass 410 checks, with two unfinished-source closure failures.
-The review corrects canonical manifest/deal/audit/replication identities, retention
-request digests, pin-accounting keys, and node billing/reputation/governance
-checkpoint and publication framing. The earlier full Node suite reports
-**1,378 passed, 48 failed and two Kubo cases ignored**. The next rebuilt security
-selection now reports **74 passed and four failed**, with zero ignored; all 48
-original failures still pass. The remaining failures identify two unsafe fixture
-file modes, a fixture assumption about intentionally hedged encryption randomness,
-and insufficient cumulative quarantine decode budget at its exact byte limit.
-Bounded corrections and the next full-suite execution remain pending.
-The rebuilt Core SoraFS selection now passes **406 tests**, zero failures or
-ignored, in 58.198 seconds with unchanged scoped source/binary hashes. It covers
-all 42 earlier failures, the reputation policy cutover fence, exact permission
-tokens under zero allocation, and authenticated snapshot timing. The combined
-build still fails on Torii test include paths; this pass qualifies only the
-captured Core selection. Node focused/full validation remains in progress.
-The host reboot cleared previous `/tmp` SoraFS logs and interrupted native
-captures; those older observations cannot serve as retained current evidence.
-Matched daemon/harness four-validator
-execution, full workspace/SDK validation, source/bootstrap seals, genuine HSM
-custody and all deployment evidence remain open. See the
-[current closure checkpoint](specs/sorafs/v1_closure_ledger.md#2026-09-07-post-reboot-checkpoint).
+SoraFS follows the [V1 implementation goals](specs/sorafs/v1_implementation_goals.md)
+and the [independent receipt-Check observer checkpoint](specs/sorafs/v1_closure_ledger.md#independent-receipt-check-observer-checkpoint).
+The fresh nine-library checkpoint records **5,811 passes**, no failures and six
+named DataModel manual fixture printers ignored. All 8,192 captured inputs,
+nine binaries and 91 controls remain unchanged; all thirteen added tests and
+84 mandatory native CI sentinels pass. **1,121 release/CI contracts**, formatting,
+codec and diff checks pass. The corrected source-budget guard retains the same
+241 findings after tightening the executor ceiling from 5,485 to 5,449 lines.
+
+Native receipt Checks now pin a distinct observer and the original operator.
+Their separate deployment permission and the operator's current Operate authority
+are checked at execution and the authenticated applied cut. The exact signed
+Check/finality proof and original earliest-time/deadline bounds remain shared.
+The canonical schema has 1,720 descriptors from two byte-identical generations.
+The prepared mutation signer, observer continuation, native ingress/source and
+related authority dependencies remain cache-only integration work. Actual
+the configured software Ed25519 provider, independent observer/UTC/floor/spending
+authority and daemon configuration still need qualification. Workspace/SDK/strict-lint/security,
+four-validator/provider/gateway deployment, load/24-hour soak, all seventeen lanes
+and the foundational envelope remain open. No goal or lane is closed.
+Earlier identity/configuration/primitives, account/schema and Kagami prototype
+results retain their separate source scopes in the ledger and
+[displaced current excerpts](docs/history/2026-09-13/sorafs-before-receipt-check-observer.md).
 
 The active acceptance policy uses enforced dependency ownership, the existing
 5,000-line production and 3,000-line test-file limits, substantive duplication
@@ -291,5 +288,5 @@ empty-block production and retired global-RBC bypasses do not establish liveness
 Ordinary node/client/consensus signing and custody are provider-neutral; software
 custody is valid. Runtime secret handling, authentication, rotation/revocation,
 durable recovery and independent review remain requirements. Optional KAGEMUSHA
-offline spending separately requires governed non-forking hardware with no
-software fallback.
+offline spending has a separate trusted-device-state assumption; it is not a
+node, validator, dataspace or ordinary-transaction prerequisite.

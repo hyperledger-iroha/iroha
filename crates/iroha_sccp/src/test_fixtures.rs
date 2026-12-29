@@ -92,7 +92,7 @@ pub struct SccpExactTonOutboundTestFixtureV1 {
 }
 /// Complete block plus finality produced only through the exact test signer.
 ///
-/// Private fields keep the parent invariant closed: a height-two fixture can
+/// Private fields keep the parent invariant closed: a same-epoch successor can
 /// inherit only a parent `CommitQC` already bound to both its canonical resultless
 /// proposal and complete result-bearing block wire images by this module.
 #[derive(Clone, Debug)]
@@ -176,7 +176,7 @@ impl SccpExactOutboundTestFixtureV1 {
     /// Rebuild this exact fixture around one complete finalized signed block.
     ///
     /// The caller must first attach the block's transactions and results so
-    /// both Merkle roots are present. A height-two block must also receive the
+    /// both Merkle roots are present. A successor block must also receive the
     /// typed complete parent fixture whose exact `CommitQC` becomes the frozen
     /// successor context. This method then signs the canonical block wire with
     /// the deterministic test-only Taira roster and regenerates every
@@ -864,7 +864,7 @@ fn assert_exact_fixture_block_body(block: &SignedBlock) {
         "the finalized header SCCP root must match successful record instructions exactly"
     );
 }
-/// Finalize one complete height-one or height-two block with the test-only Taira roster.
+/// Finalize a complete pre-boundary block in the fixed first epoch with the test-only Taira roster.
 ///
 /// This helper is available only to crate tests or consumers of the existing
 /// `test-fixtures` feature. It provides no caller-selected signing material and
@@ -874,7 +874,7 @@ fn assert_exact_fixture_block_body(block: &SignedBlock) {
 ///
 /// # Panics
 ///
-/// Panics if `block` is outside the exact two-height fixture corridor, has an
+/// Panics if `block` is outside the fixed pre-boundary heights 1 through 9, has an
 /// invalid or non-exact parent, carries an SCCP root without both transaction
 /// Merkle roots, or cannot be bound to a cryptographically valid artifact.
 #[must_use]
@@ -889,8 +889,8 @@ pub fn sccp_finalize_taira_block_test_fixture_v1(
     let block_header = block.header();
     let height = block_header.height().get();
     assert!(
-        (1..=2).contains(&height),
-        "the exact SCCP finality signer supports fixture heights one and two only"
+        (1..=9).contains(&height),
+        "the exact SCCP finality signer supports only pre-boundary heights in its fixed first epoch"
     );
     if block_header.sccp_commitment_root().is_some() {
         assert!(
@@ -962,11 +962,17 @@ pub fn sccp_finalize_taira_block_test_fixture_v1(
             kagemusha_mint_finality_epoch_id,
             kagemusha_mint_finality_epoch_roster,
         },
-        (2, Some(parent_hash), Some(parent)) => {
+        (2..=9, Some(parent_hash), Some(parent)) => {
             assert_exact_finalized_block_fixture(parent);
-            assert_eq!(parent.block().header().height().get(), 1);
+            assert_eq!(
+                parent.block().header().height().get().checked_add(1),
+                Some(height)
+            );
             assert_eq!(parent_hash, parent.block().hash());
-            assert_eq!(parent.proof().finality_artifact.height, 1);
+            assert_eq!(
+                parent.proof().finality_artifact.height.checked_add(1),
+                Some(height)
+            );
             assert!(
                 parent
                     .proof()
@@ -974,9 +980,10 @@ pub fn sccp_finalize_taira_block_test_fixture_v1(
                     .height_context
                     .next_epoch_snapshot
                     .is_none(),
-                "the two-height exact corridor does not synthesize an epoch transition"
+                "the exact fixture does not synthesize an epoch transition"
             );
             let parent_context = &parent.proof().finality_artifact.height_context;
+            assert!(height < parent_context.epoch_end_height);
             HeightContext {
                 network_id: parent_context.network_id,
                 protocol_version: PROTOCOL_VERSION,
@@ -1000,7 +1007,7 @@ pub fn sccp_finalize_taira_block_test_fixture_v1(
             }
         }
         _ => panic!(
-            "height one requires no parent and height two requires the exact complete parent fixture"
+            "height one requires no parent and every successor requires its exact complete parent"
         ),
     };
     let subject = BlockSubject {
@@ -1067,6 +1074,9 @@ pub fn sccp_finalize_taira_block_test_fixture_v1(
     assert_exact_finalized_block_fixture(&finalized);
     finalized
 }
+
+#[cfg(test)]
+mod finality_descendant_tests;
 fn exact_sccp_fixture_block(
     context: SccpOutboundMessageContextV1,
     payload: &SccpPayloadV1,

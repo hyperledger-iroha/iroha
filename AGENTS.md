@@ -22,6 +22,15 @@ These guidelines apply to the entire repository, which is organised as a Cargo w
 
 ## Overview
 - Hyperledger Iroha 3 is a blockchain platform in its first release.
+- Iroha is a public blockchain with permissioned dataspaces, running on servers
+  chosen and controlled by their operators. HSM, TPM, TEE, remote attestation,
+  hardware key generation, and non-exportability are not protocol, validator,
+  dataspace, service, or release prerequisites. Software signing must be supported;
+  optional hardware adapters use the same public-key authorization and wire rules.
+  Enforce signatures, permissions, consensus finality, and replay protection from
+  verifiable protocol state rather than assumptions about another operator's host.
+  Do not relabel a hardware-dependent security guarantee as a software guarantee;
+  redesign such a dependency explicitly.
 - Sumeragi v2 DA/RBC availability is mandatory in Iroha 3 and is realized by
   the signed RS16 `PayloadManifest`/`PayloadChunk` layout. Legacy global-RBC
   and consensus fault-injection configuration is not a second production path.

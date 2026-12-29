@@ -2744,8 +2744,8 @@ fn merge_execution_canonical_order_key(
         proposal.proposal_hash,
     )
 }
-/// Charge the same signed runtime bounds and deterministic native instruction meter as Queue.
-/// This is reservation accounting, not an estimate from a previous execution's gas usage.
+/// Reserve Queue's signed runtime bounds and native-meter gas, independent of prior execution.
+#[expect(single_use_lifetimes, reason = "impl Trait requires it")]
 pub(crate) fn merge_execution_proposal_gas<'a>(
     entrypoints: impl IntoIterator<Item = &'a TransactionEntrypoint>,
 ) -> Result<u64, MergeLedgerCommitError> {
@@ -31570,7 +31570,7 @@ impl State {
         self.transactions.view().get(&hash).is_some()
     }
     /// Seed canonical entrypoint membership for focused fixtures.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn record_committed_entrypoints_for_tests(
         &self,
         entrypoints: impl IntoIterator<Item = HashOf<TransactionEntrypoint>>,

@@ -102,7 +102,7 @@ See [Norito](norito.md), [schema identity](specs/norito_schema_identity.md),
 | ID | Outstanding outcome | Component owner | Completion criteria |
 | --- | --- | --- | --- |
 | P1 | Parliament runtime and independent review | Governance model/reducer, crypto and Torii | Exact 18-event surface, atomic Policy→Confirmation, bounded redraws, finalized beacon, private ballot/deadline/retry, rollback and restore on four validators; independent timed-OVN/threshold-BLS review and source-bound public API/SDK artifacts. See [governance pipeline](specs/governance_pipeline.md). |
-| P2 | SoraFS production promotion | SoraFS, operators and evidence owners | Complete the [V1 implementation goals](specs/sorafs/v1_implementation_goals.md) and [closure ledger](specs/sorafs/v1_closure_ledger.md), including the required HSM/PKCS#11/KMS custody contract; live four-voter/multi-provider/dual-gateway L1 with resilience/load/24-hour soak and exactly 17 fresh summaries; ordered L2 promotion legs and trusted foundational envelope. Synthetic aggregates cannot authorize promotion. |
+| P2 | SoraFS production promotion | SoraFS, operators and evidence owners | Complete the [V1 implementation goals](specs/sorafs/v1_implementation_goals.md) and [closure ledger](specs/sorafs/v1_closure_ledger.md), including provider-independent Ed25519 authorization and a functioning software signer; live four-voter/multi-provider/dual-gateway L1 with resilience/load/24-hour soak and exactly 17 fresh summaries; ordered L2 promotion legs and trusted foundational envelope. Follow the [server signing policy](specs/server_signing_policy_v1.md): hardware adapters are optional and are not release gates. Synthetic aggregates cannot authorize promotion. |
 | P3 | Governance DAG deployment | DAG service and deployment broker owners | Two concrete linked service instances, both Kubo/head ingress administrations, authenticated signing/custody and sealed CAS; failover/rotation/archive/rollback/corruption/outage/disaster recovery; five-target artifacts, SBOM and L1/L2 evidence. See [DAG plan](specs/sorafs_governance_dag_plan.md). |
 | P4 | Secure QUIC, relay and VPN activation | P2P, SoraNet and privileged Linux helpers | Qualify a fixed QUIC resolution and abuse regressions before removing fail-closed gates; exact DATAGRAM accounting and deterministic fallback. Live pre-auth capacity/NAT tests; paid lease consistency; real TUN/pidfd/DNS rollback, hostile peer, rotation/loss/traffic-shape, fuzz and independent review. See [SoraNet handshake](specs/soranet_handshake.md). |
 | P5 | Musubi registry and publication deployment | Musubi service, Core/Torii, cache and deploy owners | Complete long-detach/private HTTPS runner and authenticated recovery integration; descriptor-relative/no-follow atomic cache/publication and supported non-Unix guarantees; authoritative metrics, queue crash/restart, four-peer and namespace/two-week soak; supported-host whole-process 64 MiB target. See [Musubi contract](specs/musubi.md). |
@@ -125,8 +125,8 @@ See [Norito](norito.md), [schema identity](specs/norito_schema_identity.md),
 Ordinary node/client/consensus custody remains provider-neutral, including
 software custody; qualify runtime-only secrets, authentication, rotation,
 revocation and durable recovery rather than vendor-specific product modes.
-KAGEMUSHA offline monetary authority separately requires a governed non-forking
-hardware profile and never permits software fallback.
+Optional KAGEMUSHA offline monetary authority has a separate trusted-device-state
+assumption; it cannot impose a server hardware or chain participation requirement.
 
 The single first-release Sumeragi v2 revision-4 protocol uses mandatory signed
 RS16 availability, dual count/power quorums and exact `3f + 1` committees with

@@ -197,8 +197,23 @@ fn explicit_action() -> Action {
     .with_metadata(metadata())
 }
 
+fn confidential_features() -> crate::confidential::ConfidentialFeatureDigest {
+    // Codec captures use fixed input values, independent of current network-policy defaults.
+    crate::confidential::ConfidentialFeatureDigest::new(
+        None,
+        None,
+        None,
+        Some(1),
+        Some([
+            0xed, 0x13, 0xe7, 0xdb, 0x7c, 0xfb, 0xf0, 0x92, 0xc1, 0x9a, 0x26, 0xef, 0x4a, 0x03,
+            0x9d, 0x09, 0x1c, 0xb6, 0x6e, 0x04, 0xca, 0x78, 0x5e, 0xb8, 0xc3, 0xed, 0xa4, 0xb9,
+            0xa0, 0x27, 0xc5, 0x5c,
+        ]),
+    )
+}
+
 fn header() -> BlockHeader {
-    BlockHeader::new(
+    let mut header = BlockHeader::new(
         NonZeroU64::new(7).expect("nonzero header height"),
         Some(HashOf::from_untyped_unchecked(Hash::new(
             b"concrete fixture predecessor",
@@ -207,7 +222,51 @@ fn header() -> BlockHeader {
         None,
         1_700_000_000_007,
         3,
+    );
+    header.set_confidential_features(Some(confidential_features()));
+    header
+}
+
+fn captured_family_frame(label: &str) -> Vec<u8> {
+    let fixture = fixture_values(include_str!(
+        "../tests/fixtures/model_concrete_identity_frames.json"
+    ));
+    let captured = fixture["families"]
+        .as_array()
+        .expect("captured families")
+        .iter()
+        .find(|row| row["case"].as_str() == Some(label))
+        .expect("captured family");
+    hex::decode(
+        captured["root"]["encoding"]["frame_hex"]
+            .as_str()
+            .expect("captured family frame"),
     )
+    .expect("valid captured frame hex")
+}
+
+#[test]
+fn concrete_header_inputs_match_capture() {
+    let context: SmartContractContext =
+        norito::decode_from_bytes(&captured_family_frame("smart-contract-context"))
+            .expect("decode captured context");
+    let header = header();
+    assert_eq!(header, context.curr_block);
+    assert_fixed_confidential_features(header);
+}
+
+fn assert_fixed_confidential_features(header: BlockHeader) {
+    let digest = header
+        .confidential_features()
+        .expect("fixed capture digest");
+    assert_eq!(digest.vk_set_hash, None);
+    assert_eq!(digest.poseidon_params_id, None);
+    assert_eq!(digest.pedersen_params_id, None);
+    assert_eq!(digest.conf_rules_version, Some(1));
+    assert_eq!(
+        digest.zk_policy_hash.map(hex::encode).as_deref(),
+        Some("ed13e7db7cfbf092c19a26ef4a039d091cb66e04ca785eb8c3eda4b9a027c55c"),
+    );
 }
 
 fn trigger_context() -> TriggerContext {
@@ -237,9 +296,14 @@ fn stream_block() -> crate::block::SignedBlock {
     let transaction = transaction
         .try_sign(keys.private_key())
         .expect("sign fixture transaction");
-    let proposal =
-        SignedBlock::try_genesis(vec![transaction.clone()], keys.private_key(), None, None)
-            .expect("build signed genesis proposal");
+    let proposal = SignedBlock::try_genesis(
+        vec![transaction.clone()],
+        keys.private_key(),
+        Some(confidential_features()),
+        None,
+    )
+    .expect("build signed genesis proposal");
+    assert_fixed_confidential_features(proposal.header());
     let mut builder = BlockBuilder::new(proposal.header());
     builder.set_da_proof_policies(proposal.da_proof_policies().cloned());
     builder.push_transaction(transaction);
@@ -260,6 +324,21 @@ fn stream_block() -> crate::block::SignedBlock {
         .verify_hash(keys.public_key(), block.hash())
         .expect("verify final stream-block signature");
     block
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn concrete_stream_block_header_and_signature_match_capture() {
+    let captured: crate::block::stream::BlockMessage =
+        norito::decode_from_bytes(&captured_family_frame("block-message"))
+            .expect("decode captured block message");
+    let block = stream_block();
+    assert_eq!(block.header(), captured.0.header());
+    assert_fixed_confidential_features(block.header());
+    assert_eq!(
+        block.signatures().collect::<Vec<_>>(),
+        captured.0.signatures().collect::<Vec<_>>(),
+    );
 }
 
 fn concrete_identity_frames() -> Vec<Value> {

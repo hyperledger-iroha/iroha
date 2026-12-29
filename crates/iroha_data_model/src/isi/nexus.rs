@@ -536,14 +536,29 @@ mod tests {
         }
     }
     fn sample_header(height: u64) -> BlockHeader {
-        BlockHeader::new(
+        let mut header = BlockHeader::new(
             NonZeroU64::new(height).expect("nonzero height"),
             None,
             None,
             None,
             1_700_000_000_000,
             0,
-        )
+        );
+        // This fixed codec specimen is independent of changing network policy defaults.
+        header.set_confidential_features(Some(
+            crate::confidential::ConfidentialFeatureDigest::new(
+                None,
+                None,
+                None,
+                Some(1),
+                Some([
+                    0xed, 0x13, 0xe7, 0xdb, 0x7c, 0xfb, 0xf0, 0x92, 0xc1, 0x9a, 0x26, 0xef, 0x4a,
+                    0x03, 0x9d, 0x09, 0x1c, 0xb6, 0x6e, 0x04, 0xca, 0x78, 0x5e, 0xb8, 0xc3, 0xed,
+                    0xa4, 0xb9, 0xa0, 0x27, 0xc5, 0x5c,
+                ]),
+            ),
+        ));
+        header
     }
     fn sample_envelope(height: u64) -> LaneRelayEnvelope {
         LaneRelayEnvelope::new(sample_header(height), None, sample_commitment(height), 0)

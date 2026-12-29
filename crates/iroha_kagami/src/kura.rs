@@ -1,3 +1,6 @@
+// TODO: connect independently retained launcher inputs and secure CLI publication before
+// enabling this prototype in the production command graph.
+#[cfg(test)]
 mod scaling_evidence;
 
 use crate::{Outcome, RunArgs, tui};
