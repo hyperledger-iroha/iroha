@@ -18,8 +18,8 @@ pub(crate) const REANCHOR_MARKER: &str = "sumeragi-reanchor";
 /// `--sumeragi-assert-fresh-key` or to the empty string, or exit 1 after a diagnostic.
 ///
 /// The arguments are portable paths without shell metacharacters (the caller validates them),
-/// so they are not quoted, and the text holds no double quote: Compose needs only its `$`
-/// doubled. The branches are those of the generated localnet `start.sh`:
+/// so they are not quoted. The caller escapes backslashes and dollars for Compose.
+/// The branches are those of the generated localnet `start.sh`:
 ///
 /// - a first-boot token (an empty regular file) and no history (records or installation log):
 ///   the token is removed and synced before the launch, and freshness is asserted, once;
