@@ -10,9 +10,9 @@ import Sumeragi.CompiledVerifier
 present only with its message, the key is well formed, the parent is a CommitQC of the previous
 height, the lock is a Prepare QC of the record's height, instance and epoch, so is the QC the
 recorded timeout carries and its view is at most the timeout's, the high TC and the proposal's
-justification are TCs of the record's height, instance and epoch, and the proposal is either at
-view zero with no justification or justified by a TC of the previous view whose PrepareQC, if
-any, names the proposed block. `message::check_qc`/`check_tc` and `PublicKey::is_well_formed`
+justification, alternate and exclusion TCs belong to the record's height, instance and epoch.
+A positive-view proposal binds the high unless the second TC covers it. An alternate can be
+retained before its view reaches the high. `message::check_qc`/`check_tc` and `PublicKey::is_well_formed`
 stay the named observations `Checks`: no consumer needs their length bounds.
 
 `decode_ok`: the compiled tail of `SafetyRecord::decode` returns `Ok(record)` only after
@@ -32,22 +32,32 @@ namespace Sumeragi.CompiledRecordCheck
 
 variable (chk : Checks)
 
-/-- `prepare_qc_here(qc)` (safety.rs:239). -/
+/-- `SafetyRecord::check_consistency`'s `prepare_qc_here(qc)`. -/
 def PrepareHere (r : SafetyRecord) (qc : CompiledVerifierProgram.Qc) : Prop :=
   qc.fields.kind = .prepare ∧ qc.fields.height = r.height ∧ qc.fields.instanceId = r.instanceId ∧
     qc.fields.epoch = r.epoch ∧ qc.fields.epochContext = r.epochContext ∧ chk.qc qc = true
 
-/-- `tc_here(tc)` (safety.rs:246). -/
+/-- `SafetyRecord::check_consistency`'s `tc_here(tc)`. -/
 def TcHere (r : SafetyRecord) (tc : CompiledTcVerifierProgram.TimeoutCert) : Prop :=
   tc.height = r.height ∧ tc.instanceId = r.instanceId ∧ tc.epoch = r.epoch ∧
     tc.epochContext = r.epochContext ∧ chk.tc tc = true
 
-/-- The proposal rule (safety.rs:269): no TC at view zero; at view `v > 0` a TC of `v - 1` here
-whose PrepareQC, if any, names the proposed block. -/
+/-- A retained alternate disagrees with the latest high. Its own view
+may still be too low to override that high. -/
+def Alternate (r : SafetyRecord) (a : CompiledTcVerifierProgram.TimeoutCert) : Prop :=
+  TcHere chk r a ∧ ∃ tc, r.highTc = some tc ∧ a.view ≤ tc.view ∧
+    ∃ q, tc.highPqc = some q ∧ ∀ b, a.highPqc = some b → b.fields.blockHash ≠ q.fields.blockHash
+
+/-- An exclusion must be usable for this high. Ordinary proposals follow it. -/
+def Binds (r : SafetyRecord) (p : RecordedProposal) (tc : CompiledTcVerifierProgram.TimeoutCert) : Prop :=
+  match p.exclusion with
+  | none => ∀ qc, tc.highPqc = some qc → qc.fields.blockHash = p.blockHash
+  | some a => TcHere chk r a ∧ permitsFresh tc a = true ∧
+      ∃ qc, tc.highPqc = some qc ∧ qc.fields.blockHash ≠ p.blockHash
+
 def ProposalRule (r : SafetyRecord) (p : RecordedProposal) : Prop :=
-  (p.view = 0 ∧ p.justify = none) ∨
-    ∃ tc, p.justify = some tc ∧ TcHere chk r tc ∧ tc.view.toNat + 1 = p.view.toNat ∧
-      ∀ qc, tc.highPqc = some qc → qc.fields.blockHash = p.blockHash
+  (p.view = 0 ∧ p.justify = none ∧ p.exclusion = none) ∨
+    ∃ tc, p.justify = some tc ∧ TcHere chk r tc ∧ tc.view.toNat + 1 = p.view.toNat ∧ Binds chk r p tc
 
 /-- The conjunction `check_consistency` computes, conjunct by conjunct. -/
 structure Spec (r : SafetyRecord) : Prop where
@@ -65,6 +75,7 @@ structure Spec (r : SafetyRecord) : Prop where
   lock : ∀ qc, r.lock = some qc → PrepareHere chk r qc
   /-- `high_tc.is_none_or(tc_here)`. -/
   highTc : ∀ tc, r.highTc = some tc → TcHere chk r tc
+  alternate : ∀ tc, r.alternateTc = some tc → Alternate chk r tc
   /-- The recorded timeout's carried QC: `prepare_qc_here(qc) && qc.view <= timeout.view`. -/
   timeout : ∀ t, r.timeout = some t → ∀ qc, t.highPqc = some qc →
     PrepareHere chk r qc ∧ qc.fields.view ≤ t.view
@@ -122,40 +133,34 @@ theorem timeoutOk_iff {r : SafetyRecord} {t : RecordedTimeout} :
     timeoutOk chk r t = true ↔ ∀ qc, t.highPqc = some qc → PrepareHere chk r qc ∧ qc.fields.view ≤ t.view := by
   simp only [timeoutOk, all_iff, timeoutQcOk, Bool.and_eq_true, prepareQcHere_iff, decide_eq_true_eq]
 
+theorem alternateOk_iff {r : SafetyRecord} {tc : CompiledTcVerifierProgram.TimeoutCert} :
+    alternateOk chk r tc = true ↔ Alternate chk r tc := by
+  simp only [alternateOk, Alternate, Bool.and_eq_true, tcHere_iff, Option.any_eq_true,
+    alternateLatest, alternateHigh, all_iff, alternateDifferent, decide_eq_true_eq, bne_iff_ne]
+
+theorem permitsFresh_iff {t w : CompiledTcVerifierProgram.TimeoutCert} :
+    permitsFresh t w = true ↔ t.instanceId = w.instanceId ∧ t.epoch = w.epoch ∧
+      t.epochContext = w.epochContext ∧ t.height = w.height ∧ w.view ≤ t.view ∧
+      ∃ q, t.highPqc = some q ∧ q.fields.view ≤ w.view ∧
+        ∀ a, w.highPqc = some a → a.fields.blockHash ≠ q.fields.blockHash := by
+  simp only [permitsFresh, Bool.and_eq_true, beq_iff_eq, CompiledVerifier.epochEq_iff,
+    decide_eq_true_eq, Option.any_eq_true, all_iff, bne_iff_ne, and_assoc]
+
 theorem proposalOk_iff {r : SafetyRecord} {p : RecordedProposal} :
     proposalOk chk r p = true ↔ ProposalRule chk r p := by
   unfold proposalOk ProposalRule
-  cases hj : p.justify with
-  | none =>
-    cases hs : checkedSub p.view 1 with
-    | none =>
-      simp only [true_iff]
-      exact Or.inl ⟨checkedSub_one_none.mp hs, by simp⟩
-    | some w =>
-      simp only [Bool.false_eq_true, false_iff, not_or, reduceCtorEq, false_and, exists_false,
-        not_false_eq_true, and_true]
-      intro hv
-      have := checkedSub_one_some.mp hs
-      rw [hv] at this; simp at this
-  | some tc =>
-    cases hs : checkedSub p.view 1 with
-    | none =>
-      have hv := checkedSub_one_none.mp hs
-      simp only [Bool.false_eq_true, false_iff, not_or, reduceCtorEq, and_false, not_false_eq_true,
-        Option.some.injEq, true_and]
-      rintro ⟨tc', rfl, -, hview, -⟩
-      rw [hv] at hview; simp at hview
-    | some w =>
-      have hw := checkedSub_one_some.mp hs
-      simp only [Bool.and_eq_true, tcHere_iff, beq_iff_eq, all_iff, justifyQcOk, reduceCtorEq, and_false,
-        false_or, Option.some.injEq, exists_eq_left']
-      constructor
-      · rintro ⟨⟨here, view⟩, high⟩
-        refine ⟨here, ?_, high⟩
-        subst view; omega
-      · rintro ⟨here, view, high⟩
-        refine ⟨⟨here, ?_⟩, high⟩
-        apply UInt64.toNat_inj.mp; omega
+  cases hj : p.justify <;> cases hs : checkedSub p.view 1
+  · simp [checkedSub_one_none.mp hs]
+  · have := checkedSub_one_some.mp hs
+    have pos : p.view ≠ 0 := by intro eq; simp [eq] at this
+    simp [pos]
+  · simp [checkedSub_one_none.mp hs]
+  · rename_i tc w
+    have eq : tc.view = w ↔ tc.view.toNat + 1 = p.view.toNat := by
+      rw [← checkedSub_one_some, hs, Option.some.injEq, eq_comm]
+    cases ha : p.exclusion <;>
+      simp [Binds, ha, tcHere_iff, all_iff, justifyQcOk, exclusionQcOk,
+        eq, Option.any_eq_true, and_assoc]
 
 /-- **`check_consistency` returns `Ok` iff the conjunction holds.** -/
 theorem checkConsistency_ok_iff {r : SafetyRecord} : checkConsistency chk r = .ok () ↔ Spec chk r := by
@@ -166,23 +171,24 @@ theorem checkConsistency_ok_iff {r : SafetyRecord} : checkConsistency chk r = .o
           qc.fields.height.toNat + 1 = r.height.toNat ∧ chk.qc qc = true) ∧
         (∀ qc, r.lock = some qc → PrepareHere chk r qc) ∧
         (∀ tc, r.highTc = some tc → TcHere chk r tc) ∧
+        (∀ a, r.alternateTc = some a → Alternate chk r a) ∧
         (∀ t, r.timeout = some t → ∀ qc, t.highPqc = some qc → PrepareHere chk r qc ∧ qc.fields.view ≤ t.view) ∧
         (∀ p, r.proposal = some p → ProposalRule chk r p)) :=
-    ⟨fun s => ⟨s.1, s.2, s.3, s.4, s.5, s.6, s.7, s.8⟩, fun ⟨a, b, c, d, e, f, g, i⟩ => ⟨a, b, c, d, e, f, g, i⟩⟩
+    ⟨fun s => ⟨s.1, s.2, s.3, s.4, s.5, s.6, s.7, s.8, s.9⟩, fun ⟨a, b, c, d, e, f, g, i, j⟩ => ⟨a, b, c, d, e, f, g, i, j⟩⟩
   rw [spec]
   unfold checkConsistency
   split
   · rename_i hc
     simp only [true_iff]
     simp only [Bool.and_eq_true, Bool.or_eq_true, all_iff, parentOk_iff, prepareQcHere_iff, tcHere_iff,
-      timeoutOk_iff, proposalOk_iff, and_assoc] at hc
+      alternateOk_iff, timeoutOk_iff, proposalOk_iff, and_assoc] at hc
     exact hc
   · rename_i hc
     simp only [reduceCtorEq, false_iff]
     intro h
     apply hc
     simp only [Bool.and_eq_true, Bool.or_eq_true, all_iff, parentOk_iff, prepareQcHere_iff, tcHere_iff,
-      timeoutOk_iff, proposalOk_iff, and_assoc]
+      alternateOk_iff, timeoutOk_iff, proposalOk_iff, and_assoc]
     exact h
 
 /-- `check_consistency` reports only `Inconsistent`. -/
@@ -280,10 +286,11 @@ def toRestore (x : SafetyRecord) : CompiledRestore.Record SafetyRecord where
   key := x.key
   height := x.height
   parentCommitQc := x.parentCommitQc.map projQc
-  proposal := x.proposal.map fun p => ⟨p.view, p.justify.map projTc⟩
+  proposal := x.proposal.map fun p => ⟨p.view, p.justify.map projTc, p.exclusion.map projTc⟩
   timeout := x.timeout.map fun t => ⟨t.view, t.highPqc.map projQc⟩
   lock := x.lock.map projQc
   highTc := x.highTc.map projTc
+  alternateTc := x.alternateTc.map projTc
   signing := x
 
 /-- The `RecordError` code `CompiledRestore.RecordError.decode` carries. -/

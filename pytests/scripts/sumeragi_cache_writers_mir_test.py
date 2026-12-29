@@ -68,10 +68,10 @@ def test_inventory(gate, reducer_mir):
     (ON_QC, ON_QC_CALL, ON_QC_CALL + "\n        _999 = Core::verify_qc_cached as for<'a, 'b> fn(&'a mut Core, "
      "&'b Qc) -> bool (PointerCoercion(ReifyFnPointer, Implicit));"),
     # A path into the restore that skips the cache reset.
-    (ENTER, "switchInt(move _8) -> [1: bb3, 0: bb4, otherwise: bb68];",
-     "switchInt(move _8) -> [1: bb3, 0: bb46, otherwise: bb68];"),
+    (ENTER, "switchInt(move _8) -> [1: bb3, 0: bb4, otherwise: bb70];",
+     "switchInt(move _8) -> [1: bb3, 0: bb48, otherwise: bb70];"),
     # No reset at height entry.
-    (ENTER, "_65 = CertCache::reset(move _66, move _67) -> [return: bb46, unwind: bb88];", "goto -> bb46;"),
+    (ENTER, "_66 = CertCache::reset(move _67, move _68) -> [return: bb48, unwind: bb90];", "goto -> bb48;"),
     # The verifier binds the authority generation instead of the epoch id.
     (VERIFIER, "_5 = &((*_10).1: types::EpochId);", "_5 = &((*_10).2: types::EpochId);"),
     # `Core::config` stops filtering slots through `ConfigSlot::ready`.
@@ -90,7 +90,7 @@ def test_unsupported_shape_is_rejected(gate, reducer_mir, header, old, new):
 
 
 def test_check_fails_closed(gate, reducer_mir, monkeypatch):
-    mutated = replace_in_item(reducer_mir, ENTER, "switchInt(move _8) -> [1: bb3, 0: bb4, otherwise: bb68];",
-                              "switchInt(move _8) -> [1: bb3, 0: bb46, otherwise: bb68];")
+    mutated = replace_in_item(reducer_mir, ENTER, "switchInt(move _8) -> [1: bb3, 0: bb4, otherwise: bb70];",
+                              "switchInt(move _8) -> [1: bb3, 0: bb48, otherwise: bb70];")
     monkeypatch.setattr(gate.reader, "compile_mir", lambda: mutated)
     assert gate.main(["--check"]) == 1

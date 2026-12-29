@@ -2004,7 +2004,7 @@ pub struct SumeragiFinalityAttestationBody {
     pub config_fingerprint: Hash,
     /// The captured state's genesis hash.
     pub genesis_block_hash: HashOf<BlockHeader>,
-    /// Current result-only genesis frame.
+    /// Result-only genesis frame in the encoding selected by the network identity.
     pub genesis_finality_proof: SumeragiFinalityProof,
     /// Live `NodeHandle` status captured for this tip.
     pub status: SumeragiStatus,
@@ -2050,6 +2050,11 @@ impl SumeragiFinalityAttestationBody {
                 && self.status.applied_height == self.status.committed_height,
             "attestation challenge, identity or durable-tip binding differs",
         )?;
+        // Only the original Taira network has an archived genesis. Select it by the
+        // already bound genesis hash, never by a failure of the current decoder.
+        if self.network_id.as_bytes() == &pq::TAIRA_NETWORK_ID_V1 {
+            return self.validate_taira_tip(scope);
+        }
         let (genesis, tip) = if norito::core::decode_limits_active() {
             // Preserve both independent decodes and every original cumulative admission.
             let genesis = self.genesis_finality_proof.decode_checked(scope)?;
@@ -2082,6 +2087,36 @@ impl SumeragiFinalityAttestationBody {
                 "height-one attestation carries different genesis execution",
             )?;
         }
+        Ok(())
+    }
+
+    // The genesis proof authenticates the original network, not the tip's voting
+    // committee. The caller must still verify ancestry through its selected boundary.
+    fn validate_taira_tip(&self, scope: CertifiedResultScope) -> Result<(), FinalityReadError> {
+        need(
+            scope == CertifiedResultScope::TairaGlobal && self.finality_proof.height() > 1,
+            "original Taira requires a current Global tip",
+        )?;
+        let origin = taira_history::TairaOriginV1::authenticate(&self.genesis_finality_proof)?;
+        need(
+            self.status.instance == origin.instance().0
+                && self.status.config_fingerprint == origin.config_fingerprint()?,
+            "attestation status differs from the original Taira consensus identity",
+        )?;
+        let tip = self.finality_proof.decode_checked(scope)?;
+        need(
+            tip.header
+                .as_ref()
+                .is_some_and(|header| header.instance == origin.instance())
+                && tip
+                    .certified_result
+                    .commitment()
+                    .schedule
+                    .current
+                    .network_id
+                    == self.network_id,
+            "attestation tip differs from the original Taira network or instance",
+        )?;
         Ok(())
     }
 }

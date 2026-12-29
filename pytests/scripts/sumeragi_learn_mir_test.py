@@ -79,9 +79,9 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     # on_timeout passes the carried QC on without verifying it.
     (ON_TIMEOUT, "switchInt(move _34) -> [0: bb34, otherwise: bb17];", "switchInt(move _34) -> [0: bb17, otherwise: bb17];"),
     # on_tc enters on_verified_tc whatever verify_tc_cached returned.
-    (ON_TC, "switchInt(move _15) -> [0: bb10, otherwise: bb9];", "switchInt(move _15) -> [0: bb9, otherwise: bb9];"),
+    (ON_TC, "switchInt(move _25) -> [0: bb17, otherwise: bb16];", "switchInt(move _25) -> [0: bb16, otherwise: bb16];"),
     # The TC route becomes the formed route.
-    (ON_VERIFIED_TC, "_21 = PqcVia::Tc;", "_21 = PqcVia::Formed;"),
+    (ON_VERIFIED_TC, "_41 = PqcVia::Tc;", "_41 = PqcVia::Formed;"),
     # A status QC is passed as locally formed.
     (ON_STATUS, "_100 = PqcVia::Wire;", "_100 = PqcVia::Formed;"),
     # The promoted constant compared as the wire route changes.

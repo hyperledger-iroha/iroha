@@ -6,9 +6,9 @@
 //! the durable commit marker and read-only journals) and is never written. Signed genesis is
 //! authenticated against the configured trust anchor first. Taira uses its separately staged
 //! original genesis and archived prefix and permits only a current snapshot with a certified
-//! successor. The whole store is then copied, file
-//! by file, into a temporary directory, and the lock on the original is released. On the copy the
-//! State is built as a Strict startup builds it: restored from the newest authenticated snapshot
+//! successor. The whole store is copied into a temporary directory. Its Strict durable height
+//! and tip hash must match the locked source before replay. On the copy the State is restored
+//! as at Strict startup from the newest authenticated snapshot
 //! (the snapshot directory is only read), or empty to re-execute signed genesis, and never below
 //! the configured upgrade checkpoint. Every later block is re-executed and its execution result
 //! compared with the stored certificate ([`iroha_core::sumeragi::node::replay_check`]). The
@@ -417,6 +417,24 @@ fn check_replay_with_owner(
     check_replay_observed(config, false, |_, _| {}, on_matched)
 }
 
+/// Strict recovery on a temporary copy may discover missing history. Never
+/// report a replay of a shorter or substituted chain as the stopped store's.
+fn require_copied_tip(
+    copy: &Kura,
+    height: NonZeroUsize,
+    hash: iroha_crypto::HashOf<iroha_data_model::block::BlockHeader>,
+) -> ReportResult<(), MainError> {
+    let copied = copy
+        .exact_durable_blocks_count()
+        .map_err(|error| failure(format!("cannot read the copy's durable height: {error}")))?;
+    if copied != height.get() || copy.get_durable_block_hash(height) != Some(hash) {
+        return Err(failure(format!(
+            "strict replay copy at height {copied} differs from the original durable tip at height {height}"
+        )));
+    }
+    Ok(())
+}
+
 // Do not initialize the live publisher. Its commissioning path creates
 // directories and opens local custody, neither of which belongs in a check.
 fn attach_public_beacon_frames(state: &State) -> std::io::Result<()> {
@@ -502,9 +520,12 @@ fn check_replay_diagnostic(
         .exact_durable_blocks_count()
         .map_err(|error| failure(format!("cannot read the durable Kura height: {error}")))?;
     let tip_height = u64::try_from(tip).map_err(|error| failure(error.to_string()))?;
-    if tip == 0 {
+    let Some(tip_index) = NonZeroUsize::new(tip) else {
         return Ok(ReplayCheckReportV1::unstarted(0, None));
-    }
+    };
+    let tip_hash = source
+        .get_durable_block_hash(tip_index)
+        .ok_or_else(|| failure("cannot read the original durable tip hash"))?;
     // One pool for the copy, the snapshot restore and the replay State, as at startup.
     let budget = AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
     let history = commissioned_history(config)?;
@@ -567,6 +588,7 @@ fn check_replay_diagnostic(
         },
     )
     .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
+    require_copied_tip(&copy, tip_index, tip_hash)?;
     // Further Kura reads use the copy. Release the original store's lock.
     drop(source);
     eprintln!(
@@ -574,14 +596,9 @@ fn check_replay_diagnostic(
         copy.store_root().display(),
         started.elapsed().as_secs()
     );
-    let copied = copy
-        .exact_durable_blocks_count()
-        .map_err(|error| failure(format!("cannot read the copy's durable height: {error}")))?;
     if stored_genesis.is_none() {
-        if copy.taira_origin().is_none() || copied != tip {
-            return Err(failure(
-                "Taira copy lost its original authority or durable tip",
-            ));
+        if copy.taira_origin().is_none() {
+            return Err(failure("Taira copy lost its original authority"));
         }
     } else if let Some(checkpoint) = config
         .snapshot
@@ -598,7 +615,7 @@ fn check_replay_diagnostic(
         &budget,
         &lane_manifests,
         network_id,
-        copied,
+        tip,
     ) {
         Ok(state) => (state, true),
         Err(error) => {

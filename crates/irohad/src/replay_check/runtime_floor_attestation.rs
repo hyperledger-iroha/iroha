@@ -4,7 +4,7 @@
 //! keeps the original Kura lock and bound snapshot artifacts until Core creates the statement.
 
 use super::*;
-use iroha_core::snapshot::checkpoints::SnapshotCheckpoints;
+use iroha_core::snapshot::checkpoints::{ReplayedFloorCheckpoint, SnapshotCheckpoints};
 use iroha_data_model::runtime::checkpoint::{SignedStartupFloorAttestationV1, StartupFloorV1};
 
 /// The existing floor-statement JSON shape, for relay through the ordinary runtime CLI.
@@ -31,12 +31,25 @@ pub(crate) fn run_runtime_floor_attestation(
 }
 
 fn floor_statement(config: &Config, height: u64) -> ReportResult<FloorStatement, MainError> {
+    let replayed = replay_exact_checkpoint(config, height)?;
+    let (floor, attestation) =
+        iroha_core::runtime::checkpoint::attest_replayed_floor(replayed, &config.common.key_pair)
+            .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
+    Ok(FloorStatement { floor, attestation })
+}
+
+/// Retain the locked original and the exact replayed checkpoint across a local snapshot
+/// installation or an explicit floor attestation. This operation itself never signs.
+pub(super) fn replay_exact_checkpoint(
+    config: &Config,
+    height: u64,
+) -> ReportResult<ReplayedFloorCheckpoint, MainError> {
     if height == 0 {
-        return Err(failure("startup floor height must be positive"));
+        return Err(failure("checkpoint height must be positive"));
     }
     if !snapshot_mode_allows_restore(config.snapshot.mode) {
         return Err(failure(
-            "startup floor attestation requires snapshot restoration",
+            "exact checkpoint replay requires snapshot restoration",
         ));
     }
     let store_root = config.kura.store_dir.resolve_relative_path();
@@ -51,14 +64,14 @@ fn floor_statement(config: &Config, height: u64) -> ReportResult<FloorStatement,
         .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
     if height >= tip_height {
         return Err(failure(
-            "startup floor attestation requires the checkpoint's certified successor",
+            "exact checkpoint replay requires the checkpoint's certified successor",
         ));
     }
     let budget = AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
     let stored_genesis = source
         .get_block(NonZeroUsize::MIN, &budget)
         .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?
-        .ok_or_else(|| failure("startup floor attestation requires original signed genesis"))?;
+        .ok_or_else(|| failure("exact checkpoint replay requires original signed genesis"))?;
     let genesis: &SignedBlock = stored_genesis.as_ref();
     ResolvedGenesisTrustAnchor::resolve(
         &config.genesis.public_key,
@@ -77,7 +90,7 @@ fn floor_statement(config: &Config, height: u64) -> ReportResult<FloorStatement,
         .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
     let started = Instant::now();
     let mut reported = 0;
-    eprintln!("attest-runtime-floor: copying the stopped store through height {tip_height}");
+    eprintln!("checkpoint: copying the stopped store through height {tip_height}");
     let copy = replay_check::copy_store(
         &source,
         &config.kura,
@@ -87,7 +100,7 @@ fn floor_statement(config: &Config, height: u64) -> ReportResult<FloorStatement,
             if bytes >= reported + COPY_PROGRESS_BYTES {
                 reported = bytes;
                 eprintln!(
-                    "attest-runtime-floor: copied {} MiB ({} s)",
+                    "checkpoint: copied {} MiB ({} s)",
                     bytes >> 20,
                     started.elapsed().as_secs()
                 );
@@ -135,18 +148,14 @@ fn floor_statement(config: &Config, height: u64) -> ReportResult<FloorStatement,
         )
         .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
     drop(template);
-    eprintln!("attest-runtime-floor: replaying exact checkpoint {height} to {tip_height}");
-    let replayed = restored
+    eprintln!("checkpoint: replaying exact checkpoint {height} to {tip_height}");
+    restored
         .replay(&mut |height, stored| {
             if height.is_multiple_of(PROGRESS_INTERVAL) || height == stored {
-                eprintln!("attest-runtime-floor: replayed {height}/{stored}");
+                eprintln!("checkpoint: replayed {height}/{stored}");
             }
         })
-        .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
-    let (floor, attestation) =
-        iroha_core::runtime::checkpoint::attest_replayed_floor(replayed, &config.common.key_pair)
-            .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
-    Ok(FloorStatement { floor, attestation })
+        .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))
 }
 
 #[cfg(test)]

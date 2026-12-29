@@ -195,7 +195,9 @@ impl HttpCheckpointTransport {
             .header(
                 reqwest::header::ACCEPT,
                 if suffix == "/range" {
-                    "application/octet-stream"
+                    // Torii negotiates typed errors before dispatching an operator POST.
+                    // A successful range must still carry exactly the binary media type.
+                    "application/octet-stream, application/json"
                 } else {
                     "application/json"
                 },
@@ -225,6 +227,12 @@ impl HttpCheckpointTransport {
         content_type: Option<&str>,
     ) -> Attempt<()> {
         if response.status() != status {
+            eprintln!(
+                "checkpoint: {} returned HTTP {} (expected {})",
+                response.url().path(),
+                response.status().as_u16(),
+                status.as_u16()
+            );
             return Err(invalid(
                 "checkpoint HTTP status differs from the requested operation",
             ));
@@ -390,6 +398,13 @@ pub(crate) fn run_runtime_checkpoint_receive(
     output: &Path,
     config_path: Option<&Path>,
 ) -> ReportResult<(), MainError> {
+    let signing_key = match config.snapshot.mode {
+        SnapshotMode::ReadWrite => Some(snapshot_signing_key(config).map_err(failure)?),
+        SnapshotMode::Readonly => None,
+        SnapshotMode::Disabled => {
+            return Err(failure("portable checkpoints require snapshot restoration"));
+        }
+    };
     let output = sorafs_authority_inspect::output_destination(config, output, config_path)
         .map_err(failure)?;
     let policy = &config.torii.runtime_checkpoint;
@@ -411,7 +426,7 @@ pub(crate) fn run_runtime_checkpoint_receive(
     let descriptor = transport
         .descriptor()
         .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
-    let manifest = transport::receive_checkpoint(
+    let received = transport::receive_checkpoint(
         &mut transport,
         &descriptor,
         &config.common.chain,
@@ -426,21 +441,71 @@ pub(crate) fn run_runtime_checkpoint_receive(
         &output,
     )
     .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
-    let replay = authenticate_received(config, &output, &manifest)?;
-    #[derive(norito::json::JsonSerialize)]
-    struct Received {
-        transfer: CheckpointTransferV1,
-        replay: ReplayCheckReportV1,
-    }
+    drop(transport);
+    let report = prepare_received_snapshot(config, &output, &received, signing_key.as_ref())?;
     println!(
         "{}",
-        norito::json::to_json(&Received {
-            transfer: manifest,
-            replay
-        })
-        .map_err(|error| failure(error.to_string()))?
+        norito::json::to_json(&report).map_err(|error| failure(error.to_string()))?
     );
     Ok(())
+}
+
+#[derive(norito::json::JsonSerialize)]
+struct Received {
+    transfer: CheckpointTransferV1,
+    restart_verification_key: iroha_crypto::PublicKey,
+    restart_merkle_chunk_size_bytes: u64,
+    replay: ReplayCheckReportV1,
+}
+
+// The package signer authenticates only the delivered bytes. A read-write node must be able
+// to restart and keep producing snapshots without ever obtaining that signer's private key.
+fn prepare_received_snapshot(
+    config: &Config,
+    output: &Path,
+    received: &transport::ReceivedCheckpoint,
+    signing_key: Option<&KeyPair>,
+) -> ReportResult<Received, MainError> {
+    let manifest = received.manifest();
+    let mut source = config.clone();
+    source.kura.store_dir = WithOrigin::inline(output.join("kura"));
+    source.kura.init_mode = InitMode::Strict;
+    source.snapshot.store_dir = WithOrigin::inline(output.join("snapshots"));
+    source.snapshot.mode = SnapshotMode::Readonly;
+    source.snapshot.verification_public_key = Some(manifest.snapshot_verification_key.clone());
+    source.snapshot.signing_private_key = None;
+    source.snapshot.merkle_chunk_size_bytes = received
+        .snapshot_chunk_size()
+        .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
+    let restart = if let Some(signing_key) = signing_key {
+        let replayed =
+            super::runtime_floor_attestation::replay_exact_checkpoint(&source, manifest.height)?;
+        iroha_core::snapshot::transfer::install_received_snapshot(
+            replayed,
+            received,
+            signing_key,
+            config.snapshot.merkle_chunk_size_bytes,
+        )
+        .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
+        config
+    } else {
+        &source
+    };
+    let replay = authenticate_received(restart, output, manifest)?;
+    received
+        .revalidate()
+        .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
+    Ok(Received {
+        transfer: manifest.clone(),
+        restart_verification_key: restart
+            .snapshot
+            .verification_public_key
+            .as_ref()
+            .unwrap_or_else(|| restart.common.key_pair.public_key())
+            .clone(),
+        restart_merkle_chunk_size_bytes: restart.snapshot.merkle_chunk_size_bytes.get() as u64,
+        replay,
+    })
 }
 
 fn authenticate_received(
@@ -462,7 +527,6 @@ fn authenticate_received(
     isolated.kura.init_mode = InitMode::Strict;
     isolated.snapshot.store_dir = WithOrigin::inline(output.join("snapshots"));
     isolated.snapshot.mode = SnapshotMode::Readonly;
-    isolated.snapshot.verification_public_key = Some(manifest.snapshot_verification_key.clone());
     isolated.snapshot.signing_private_key = None;
     let successor = manifest
         .height

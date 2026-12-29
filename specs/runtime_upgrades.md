@@ -921,15 +921,24 @@ certified ancestry into a new private directory. The stopped-store entry point i
 `iroha3d --config <file> --check-replay --export-runtime-checkpoint <H>
 --runtime-checkpoint-output <new-directory>`; export follows a successful native replay. The
 package contains `snapshots/`, `kura/` and the last-written `checkpoint-transfer.json` inventory.
-It preserves the snapshot signature and reports its public verification key. The joining node
-configures those two stores and that key, keeps its independently pinned genesis, and starts in
-Strict mode. The inventory grants no finality or State authority.
+It preserves the snapshot signature and reports its public verification key. A read-only
+consumer can open those two stores directly with that key, the original Merkle chunk size and
+independently pinned genesis in Strict mode. The inventory grants no finality or State authority.
 
 The bounded delivery source is `snapshot::transfer::transport::ExportedCheckpoint`. Its fixed
 artifact indices name only that package's snapshot files, canonical journals and certified prefix
 frames, plus the original configured lane-catalog baseline journal. Bootstrap establishes this
 journal before writing canonical bodies; receiving startup compares it with its own configured
-catalog and refuses a mismatch. The closed inventory contains H + 16 artifacts. A package
+catalog and refuses a mismatch. On first Strict startup, only the published sparse prefix
+ending at H+1 with its pristine catalog-only journal can establish local lane instances.
+Startup authenticates the complete State at H against the certified successor before
+provisioning empty storage for the exact active incarnations. It publishes the H0 binding
+and any local additions at H together, retaining the original activation heights and lineage.
+An interrupted installation may resume only matching empty instances. A bound journal
+requires its durable markers even on restart. Copied replay performs these steps on the
+temporary store, leaving the delivered journal intact.
+
+The closed inventory contains H + 16 artifacts. A package
 descriptor binds the chain, network, height, generation time, chunk bound and
 ordered SHA-256 inventory. The provider retains charged original file snapshots and checks each
 reopened source; delivery uses a constant number of file descriptors. The receiver admits its
@@ -947,8 +956,11 @@ Substitution, truncation, an unavailable source or original resource refusal can
 delivery routes have no source. The node opens the configured package against its own chain and
 network and rejects one below its authenticated startup floor. The operator-authenticated routes
 are `GET /v1/runtime/checkpoint/package` and `POST /v1/runtime/checkpoint/{artifact,range,finish}`.
-Every POST binds the exact inventory digest and accepts at most 1 KiB; ranges use artifact indices
-and offsets, never caller-provided paths. Each response also checks the node's current floor, so
+Every POST binds the exact inventory digest and accepts at most 1 KiB. Ranges use artifact indices
+and offsets. The range client sends `Accept: application/octet-stream, application/json` so Torii
+can negotiate typed errors before dispatch. A successful range requires HTTP 200, the binary
+media type, identity encoding and the exact requested length.
+Each response also checks the node's current floor, so
 later floor advancement makes a stale package unavailable. Normal query admission and response
 custody bound retained bytes through HTTP drain.
 
@@ -962,9 +974,50 @@ receive deadline. These settings bound local transport, not chain execution or f
 --runtime-checkpoint-output <new-directory>` uses the configured node key for operator signatures.
 An optional `--runtime-checkpoint-api-token-file` supplies the remote API-token gate from a bounded
 owner-private runtime file. The command does not infer credentials from the local server allowlist.
-It checks a copy of the received stores through normal Strict restoration, requires snapshot H and
-matched actual H+1 replay, and compares the claimed H hash and P_H with original certified history
-before reporting success. It changes neither the input node configuration nor the source stores.
+The receiver keeps its own genesis authority, expected hash, catalog baseline and execution
+policy. It rejects disabled restoration or a mismatched local writer key before delivery.
+The transfer signer and Merkle chunk size describe the delivered bytes only. A read-write
+receiver first restores exactly H on a temporary Strict copy, authenticates the complete State
+against H+1 and replays the actual successor. The original stopped store stays locked. The
+replayed H hash and P_H must match the inventory and the sealed files must remain unchanged.
+The transport pool funds the incoming Merkle sidecar and the bounded output buffer for local
+chunks. The incoming geometry must fit the sealed payload and metadata lengths. Snapshot
+payload reads retain their separate read-buffer budget. Only a completed replay permits
+signing the same H payload with the local snapshot key and publishing an immutable rolling
+generation with local Merkle chunks. The original checkpoint
+stays intact. The first ordinary writer owns the rolling pointer. No floor statement is issued.
+
+Before success, ordinary Strict restoration on a fresh copy under the restart key must select
+H and match H+1. The command reports `restart_verification_key` and
+`restart_merkle_chunk_size_bytes`. A read-only receiver uses the transferred key and chunk size
+for this check and writes no local generation. The command leaves the input configuration and
+source stores unchanged. A transfer marker alone does not record a successful restore.
+
+On a portable store, diagnostic status starts its cumulative work, transaction and nonempty
+block counters at H. The reported height stays absolute. The actor checks H against the applied
+journal, reads the retained signed genesis for uptime and requires every applied body from
+H+1. This local accounting boundary does not change execution or on-chain history visibility.
+Current attestations reverify the certified prefix against the exact genesis decision and
+join the original successor before checking the native suffix. The retained authority repeats
+that check during its periodic history scan. A missing proof withdraws the authority.
+
+The donor's selected keyed State and the receiver's cold reconstruction use the same
+[policy projections](../crates/iroha_core/src/state/authority_registry/complete/original_stream/policies.rs).
+[Recovery](../crates/iroha_core/src/state/keyed_state/recovery.rs) verifies the original
+certified prefix under the pinned genesis, then requires the rebuilt root of P_H to equal
+H+1's `parent_world_state_root`. The successor commits to the values without supplying all
+their preimages. A root mismatch alone cannot identify which row differed.
+
+| Inputs | Source and checks at H |
+| --- | --- |
+| Governance and Oracle | The receiver supplies the network's execution settings. The `state.gov` and `state.oracle` cells cover the deterministic fields. Governance tracing and telemetry remain local. |
+| Nexus and data spaces | The configured lane baseline must match Kura's geometry journal. [`state.nexus`](../crates/iroha_core/src/state/authority_registry/nexus_policy.rs) also binds the projected configured catalogs, routing, sponsorship, endorsement, AXT, governance, compliance, fusion, autoscale, commit and DA settings. The snapshot restores runtime owners, effective catalogs and lifecycle progress. |
+| Lane manifests and compliance | The receiver loads its own frozen sources. [Restored preparation](../crates/iroha_core/src/state/restored_replay_configuration.rs) applies committed catalog changes and checks coverage. The materialized manifest and compliance cells and their Nexus policy identities bind the contents. Paths stay local. |
+| Pipeline, gas, ZK, fees, crypto and fraud admission | Restored World parameters supply policy. The key tree covers those parameters and the derived pipeline and ZK cells. Content and settlement use the selected committed policy or their fixed protocol constants. Worker counts, caches, storage budgets, endpoints and signing keys stay local. |
+
+The transfer cannot recover a missing configured network policy or provision a validator's
+private custody. Matching network policy remains an independent startup input until the
+remaining configuration-owned values move to committed State (G1-D3).
 
 The sparse Kura store retains full genesis and actual H+1. Bodies 2 through H are absent. For
 every height 2 through H+1, `PortablePrefixFrameV1` carries the original exact-quorum certificate,
@@ -981,11 +1034,21 @@ publishes the durable count last. At H+1 the immutable export retains its entire
 inventory. Once a node commits a later block, its next Strict restart reclaims the original
 staged index, hashes and count after verifying each copy against the audited bootstrap prefix.
 The genesis/successor body image remains available for compaction recovery.
-Strict reopening verifies the entire portable prefix before
-ordinary journal reconciliation. The original proof files remain bound during reads; local
+Strict reopening verifies the entire portable prefix before ordinary journal reconciliation.
+Snapshot selection requires a height at least as high as both the portable prefix and any
+governed startup floor. Missing snapshots cannot trigger empty-State reconstruction across
+omitted bodies. The original proof files remain bound during reads. Local
 decoder and allocation refusals retain their original retry owners. Complete-State authentication
-and native execution of the retained H+1 remain required after snapshot decoding. Current-candidate
-transfer, sparse-store restart, DA reconstruction and native catch-up qualification remain open.
+and native execution of the retained H+1 remain required after snapshot decoding.
+
+The [four-validator recovery test](../integration_tests/tests/sumeragi/portable_recovery.rs)
+starts a local keyed chain and exports H=2 from two stopped validators. Each validator
+receives another validator's package over operator-authenticated Torii into empty State and
+Kura stores, keeping its own signing history. All four verify H+1, commit two more blocks,
+replay from their own height-4 snapshots through height 5, restart together and verify a
+height-6 commit with three votes. The test compares the certified decisions, the checkpoint
+root and account queries on all four validators. Extended catch-up, DA reconstruction under
+loss and deployed-network qualification remain separate checks.
 
 ### Checkpoint production and retention
 
@@ -1041,9 +1104,8 @@ pending spool. A repeated restart verifies and syncs the exact retained original
 duplicate pending image. An interrupted staging copy is rebuilt only for that same certified height
 and committed time; foreign or excess entries remain refusals. Rolling publication, orphan
 reconciliation and policy retention still wait for successful startup. Crash and resource regressions
-for these paths require current-candidate qualification. Transferred checkpoint bootstrap still requires a portable,
-body-independent certificate-chain witness and sparse Kura history support; a locally signed
-snapshot alone grants neither authority nor permission to discard earlier bodies.
+for these paths require current-candidate qualification. A locally signed snapshot alone grants
+neither authority nor permission to discard earlier bodies.
 
 The startup re-validation of the signed genesis execution policy stays after an anchor is
 ratified. It is the only guard on the validity inputs a node still takes from its

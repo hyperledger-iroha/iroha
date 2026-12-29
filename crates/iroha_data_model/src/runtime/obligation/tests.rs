@@ -216,6 +216,59 @@ fn effects(wire_ids: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn native_capture_omits_independent_host_roots_and_preserves_canonical_bindings() {
+    let root = root(true);
+    let mut native_only = root.selection.clone();
+    native_only.active.retain(|id| *id != root.host);
+    for wire in [TRANSFER, LOG] {
+        let native =
+            CompletionCaptureV1::capture_native(&root.selection, &root.catalog, &[wire], 10)
+                .unwrap();
+        let expected =
+            CompletionCaptureV1::capture(&native_only, &root.catalog, &effects(&[wire]), 10)
+                .unwrap();
+        assert_eq!(native, expected);
+        assert!(!native.closure(&root.catalog).unwrap().contains(&root.host));
+    }
+}
+
+#[test]
+fn borrowed_dependencies_keep_declaration_order_and_repeated_edges() {
+    use crate::runtime::definition::DefinitionKind as K;
+    let root = root(true);
+    let mut descriptor = root.catalog[&root.bundle].clone();
+    let DefinitionDescriptorV1::Implementation(bundle) = &mut descriptor else {
+        unreachable!()
+    };
+    bundle.host_profile = Some(root.host);
+    let event = bundle.events[0];
+    let [a, b, c] = {
+        let mut ids = root.interfaces;
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(
+        descriptor
+            .typed_dependencies()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [
+            (K::Interface, a),
+            (K::Interface, b),
+            (K::Interface, c),
+            (K::Storage, root.table),
+            (K::Storage, root.table),
+            (K::Event, event),
+            (K::Interface, a),
+            (K::Interface, b),
+            (K::Interface, c),
+            (K::HostProfile, root.host),
+            (K::ServicesProfile, root.selection.services_profile)
+        ]
+    );
+}
+
+#[test]
 fn a_capture_resolves_every_reached_interface_as_its_selection_bound_it() {
     let root = root(true);
     let capture =

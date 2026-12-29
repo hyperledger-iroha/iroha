@@ -447,11 +447,16 @@ fn voted_decision_expiry_outlasts_the_refusal_phases_within_the_admitted_window(
     // Before the deciding vote, bound three submissions, two escrow reads,
     // two Global reads, three root restarts and the Global pause and B resume.
     let common = 3 * 180 + 2 * 90 + 2 * 240 + 5 * 120;
-    // The longer interruption includes the byte-limited ingress restart,
-    // diagnostics, B startup, refusal, partition, B restart, idle reads and pause.
-    let refusal_phases = common + 7 * 120 + 10;
+    // A byte-limited ingress restart, diagnostics, relay startup, refusal,
+    // partition, cold source restart, idle reads and service pause.
+    let interruption = 7 * 120 + 10;
+    // Delaying the first Prepare also restores both endpoints, authenticates
+    // journal closure, then interrupts the No before recovery. Its initial
+    // service activation replaces the ordinary Global restart. Include the
+    // initial approval read and the H4 World cut with H2 and H3 ancestry.
+    let prepare_phases = common + interruption + 5 * 120 + 30 + 3 * 60;
     ensure!(
-        VOTED_DECISION_EXPIRY_SECS > refusal_phases,
+        VOTED_DECISION_EXPIRY_SECS > prepare_phases,
         "signed time must not expire inside the phase deadlines it is meant to outlast"
     );
     Ok(())
@@ -1051,6 +1056,18 @@ impl Exchange {
         transaction: &AmxTransactionV1,
         approval: &AmxDebitApprovalV1,
     ) -> Result<()> {
+        self.check_first_escrow(transaction, approval, |_| Ok(()))
+    }
+
+    // Lend the same authenticated bank cut that proved the principal debit and
+    // custody balance. A later status or independently selected tip cannot
+    // supply the Prepare wire for that escrow observation.
+    pub(crate) fn check_first_escrow<T>(
+        &self,
+        transaction: &AmxTransactionV1,
+        approval: &AmxDebitApprovalV1,
+        check: impl FnOnce(&Observer) -> Result<T>,
+    ) -> Result<T> {
         let mut observer = Observer::new(&self.roots[1], &self.roots[0])?;
         let mut unavailable = "no authenticated escrow cut".to_owned();
         let mut last_acquisition = None;
@@ -1111,7 +1128,8 @@ impl Exchange {
                 last_acquisition,
                 format!("escrow acquisition deadline: {error}; {unavailable}"),
             )
-        })?
+        })??;
+        check(&observer)
     }
 
     // A successful local Prepare does not prove Global has consumed the Yes. The

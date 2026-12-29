@@ -96,6 +96,7 @@ use cover::Cover;
 use iroha_data_model::soranet::{
     RelayId,
     incentives::{RelayBandwidthProofV1, RelayComplianceStatusV1, RelayEpochMetricsV1},
+    kaigi_route::KaigiRoutePathV1,
     privacy_metrics::{SoranetPowFailureReasonV1, SoranetPrivacyModeV1},
     vpn::VPN_RELAY_MLDSA65_PUBLIC_KEY_BYTES_V1,
     vpn_session::VpnSessionOpenV1,
@@ -1295,7 +1296,7 @@ impl RelayRuntime {
             &mut protected_send,
             &mut protected_recv,
             remote,
-            Some(stream_id),
+            Some(KaigiRoutePathV1::Stream(stream_id)),
         )
         .await;
         drop(protected_send);
@@ -1311,13 +1312,13 @@ impl RelayRuntime {
         let _ = send.reset(VarInt::from_u32(0));
         let _ = recv.stop(VarInt::from_u32(0));
     }
-    /// Serve one exit stream. `stream_id` is its QUIC identifier, which a strict lane lacks.
+    /// Serve one exit stream. Only a QUIC stream or a strict Exit lane carries a Kaigi proof.
     async fn process_exit_stream<W, R>(
         resources: &ExitStreamResources,
         send: &mut W,
         recv: &mut R,
         remote: SocketAddr,
-        stream_id: Option<u64>,
+        path: Option<KaigiRoutePathV1>,
     ) -> Result<(), ExitStreamError>
     where
         W: AsyncWrite + Unpin,
@@ -1329,8 +1330,8 @@ impl RelayRuntime {
             .map_err(|elapsed| ExitStreamError::Read(elapsed.into()))?
             .map_err(ExitStreamError::Read)?;
         let frame = RouteOpenFrame::decode(&header)?;
-        if let (ExitStreamTag::KaigiStream, Some(circuit), Some(stream_id)) =
-            (frame.tag(), resources.kaigi.as_deref(), stream_id)
+        if let (ExitStreamTag::KaigiStream, Some(circuit), Some(path)) =
+            (frame.tag(), resources.kaigi.as_deref(), path)
         {
             return serve_kaigi_stream(
                 resources,
@@ -1339,7 +1340,7 @@ impl RelayRuntime {
                 recv,
                 remote,
                 frame.channel_id(),
-                stream_id,
+                path,
             )
             .await;
         }

@@ -25,6 +25,10 @@ The observation types give meanings to external World, encoding, crypto and nati
 -- Rust: crates/iroha_core/src/runtime/attestation.rs::pub fn support_committee(
 -- Rust: crates/iroha_core/src/runtime/attestation.rs::fn schedule_attempt_error(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::pub fn attest(
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture.rs::fn protocol_failure(
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture.rs::pub(super) fn activation_lapse(
+-- Rust: crates/iroha_core/src/runtime/obligations.rs::pub(super) fn for_activation(
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture.rs::pub(crate) fn check_transition(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::pub fn activate_due(
 
 namespace ParliamentUpgrade.ActivationRust
@@ -142,9 +146,11 @@ structure Observations where
   transitions : Bool
   migration : Bool
   sccpVerifiers : Bool
+  /-- The first ordinary custody gap or conclusive selected AMX gap. -/
   stranded : Option Nat
-  /-- Release support followed by the first native call, installation_lapse. A local
-  refusal from either sets support_refusal. On a conclusive call, native .ballotCapacity
+  /-- With no conclusive gap, a local AMX refusal stops before release support.
+  A refusal there or during installation_lapse also sets support_refusal.
+  On a conclusive call, native .ballotCapacity
   is true for Ok(None) (including no installation) and false for Ok(Some(reason)). -/
   support : Support
   native : NativeCheck → Bool

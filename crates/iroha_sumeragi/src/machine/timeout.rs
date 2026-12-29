@@ -198,12 +198,41 @@ impl Core {
         }
     }
 
+    /// Retain the newest contrary timeout quorum, including a tie. An empty
+    /// latest TC already covers every earlier release. Witnesses never replace
+    /// locks or authorize signing on their own.
+    fn useful_alternate(&self, tc: &TimeoutCert) -> bool {
+        self.high_tc.as_ref().is_some_and(|latest| {
+            tc.view <= latest.view
+                && latest.high_pqc.as_ref().is_some_and(|high| {
+                    tc.high_pqc
+                        .as_ref()
+                        .is_none_or(|q| q.block_hash != high.block_hash)
+                })
+        }) && self
+            .alternate_tc
+            .as_ref()
+            .is_none_or(|old| old.view < tc.view)
+    }
+
+    pub(super) fn remember_alternate(&mut self, tc: &TimeoutCert) {
+        if self.useful_alternate(tc) {
+            self.alternate_tc = Some(Box::new(tc.clone()));
+        }
+    }
+
     /// §6.7 on a TC of the current height from the wire or a `Status`.
     pub(super) fn on_tc(&mut self, tc: TimeoutCert) {
         if self.awaiting || tc.height != self.height {
             return;
         }
         if self.high_tc.as_ref().is_some_and(|x| x.view >= tc.view) {
+            if self.useful_alternate(&tc)
+                && tc.instance == self.instance
+                && self.verify_tc_cached(&tc)
+            {
+                self.remember_alternate(&tc);
+            }
             return;
         }
         if tc.instance != self.instance || !self.verify_tc_cached(&tc) {
@@ -233,10 +262,23 @@ impl Core {
             return;
         };
         if self.high_tc.as_ref().is_none_or(|x| tc.view > x.view) {
-            self.high_tc = Some(tc.clone());
+            let previous = self.high_tc.replace(tc.clone());
+            if tc.high_pqc.is_none() {
+                self.alternate_tc = None;
+            } else if let Some(old) = previous {
+                // On a tie prefer the displaced TC. The old alternate may
+                // name the new high itself.
+                if old.high_pqc.as_ref().map(|q| q.block_hash)
+                    != tc.high_pqc.as_ref().map(|q| q.block_hash)
+                {
+                    self.alternate_tc = Some(Box::new(old));
+                }
+            }
+        } else {
+            self.remember_alternate(&tc);
         }
-        // Rule 3: §6.5 steps 2a and 2c only (lock and want); `q` members timed out of
-        // `tc.view ≥ Q.view`, so no Commit can form at `Q.view`.
+        // Rule 3: §6.5 steps 2a and 2c only (lock and want). A TC never
+        // prompts another Commit vote. Prior votes can still arrive late.
         if let Some(qc) = tc.high_pqc.clone() {
             self.on_qc(qc, PqcVia::Tc);
         }

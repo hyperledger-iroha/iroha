@@ -34,6 +34,22 @@ fn replay(chain: &NodeTestChain, disk: &Disk, fresh: bool) -> (Arc<State>, Prepa
     (state, prepared)
 }
 
+// The offline cut takes a single nonblocking snapshot. Even an idle driver's
+// readers can contend with it. Keep the actual commissioned State of each
+// seat, but wait for every worker to release it before pinning or comparing.
+fn stopped_genesis(validators: Vec<Validator>) -> Vec<Arc<State>> {
+    let states = validators
+        .iter()
+        .map(|node| Arc::clone(&node.state))
+        .collect::<Vec<_>>();
+    shutdown(validators);
+    for state in &states {
+        await_sole_owner(state, "stopped genesis State");
+        assert_eq!(state.view().native_execution_tip().unwrap().height(), 1);
+    }
+    states
+}
+
 fn stopped_copy(original: &Disk) -> Disk {
     Disk {
         kura: replay_check::copy_store(
@@ -104,12 +120,14 @@ fn four_validators_preserve_state_across_new_genesis() {
     let disks = stored_disks(&old);
     let validators = start_all(&old, &disks, true);
     let network = NetworkId::from_genesis_hash(old.genesis.hash());
-    let anchors = validators
-        .iter()
-        .map(|node| {
-            SourceGenesis::pin(&node.state, network, owner).expect("original registration boundary")
+    let anchors = stopped_genesis(validators)
+        .into_iter()
+        .map(|state| {
+            SourceGenesis::pin(&state, network, owner).expect("original registration boundary")
         })
         .collect::<Vec<_>>();
+    let disks = disks.into_iter().map(reopen).collect::<Vec<_>>();
+    let validators = start_all(&old, &disks, false);
     let stale = validators[0].state.view().native_execution_tip().unwrap();
     payment(&old, &validators, 731);
     let tx = submit_instruction(&old, &validators, &ALICE_KEYPAIR, note(77));
@@ -249,19 +267,20 @@ fn four_validators_preserve_state_across_new_genesis() {
     let commissioned = stored_disks(&next);
     let states = commissioned.iter().map(|disk| empty(&next, disk)).collect();
     let validators = start_all_with_states(&next, &commissioned, true, states);
-    for (index, validator) in validators.iter().enumerate() {
+    for (index, state) in stopped_genesis(validators).into_iter().enumerate() {
         assert_eq!(
-            validator.state.verify_world_state_accumulator().unwrap(),
+            state.verify_world_state_accumulator().unwrap(),
             roots[index]
         );
         assert_eq!(
-            openings[index]
-                .compare(&validator.state, owner)
-                .unwrap()
-                .digest(),
+            openings[index].compare(&state, owner).unwrap().digest(),
             reviews[index].digest()
         );
     }
+    // Keep the installed keys and their safety records on every restart.
+    let commissioned = commissioned.into_iter().map(reopen).collect::<Vec<_>>();
+    let states = commissioned.iter().map(|disk| empty(&next, disk)).collect();
+    let validators = start_all_with_states(&next, &commissioned, false, states);
     payment(&next, &validators, 19);
     let successor = validators[0].state.view().native_execution_tip().unwrap();
     let successor_root = validators[0]
@@ -371,13 +390,22 @@ fn four_npos_validators_preserve_deployment_and_funded_lock() {
     let disks = stored_disks(&old);
     let validators = npos::start_all(&old, &disks, true, |_| bootstrap());
     let network = NetworkId::from_genesis_hash(old.genesis.hash());
-    let anchors = validators
-        .iter()
-        .map(|node| {
-            obligation::check(&node.state, false);
-            SourceGenesis::pin(&node.state, network, owner).expect("original registration boundary")
+    let anchors = stopped_genesis(validators)
+        .into_iter()
+        .map(|state| {
+            obligation::check(&state, false);
+            // A busy header must still refuse capture, even at an unchanged tip.
+            assert!(matches!(
+                state.with_held_header_for_reader_test(|_| SourceGenesis::pin(
+                    &state, network, owner
+                )),
+                Err(Refusal::State)
+            ));
+            SourceGenesis::pin(&state, network, owner).expect("original registration boundary")
         })
         .collect::<Vec<_>>();
+    let disks = disks.into_iter().map(reopen).collect::<Vec<_>>();
+    let validators = npos::start_all(&old, &disks, false, |_| bootstrap());
     let deployed = program.deploy(&old, &validators);
     deployed.invoke(&old, &validators, false);
     let tip = validators[0].state.view().native_execution_tip().unwrap();
@@ -501,14 +529,16 @@ fn four_npos_validators_preserve_deployment_and_funded_lock() {
     }
     let commissioned = stored_disks(&next);
     let validators = npos::start_all(&next, &commissioned, true, |i| world(&openings[i]));
-    for (i, node) in validators.iter().enumerate() {
-        assert_eq!(world_root(&node.state).unwrap(), roots[i]);
+    for (i, state) in stopped_genesis(validators).into_iter().enumerate() {
+        assert_eq!(world_root(&state).unwrap(), roots[i]);
         openings[i]
-            .compare(&node.state, owner)
+            .compare(&state, owner)
             .unwrap()
             .verify(&signatures)
             .unwrap();
     }
+    let commissioned = commissioned.into_iter().map(reopen).collect::<Vec<_>>();
+    let validators = npos::start_all(&next, &commissioned, false, |i| world(&openings[i]));
     payment(&next, &validators, 19);
     let successor = validators[0].state.view().native_execution_tip().unwrap();
     let successor_root = world_root(&validators[0].state).unwrap();

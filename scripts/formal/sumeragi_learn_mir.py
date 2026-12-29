@@ -345,64 +345,98 @@ bb7: return;""",
     'sameView': """bool
 bb0: _3 = copy TimeoutVote.view; _5 = no_retag copy (_1.0: &u64); _4 = copy (*_5); _0 = Eq(move _3, move _4); return;""",
     'onVerifiedTc': """()
-bb0: _44 = const false; _45 = const false; _44 = const true; _6 = copy TimeoutCert.view; _5 = core::num::<impl u64>::checked_add(move _6, const 1_u64) => bb1;
-bb1: _7 = discriminant(_5); switchInt(move _7) -> [1: bb2, 0: bb3, otherwise: bb34];
+bb0: _66 = const false; _64 = const false; _67 = const false; _65 = const false; _66 = const true; _6 = copy TimeoutCert.view; _5 = core::num::<impl u64>::checked_add(move _6, const 1_u64) => bb1;
+bb1: _7 = discriminant(_5); switchInt(move _7) -> [1: bb2, 0: bb3, otherwise: bb61];
 bb2: _4 = copy ((_5 as Some).0: u64); _10 = &Core.high_tc; _9 = @Option::<TimeoutCert>::as_ref(move _10) => bb4;
-bb3: drop(_2) => bb27;
+bb3: drop(_2) => bb46;
 bb4: _12 = &TimeoutCert.view; _11 = {closure on_verified_tc::{closure#0}} { tc: move _12 }; _8 = @Option::<&TimeoutCert>::is_none_or::<{closure on_verified_tc::{closure#0}}>(move _9, move _11) => bb5;
-bb5: switchInt(move _8) -> [0: bb10, otherwise: bb6];
-bb6: _15 = &_2; _14 = <TimeoutCert as Clone>::clone(move _15) => bb7;
-bb7: _13 = @Option::<TimeoutCert>::Some(move _14); drop(Core.high_tc) => bb8;
-bb8: Core.high_tc = move _13; goto -> bb10;
-bb10: _17 = &TimeoutCert.high_pqc; _16 = <@Option<Qc> as Clone>::clone(move _17) => bb11;
-bb11: _18 = discriminant(_16); switchInt(move _18) -> [1: bb12, 0: bb13, otherwise: bb34];
-bb12: _19 = move ((_16 as Some).0: message::Qc); _21 = PqcVia::Tc; _20 = votes::<impl Core>::on_qc(copy _1, copy _19, move _21) => bb35;
-bb13: _23 = copy TimeoutCert.view; _24 = copy Core.view; _22 = Ge(move _23, move _24); switchInt(move _22) -> [0: bb26, otherwise: bb14];
-bb14: _25 = copy Core.awaiting; switchInt(move _25) -> [0: bb15, otherwise: bb26];
-bb15: _27 = &Core.topo; _26 = Topology::leader(move _27, copy _4) => bb16;
-bb16: _30 = @Option::<u32>::Some(copy _26); _29 = &_30; _33 = &(*_1); _32 = Core::my_index(move _33) => bb17;
-bb17: _31 = &_32; _28 = <@Option<u32> as PartialEq>::ne(move _29, move _31) => bb18;
-bb18: switchInt(move _28) -> [0: bb25, otherwise: bb19];
-bb19: switchInt(copy _3) -> [0: bb20, otherwise: bb25];
-bb20: _35 = &(*_1); _34 = Core::member_key(move _35, copy _26) => bb21;
-bb21: _36 = discriminant(_34); switchInt(move _36) -> [1: bb22, 0: bb25, otherwise: bb34];
-bb22: _37 = move ((_34 as Some).0: types::PublicKey); _45 = const true; _39 = move _37; _44 = const false; _42 = move _2; _41 = Box::<TimeoutCert>::new(move _42) => bb23;
-bb23: _40 = WireMessage::Tc(move _41); _45 = const false; _38 = Core::send(copy _1, move _39, move _40) => bb24;
-bb24: _45 = const false; goto -> bb25;
-bb25: _43 = timeout::<impl Core>::advance_to(copy _1, copy _4, const true) => bb36;
-bb26: switchInt(copy _44) -> [0: bb27, otherwise: bb29];
-bb27: return;
-bb29: drop(_2) => bb27;
-bb34: unreachable;
-bb35: goto -> bb13;
-bb36: goto -> bb26;""",
+bb5: switchInt(move _8) -> [0: bb28, otherwise: bb6];
+bb6: _14 = &mut Core.high_tc; _16 = &_2; _15 = <TimeoutCert as Clone>::clone(move _16) => bb7;
+bb7: _13 = @Option::<TimeoutCert>::replace(move _14, move _15) => bb8;
+bb8: _65 = const true; _18 = &TimeoutCert.high_pqc; _17 = @Option::<Qc>::is_none(move _18) => bb9;
+bb9: switchInt(move _17) -> [0: bb13, otherwise: bb10];
+bb10: _19 = @Option::<Box<TimeoutCert>>::None; drop(Core.alternate_tc) => bb11;
+bb11: Core.alternate_tc = move _19; goto -> bb26;
+bb13: _20 = discriminant(_13); switchInt(move _20) -> [1: bb14, 0: bb26, otherwise: bb61];
+bb14: _65 = const false; _64 = const true; _21 = move ((_13 as Some).0: message::TimeoutCert); _26 = &TimeoutCert.high_pqc; _25 = @Option::<Qc>::as_ref(move _26) => bb15;
+bb15: _24 = @Option::<&Qc>::map::<Hash32, {closure on_verified_tc::{closure#1}}>(move _25, const ZeroSized: {closure on_verified_tc::{closure#1}}) => bb16;
+bb16: _23 = &_24; _30 = &TimeoutCert.high_pqc; _29 = @Option::<Qc>::as_ref(move _30) => bb17;
+bb17: _28 = @Option::<&Qc>::map::<Hash32, {closure on_verified_tc::{closure#2}}>(move _29, const ZeroSized: {closure on_verified_tc::{closure#2}}) => bb18;
+bb18: _27 = &_28; _22 = <@Option<Hash32> as PartialEq>::ne(move _23, move _27) => bb19;
+bb19: switchInt(move _22) -> [0: bb24, otherwise: bb20];
+bb20: _64 = const false; _33 = move _21; _32 = Box::<TimeoutCert>::new(move _33) => bb21;
+bb21: _31 = @Option::<Box<TimeoutCert>>::Some(move _32); drop(Core.alternate_tc) => bb22;
+bb22: Core.alternate_tc = move _31; goto -> bb24;
+bb24: switchInt(copy _64) -> [0: bb25, otherwise: bb48];
+bb25: _64 = const false; goto -> bb26;
+bb26: _68 = discriminant(_13); switchInt(move _68) -> [1: bb49, 0: bb27, otherwise: bb61];
+bb27: _65 = const false; goto -> bb29;
+bb28: _35 = &_2; _34 = timeout::<impl Core>::remember_alternate(copy _1, copy _35) => bb62;
+bb29: _37 = &TimeoutCert.high_pqc; _36 = <@Option<Qc> as Clone>::clone(move _37) => bb30;
+bb30: _38 = discriminant(_36); switchInt(move _38) -> [1: bb31, 0: bb32, otherwise: bb61];
+bb31: _39 = move ((_36 as Some).0: message::Qc); _41 = PqcVia::Tc; _40 = votes::<impl Core>::on_qc(copy _1, copy _39, move _41) => bb63;
+bb32: _43 = copy TimeoutCert.view; _44 = copy Core.view; _42 = Ge(move _43, move _44); switchInt(move _42) -> [0: bb45, otherwise: bb33];
+bb33: _45 = copy Core.awaiting; switchInt(move _45) -> [0: bb34, otherwise: bb45];
+bb34: _47 = &Core.topo; _46 = Topology::leader(move _47, copy _4) => bb35;
+bb35: _50 = @Option::<u32>::Some(copy _46); _49 = &_50; _53 = &(*_1); _52 = Core::my_index(move _53) => bb36;
+bb36: _51 = &_52; _48 = <@Option<u32> as PartialEq>::ne(move _49, move _51) => bb37;
+bb37: switchInt(move _48) -> [0: bb44, otherwise: bb38];
+bb38: switchInt(copy _3) -> [0: bb39, otherwise: bb44];
+bb39: _55 = &(*_1); _54 = Core::member_key(move _55, copy _46) => bb40;
+bb40: _56 = discriminant(_54); switchInt(move _56) -> [1: bb41, 0: bb44, otherwise: bb61];
+bb41: _57 = move ((_54 as Some).0: types::PublicKey); _67 = const true; _59 = move _57; _66 = const false; _62 = move _2; _61 = Box::<TimeoutCert>::new(move _62) => bb42;
+bb42: _60 = WireMessage::Tc(move _61); _67 = const false; _58 = Core::send(copy _1, move _59, move _60) => bb43;
+bb43: _67 = const false; goto -> bb44;
+bb44: _63 = timeout::<impl Core>::advance_to(copy _1, copy _4, const true) => bb64;
+bb45: switchInt(copy _66) -> [0: bb46, otherwise: bb51];
+bb46: return;
+bb48: drop(_21) => bb25;
+bb49: switchInt(copy _65) -> [0: bb27, otherwise: bb50];
+bb50: drop(((_13 as Some).0: message::TimeoutCert)) => bb27;
+bb51: drop(_2) => bb46;
+bb61: unreachable;
+bb62: goto -> bb29;
+bb63: goto -> bb32;
+bb64: goto -> bb45;""",
     'newerTc': """bool
 bb0: _5 = no_retag copy (_1.0: &u64); _3 = copy (*_5); _4 = copy TimeoutCert.view; _0 = @tcNewer(move _3, move _4); return;""",
     'onTc': """()
-bb0: _19 = const false; _19 = const true; _3 = copy Core.awaiting; switchInt(move _3) -> [0: bb1, otherwise: bb10];
-bb1: _5 = copy TimeoutCert.height; _6 = copy Core.height; _4 = @tcHeight(move _5, move _6); switchInt(move _4) -> [0: bb2, otherwise: bb10];
+bb0: _29 = const false; _29 = const true; _3 = copy Core.awaiting; switchInt(move _3) -> [0: bb1, otherwise: bb17];
+bb1: _5 = copy TimeoutCert.height; _6 = copy Core.height; _4 = @tcHeight(move _5, move _6); switchInt(move _4) -> [0: bb2, otherwise: bb17];
 bb2: _9 = &Core.high_tc; _8 = @Option::<TimeoutCert>::as_ref(move _9) => bb3;
 bb3: _11 = &TimeoutCert.view; _10 = {closure on_tc::{closure#0}} { tc: move _11 }; _7 = @Option::<&TimeoutCert>::is_some_and::<{closure on_tc::{closure#0}}>(move _8, move _10) => bb4;
-bb4: switchInt(move _7) -> [0: bb5, otherwise: bb10];
-bb5: _13 = &TimeoutCert.instance; _14 = &Core.instance; _12 = <Hash32 as PartialEq>::ne(move _13, move _14) => bb6;
-bb6: switchInt(move _12) -> [0: bb7, otherwise: bb10];
-bb7: _16 = &_2; _15 = Core::verify_tc_cached(copy _1, copy _16) => bb8;
-bb8: switchInt(move _15) -> [0: bb10, otherwise: bb9];
-bb9: _19 = const false; _18 = move _2; _17 = timeout::<impl Core>::on_verified_tc(copy _1, move _18, const false) => bb15;
-bb10: drop(_2) => bb11;
-bb11: return;
-bb15: goto -> bb11;""",
+bb4: switchInt(move _7) -> [0: bb12, otherwise: bb5];
+bb5: _13 = &(*_1); _14 = &_2; _12 = timeout::<impl Core>::useful_alternate(move _13, copy _14) => bb6;
+bb6: switchInt(move _12) -> [0: bb17, otherwise: bb7];
+bb7: _16 = &TimeoutCert.instance; _17 = &Core.instance; _15 = <Hash32 as PartialEq>::eq(move _16, move _17) => bb8;
+bb8: switchInt(move _15) -> [0: bb17, otherwise: bb9];
+bb9: _19 = &_2; _18 = Core::verify_tc_cached(copy _1, copy _19) => bb10;
+bb10: switchInt(move _18) -> [0: bb17, otherwise: bb11];
+bb11: _21 = &_2; _20 = timeout::<impl Core>::remember_alternate(copy _1, copy _21) => bb22;
+bb12: _23 = &TimeoutCert.instance; _24 = &Core.instance; _22 = <Hash32 as PartialEq>::ne(move _23, move _24) => bb13;
+bb13: switchInt(move _22) -> [0: bb14, otherwise: bb17];
+bb14: _26 = &_2; _25 = Core::verify_tc_cached(copy _1, copy _26) => bb15;
+bb15: switchInt(move _25) -> [0: bb17, otherwise: bb16];
+bb16: _29 = const false; _28 = move _2; _27 = timeout::<impl Core>::on_verified_tc(copy _1, move _28, const false) => bb23;
+bb17: drop(_2) => bb18;
+bb18: return;
+bb22: goto -> bb17;
+bb23: goto -> bb18;""",
     'staleTc': """bool
 bb0: _3 = copy TimeoutCert.view; _5 = no_retag copy (_1.0: &u64); _4 = copy (*_5); _0 = @tcStale(move _3, move _4); return;""",
     'checkJustify': """@Option<Defect>
 bb0: _3 = copy Core.height; _4 = {closure check_justify::{closure#0}} { self: copy _1 }; _0 = message::Proposal::justify_defect::<{closure check_justify::{closure#0}}>(copy _2, move _3, move _4) => bb1;
 bb1: _6 = &_0; _5 = @Option::<Defect>::is_none(move _6) => bb2;
-bb2: switchInt(move _5) -> [0: bb6, otherwise: bb3];
-bb3: _7 = &Proposal.justify; _8 = discriminant((*_7)); switchInt(move _8) -> [1: bb4, 0: bb6, otherwise: bb7];
+bb2: switchInt(move _5) -> [0: bb10, otherwise: bb3];
+bb3: _7 = &Proposal.justify; _8 = discriminant((*_7)); switchInt(move _8) -> [1: bb4, 0: bb10, otherwise: bb11];
 bb4: _9 = &(((*_7) as Some).0: message::TimeoutCert); _11 = <TimeoutCert as Clone>::clone(copy _9) => bb5;
 bb5: _10 = timeout::<impl Core>::on_verified_tc(copy _1, move _11, const true) => bb6;
-bb6: return;
-bb7: unreachable;""",
+bb6: _13 = copy Core.height; _14 = copy Proposal.height; _12 = Eq(move _13, move _14); switchInt(move _12) -> [0: bb10, otherwise: bb7];
+bb7: _16 = &Proposal.exclusion; _15 = @Option::<Box<TimeoutCert>>::as_deref(move _16) => bb8;
+bb8: _17 = discriminant(_15); switchInt(move _17) -> [1: bb9, 0: bb10, otherwise: bb11];
+bb9: _18 = copy ((_15 as Some).0: &message::TimeoutCert); _19 = timeout::<impl Core>::remember_alternate(copy _1, copy _18) => bb10;
+bb10: return;
+bb11: unreachable;""",
     'justifyVerify': """bool
 bb0: _4 = &TimeoutCert.instance; _6 = no_retag copy ((*_1).0: &mut machine::Core); _5 = &Core.instance; _3 = <Hash32 as PartialEq>::eq(move _4, move _5) => bb1;
 bb1: switchInt(move _3) -> [0: bb3, otherwise: bb2];
@@ -437,9 +471,7 @@ round.rs::enter_height | drop(Core.high_tc);
 round.rs::enter_height | Core.high_pqc = move _;
 round.rs::enter_height | Core.high_tc = move _;
 round.rs::enter_height | Core.high_tc = move _;
-timeout.rs::on_verified_tc | drop(Core.high_tc);
-timeout.rs::on_verified_tc | Core.high_tc = move _;
-timeout.rs::on_verified_tc | Core.high_tc = move _;
+timeout.rs::on_verified_tc | _ = &mut Core.high_tc;
 timeout.rs::advance_to | drop(Core.proposal);
 timeout.rs::advance_to | Core.proposal = move _;
 timeout.rs::advance_to | Core.proposal = move _;

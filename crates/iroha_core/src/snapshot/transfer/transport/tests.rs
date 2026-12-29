@@ -63,7 +63,7 @@ fn portable_transfer_transport_restores_complete_state_and_replays_real_successo
         )
         .unwrap();
         assert_eq!(
-            received.block_hash,
+            received.manifest().block_hash,
             fixture.source.committed(2).block_hash()
         );
         assert_eq!(
@@ -182,6 +182,7 @@ fn portable_transfer_replays_a_fresh_stopped_received_store_on_a_strict_copy() {
         )
         .unwrap();
         drop(provider);
+        let received = received.manifest();
         assert_eq!(received.snapshot_verification_key, snapshot_key);
         drop(fixture); // No executing node, source State or earlier bodies remain.
         let mut inventory =
@@ -320,6 +321,237 @@ fn portable_transfer_replays_a_fresh_stopped_received_store_on_a_strict_copy() {
             "N14_RECOVERY network={network} checkpoint={} replayed_to={} tip={expected_tip:?} state={expected_state:?} parent={:?}",
             received.height, report.replayed_to, received.published_state_root
         );
+    });
+}
+
+#[test]
+fn portable_transfer_checks_declared_leaf_count_before_rebuilding_the_tree() {
+    use crate::snapshot::{SnapshotMerkleError, SnapshotMerkleMetadata};
+
+    let payload = [42; 1024];
+    let mut metadata =
+        SnapshotMerkleMetadata::from_bytes(&payload, NonZeroUsize::new(1024).unwrap());
+    assert!(matches!(
+        metadata.verify_against_bytes(&[43; 1024], NonZeroUsize::new(1024).unwrap()),
+        Err(SnapshotMerkleError::RootMismatch { .. })
+    ));
+    metadata.chunk_size_bytes = 1;
+    assert!(matches!(
+        metadata.verify_against_bytes(&payload, NonZeroUsize::MIN),
+        Err(SnapshotMerkleError::LeafCountMismatch {
+            expected: 1024,
+            actual: 1
+        })
+    ));
+}
+
+#[test]
+fn portable_transfer_installs_receiver_generation_only_after_exact_successor_replay() {
+    use crate::{
+        governance::manifest::LaneManifestRegistry,
+        kura::{BlockCount, Kura},
+        query::store::LiveQueryStore,
+        snapshot::{self, checkpoints::SnapshotCheckpoints, transfer::install_received_snapshot},
+        state::{State, World},
+        sumeragi::node::{self, replay_check},
+    };
+    use iroha_config::{
+        kura::InitMode,
+        parameters::actual::{Nexus, Pipeline},
+    };
+    use iroha_crypto::{Algorithm, KeyPair};
+
+    run(|| {
+        let fixture = crate::snapshot::tests::transferred_checkpoint_fixture();
+        let network = fixture.source.network_id();
+        let chain = fixture.source.state().chain_id_ref().clone();
+        let authority = fixture.source.genesis_account().clone();
+        let expected = snapshot::canonical_state_snapshot_hash(fixture.source.state()).unwrap();
+        let budget = AllocationBudget::new(32 * 1024 * 1024);
+        let mut sender = provider(&fixture, &budget);
+        let descriptor = sender.descriptor().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("receiver");
+        let mut received = receive_checkpoint(
+            &mut sender,
+            &descriptor,
+            &chain,
+            network,
+            limits(),
+            &budget,
+            &output,
+        )
+        .unwrap();
+        drop(sender);
+        let mut config = fixture.kura_config.clone();
+        let mut snapshot = fixture.snapshot_config.clone();
+        drop(fixture);
+        let donor_key = received.manifest().snapshot_verification_key.clone();
+        snapshot.store_dir = iroha_config_base::WithOrigin::inline(output.join("snapshots"));
+        snapshot.merkle_chunk_size_bytes = received.snapshot_chunk_size().unwrap();
+        let recipient = KeyPair::from_seed(vec![0x81; 32], Algorithm::Ed25519);
+        assert_ne!(recipient.public_key(), &donor_key);
+        let chunk = NonZeroUsize::new(4096).unwrap();
+        assert_ne!(snapshot.merkle_chunk_size_bytes, chunk);
+        let nexus = Nexus::default();
+        let manifests =
+            Arc::new(LaneManifestRegistry::empty().rebind(&nexus.lane_catalog, &nexus.governance));
+        let pipeline = Pipeline::default();
+        let execution = AllocationBudget::new(pipeline.ivm_execution_max_bytes);
+        let buffers = AllocationBudget::new(snapshot.max_read_buffer_bytes.get());
+        config.store_dir = iroha_config_base::WithOrigin::inline(output.join("kura"));
+        config.init_mode = InitMode::Fast;
+        let replay = || {
+            let (stopped, _) = Kura::new_with_configured_lane_catalog(
+                &config,
+                &nexus.lane_config,
+                &nexus.configured_lane_catalog,
+            )
+            .unwrap();
+            let copy = replay_check::copy_store(
+                &stopped,
+                &config,
+                &nexus.lane_config,
+                &nexus.configured_lane_catalog,
+                &mut |_| {},
+            )
+            .unwrap();
+            assert!(
+                State::preflight_configured_primary_geometry_replay(
+                    &copy,
+                    &network,
+                    &nexus.configured_lane_catalog,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("portable Kura")
+            );
+            let world = World::try_with_execution_budget([], [], [], &execution).unwrap();
+            let mut template = State::try_new_with_chain_and_network_id(
+                execution.clone(),
+                world,
+                copy,
+                LiveQueryStore::start_test(),
+                chain.clone(),
+                network,
+                #[cfg(feature = "telemetry")]
+                crate::telemetry::StateTelemetry::default(),
+            )
+            .unwrap();
+            // Independent network policy, with no source State or operator key accessible.
+            let mut gov = template.gov.clone();
+            gov.citizenship_bond_amount = 0_u64.into();
+            gov.debug_trace_pipeline = !gov.debug_trace_pipeline;
+            template.set_gov(gov);
+            template.set_pipeline(pipeline.clone());
+            let checkpoints =
+                SnapshotCheckpoints::from_config(&snapshot, donor_key.clone(), buffers.clone());
+            let restored = checkpoints
+                .restore_exact_for_floor(
+                    2,
+                    stopped,
+                    &template,
+                    &nexus,
+                    &manifests,
+                    None,
+                    snapshot.resources,
+                )
+                .unwrap();
+            drop(template);
+            let mut progress = Vec::new();
+            let result = restored
+                .replay(&mut |h, tip| progress.push((h, tip)))
+                .unwrap();
+            assert_eq!(progress, [(3, 3)]);
+            result
+        };
+        let original = received.manifest.published_state_root;
+        received.manifest.published_state_root.0[0] ^= 1;
+        assert!(install_received_snapshot(replay(), &received, &recipient, chunk).is_err());
+        assert!(
+            !output
+                .join("snapshots")
+                .join(snapshot::SNAPSHOT_GENERATIONS_DIR_NAME)
+                .exists()
+        );
+        received.manifest.published_state_root = original;
+        let matched = replay();
+        let held = buffers.try_reserve_bytes(buffers.limit_bytes()).unwrap();
+        assert!(matches!(
+            install_received_snapshot(matched, &received, &recipient, chunk),
+            Err(snapshot::transfer::TransferError::Snapshot(
+                snapshot::TryReadError::PayloadAllocation(_)
+            ))
+        ));
+        drop(held);
+        install_received_snapshot(replay(), &received, &recipient, chunk).unwrap();
+        received.revalidate().unwrap();
+        assert_eq!(buffers.reserved_bytes(), 0);
+        // If the installer stopped after publication but before its final restart check,
+        // retry must rebind the exact existing generation and preserve its original files.
+        let generations = output
+            .join("snapshots")
+            .join(snapshot::SNAPSHOT_GENERATIONS_DIR_NAME);
+        let published = std::fs::read_dir(&generations)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let original =
+            RetainedFile::open_regular(published.join(snapshot::SNAPSHOT_SIGNATURE_FILE_NAME))
+                .unwrap();
+        let original_identity = original.snapshot().unwrap();
+        install_received_snapshot(replay(), &received, &recipient, chunk).unwrap();
+        original.revalidate().unwrap();
+        assert_eq!(original.snapshot().unwrap(), original_identity);
+        assert_eq!(std::fs::read_dir(generations).unwrap().count(), 1);
+        let mut local_config = config.clone();
+        local_config.init_mode = InitMode::Strict;
+        let (kura, _) = Kura::new_with_configured_lane_catalog(
+            &local_config,
+            &nexus.lane_config,
+            &nexus.configured_lane_catalog,
+        )
+        .unwrap();
+        let mut restored = snapshot::try_read_snapshot(
+            &execution,
+            output.join("snapshots"),
+            &kura,
+            &manifests,
+            &nexus,
+            LiveQueryStore::start_test,
+            BlockCount(3),
+            chunk,
+            recipient.public_key(),
+            &chain,
+            &network,
+            &crate::state::default_zk_config(),
+            #[cfg(feature = "telemetry")]
+            crate::telemetry::StateTelemetry::default(),
+            &buffers,
+        )
+        .unwrap();
+        let mut gov = restored.gov.clone();
+        gov.citizenship_bond_amount = 0_u64.into();
+        restored.set_gov(gov);
+        restored.set_pipeline(pipeline);
+        assert_eq!(restored.committed_height(), 2);
+        let local: Arc<State> = Arc::from(restored);
+        let _prepared = node::prepare(node::PrepareInputs {
+            state: Arc::clone(&local),
+            events: tokio::sync::broadcast::channel(64).0,
+            genesis: None,
+            genesis_account: authority,
+            consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+        })
+        .unwrap();
+        assert_eq!(local.committed_height(), 3);
+        assert_eq!(
+            snapshot::canonical_state_snapshot_hash(&local).unwrap(),
+            expected
+        );
+        received.revalidate().unwrap();
     });
 }
 
@@ -755,7 +987,7 @@ fn portable_transfer_transport_rejects_partial_corrupt_foreign_and_changed_sourc
         );
         assert!(!output.exists());
         drop(held);
-        receive_checkpoint(
+        let mut received = receive_checkpoint(
             &mut source,
             &descriptor,
             chain,
@@ -766,6 +998,39 @@ fn portable_transfer_transport_rejects_partial_corrupt_foreign_and_changed_sourc
         )
         .unwrap();
         assert!(output.join(TRANSFER_MARKER).exists());
+        let held = budget
+            .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+            .unwrap();
+        assert!(matches!(
+            received.snapshot_chunk_size(),
+            Err(ExecutionAttemptError::Deferred(_))
+        ));
+        assert!(matches!(
+            received.merkle_output_buffer(1024),
+            Err(ExecutionAttemptError::Deferred(ref original))
+            if matches!(original.allocation_refusal(), Some(iroha_allocation::AllocationRefusal::Capacity { release, .. }) if budget.is_source_of(release))
+        ));
+        drop(held);
+        let payload_len = received.originals.as_slice()[0].artifact.length;
+        received.originals.as_mut_slice()[0].artifact.length = u64::MAX;
+        assert!(matches!(
+            received.snapshot_chunk_size(),
+            Err(ExecutionAttemptError::Rejected(Error::Invalid(
+                "Merkle sidecar cannot describe the received snapshot"
+            )))
+        ));
+        received.originals.as_mut_slice()[0].artifact.length = payload_len;
+        let chunk = received.snapshot_chunk_size().unwrap();
+        assert_eq!(chunk, fixture.snapshot_config.merkle_chunk_size_bytes);
+        let limit = crate::snapshot::snapshot_merkle_max_bytes(payload_len, chunk);
+        let before = budget.reserved_bytes();
+        let sidecar = received.merkle_output_buffer(limit).unwrap();
+        assert_eq!(budget.reserved_bytes() - before, limit as usize);
+        drop(sidecar);
+        assert_eq!(budget.reserved_bytes(), before);
+        received.revalidate().unwrap();
+        std::fs::write(output.join(TRANSFER_MARKER), b"changed").unwrap();
+        assert!(received.revalidate().is_err());
         assert!(source.artifact(u64::MAX).is_err());
         assert!(source.read_range(0, u64::MAX, &mut [0; 1]).is_err());
         assert!(source.read_range(0, 0, &mut []).is_err());

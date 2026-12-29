@@ -300,7 +300,13 @@ the lost quorum, the local permission change and a restart with delivery of
 the certified Abort withheld. The test compares the recovered No to its
 original journal bytes, then checks the bank refund, fees and final tips.
 
-The combined case `signed_vote_survives_queue_refusal_partition_and_first_prepare_lag`
+The case `signed_prepare_survives_bank_queue_refusal_partition_and_certified_abort`
+holds Bank A’s first funded Prepare at ingress before its execution. The original
+signed bytes must survive repeated queue refusals, a missing quorum and a restart
+of the Global relay. Recovery verifies the certified bank transaction and escrow
+before checking delivery of Global’s certified Abort, the refund and fees.
+
+The case `signed_vote_survives_queue_refusal_partition_and_first_prepare_lag`
 limits the Global ingress queue to one byte. It requires more complete
 dispatch and non-admission journal pairs than the ambiguous dispatch limit,
 all on the original signed No. It stops the ingress and one other voter,

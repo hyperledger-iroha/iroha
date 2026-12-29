@@ -42,6 +42,7 @@ use norito::{
     },
 };
 
+mod immutable;
 pub(crate) mod parent_result;
 pub(super) mod payload_comparison;
 use parent_result::{ResultOverlap, context};
@@ -556,7 +557,10 @@ impl PreparedSignedBlockSignaturesDecode {
             _ => None,
         };
         crate::block::prepared_source::with_source_digest(input.as_slice(), digest, || {
-            self.decode_borrowed(input, span, limits, overlap)
+            match self.decode_borrowed(input, span, limits, overlap, None)? {
+                Decoded::Owned(block) => Ok(block),
+                Decoded::Shared(_) => Err(PreparedSignatureBlockError::Source),
+            }
         })
     }
 
@@ -575,7 +579,8 @@ impl PreparedSignedBlockSignaturesDecode {
         span: SequenceSpan,
         limits: norito::DecodeLimits,
         overlap_result: ResultOverlap<'_>,
-    ) -> Result<SignedBlock, PreparedSignatureBlockError> {
+        shell: Option<super::ReservedSharedSignedBlock>,
+    ) -> Result<Decoded, PreparedSignatureBlockError> {
         let first_attempt = self.source.is_none();
         if let Some(source) = &self.source {
             if !source.matches(input.as_slice(), span) {
@@ -612,12 +617,18 @@ impl PreparedSignedBlockSignaturesDecode {
         // charges. Never share an enclosing budget or metered writer.
         let private = norito::core::unmetered_encode_root()
             && norito::core::effective_decode_flags().is_none();
+        let tables = shell
+            .map(|owner| immutable::Tables::new(&self.budget, owner))
+            .transpose()?;
         let mut destination = Fields {
             overlap_result,
             early_result: None,
             result_input: None,
             compare_entries: private,
-            overlap_context: private && first_attempt,
+            // Shared parent reads have a single original budget and a serial
+            // continuation. Do not launch an independently decoded context.
+            overlap_context: private && first_attempt && tables.is_none(),
+            tables,
             entrypoint_input: None,
             parent_absent: &mut self.parent_absent,
             parent_pending: &mut self.parent_pending,
@@ -669,8 +680,22 @@ impl PreparedSignedBlockSignaturesDecode {
         // Keep the same physical collection and original source throughout later validation
         // refusal. The enclosing owner explicitly retires this decoder after moving the
         // successful original into its retained execution/publication phase.
-        Ok(block)
+        Ok(match destination.tables {
+            None => Decoded::Owned(block),
+            Some(tables) => Decoded::Shared(tables.seal(block)),
+        })
     }
+}
+
+// Neither path needs a second heap owner. The immutable graph is sealed
+// before it leaves the field walk, and the mutable path has no ledger.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "avoid a separate allocation for the owned graph"
+)]
+enum Decoded {
+    Owned(SignedBlock),
+    Shared(super::SharedSignedBlock),
 }
 struct Fields<'a> {
     overlap_result: ResultOverlap<'a>,
@@ -701,6 +726,8 @@ struct Fields<'a> {
     payload: DecodedField<BlockPayload>,
     result: DecodedField<Option<BlockResult>>,
     certificate: DecodedField<Option<CommitCertificate>>,
+    // Last so both installed tables drop before their charges on any refusal.
+    tables: Option<immutable::Tables>,
 }
 impl FieldDestination for Fields<'_> {
     type Error = FieldFailure;
@@ -788,6 +815,7 @@ impl Fields<'_> {
     ) -> Result<(), DecodeIntoError<FieldFailure>> {
         field.with_payload(|bytes| {
             let mut payload = PayloadFields {
+                tables: self.tables.as_mut(),
                 context_input: self.overlap_context.then_some(bytes),
                 early_context: None,
                 parent_absent: self.parent_absent,
@@ -820,12 +848,13 @@ impl Fields<'_> {
             }
             self.entrypoint_input = payload.entrypoint_input.filter(|_| self.compare_entries);
             self.payload = DecodedField::Decoded(payload.finish()?);
-            Ok(())
+            self.install_entries()
         })
     }
 }
 // TODO: fund the remaining transaction, NPoS evidence and execution-context children.
 struct PayloadFields<'a> {
+    tables: Option<&'a mut immutable::Tables>,
     context_input: Option<&'a [u8]>,
     early_context: Option<context::Candidate<'a>>,
     parent_absent: &'a mut bool,
@@ -874,8 +903,8 @@ impl DecodeField<1, Vec<crate::transaction::signed::TransactionEntrypoint>> for 
         &mut self,
         field: CanonicalField<'_, Vec<crate::transaction::signed::TransactionEntrypoint>>,
     ) -> Result<(), DecodeIntoError<Self::Error>> {
-        // Keep only the range of the real field. Its normal owning decoder
-        // still makes every admission, including on partial retries.
+        // Keep only the authenticated input range for canonical comparison.
+        // The shared destination funds the original vector before its first leaf.
         let bytes = field.bytes();
         let span = bytes
             .as_ptr()
@@ -888,7 +917,11 @@ impl DecodeField<1, Vec<crate::transaction::signed::TransactionEntrypoint>> for 
                 })
             });
         let tail = context::after_entries(self.context_input, bytes);
-        let (entries, context) = context::alongside_entries(tail, || field.decode_owned());
+        let (entries, context) =
+            context::alongside_entries(tail, || match self.tables.as_deref_mut() {
+                Some(tables) => tables.entries(field),
+                None => field.decode_owned().map_err(DecodeIntoError::Codec),
+            });
         self.external_entrypoints = DecodedField::Decoded(entries?);
         self.early_context = context;
         self.entrypoint_input = span;
@@ -1360,6 +1393,13 @@ impl DecodeField<2, Option<BlockResult>> for Fields<'_> {
         &mut self,
         field: CanonicalField<'_, Option<BlockResult>>,
     ) -> Result<(), DecodeIntoError<Self::Error>> {
+        if let Some(tables) = self.tables.as_mut() {
+            // An immutable decode always selects the serial result walk. It cannot
+            // substitute an earlier, independently materialized result graph.
+            self.result =
+                DecodedField::Decoded(field.decode_optional(|field| tables.result(field))?);
+            return self.install_results();
+        }
         let value = match self
             .early_result
             .take()
@@ -1377,6 +1417,8 @@ impl DecodeField<2, Option<BlockResult>> for Fields<'_> {
 }
 #[derive(Debug, thiserror::Error)]
 enum FieldFailure {
+    #[error(transparent)]
+    Table(ChargedBufferError),
     #[error(transparent)]
     ParentService(ParentServiceCustodyError),
     #[error(transparent)]
@@ -1396,6 +1438,9 @@ enum FieldFailure {
 }
 fn retain_field_failure(error: PreparedDecodeError<FieldFailure>) -> PreparedSignatureBlockError {
     match error {
+        PreparedDecodeError::Destination(FieldFailure::Table(original)) => {
+            PreparedSignatureBlockError::Storage(original)
+        }
         PreparedDecodeError::Destination(FieldFailure::ParentService(original)) => {
             PreparedSignatureBlockError::ParentService(original)
         }

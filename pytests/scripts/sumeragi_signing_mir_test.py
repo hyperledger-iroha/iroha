@@ -41,7 +41,8 @@ def mutate_item(mir, method, old, new):
     ("try_commit", "PERSIST_AFTER_CAST", ""),
     ("record_vote", "bb52: {\n        _135 = const false;\n        ((*_88).8: std::option::Option<types::signatures::IndividualWire>) = move _81;",
                     "bb52: {\n        _135 = const false;\n        ((*_88).8: std::option::Option<types::signatures::IndividualWire>) = const std::option::Option::<IndividualWire>::None;"),
-    ("persist", "_16 = <SafetyRecord as Clone>::clone(move _17)", "_16 = unreviewed_snapshot(move _17)"),
+    ("persist", "_14 = &((*_1).58:", "_14 = &((*_1).57:"),
+    ("persist", "_19 = <SafetyRecord as Clone>::clone(move _20)", "_19 = unreviewed_snapshot(move _20)"),
     ("sign_timeout::{closure#3}", "_3 = Gt(copy _2, move _4);", "_3 = Ge(copy _2, move _4);"),
     ("record_vote", "resume;", "unrecognized_cleanup();"),
     ("try_prepare", "bb54: {\n        unreachable;", "bb55: {\n        return;\n    }\n\n    bb54: {\n        unreachable;"),
@@ -76,7 +77,7 @@ WireMessage::Vote | construct WireMessage::Vote
 api::Action::clone | construct Action::Broadcast, construct Action::Send
 local_keys | construct LocalKey
 machine::Core::broadcast | construct Action::Broadcast
-machine::Core::persist | loan Core.safety, loan SafetyRecord.high_tc, loan SafetyRecord.lock
+machine::Core::persist | loan Core.safety, loan SafetyRecord.alternate_tc, loan SafetyRecord.high_tc, loan SafetyRecord.lock
 machine::Core::send | construct Action::Send
 message::TimeoutVote::clone | construct TimeoutVote
 message::TimeoutVote::try_deserialize | construct TimeoutVote
@@ -187,11 +188,14 @@ def test_build_timeout_rejects_changed_signed_fields(signing_mir, owner, origina
      "_23 = &((*_1).4: std::option::Option<message::Qc>);"),
     ("proposal_signature: move _14, prepare: move _16, prepare_signature: move _18",
      "proposal_signature: move _18, prepare: move _16, prepare_signature: move _14"),
-    ("first_prepare: move _26", "first_prepare: move _18"),
-    ("drop(_24) -> [return: bb14, unwind terminate(cleanup)];",
-     "drop(_24) -> [return: bb15, unwind terminate(cleanup)];"),
-    ("drop(_22) -> [return: bb15, unwind terminate(cleanup)];",
-     "drop(_22) -> [return: bb16, unwind terminate(cleanup)];"),
+    ("alternate_tc: move _26", "alternate_tc: move _24"),
+    ("first_prepare: move _28", "first_prepare: move _18"),
+    ("drop(_26) -> [return: bb15, unwind terminate(cleanup)];",
+     "drop(_26) -> [return: bb16, unwind terminate(cleanup)];"),
+    ("drop(_24) -> [return: bb16, unwind terminate(cleanup)];",
+     "drop(_24) -> [return: bb17, unwind terminate(cleanup)];"),
+    ("drop(_22) -> [return: bb17, unwind terminate(cleanup)];",
+     "drop(_22) -> [return: bb18, unwind terminate(cleanup)];"),
 ])
 def test_clone_mutations_fail_check(signing_mir, monkeypatch, old, new):
     item = signing.reader.method(signing_mir, "crates/iroha_sumeragi/src/safety.rs", "clone",

@@ -10,7 +10,7 @@ use crate::{
 /// Opening authenticates only the durable tip frame. Every lower frame carries its own `CommitQC`
 /// and availability evidence, and the read that first uses it authenticates it, so opening a
 /// store costs one frame instead of its whole history. A lane with archived history also joins
-/// that history to its cut tip first, see [`ArchivedPrefix`].
+/// that history to its cut tip first using `ArchivedPrefix`.
 pub struct LaneStoreOpen {
     pub(super) store: FileLaneBlockStore,
     target: u64,

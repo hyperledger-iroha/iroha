@@ -292,7 +292,7 @@ mod tests {
         assert!(!warning.contains("press Return"), "{warning}");
         for part in [
             "took 5999 ms",
-            "6000 ms",
+            "From 6000 ms on `check` refuses",
             "all four seats at the same moment",
         ] {
             assert!(warning.contains(part), "{warning}");

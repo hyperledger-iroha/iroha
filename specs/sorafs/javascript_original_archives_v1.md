@@ -90,9 +90,10 @@ directories and names that npm would silently omit reject; this owner does not
 reimplement npm ignore rules.
 
 The recipe copies each source byte unchanged to `dist/`; literal members retain
-their bytes, and npm's implicit recipe README is included. The 314 source
-inputs and separate checksum manifest yield 311 package members, including
-265 copied source modules. Complete member names, content and
+their bytes, and npm's implicit recipe README is included. The 315 source
+inputs and separate checksum manifest yield 312 package members, including
+266 copied source modules. The browser journal and Node diagnostics both
+use the shared `dist/connectQueueSession.js`. Complete member names, content and
 0644 permissions must match, with no extra native addon or test payload. The
 checksum manifest is a separately held original, never selected from a stale
 dist tree. Its public staged copy uses 0644; original custody permissions do not

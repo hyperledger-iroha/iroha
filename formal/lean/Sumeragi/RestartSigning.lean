@@ -407,6 +407,9 @@ theorem restoredLockVerified {τ : Type} {core : CompiledRestore.CoreView τ}
     · simp [CompiledRestore.matchesTip, hrv] at tip
     · rfl
   unfold CompiledRestore.roundVerify at hv
+  have consistent : core.consistent r = true := by
+    cases h : core.consistent r <;> simp [h] at hv ⊢
+  simp only [consistent, Bool.not_true, Bool.false_eq_true, ite_false] at hv
   obtain ⟨-, hv⟩ := ite_false_true hv
   obtain ⟨-, hv⟩ := ite_false_true hv
   obtain ⟨-, hv⟩ := ite_false_true hv

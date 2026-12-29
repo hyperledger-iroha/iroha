@@ -600,6 +600,7 @@ fn sole_verified_record_bounds_restored_body_views() {
     record.proposal = Some(RecordedProposal {
         view: 0,
         block_hash: Hash32([11; 32]),
+        exclusion: None,
         justify: None,
     });
     record.prepare = Some(RecordedVote {

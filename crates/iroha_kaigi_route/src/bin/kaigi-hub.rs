@@ -119,6 +119,8 @@ async fn serve(config: &HubConfig) -> Result<(), HubError> {
     let hub = config.open()?;
     let listener = Hub::listen(config.listen_address()?)?;
     let stop = stop_signal()?;
+    // A supervisor may request port zero. Keep this line separate from diagnostics.
+    println!("listen={}", listener.local_addr()?);
     tracing::info!(listen = %listener.local_addr()?, ?hub, "Kaigi hub started");
     hub.serve(listener, tls, stop).await;
     tracing::info!("Kaigi hub stopped");
@@ -159,6 +161,7 @@ fn init_tracing(level: &str) -> io::Result<()> {
         .or_else(|_| tracing_subscriber::EnvFilter::try_new(level))
         .map_err(io::Error::other)?;
     tracing_subscriber::fmt()
+        .with_writer(io::stderr)
         .with_env_filter(filter)
         .with_target(false)
         .init();

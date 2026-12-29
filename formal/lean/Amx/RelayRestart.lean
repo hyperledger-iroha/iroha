@@ -150,8 +150,8 @@ theorem imported_expiry {o e id read} (ok : load o e = some (.expired id read)) 
   · simp [bh, guard] at ok
     cases ht : e.tag <;> cases hf : e.checkpoint <;> simp [ht, hf] at ok
     · split at ok <;> cases ok
-    · obtain ⟨⟨_, permits⟩, rfl, rfl⟩ := ok
-      exact permits
+    · obtain ⟨⟨_, permitted⟩, rfl, rfl⟩ := ok
+      exact permitted
   · simp [bh, guard] at ok
     contradiction
 

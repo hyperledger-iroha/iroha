@@ -1482,9 +1482,10 @@
    "gates": "String literals that name a network, compared or matched in the crates that decide or verify.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "Two sites, neither a condition on this chain's own identity. `SccpNetwork::from_profile_key` (iroha_data_model/src/bridge/sccp.rs) parses the closed V1 inventory of SCCP counterparty networks from their canonical profile keys. `kura/lane_geometry.rs` compares the schema tag of an operator-written marker file of the Taira public-reset tooling; it selects a store path on this node, not a proof rule.",
+   "note": "These three sites parse named values independently of the local chain identity. `SccpNetwork::from_profile_key` parses the closed V1 inventory of SCCP counterparty networks. `kura/lane_geometry.rs` compares the schema tag of a Taira public-reset marker to select a local store path. The retained AMX snapshot reader decodes `TairaGlobal` and `NonGlobal` as the two `CertifiedResultScope` tags. It rejects unknown variants and leaves proof validation to the existing verifier.",
    "sites": [
     ["crates/iroha_core/src/kura/lane_geometry.rs", "chain_literal", "iroha.taira.public-reset.generated-path.v1", 1],
+    ["crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs", "chain_literal", "TairaGlobal", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "bsc-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ethereum-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "sora-taira", 1],

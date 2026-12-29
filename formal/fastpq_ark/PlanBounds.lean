@@ -1,5 +1,14 @@
 import BudgetPayment
 import FastpqPlanPayment
+import FastpqTransferDispatch
+import FastpqInitialGate
+import FastpqDispatchNative
+import FastpqDispatchMeter
+import FastpqDispatchOrigin
+import FastpqDispatchProvenance
+import FastpqDispatchGuards
+import FastpqDispatchSites
+import FastpqDispatchImage
 import FastpqFundedBatch
 import FastpqFundedAuthority
 import FastpqIteratorRetention
@@ -20,6 +29,27 @@ world and the entry census. It must be a successful producer result with
 world, indexed AVL assignment, four leaf preimages and a witness of
 the selected statement. The allocation result applies to every successful
 reservation for the selected keys.
+The Initial executor dispatches the single signed transfer without a
+contract context or swap debit. The same run fixes both AIR leaf pairs.
+A successful transfer also discharges the Initial permission lookup.
+The gate preserves the signer through every normally returning handoff.
+For the two arm64 adapters the instruction model reaches the policy
+entry and restores the caller on normal resumption. The meter projection
+derives the references from the signed singleton and the incoming ABI.
+Given the constructor buffer at X3, the meter forwards the constructor’s
+signed transaction pointer in X1. All five arguments match the MIR projection.
+The origin selector tests the exact signed slot and three views of the
+entry digest. It preserves the derived callback on a failed test.
+The arm64 model reads the journal and seal, the callback depth, the
+instruction vector and the entry-index tag from represented storage.
+It takes the direct-body bit from the saved arguments. The three digest
+comparisons use the typed results. The meter forwards the selected origin.
+The getter reads the journal again to decide whether to save that origin.
+Both normal returns carry the policy result to the meter. The wrapped
+path also traces the panic payload back to the lifecycle frame. The typed
+scope agrees with the branch given the journal option representation.
+The placement result installs direct calls and callback addresses together
+for a supplied symbol table. The linked image must still realize that table.
 The tape producer below derives the census from the typed effects and
 binds the selected row to the authority and purpose in the request.
 The archive specialization recovers the full tape from canonical bytes,
@@ -86,15 +116,35 @@ def Executed (i : Input) (d : Evidence) :=
   FundedStatement.Ready i.census (PlanPayment.input r.message r.plan) r.output ∧
   PlanPayment.Rows profile h i.request i.census r ∧
   FundedRuntime.Allocated i.census (PlanPayment.input r.message r.plan) r.output ∧
-  Indexed i.census (PlanPayment.input r.message r.plan) r.output
+  Indexed i.census (PlanPayment.input r.message r.plan) r.output ∧
+  TransferDispatch.Bound profile h i.request i.census i.initial r d ∧
+  InitialGate.Verified i.request.signedBytes i.initial d ∧
+  DispatchNative.Verified i.request.signedBytes d i.initial r.finalWorld ∧
+  DispatchMeter.Verified i.request.signedBytes d i.initial r.finalWorld ∧
+  DispatchFeeMir.Verified i.request.signedBytes d ∧ DispatchConstructor.Verified ∧
+  DispatchOrigin.Verified i.request.signedBytes d ∧
+  DispatchProvenance.Verified i.request.signedBytes d i.initial r.finalWorld ∧
+  DispatchGuards.Verified i.request.signedBytes d i.initial r.finalWorld ∧
+  DispatchSites.Verified ∧ DispatchImage.Verified
 
 theorem executed {i : Input} {calls d s}
     (ok : execute p h f raw i calls = some (d,s)) : Executed h i d := by
   obtain ⟨admitted,ready,rows⟩ :=
     PlanPayment.principal profile p h raw f calls (cfg := i.budget) (ptr := i.ptr)
       (tls := i.tls) i.generated i.widths ok
-  have made := FundedRuntime.prepared (PlanPayment.generated i.generated).prepared
-  exact ⟨admitted,ready,rows,made,fun _ _ _ _ _ _ hold => FundedBatch.allocated made hold⟩
+  have gen := PlanPayment.generated i.generated
+  have made := FundedRuntime.prepared gen.prepared
+  have seen := FundedSelection.observed profile p h raw f calls
+    (q := PlanPayment.request i.request i.census i.record) (cfg := i.budget)
+    (ptr := i.ptr) (tls := i.tls) ok
+  have bound := TransferDispatch.bound profile h gen i.widths seen
+  have native := DispatchNative.verified bound seen.signed seen.call
+  have provenance := DispatchProvenance.verified seen.signed seen.call native
+  exact ⟨admitted,ready,rows,made,(fun _ _ _ _ _ _ hold => FundedBatch.allocated made hold),
+    bound,InitialGate.verified bound,native,DispatchMeter.verified seen.signed seen.call native,
+    DispatchFeeMir.verified seen.signed seen.call,DispatchConstructor.verified,
+    DispatchOrigin.verified seen.signed seen.call,
+    provenance,DispatchGuards.verified seen.call provenance,DispatchSites.verified,DispatchImage.verified⟩
 
 def wins (i : Input) (calls : Oracle.Table) :=
   ∃ d s, execute p h f raw i calls = some (d,s) ∧

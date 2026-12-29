@@ -20,7 +20,7 @@ MIR:
 * the complete normal blocks of `on_verified_tc` and of its closure (the newer-TC test)
   against the reviewed templates of `sumeragi_learn_mir.py` (reused, not copied); the
   newer-TC comparison is read from the MIR;
-* the raw rows of bb0-bb3 and bb10-bb36 and of `advance_to`'s guard and view write (bb0-bb2)
+* the raw rows of bb0-bb3 and bb29-bb64 and of `advance_to`'s guard and view write (bb0-bb2)
   against the
   reviewed templates of `sumeragi_view_invariant_mir.py`, through its `windows` check, which
   also checks that `on_qc` returns on the TC route without a call that could change the view
@@ -111,13 +111,17 @@ def _templates(mir):
 
 
 # Raw rows the normalized template does not distinguish: (block, position, row). bb0-bb3 and
-# bb10-bb36 are also pinned raw by `sumeragi_view_invariant_mir.VERIFIED_TC`.
+# bb29-bb64 are also pinned raw by `sumeragi_view_invariant_mir.VERIFIED_TC`.
 RAW_ROWS = (
-    ("bb0", 3, "_6 = copy (_2.3: u64);"),
+    ("bb0", 5, "_6 = copy (_2.3: u64);"),
     ("bb2", 1, "_10 = &((*_1).57: std::option::Option<message::TimeoutCert>);"),
     ("bb4", 0, "_12 = &(_2.3: u64);"),
-    ("bb6", 0, "_15 = &_2;"),
-    ("bb8", 0, "((*_1).57: std::option::Option<message::TimeoutCert>) = move _13;"),
+    ("bb6", 0, "_14 = &mut ((*_1).57: std::option::Option<message::TimeoutCert>);"),
+    ("bb6", 1, "_16 = &_2;"),
+    ("bb8", 1, "_18 = &(_2.6: std::option::Option<message::Qc>);"),
+    ("bb14", 3, "_26 = &(_21.6: std::option::Option<message::Qc>);"),
+    ("bb16", 1, "_30 = &(_2.6: std::option::Option<message::Qc>);"),
+    ("bb29", 0, "_37 = &(_2.6: std::option::Option<message::Qc>);"),
 )
 
 
@@ -146,7 +150,8 @@ CALLERS = (
 )
 CALL = re.compile(r"_\d+ = timeout::<impl Core>::on_verified_tc\(copy _1, (?:copy|move) _\d+, const (?:true|false)\)"
                   r" -> \[return: bb\d+, unwind(?: continue|: bb\d+)\];")
-CALLEES = {"on_qc", "my_index", "member_key", "send", "advance_to", "on_verified_tc::{closure#0}"}
+CALLEES = {"on_qc", "my_index", "member_key", "send", "advance_to", "remember_alternate",
+           "on_verified_tc::{closure#0}", "on_verified_tc::{closure#1}", "on_verified_tc::{closure#2}"}
 
 
 def callers(mir):

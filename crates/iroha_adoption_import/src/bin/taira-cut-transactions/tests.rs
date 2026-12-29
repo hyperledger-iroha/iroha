@@ -33,7 +33,13 @@ struct Home {
 
 impl Home {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.prefix("taira-cut-transactions-").tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
         Self { _dir: dir, path }
     }

@@ -828,7 +828,7 @@ pub enum WorldStateVerificationError {
     /// A State decoded from a snapshot does not reproduce the complete State root that the
     /// certified successor of its tip binds as parent.
     #[error(
-        "keyed State restored at height {height} rebuilds root {captured}, but its certified successor binds parent State root {certified}"
+        "keyed State restored at height {height} rebuilds root {captured}, but its certified successor binds parent State root {certified}. Check the snapshot and the network's governance, oracle, Nexus, lane manifest and compliance policies"
     )]
     RestoredKeyedMismatch {
         /// Height of the restored tip.

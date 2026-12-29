@@ -30,7 +30,7 @@ def test_proposal_projection_is_bound_to_machine_held(gate):
     )
     place = "((*_1).1: types::Hash32)"
     assert gate.rename_fields(place, {"_1": "&machine::Held"}, mir, gate.STRUCTS) == "Held.bh"
-    for other in ("&Held", "&predecessor::Held"):
+    for other in ("&Held", "&predecessor::Held", "&safety::predecessor::Held", "&machine::Held<u64>"):
         with pytest.raises(gate.Unsupported, match="unexpected Held owner"):
             gate.rename_fields(place, {"_1": other}, mir, gate.STRUCTS)
 
@@ -115,11 +115,11 @@ def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header,
     # An unknown call before return.
     (VERIFY_QC, "    bb21: {\n        return;", "    bb21: {\n        _0 = opaque_cache_write() -> [return: bb26, unwind continue];\n    }\n\n    bb27: {\n        return;"),
     # A block outside the restore region jumps to the restored-QC insert.
-    (RESTORE, "_39 = SafetyRecord::timeout_view(move _40) -> [return: bb21, unwind: bb84];",
-     "_39 = SafetyRecord::timeout_view(move _40) -> [return: bb13, unwind: bb84];"),
+    (RESTORE, "_42 = SafetyRecord::timeout_view(move _43) -> [return: bb22, unwind: bb85];",
+     "_42 = SafetyRecord::timeout_view(move _43) -> [return: bb13, unwind: bb85];"),
     # A new reference to the certificate cache in another handler.
     ("::on_qc(_1: &mut Core, _2: Qc, _3: PqcVia)", "    bb0: {\n",
-     "    bb0: {\n        _98 = &mut ((*_1).58: machine::CertCache);\n"),
+     "    bb0: {\n        _98 = &mut ((*_1).59: machine::CertCache);\n"),
     # A new call of cache_cert_qc.
     ("::on_qc(_1: &mut Core, _2: Qc, _3: PqcVia)", "    bb0: {\n",
      "    bb0: {\n        _98 = Core::cache_cert_qc(copy _1, copy _97) -> [return: bb1, unwind continue];\n    }\n\n    bb901: {\n"),

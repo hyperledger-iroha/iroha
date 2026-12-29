@@ -10,7 +10,7 @@
 //! - The issuer signs a [`KaigiRouteTicketV1`] for each session. It names the relay, the channel
 //!   (through the grant digest), the holder key, a one-use session and its validity window.
 //! - The holder signs a [`KaigiRouteOpenV1`] over the transcript of its own circuit and the
-//!   stream it opens. A copied ticket is useless on another circuit, relay or stream.
+//!   path it opens. A copied ticket is useless on another circuit, relay, stream or strict lane.
 //! - The hub challenges the holder and the relay again, so a relay cannot act for a member.
 //! - The issuer signs a [`KaigiRouteRevocationV1`] to end sessions before they expire.
 //!
@@ -37,7 +37,9 @@ pub const KAIGI_ROUTE_CREDENTIAL_MAX_BYTES_V1: usize = 4 * 1_024;
 pub const KAIGI_ROUTE_REVOCATION_MAX_BYTES_V1: usize = 72 * 1_024;
 /// Most bytes of one opaque application payload, equal to the media wire bound.
 pub const KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1: usize = 64 * 1_024;
-/// Most encoded bytes of one hub frame, including its Norito envelope.
+/// Each hub frame occupies an integral number of these bytes on either link.
+pub const KAIGI_ROUTE_FRAME_BLOCK_BYTES_V1: usize = 1_024;
+/// Most encoded bytes of one hub frame, including its Norito envelope, length and zero fill.
 pub const KAIGI_ROUTE_FRAME_MAX_BYTES_V1: usize = KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1 + 1_024;
 /// Most bytes of one WebSocket message at a hub: a kind byte and the longest body of any kind.
 pub const KAIGI_ROUTE_HUB_MESSAGE_MAX_BYTES_V1: usize =
@@ -57,6 +59,7 @@ const RENEW_DOMAIN: &str = "iroha.soranet.kaigi.route.renew.v1";
 const HUB_HELLO_DOMAIN: &str = "iroha.soranet.kaigi.hub.hello.v1";
 const HUB_RELAY_DOMAIN: &str = "iroha.soranet.kaigi.hub.relay.v1";
 const HUB_HOLDER_DOMAIN: &str = "iroha.soranet.kaigi.hub.holder.v1";
+const HUB_CLOSE_DOMAIN: &str = "iroha.soranet.kaigi.hub.close.v1";
 const REPLAY_DOMAIN: &str = "iroha.soranet.kaigi.route.replay.v1";
 
 /// Why a route credential was refused.
@@ -390,13 +393,22 @@ impl KaigiRouteTicketV1 {
     }
 }
 
-/// Where a holder presents its proof: one stream of one authenticated circuit.
+/// The two disjoint path namespaces inside an authenticated circuit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KaigiRoutePathV1 {
+    /// QUIC stream ID including its initiator and direction bits. Zero is reserved for admission.
+    Stream(u64),
+    /// Nonzero logical ID of an Exit / Bulk lane of the strict core profile.
+    StrictExit(u64),
+}
+
+/// Where a holder presents its proof on one authenticated circuit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KaigiCircuitBindingV1 {
     /// Transcript hash both ends derived in the circuit handshake.
     pub transcript_hash: Digest32,
-    /// QUIC identifier of the stream the route uses.
-    pub stream_id: u64,
+    /// Authenticated transport, service and identifier of this route.
+    pub path: KaigiRoutePathV1,
 }
 
 /// First message on a Kaigi exit stream, after the fixed `RouteOpen` frame.
@@ -407,7 +419,7 @@ pub struct KaigiRouteOpenV1 {
     pub grant: KaigiRouteGrantV1,
     /// The issuer's admission of this holder.
     pub ticket: KaigiRouteTicketV1,
-    /// Holder signature over the ticket, the circuit transcript and the stream.
+    /// Holder signature over the ticket, the circuit transcript and the exact transport path.
     pub proof: [u8; 64],
 }
 
@@ -418,17 +430,25 @@ impl KaigiRouteOpenV1 {
         } else {
             OPEN_DOMAIN
         };
+        let (profile, id): (&[u8], u64) = match circuit.path {
+            KaigiRoutePathV1::Stream(id) if id != 0 && id < (1 << 62) && id % 4 == 0 => {
+                (b"quic.stream.v1", id)
+            }
+            KaigiRoutePathV1::StrictExit(id) if id != 0 => (b"strict.core.exit.bulk.v1", id),
+            _ => return Err(KaigiRouteError::Binding),
+        };
         Ok(digest(
             domain,
             &[
                 &ticket.digest()?,
                 &circuit.transcript_hash,
-                &circuit.stream_id.to_be_bytes(),
+                profile,
+                &id.to_be_bytes(),
             ],
         ))
     }
 
-    /// Prove possession of the holder key on one circuit stream.
+    /// Prove possession of the holder key on one circuit path.
     ///
     /// # Errors
     /// Rejects a key other than the ticket's holder.
@@ -449,7 +469,7 @@ impl KaigiRouteOpenV1 {
         })
     }
 
-    /// Verify the grant, the ticket and the holder's possession on this circuit stream.
+    /// Verify the grant, the ticket and the holder's possession on this circuit path.
     ///
     /// `renews` is the live session a renewal must continue, and `None` for an opening.
     /// Consume the ticket's replay ID after this succeeds and before any forwarding.
@@ -803,13 +823,28 @@ impl KaigiHubFrameV1 {
         )
     }
 
-    /// Encode the bounded wire frame.
+    /// Encode one canonical Norito frame with a big-endian length and minimal zero fill.
     ///
     /// # Errors
     /// Rejects an empty or oversized payload and an oversized peer list.
     pub fn encode_wire(&self) -> Result<Vec<u8>> {
         self.check()?;
-        canonical(self)
+        let encoded = canonical(self)?;
+        let length = u32::try_from(encoded.len()).map_err(|_| KaigiRouteError::Encoding)?;
+        let padded = Self::padded_size(encoded.len())?;
+        let mut wire = Vec::with_capacity(padded);
+        wire.extend_from_slice(&length.to_be_bytes());
+        wire.extend_from_slice(&encoded);
+        wire.resize(padded, 0);
+        Ok(wire)
+    }
+
+    fn padded_size(length: usize) -> Result<usize> {
+        length
+            .checked_add(4)
+            .and_then(|size| size.checked_next_multiple_of(KAIGI_ROUTE_FRAME_BLOCK_BYTES_V1))
+            .filter(|size| *size <= KAIGI_ROUTE_FRAME_MAX_BYTES_V1)
+            .ok_or(KaigiRouteError::Encoding)
     }
 
     /// Decode one bounded canonical frame.
@@ -817,7 +852,12 @@ impl KaigiHubFrameV1 {
     /// # Errors
     /// Rejects oversized, trailing or noncanonical bytes.
     pub fn decode_wire(bytes: &[u8]) -> Result<Self> {
-        let frame: Self = decode(bytes, KAIGI_ROUTE_FRAME_MAX_BYTES_V1)?;
+        let (length, body) = bytes.split_first_chunk().ok_or(KaigiRouteError::Encoding)?;
+        let length = u32::from_be_bytes(*length) as usize;
+        if bytes.len() != Self::padded_size(length)? || body[length..].iter().any(|&b| b != 0) {
+            return Err(KaigiRouteError::Encoding);
+        }
+        let frame: Self = decode(&body[..length], KAIGI_ROUTE_FRAME_MAX_BYTES_V1)?;
         frame.check()?;
         Ok(frame)
     }
@@ -855,7 +895,7 @@ pub enum KaigiRouteRecordKindV1 {
     Open = 1,
     /// A [`KaigiRouteRevocationV1`], from the issuer to the hub and from the hub to every relay.
     Revocation = 2,
-    /// One [`KaigiRouteCloseV1`] byte. The sender closes the route after it.
+    /// One [`KaigiRouteCloseV1`] byte. A local ending or refusal, with no hub attribution.
     Close = 3,
     /// Relay to member: the hub admitted the opening or renewal. The body is the session ID.
     Accepted = 4,
@@ -863,6 +903,8 @@ pub enum KaigiRouteRecordKindV1 {
     HubNonce = 5,
     /// Relay to hub: a [`KaigiHubOpenV1`].
     HubOpen = 6,
+    /// Hub to member through the relay: the final [`KaigiHubCloseV1`] after a successful join.
+    HubClose = 7,
 }
 
 impl KaigiRouteRecordKindV1 {
@@ -877,6 +919,7 @@ impl KaigiRouteRecordKindV1 {
             4 => Self::Accepted,
             5 => Self::HubNonce,
             6 => Self::HubOpen,
+            7 => Self::HubClose,
             _ => return None,
         })
     }
@@ -889,6 +932,7 @@ impl KaigiRouteRecordKindV1 {
             Self::Open | Self::HubOpen => KAIGI_ROUTE_CREDENTIAL_MAX_BYTES_V1,
             Self::Revocation => KAIGI_ROUTE_REVOCATION_MAX_BYTES_V1,
             Self::Close => 1,
+            Self::HubClose => 512,
             Self::Accepted | Self::HubNonce => 32,
         }
     }
@@ -960,6 +1004,85 @@ impl KaigiRouteCloseV1 {
             7 => Self::Unavailable,
             _ => return None,
         })
+    }
+}
+
+/// A terminal hub statement for one joined connection. The initial holder challenge and ticket
+/// identify that connection even if a renewal races with teardown. This never proves membership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::soranet::kaigi_route::KaigiHubCloseV1")]
+pub struct KaigiHubCloseV1 {
+    /// Nonce of the hub's signed holder challenge, unchanged across renewals.
+    pub challenge: Digest32,
+    /// Discriminant of [`KaigiRouteCloseV1`].
+    pub code: u8,
+    /// Hub signature over the opening ticket digest, challenge and code.
+    pub signature: [u8; 64],
+}
+
+impl KaigiHubCloseV1 {
+    fn message(opening: &Digest32, challenge: &Digest32, code: u8) -> Digest32 {
+        digest(HUB_CLOSE_DOMAIN, &[opening, challenge, &[code]])
+    }
+
+    /// Sign an ending once the holder has answered its challenge.
+    ///
+    /// # Errors
+    /// Rejects an invalid signing key.
+    pub fn sign(
+        opening: &Digest32,
+        challenge: Digest32,
+        code: KaigiRouteCloseV1,
+        hub: &PrivateKey,
+    ) -> Result<Self> {
+        let code = code as u8;
+        let signature = sign(hub, &Self::message(opening, &challenge, code))?;
+        Ok(Self {
+            challenge,
+            code,
+            signature,
+        })
+    }
+
+    /// Authenticate an ending against the original ticket digest and the verified hub hello.
+    ///
+    /// # Errors
+    /// Rejects an unknown code, another connection or a signature by another key.
+    pub fn verify(
+        &self,
+        hub: &[u8; 32],
+        opening: &Digest32,
+        challenge: &Digest32,
+    ) -> Result<KaigiRouteCloseV1> {
+        if challenge != &self.challenge {
+            return Err(KaigiRouteError::Binding);
+        }
+        let code = KaigiRouteCloseV1::from_u8(self.code).ok_or(KaigiRouteError::Field("code"))?;
+        verify(
+            hub,
+            &Self::message(opening, challenge, self.code),
+            &self.signature,
+        )?;
+        Ok(code)
+    }
+
+    /// Encode this close proof in canonical Norito.
+    ///
+    /// # Errors
+    /// Rejects a malformed code or a serialization failure.
+    pub fn encode_wire(&self) -> Result<Vec<u8>> {
+        KaigiRouteCloseV1::from_u8(self.code).ok_or(KaigiRouteError::Field("code"))?;
+        canonical(self)
+    }
+
+    /// Decode one close proof before verifying the signature and session binding.
+    ///
+    /// # Errors
+    /// Rejects unknown codes and malformed, oversized or noncanonical messages.
+    pub fn decode_wire(bytes: &[u8]) -> Result<Self> {
+        let proof: Self = decode(bytes, KaigiRouteRecordKindV1::HubClose.max_body_bytes())?;
+        KaigiRouteCloseV1::from_u8(proof.code).ok_or(KaigiRouteError::Field("code"))?;
+        Ok(proof)
     }
 }
 

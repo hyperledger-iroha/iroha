@@ -363,7 +363,7 @@ def callers_program(mir):
         "Core": {"crypto": 1, "local": 2, "instance": 3, "halted": 11, "now": 12, "out": 13,
                  "awaiting": 19, "height": 20, "view": 21, "cfg": 22, "rnd": 24,
                  "me": 31, "stage": 35, "mine": 40, "retx": 41, "answered": 53,
-                 "votes": 54, "high_pqc": 56, "reported": 59, "pm": 64},
+                 "votes": 54, "high_pqc": 56, "reported": 60, "pm": 65},
         "Me": {"index": 1, "signs": 2},
         "Committee": {"members": 0},
         "Round": {"order": 0, "q": 1},
@@ -420,7 +420,7 @@ _FRAME_LEAVES = {
     'epochFields': ('types', 'fmt', "(_1: &EpochConfig, _2: &mut Formatter<'_>) -> std::result::Result<(), std::fmt::Error>"),
     'epochFieldNames': ('types', 'fmt::promoted[0]', ': &[&str; 6] ='),
     'myIndex': ('machine/mod', 'my_index', '(_1: &Core) -> std::option::Option<u32>'),
-    'myIndexField': ('machine/mod', 'my_index::{closure#0}', '(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs:751:21: 751:25}, _2: Me) -> u32'),
+    'myIndexField': ('machine/mod', 'my_index::{closure#0}', '(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs:753:21: 753:25}, _2: Me) -> u32'),
     'proxyTail': ('topology', 'proxy_tail', '(_1: &Round) -> u32'),
     "route": ("machine/votes", "route", "(_1: &mut Core, _2: &Vote) -> ()"),
     "send": ("machine/mod", "send", "(_1: &mut Core, _2: types::PublicKey, _3: WireMessage) -> ()"),
@@ -428,7 +428,7 @@ _FRAME_LEAVES = {
     "report": ("machine/mod", "report", "(_1: &mut Core, _2: EvKey, _3: Evidence) -> ()"),
     "sameHeight": ("machine/mod", "same_height", "(_1: &Core, _2: u64) -> bool"),
     "signer": ("machine/mod", "signer", "(_1: &Core) -> std::option::Option<Me>"),
-    "signs": ("machine/mod", "signer::{closure#0}", "(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs:747:24: 747:28}, _2: &Me) -> bool"),
+    "signs": ("machine/mod", "signer::{closure#0}", "(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs:749:24: 749:28}, _2: &Me) -> bool"),
     "coreSize": ("machine/mod", "n", "(_1: &Core) -> usize"),
     "committeeSize": ("types", "n", "(_1: &Committee) -> usize"),
     "faultCount": ("types", "f", "(_1: &Committee) -> usize"),
@@ -619,7 +619,7 @@ return;"""),
     },
     'myIndex': {
         0: (False, """_2 = copy ((*_1).31: std::option::Option<machine::Me>);
-_0 = std::option::Option::<Me>::map::<u32, {closure@crates/iroha_sumeragi/src/machine/mod.rs:751:21: 751:25}>(move _2, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/mod.rs:751:21: 751:25}) -> [return: bb1, unwind continue];"""),
+_0 = std::option::Option::<Me>::map::<u32, {closure@crates/iroha_sumeragi/src/machine/mod.rs:753:21: 753:25}>(move _2, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/mod.rs:753:21: 753:25}) -> [return: bb1, unwind continue];"""),
         1: (False, """return;"""),
     },
     'myIndexField': {
@@ -753,20 +753,20 @@ assert(!move (_11.1: bool), "attempt to compute `{} * {}`, which would overflow"
         4: (False, """_4 = move (_11.0: usize);
 _13 = &(*_1);
 _12 = Core::evidence_signer(move _13, copy _2) -> [return: bb5, unwind: bb19];"""),
-        5: (False, """_17 = &((*_1).59: std::collections::BTreeSet<machine::EvKey>);
+        5: (False, """_17 = &((*_1).60: std::collections::BTreeSet<machine::EvKey>);
 _16 = BTreeSet::<EvKey>::iter(move _17) -> [return: bb6, unwind: bb19];"""),
         6: (False, """_19 = &(*_1);
 _20 = &_12;
-_18 = {closure@crates/iroha_sumeragi/src/machine/mod.rs:874:21: 874:24} { self: move _19, signer: move _20 };
-_15 = <std::collections::btree_set::Iter<'_, EvKey> as Iterator>::filter::<{closure@crates/iroha_sumeragi/src/machine/mod.rs:874:21: 874:24}>(move _16, move _18) -> [return: bb7, unwind: bb19];"""),
-        7: (False, """_14 = <Filter<std::collections::btree_set::Iter<'_, EvKey>, {closure@crates/iroha_sumeragi/src/machine/mod.rs:874:21: 874:24}> as Iterator>::count(move _15) -> [return: bb8, unwind: bb19];"""),
-        8: (False, """_23 = &((*_1).59: std::collections::BTreeSet<machine::EvKey>);
+_18 = {closure@crates/iroha_sumeragi/src/machine/mod.rs:876:21: 876:24} { self: move _19, signer: move _20 };
+_15 = <std::collections::btree_set::Iter<'_, EvKey> as Iterator>::filter::<{closure@crates/iroha_sumeragi/src/machine/mod.rs:876:21: 876:24}>(move _16, move _18) -> [return: bb7, unwind: bb19];"""),
+        7: (False, """_14 = <Filter<std::collections::btree_set::Iter<'_, EvKey>, {closure@crates/iroha_sumeragi/src/machine/mod.rs:876:21: 876:24}> as Iterator>::count(move _15) -> [return: bb8, unwind: bb19];"""),
+        8: (False, """_23 = &((*_1).60: std::collections::BTreeSet<machine::EvKey>);
 _22 = BTreeSet::<EvKey>::len(move _23) -> [return: bb9, unwind: bb19];"""),
         9: (False, """_21 = Ge(move _22, copy _4);
 switchInt(move _21) -> [0: bb10, otherwise: bb14];"""),
         10: (False, """_24 = Ge(copy _14, const machine::EVIDENCE_PER_SIGNER);
 switchInt(move _24) -> [0: bb11, otherwise: bb14];"""),
-        11: (False, """_26 = &mut ((*_1).59: std::collections::BTreeSet<machine::EvKey>);
+        11: (False, """_26 = &mut ((*_1).60: std::collections::BTreeSet<machine::EvKey>);
 _25 = BTreeSet::<EvKey>::insert(move _26, copy _2) -> [return: bb12, unwind: bb19];"""),
         12: (False, """switchInt(move _25) -> [0: bb14, otherwise: bb13];"""),
         13: (False, """_28 = &mut ((*_1).13: std::vec::Vec<api::Action>);
@@ -796,8 +796,8 @@ goto -> bb4;"""),
     },
     'signer': {
         0: (False, """_2 = copy ((*_1).31: std::option::Option<machine::Me>);
-_3 = {closure@crates/iroha_sumeragi/src/machine/mod.rs:747:24: 747:28} { self: copy _1 };
-_0 = std::option::Option::<Me>::filter::<{closure@crates/iroha_sumeragi/src/machine/mod.rs:747:24: 747:28}>(move _2, move _3) -> [return: bb1, unwind continue];"""),
+_3 = {closure@crates/iroha_sumeragi/src/machine/mod.rs:749:24: 749:28} { self: copy _1 };
+_0 = std::option::Option::<Me>::filter::<{closure@crates/iroha_sumeragi/src/machine/mod.rs:749:24: 749:28}>(move _2, move _3) -> [return: bb1, unwind continue];"""),
         1: (False, """return;"""),
     },
     'signs': {
@@ -843,37 +843,37 @@ _12 = &((*_1).32: std::option::Option<safety::SafetyRecord>);
 _13 = std::option::Option::<Vote>::is_some(move _14) -> [return: bb?, unwind continue];
 _14 = &(((*_1).40: machine::Mine).1: std::option::Option<message::Vote>);
 _15 = copy ((_16 as Some).0: types::Hash32);
-_16 = std::option::Option::<&machine::Held>::map::<Hash32, {closure@crates/iroha_sumeragi/src/machine/proposal.rs:508:18: 508:24}>(move _17, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/proposal.rs:508:18: 508:24}) -> [return: bb?, unwind continue];
-_17 = std::option::Option::<&machine::Held>::filter::<{closure@crates/iroha_sumeragi/src/machine/proposal.rs:507:21: 507:27}>(move _18, move _20) -> [return: bb?, unwind continue];
+_16 = std::option::Option::<&machine::Held>::map::<Hash32, {closure@crates/iroha_sumeragi/src/machine/proposal.rs:509:18: 509:24}>(move _17, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/proposal.rs:509:18: 509:24}) -> [return: bb?, unwind continue];
+_17 = std::option::Option::<&machine::Held>::filter::<{closure@crates/iroha_sumeragi/src/machine/proposal.rs:508:21: 508:27}>(move _18, move _20) -> [return: bb?, unwind continue];
 _18 = std::option::Option::<machine::Held>::as_ref(move _19) -> [return: bb?, unwind continue];
 _19 = &((*_1).34: std::option::Option<machine::Held>);
 _2 = copy ((_3 as Some).0: machine::Me);
-_20 = {closure@crates/iroha_sumeragi/src/machine/proposal.rs:507:21: 507:27} { view: move _21 };
+_20 = {closure@crates/iroha_sumeragi/src/machine/proposal.rs:508:21: 508:27} { view: move _21 };
 _21 = &_6;
 _22 = discriminant(_16);
 _23 = BTreeMap::<Hash32, AvailableBody>::contains_key::<Hash32>(move _24, copy _25) -> [return: bb?, unwind continue];
-_24 = &((*_1).60: std::collections::BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>);
+_24 = &((*_1).61: std::collections::BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>);
 _25 = &_15;
 _26 = move ((((_27 as Some).0: machine::ExecState) as Valid).0: prepare_admission::ExecutionAdmission);
 _27 = std::option::Option::<&ExecState>::cloned(move _28) -> [return: bb?, unwind continue];
 _28 = BTreeMap::<Hash32, ExecState>::get::<Hash32>(move _29, copy _30) -> [return: bb?, unwind continue];
-_29 = &((*_1).61: std::collections::BTreeMap<types::Hash32, machine::ExecState>);
+_29 = &((*_1).62: std::collections::BTreeMap<types::Hash32, machine::ExecState>);
 _3 = Core::signer(move _4) -> [return: bb?, unwind continue];
 _30 = &_15;
 _31 = discriminant(((_27 as Some).0: machine::ExecState));
 _32 = discriminant(_27);
 _33 = ExecutionAdmission::result(move _34) -> [return: bb?, unwind: bb?];
 _34 = &_26;
-_35 = std::option::Option::<RecordedVote>::is_some_and::<{closure@crates/iroha_sumeragi/src/machine/proposal.rs:524:26: 524:36}>(move _36, move _39) -> [return: bb?, unwind: bb?];
-_36 = std::option::Option::<&SafetyRecord>::and_then::<RecordedVote, {closure@crates/iroha_sumeragi/src/machine/proposal.rs:523:23: 523:26}>(move _37, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/proposal.rs:523:23: 523:26}) -> [return: bb?, unwind: bb?];
+_35 = std::option::Option::<RecordedVote>::is_some_and::<{closure@crates/iroha_sumeragi/src/machine/proposal.rs:525:26: 525:36}>(move _36, move _39) -> [return: bb?, unwind: bb?];
+_36 = std::option::Option::<&SafetyRecord>::and_then::<RecordedVote, {closure@crates/iroha_sumeragi/src/machine/proposal.rs:524:23: 524:26}>(move _37, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/proposal.rs:524:23: 524:26}) -> [return: bb?, unwind: bb?];
 _37 = std::option::Option::<SafetyRecord>::as_ref(move _38) -> [return: bb?, unwind: bb?];
 _38 = &((*_1).32: std::option::Option<safety::SafetyRecord>);
-_39 = {closure@crates/iroha_sumeragi/src/machine/proposal.rs:524:26: 524:36} { view: move _40, bh: move _41, result: move _42 };
+_39 = {closure@crates/iroha_sumeragi/src/machine/proposal.rs:525:26: 525:36} { view: move _40, bh: move _41, result: move _42 };
 _4 = &(*_1);
 _40 = &_6;
 _41 = &_15;
 _42 = &_33;
-_43 = <std::slice::Iter<'_, Hash32> as Iterator>::any::<{closure@crates/iroha_sumeragi/src/machine/proposal.rs:533:50: 533:53}>(move _44, move _50) -> [return: bb?, unwind: bb?];
+_43 = <std::slice::Iter<'_, Hash32> as Iterator>::any::<{closure@crates/iroha_sumeragi/src/machine/proposal.rs:534:50: 534:53}>(move _44, move _50) -> [return: bb?, unwind: bb?];
 _44 = &mut _45;
 _45 = core::slice::<impl [Hash32]>::iter(copy _46) -> [return: bb?, unwind: bb?];
 _46 = <std::vec::Vec<Hash32> as Deref>::deref(move _47) -> [return: bb?, unwind: bb?];
@@ -881,7 +881,7 @@ _47 = &_48;
 _48 = proposal::<impl Core>::certified_results(move _49, copy _15) -> [return: bb?, unwind: bb?];
 _49 = &(*_1);
 _5 = discriminant(_3);
-_50 = {closure@crates/iroha_sumeragi/src/machine/proposal.rs:533:50: 533:53} { result: move _51 };
+_50 = {closure@crates/iroha_sumeragi/src/machine/proposal.rs:534:50: 534:53} { result: move _51 };
 _51 = &_33;
 _52 = std::option::Option::<u64>::is_none(move _53) -> [return: bb?, unwind: bb?];
 _53 = &((*_1).37: std::option::Option<u64>);
@@ -897,12 +897,12 @@ _61 = std::option::Option::<SafetyRecord>::as_mut(move _62) -> [return: bb?, unw
 _62 = &mut ((*_1).32: std::option::Option<safety::SafetyRecord>);
 _63 = discriminant(_61);
 _64 = move ((_61 as Some).0: &mut safety::SafetyRecord);
-_65 = std::option::Option::<RecordedVote>::is_none_or::<{closure@crates/iroha_sumeragi/src/machine/proposal.rs:545:42: 545:52}>(move _66, move _67) -> [return: bb?, unwind: bb?];
+_65 = std::option::Option::<RecordedVote>::is_none_or::<{closure@crates/iroha_sumeragi/src/machine/proposal.rs:546:42: 546:52}>(move _66, move _67) -> [return: bb?, unwind: bb?];
 _66 = copy ((*_64).7: std::option::Option<safety::RecordedVote>);
-_67 = {closure@crates/iroha_sumeragi/src/machine/proposal.rs:545:42: 545:52} { view: move _68 };
+_67 = {closure@crates/iroha_sumeragi/src/machine/proposal.rs:546:42: 546:52} { view: move _68 };
 _68 = &_6;
 _69 = std::option::Option::<IndividualWire>::None;
-_7 = std::option::Option::<u64>::is_some_and::<{closure@crates/iroha_sumeragi/src/machine/proposal.rs:494:42: 494:45}>(move _8, move _9) -> [return: bb?, unwind continue];
+_7 = std::option::Option::<u64>::is_some_and::<{closure@crates/iroha_sumeragi/src/machine/proposal.rs:495:42: 495:45}>(move _8, move _9) -> [return: bb?, unwind continue];
 _70 = std::option::Option::<RecordedVote>::Some(move _71);
 _71 = RecordedVote { view: copy _6, block_hash: copy _15, result: copy _33 };
 _72 = Core::persist(copy _1) -> [return: bb?, unwind: bb?];
@@ -912,7 +912,7 @@ _75 = (copy _15, copy _33);
 _76 = discriminant(_27);
 _77 = discriminant(_27);
 _8 = copy ((*_1).33: std::option::Option<u64>);
-_9 = {closure@crates/iroha_sumeragi/src/machine/proposal.rs:494:42: 494:45} { view: move _10 };
+_9 = {closure@crates/iroha_sumeragi/src/machine/proposal.rs:495:42: 495:45} { view: move _10 };
 drop(((*_64).8: std::option::Option<types::signatures::IndividualWire>)) -> [return: bb?, unwind: bb?];
 drop(_26) -> [return: bb?, unwind continue];
 drop(_26) -> [return: bb?, unwind terminate(cleanup)];
@@ -1619,7 +1619,7 @@ _7 = std::option::Option::<Vote>::filter::<{closure@crates/iroha_sumeragi/src/ma
 _12 = <std::option::Option<Vote> as Clone>::clone(move _13) -> [return: bb5, unwind: bb31];"""),
         5: (False, """_46 = const true;
 _6 = [move _7, move _12];
-_15 = &((*_1).64: pacemaker::Pacemaker);
+_15 = &((*_1).65: pacemaker::Pacemaker);
 _16 = copy ((*_1).21: u64);
 _14 = Pacemaker::t_retx(move _15, move _16) -> [return: bb6, unwind: bb34];"""),
         6: (False, """_18 = copy (((*_1).2: api::LocalParams).4: u64);

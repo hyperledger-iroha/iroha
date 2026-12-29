@@ -264,19 +264,20 @@ def _restore_chain():
     c2, c7 = RESTORE_CLOSURE % 2, RESTORE_CLOSURE % 7
     return {
         "_8": "copy ((_9 as Some).0: machine::Me)",
-        "_67": f"&(_2.{rec['timeout']}: O<safety::RecordedTimeout>)",
-        "_66": "<O<RecordedTimeout> as Clone>::clone(move _67)",
-        "_69": "&_8",
-        "_68": f"{c2} {{ self: copy _1, me: move _69 }}",
-        "_65": f"O::<RecordedTimeout>::and_then::<TimeoutVote, {c2}>(move _66, move _68)",
-        "_120": "move _65",
-        "_122": "&(*_1)",
-        "_123": "&_100",
-        "_121": f"{c7} {{ self: move _122, h0: move _123 }}",
-        "_119": f"O::<TimeoutVote>::filter::<{c7}>(move _120, move _121)",
-        "_124": "discriminant(_119)",
-        "_125": "move ((_119 as Some).0: message::TimeoutVote)",
-        "_126": "timeout::<impl Core>::timeout_insert(copy _1, copy _125)",
+        "_70": f"&(_2.{rec['timeout']}: O<safety::RecordedTimeout>)",
+        "_69": "<O<RecordedTimeout> as Clone>::clone(move _70)",
+        "_72": "&_8",
+        "_71": f"{c2} {{ self: copy _1, me: move _72 }}",
+        "_68": f"O::<RecordedTimeout>::and_then::<TimeoutVote, {c2}>(move _69, move _71)",
+        "_103": f"copy ((*_1).{LAYOUTS['Core']['height']}: u64)",
+        "_123": "move _68",
+        "_125": "&(*_1)",
+        "_126": "&_103",
+        "_124": f"{c7} {{ self: move _125, h0: move _126 }}",
+        "_122": f"O::<TimeoutVote>::filter::<{c7}>(move _123, move _124)",
+        "_127": "discriminant(_122)",
+        "_128": "move ((_122 as Some).0: message::TimeoutVote)",
+        "_129": "timeout::<impl Core>::timeout_insert(copy _1, copy _128)",
     }
 
 
@@ -351,7 +352,7 @@ def extracted(mir):
     _, _, graph = _function(mir, *RESTORE)
     where = _flow("restore_round", graph, _restore_chain())
     _parameters("restore_round", graph, ("_2",))
-    _entered("restore_round", graph, where["_125"], "_124", "1")
+    _entered("restore_round", graph, where["_128"], "_127", "1")
     inserts = [row for _, rows in graph.values() for row in rows if "::timeout_insert(" in row]
     require(len(inserts) == 1, "restore_round: one timeout_insert")
     return read

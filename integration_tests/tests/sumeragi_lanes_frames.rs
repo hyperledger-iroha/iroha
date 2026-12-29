@@ -69,16 +69,17 @@ impl AvailabilitySchedule for PinnedLane {
         self.instance
     }
 
+    fn lane_cut_tip(&self) -> Option<iroha_core::sumeragi::lanes::original::LaneCutTip> {
+        // This test creates the whole incarnation from fresh genesis. Frame one
+        // already uses the current encoding and has no archived Taira predecessor.
+        None
+    }
+
     fn height_config(
         &self,
         _height: u64,
     ) -> Result<Option<SourceConfig>, ExecutionAttemptError<io::Error>> {
         Ok(Some(self.config.clone().into()))
-    }
-
-    fn lane_cut_tip(&self) -> Option<iroha_core::sumeragi::lanes::original::LaneCutTip> {
-        // This fixture starts at its own signed genesis and has no archived Taira frames.
-        None
     }
 }
 
@@ -184,7 +185,7 @@ fn inspect(
     });
     ensure!(
         schedule.lane_cut_tip().is_none(),
-        "a lane created at the test network's genesis must contain only current frames"
+        "unexpected archived lane prefix"
     );
     let directory = peer
         .kura_store_dir()

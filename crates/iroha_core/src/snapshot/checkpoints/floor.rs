@@ -11,6 +11,7 @@ use iroha_data_model::{
         STARTUP_FLOOR_ATTESTATION_DOMAIN, STARTUP_FLOOR_DOMAIN, SignedStartupFloorAttestationV1,
         StartupFloorAttestationV1, StartupFloorV1,
     },
+    sumeragi_finality::KeyedStateRoot,
 };
 
 use super::SnapshotCheckpoints;
@@ -147,6 +148,7 @@ impl StoppedSource {
 /// Its State stays private; only ordinary H+1 authentication and replay can advance this owner.
 /// This is neither a startup-floor statement nor permission to delete history.
 pub struct RestoredFloorCheckpoint {
+    checkpoints: SnapshotCheckpoints,
     generation: BoundSnapshotGeneration,
     source: StoppedSource,
     floor: StartupFloorV1,
@@ -158,6 +160,7 @@ pub struct RestoredFloorCheckpoint {
 /// No codec, public constructor, clone, mutable State accessor or report conversion exists.
 /// Original stopped-store and checkpoint handles remain alive through the consuming signer.
 pub struct ReplayedFloorCheckpoint {
+    checkpoints: SnapshotCheckpoints,
     generation: BoundSnapshotGeneration,
     source: StoppedSource,
     floor: StartupFloorV1,
@@ -306,6 +309,7 @@ impl SnapshotCheckpoints {
         };
         source.revalidate(&copy)?;
         Ok(RestoredFloorCheckpoint {
+            checkpoints: self.clone(),
             generation,
             source,
             floor,
@@ -328,6 +332,7 @@ impl RestoredFloorCheckpoint {
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<ReplayedFloorCheckpoint, FloorRehearsalError> {
         let Self {
+            checkpoints,
             generation,
             source,
             floor,
@@ -362,6 +367,7 @@ impl RestoredFloorCheckpoint {
             progress,
         )?;
         let completed = ReplayedFloorCheckpoint {
+            checkpoints,
             generation,
             source,
             floor,
@@ -373,6 +379,42 @@ impl RestoredFloorCheckpoint {
 }
 
 impl ReplayedFloorCheckpoint {
+    /// Bind an exact, replayed, portable H to the received package, retaining the stopped
+    /// source and the original checkpoint files until the receiver finishes signing.
+    pub(in crate::snapshot) fn received_generation(
+        &self,
+        manifest: &crate::snapshot::transfer::CheckpointTransferV1,
+        package: &std::path::Path,
+    ) -> Result<(&BoundSnapshotGeneration, &AllocationBudget), FloorRehearsalError> {
+        use crate::snapshot::direct_snapshot_directory_identity;
+
+        let root = self.revalidate()?;
+        let state = self.replay.state();
+        if manifest.version != 1
+            || manifest.height != self.floor.height
+            || manifest.network_id != self.floor.network
+            || &manifest.chain_id != state.chain_id_ref()
+            || manifest.block_hash.as_ref() != &self.floor.block_hash
+            || manifest.snapshot_verification_key != self.checkpoints.verification_key
+            || state.kura().checkpoint_prefix_height() != Some(self.floor.height)
+            || manifest.height.checked_add(1) != u64::try_from(self.source.through).ok()
+            || self.generation.store_dir_identity
+                != direct_snapshot_directory_identity(&package.join("snapshots"))?
+            || direct_snapshot_directory_identity(&self.source.kura.store_root())?
+                != direct_snapshot_directory_identity(&package.join("kura"))?
+        {
+            return Err(FloorRehearsalError::Invalid(
+                "package does not name this replayed portable checkpoint",
+            ));
+        }
+        if root != manifest.published_state_root {
+            return Err(FloorRehearsalError::Invalid(
+                "package State root differs from its certified successor",
+            ));
+        }
+        Ok((&self.generation, &self.checkpoints.read_buffer_budget))
+    }
+
     /// Borrow the original completed State for the candidate-linked deletion rehearsal.
     /// The retained stopped source and checkpoint must still be unchanged.
     #[cfg(test)]
@@ -381,7 +423,7 @@ impl ReplayedFloorCheckpoint {
         Ok(self.replay.state())
     }
 
-    fn revalidate(&self) -> Result<(), FloorRehearsalError> {
+    fn revalidate(&self) -> Result<KeyedStateRoot, FloorRehearsalError> {
         self.generation.verify_generation_unchanged()?;
         let state = self.replay.state();
         self.source.revalidate(state.kura())?;
@@ -409,7 +451,11 @@ impl ReplayedFloorCheckpoint {
                 "checkpoint is not the certified parent",
             ));
         }
-        Ok(())
+        Ok(successor
+            .committed()
+            .commitment()
+            .execution
+            .parent_world_state_root)
     }
 
     pub(crate) fn sign(

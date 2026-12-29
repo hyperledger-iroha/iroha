@@ -195,15 +195,29 @@ fn staged_global_generation_publishes_all_runtime_paths_and_custody() {
     let request = LocalnetRequest::new(binary.clone(), binary);
     let _operation = store::acquire(&directory, "operation.lock", "local").unwrap();
     let ports = LocalnetPorts::reserve().unwrap();
-    let retained = prepare(
+    let mut steps = Vec::new();
+    let retained = prepare_selected(
         &directory,
         &request,
         RootKind::Global,
-        pin.clone(),
-        pin,
+        (pin.clone(), pin),
         &ports,
+        None,
+        &mut |step| steps.push(step),
     )
     .unwrap();
+    assert_eq!(
+        steps,
+        [
+            "node_inputs",
+            "genesis_built",
+            "genesis_reloaded",
+            "genesis_executed_and_signed",
+            "genesis_published",
+            "localnet_prepared",
+            "generation_synced",
+        ]
+    );
     assert!(!directory.path().join(STAGING).exists());
     assert!(!directory.path().join(MANIFEST).exists());
     assert_eq!(store.prepared("local").unwrap(), retained.prepared);

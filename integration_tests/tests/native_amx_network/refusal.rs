@@ -42,9 +42,8 @@ fn visit_journals(
     Ok(())
 }
 
-fn verify_refusal(
-    exchange: &Exchange,
-    tx: [u8; 32],
+fn verify_signed_carrier(
+    destination: &Root,
     bytes: &[u8],
     attempt: &iroha::workflow::TransactionAttemptV1,
 ) -> Result<SignedTransaction> {
@@ -55,9 +54,20 @@ fn verify_refusal(
         .ok_or_else(|| eyre!("missing carrier identity"))?;
     ensure!(identity.signed_transaction_hash == *Hash::from(signed.hash()).as_ref());
     ensure!(identity.entrypoint_hash == *Hash::from(signed.hash_as_entrypoint()).as_ref());
-    ensure!(signed.network_id() == Some(&exchange.roots[0].network.network_id()));
-    ensure!(signed.authority() == &account(&relay(0)));
+    ensure!(signed.encode_wire_v1()? == bytes);
+    ensure!(signed.network_id() == Some(&destination.network.network_id()));
+    ensure!(signed.authority() == &account(&relay(destination.index)));
     ensure!(signed.fee_payment_intent() == &fee_intent());
+    Ok(signed)
+}
+
+fn verify_refusal(
+    exchange: &Exchange,
+    tx: [u8; 32],
+    bytes: &[u8],
+    attempt: &iroha::workflow::TransactionAttemptV1,
+) -> Result<SignedTransaction> {
+    let signed = verify_signed_carrier(&exchange.roots[0], bytes, attempt)?;
     let Executable::Instructions(instructions) = signed.instructions() else {
         return Err(eyre!("expected native bank refusal"));
     };
@@ -297,12 +307,12 @@ fn interrupt_refusal(exchange: &Exchange, tx: [u8; 32], yes_height: u64) -> Resu
 #[ignore = "12 validators across 3 roots; needs three isolated network permits and --test-threads=1"]
 fn bank_refusal_survives_quorum_loss_and_delayed_abort_after_owner_revocation() -> Result<()> {
     let exchange = Exchange::start(InitialRelays::Deferred)?;
-    run_refusal(&exchange, false)
+    run_refusal(&exchange, None)
 }
 
 // Keep proof temporaries off the ordinary stack during native root construction.
 #[inline(never)]
-fn run_refusal(exchange: &Exchange, queue_pressure: bool) -> Result<()> {
+fn run_refusal(exchange: &Exchange, pressure: Option<delayed::Restricted>) -> Result<()> {
     let [global, first, second] = exchange.roots.as_slice() else {
         return Err(eyre!("expected Global and two independent bank roots"));
     };
@@ -316,16 +326,34 @@ fn run_refusal(exchange: &Exchange, queue_pressure: bool) -> Result<()> {
         approval.transaction_id = tx;
     }
     exchange.submit_begin(&transaction, &approvals, false)?;
-    exchange.runtime.block_on(global.restart_all())?;
-    exchange.wait_for_first_escrow(&transaction, &approvals[0])?;
+    // The deferred source cannot sign until the actual destination is constrained.
+    // A's only post-genesis work so far is its original owner grant at H2.
+    let prepare = if pressure == Some(delayed::Restricted::Prepare) {
+        let original = delayed::interrupt(exchange, tx, 2, delayed::Restricted::Prepare)?;
+        exchange.runtime.block_on(first.network.shutdown());
+        exchange
+            .runtime
+            .block_on(first.restart_stopped_from(2, &toml::Table::new()))?;
+        exchange.runtime.block_on(global.restart_service())?;
+        Some(original)
+    } else {
+        exchange.runtime.block_on(global.restart_all())?;
+        None
+    };
+    let prepared = exchange.check_first_escrow(&transaction, &approvals[0], |observer| {
+        prepare
+            .as_ref()
+            .map(|original| original.verify_prepare(exchange, observer))
+            .transpose()
+    })?;
     // H1 genesis, H2 owner grant, H3 autonomous Prepare. The No itself is
     // checked below in the signed journal and its exact certified execution.
     exchange.runtime.block_on(second.network.ensure_blocks(3))?;
     exchange.runtime.block_on(global.pause_service())?;
     exchange.runtime.block_on(first.restart_all())?;
     let yes = exchange.global_progress(&transaction, GlobalProgress::FirstYes)?;
-    let delayed = queue_pressure
-        .then(|| delayed::interrupt(exchange, tx, yes.height()))
+    let delayed = (pressure == Some(delayed::Restricted::Vote))
+        .then(|| delayed::interrupt(exchange, tx, yes.height(), delayed::Restricted::Vote))
         .transpose()?;
     let original = match &delayed {
         Some(carrier) => &carrier.bytes,
@@ -383,6 +411,12 @@ fn run_refusal(exchange: &Exchange, queue_pressure: bool) -> Result<()> {
     exchange.runtime.block_on(global.restart_all())?;
     let settled = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Abort, [true; 2])?;
     ensure!(settled.preparations.iter().all(Option::is_some));
+    if let Some(original) = prepared {
+        ensure!(
+            settled.preparations[0] == Some(original),
+            "Abort must refund the original funded Prepare"
+        );
+    }
     for decision in &settled.decisions {
         ensure!(
             decision
