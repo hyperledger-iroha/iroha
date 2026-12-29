@@ -7723,20 +7723,22 @@ fn bounded_sumeragi_evidence_list_json_response(
         .map_err(|_| sumeragi_evidence_response_encode_error())?;
     Ok(application_json_response(body))
 }
-/// GET /v1/sumeragi/evidence/count — returns the number of committed native evidence records.
+/// GET /v1/sumeragi/evidence/count — returns the number of committed evidence records.
 #[iroha_futures::telemetry_future]
 pub async fn handle_v1_sumeragi_evidence_count(
     State(state): State<std::sync::Arc<CoreState>>,
     accept: Option<axum::http::HeaderValue>,
 ) -> Result<Response> {
-    let world = state.world_view();
-    let count = u64::try_from(world.consensus_evidence().iter().count()).map_err(|_| {
-        conversion_error("Sumeragi evidence count is not representable as u64".to_owned())
-    })?;
     let format = match crate::utils::negotiate_response_format(accept.as_ref()) {
         Ok(fmt) => fmt,
         Err(resp) => return Ok(resp),
     };
+    let count = u64::try_from(iroha_core::query::evidence_count_from_world(
+        &state.world_view(),
+    ))
+    .map_err(|_| {
+        conversion_error("Sumeragi evidence count is not representable as u64".to_owned())
+    })?;
     bounded_sumeragi_evidence_count_response(
         SumeragiEvidenceCountResponse { count },
         format,
@@ -8370,6 +8372,11 @@ pub async fn handle_v1_sumeragi_evidence_list(
         .limit
         .unwrap_or(SUMERAGI_EVIDENCE_LIST_DEFAULT_LIMIT as usize);
     let capacity = evidence_page_capacity(offset, limit)?;
+    // Reject unsupported representations before taking a snapshot or ranking records.
+    let format = match crate::utils::negotiate_response_format(accept.as_ref()) {
+        Ok(fmt) => fmt,
+        Err(resp) => return Ok(resp),
+    };
     let world = state.world_view();
     // Select the retained closed material before pagination. Projection does not
     // authenticate SCCP evidence or enable its separate runtime admission path.
@@ -8391,10 +8398,6 @@ pub async fn handle_v1_sumeragi_evidence_list(
     let total = u64::try_from(total).map_err(|_| {
         conversion_error("Sumeragi evidence total is not representable as u64".to_owned())
     })?;
-    let format = match crate::utils::negotiate_response_format(accept.as_ref()) {
-        Ok(fmt) => fmt,
-        Err(resp) => return Ok(resp),
-    };
     if matches!(format, crate::utils::ResponseFormat::Norito) {
         // This is the sole full-record ownership copy. The page-count bound and
         // committed evidence-table byte invariant bound it before the canonical

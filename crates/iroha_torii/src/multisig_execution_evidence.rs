@@ -499,7 +499,8 @@ mod tests {
         let digest = hex::encode(Sha256::digest(&bytes));
         let dictionary = Dictionary::new(bytes.clone(), &digest).unwrap();
         let mut headers = HeaderMap::new();
-        let accepts = |headers| accepts_dictionary(headers, ResponseFormat::Norito, &dictionary);
+        let accepts =
+            |headers: &HeaderMap| accepts_dictionary(headers, ResponseFormat::Norito, &dictionary);
         assert!(!accepts(&headers));
         headers.insert(REQUEST_HEADER, HeaderValue::from_static("wrong"));
         assert!(!accepts(&headers));

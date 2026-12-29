@@ -118,7 +118,17 @@ fn descriptor_census_streams_the_frozen_identity_and_rejects_substitution() {
     wrong.0[0] ^= 1;
     assert!(validate_root_definitions(std::iter::once((&wrong, &descriptor))).is_err());
     let substituted = [(&id, &descriptor), (&wrong, &descriptor)];
-    assert!(validate_root_definitions(substituted.into_iter()).is_err());
+    assert!(matches!(
+        validate_root_definitions(substituted.into_iter()),
+        Err(Attempt::Rejected(Error::Invalid(reason)))
+            if reason == "source candidate descriptor differs from its immutable identity"
+    ));
+}
+
+#[test]
+fn compiled_census_checks_the_complete_release_catalog() {
+    let compiled = &crate::runtime::release_catalog().unwrap().definitions;
+    validate_compiled_definitions(compiled).unwrap();
 }
 
 #[test]

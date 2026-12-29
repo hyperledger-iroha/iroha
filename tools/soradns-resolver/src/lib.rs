@@ -1288,8 +1288,9 @@ mod tests {
         std::fs::write(&bundle, &bundle_bytes)?;
         let source = |path: &Path, bytes: &[u8]| {
             format!(
-                r#"[{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"{}"}}}}]"#,
-                path.display(),
+                r#"[{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"{}"}}}}]"#,
+                norito::json::to_json(path.to_str().expect("UTF-8 fixture path"))
+                    .expect("encode a JSON path string"),
                 blake3::hash(bytes).to_hex()
             )
         };

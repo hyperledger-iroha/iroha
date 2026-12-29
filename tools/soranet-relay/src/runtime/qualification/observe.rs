@@ -112,15 +112,38 @@ pub(super) fn distribution_distance<T: Ord + Copy>(left: &[T], right: &[T]) -> f
 /// Resident memory of this process in KiB, for comparisons within one run.
 ///
 /// # Panics
-/// Panics on a system whose `ps` cannot tell. Without a value, no growth would be found either.
+/// Panics when the OS cannot report the current resident size. Missing samples
+/// must not be interpreted as zero growth.
 pub(super) fn resident_kib() -> u64 {
+    #[cfg(not(windows))]
     let output = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()
         .expect("`ps` measures the memory of this process");
+    #[cfg(windows)]
+    let output = {
+        use std::os::windows::process::CommandExt as _;
+
+        // WorkingSet64 is the current resident set in bytes, not its high-water mark.
+        let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows root"))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        std::process::Command::new(shell)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "(Get-Process -Id {}).WorkingSet64 / 1KB",
+                std::process::id()
+            ))
+            .output()
+            .expect("query the relay working set")
+    };
+    assert!(
+        output.status.success(),
+        "resident memory query failed: {output:?}"
+    );
     let text = String::from_utf8_lossy(&output.stdout);
     let resident = text.trim().parse().ok().filter(|resident| *resident > 0);
-    resident.unwrap_or_else(|| panic!("`ps` did not report the resident memory: {output:?}"))
+    resident.unwrap_or_else(|| panic!("no resident memory reported: {output:?}"))
 }
 
 #[test]

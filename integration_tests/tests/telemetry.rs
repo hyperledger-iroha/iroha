@@ -96,7 +96,7 @@ async fn metrics_text(http: &reqwest::Client, url: &reqwest::Url) -> eyre::Resul
 }
 
 // The exporter schedules a lazy refresh. A status request does not initialize
-// the domain gauges, and a gather can cross publication of the account labels.
+// the gauges, and a gather can cross publication of the account labels.
 // Only that initial absence is retryable. Never combine fields from two scrapes.
 #[allow(clippy::float_cmp)]
 fn genesis_ready(snapshot: &MetricsReader) -> eyre::Result<bool> {
@@ -105,16 +105,22 @@ fn genesis_ready(snapshot: &MetricsReader) -> eyre::Result<bool> {
     }
     // Two sample mints, six sample SoraCloud balances, and eight fee and
     // eight SoraCloud balances from the permissioned network bootstrap.
-    assert_eq!(snapshot.get("tx_amount_sum"), 15_000_057.0);
-    assert_eq!(snapshot.get("tx_amount_count"), 24.0);
+    let count = snapshot.get("tx_amount_count");
+    ensure!(
+        matches!(count, 0.0 | 24.0),
+        "unexpected genesis transaction count {count}"
+    );
     assert_eq!(snapshot.get("tx_amount_bucket{le=\"0\"}"), 0.0);
-    assert_eq!(snapshot.get("tx_amount_bucket{le=\"1000\"}"), 2.0);
+    if count != 0.0 {
+        assert_eq!(snapshot.get("tx_amount_sum"), 15_000_057.0);
+        assert_eq!(snapshot.get("tx_amount_bucket{le=\"1000\"}"), 2.0);
+    }
     let domains = snapshot.get("domains");
     ensure!(
         matches!(domains, 0.0 | 8.0),
         "unexpected genesis domain count {domains}"
     );
-    let mut complete = domains != 0.0;
+    let mut complete = domains != 0.0 && count != 0.0;
     for &key in GENESIS_ACCOUNT_KEYS {
         match snapshot.map.get(key) {
             Some(&value) => ensure!(value == 0.0, "unexpected genesis {key} value {value}"),
@@ -178,9 +184,11 @@ async fn genesis_requires_all_domain_gauges_in_one_scrape() -> eyre::Result<()> 
     let start = Instant::now();
     let mut samples = [
         genesis_scrape(0, &[]),
+        genesis_scrape(0, GENESIS_ACCOUNT_KEYS),
+        genesis_scrape(8, GENESIS_ACCOUNT_KEYS).replace("tx_amount_count 24", "tx_amount_count 0"),
         genesis_scrape(8, &GENESIS_ACCOUNT_KEYS[..2]),
         genesis_scrape(8, &GENESIS_ACCOUNT_KEYS[2..]),
-        format!("{}marker 4\n", genesis_scrape(8, GENESIS_ACCOUNT_KEYS)),
+        format!("{}marker 6\n", genesis_scrape(8, GENESIS_ACCOUNT_KEYS)),
     ]
     .into_iter();
     let snapshot = wait_for_metrics(start + Duration::from_secs(1), genesis_ready, || {
@@ -188,8 +196,8 @@ async fn genesis_requires_all_domain_gauges_in_one_scrape() -> eyre::Result<()> 
     })
     .await?;
     assert_eq!(samples.len(), 0);
-    assert_eq!(Instant::now() - start, Duration::from_millis(300));
-    assert!(snapshot.get("marker") >= 4.0);
+    assert_eq!(Instant::now() - start, Duration::from_millis(500));
+    assert!(snapshot.get("marker") >= 6.0);
     assert!(genesis_ready(&snapshot)?);
     Ok(())
 }
@@ -202,6 +210,7 @@ async fn cold_genesis_never_masks_invalid_metrics_or_extends_the_deadline() {
         genesis_scrape(7, &[]),
         genesis_scrape(0, &[]).replace("domains 0", "domains NaN"),
         genesis_scrape(0, &[]).replace("tx_amount_count", "other_count"),
+        genesis_scrape(0, &[]).replace("tx_amount_count 24", "tx_amount_count NaN"),
         format!("{}{} 1\n", genesis_scrape(0, &[]), GENESIS_ACCOUNT_KEYS[0]),
     ] {
         let mut body = Some(invalid);
@@ -296,16 +305,14 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
         .timeout(integration_tests::http::request_timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let peer_deadline = Instant::now() + network.sync_timeout();
     let genesis_url = network.client().client().endpoint().join("/metrics")?;
-    wait_for_metrics(
-        Instant::now() + network.sync_timeout(),
-        genesis_ready,
-        || metrics_text(&http_client, &genesis_url),
-    )
+    wait_for_metrics(peer_deadline, genesis_ready, || {
+        metrics_text(&http_client, &genesis_url)
+    })
     .await?;
     // Genesis readiness does not imply that every P2P handshake has completed.
-    // Share the existing network sync budget across all four signed observations.
-    let peer_deadline = tokio::time::Instant::now() + network.sync_timeout();
+    // Share the genesis deadline across all four signed observations.
     for peer in network.peers() {
         let others: HashSet<_> = network
             .peers()
