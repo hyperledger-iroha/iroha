@@ -5,6 +5,7 @@ Taira's existing ledger must never be reset. See `ironwood_runtime_transition.md
 immutable definitions and the mandatory decoder rollout gate. Concrete network,
 asset, accounts, pool ID, height, notices and signatures are operator-selected
 committed inputs; this document does not invent Taira values or permissions.
+
 ## Public Taira 2536
 
 The [original certified Time and Ironwood activation](runtime/taira_time_ironwood_v1.md)
@@ -13,14 +14,34 @@ can identify one authorized runtime proposer. Its authority is limited to creati
 anonymous runtime-upgrade attempt. It grants no vote, schedule, validator attestation
 or pool bootstrap permission.
 
-The governed composition for selection
-`4ad0cef21e53e815a762b340c13f6e2ad123f6d79e6ffba80876334de1da077f`
-retains the Parliament activation at 2,291 and account signing keys at 3,720.
-Authenticate the complete projection in steps 1–3. The proposal preserves both
-signing-key tables and closes the replacement timed-OVN interfaces at the first
-block they exist. A different predecessor or restriction set needs a new review.
+Reconstruct Parliament at block 2,291 and account signing keys at 3,720.
+Their selection is `4ad0cef21e53e815a762b340c13f6e2ad123f6d79e6ffba80876334de1da077f`.
+The combined Time and Ironwood draft accepts four predecessor selections.
+These are the anchor itself, the anchor with read delegation, the anchor with
+keyless citizen referenda, and the anchor with both additions in either order.
+Selecting only keyless citizen referenda on the anchor yields `e29912b914a80f6ae1f9bd12824e1ddf63398198c6956621b3ca9ca1a12f45bf`.
+Authenticate the full selection, published definitions and scheduled changes
+in steps 1–3. The [World schema](ironwood_runtime_transition.md#typed-proofs-across-activation)
+alone cannot distinguish the two referendum custody policies.
 
-For this selection, after qualification, use the authorized proposer and the
+For the trigger inventory, use a reader with `CanReadAllLedgerData` and
+`CanReadRestrictedDataspace` for **each** restricted route. If a route grant
+is missing, first verify activation of
+[`iroha.dataspace.restricted_read_delegation.v1`](runtime_upgrades.md#restricted-data-space-read-delegation).
+If absent, that addition needs its own governed change set, approval and
+validator support. After activation the current SNS owner of each affected
+data space must separately grant its exact scope to the reader. Verify the
+committed grants and collect every page of the signed `FindTriggers` query
+before sizing Time. Retain the canonical trigger frames. A denied or partial
+read leaves qualification open. Revoke temporary grants through the owner
+after use and verify each revocation.
+
+Re-run preflight after any intervening activation. The combined proposal
+preserves the selected additions and both signing-key tables, and closes the
+replacement timed-OVN interfaces in the first block they exist. Any other
+predecessor or restriction set needs a new review.
+
+After qualification, use the authorized proposer and the
 anonymous Parliament route in place of the ordinary proposal command in step 3.
 With no required provenance endorsements the native command is
 `iroha app gov anonymous-parliament runtime-upgrade create --change-set change_set.json`.
@@ -202,8 +223,8 @@ owners, appends the exact `trigger_lifecycle` service closure, and binds Time's
 descriptor includes the exact services profile and dependency identities. Thus
 Time-only and Time+Ironwood have distinct implementation IDs even though they use
 the same native module. The former Ironwood-specific composition module is removed.
-Only the explicitly compiled baseline, Ironwood, Time and combined profiles are
-supported; published descriptors alone never manufacture release support.
+The release also compiles the [Taira 2536 compositions](#public-taira-2536)
+above. Publishing a descriptor alone confers no release support.
 
 Prepare either change from the **current committed selection**, with its actual
 published-definition inventory. `prepare_lifecycle_change_set` preserves the
@@ -214,10 +235,12 @@ refuses additional storage, bindings, active definitions and restrictions instea
 of dropping them. Re-run preflight against the complete scheduled inventory before
 scheduling; schedule a second change only with the intended predecessor fixed.
 
-The Ironwood convenience constructors preserve restrictions on retained definitions.
-They explicitly refuse a predecessor whose restricted definition would be replaced. The frozen
-foundation's `Restrict` transition is effective at the change-set height; it cannot
-encode an arbitrary existing future effective height on a new definition. Do not
+The generic Ironwood constructors preserve restrictions on retained definitions
+and refuse replacement of restricted definitions. The 2536 constructor handles
+only the two reviewed timed-OVN closures. It verifies both at height 2,291 and
+closes both successor interfaces atomically at H. The frozen foundation's
+`Restrict` transition takes effect at the change-set height and cannot encode
+an arbitrary future restriction on a new definition. Do not
 drop or silently re-date that policy. Resolve it through an explicit reviewed
 governance policy decision before preparing this constructor. Completion closures
 continue to refuse any replacement that strands an obligation. The two-order
@@ -247,9 +270,10 @@ The table covers Time and combined roots, their Parliament and Spartan cuts,
 and the C10, kernel lifecycle and contract bridge steps before and after Parliament.
 The generator checks both C10 activation orders and the keyed and scoped
 transitions against the compiled catalog. It also reconstructs the 2536 Parliament
-and signing-key selections in order, then checks the combined successor against
-the same compact witness classifier. The separate Taira reconstruction tests must still match
-both certified selection IDs before a deployment can use that history.
+and signing-key selections in order, then checks all four combined successors
+against the same compact witness classifier. The SDK tests apply the optional
+additions after the combined cutover and check the same binding hashes.
+Verify the selection IDs against certified history before using that history.
 The verifier recomputes the IDs from certified witness descriptors and checks pair membership, exact
 service closure, uniform active bindings, selected profile equality and certified
 selection/continuation branches. A native module name alone is insufficient.

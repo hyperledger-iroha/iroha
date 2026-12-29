@@ -1,14 +1,21 @@
 //! Inspect exactly the records seen by the hub and relays, and the stopped validators'
 //! canonical block stores and Torii/daemon logs. Keep media and credentials out of reports.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufReader, Read as _},
     path::Path,
 };
 
-use eyre::{Result, ensure, eyre};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+};
+use eyre::{Result, bail, ensure, eyre};
 use iroha_core::kura::{BlockIndex, BlockStore, Kura};
+use iroha_data_model::soranet::kaigi_route::{
+    KaigiHubFrameV1 as Frame, KaigiRouteClassV1 as Class,
+};
 use iroha_test_network::Network;
 
 use super::{Sent, network::Fixture};
@@ -37,44 +44,107 @@ fn check(contents: &[u8], forbidden: &[Vec<u8>]) -> Result<()> {
     Ok(())
 }
 
-fn forms(secret: &[u8]) -> [Vec<u8>; 3] {
-    [
+fn forms(secret: &[u8]) -> Vec<Vec<u8>> {
+    let mut patterns = vec![
         secret.to_vec(),
         hex::encode(secret).into_bytes(),
         hex::encode_upper(secret).into_bytes(),
-    ]
+    ];
+    // A logger may encode the whole record, placing this value at any of three offsets.
+    // Search complete triplets only. Neither a length prefix nor padding affects those.
+    for offset in 0..3 {
+        let Some(rest) = secret.get(offset..) else {
+            break;
+        };
+        let section = &rest[..rest.len() / 3 * 3];
+        if !section.is_empty() {
+            for engine in [STANDARD_NO_PAD, URL_SAFE_NO_PAD] {
+                patterns.push(engine.encode(section).into_bytes());
+            }
+        }
+    }
+    patterns.sort_unstable();
+    patterns.dedup();
+    patterns
 }
 
 /// A trap for missing taps as well as disclosure. Each sealed frame must have one
 /// uplink and exactly one identical downlink per listener.
-pub(super) fn transport(fixture: &Fixture, wire: &[Sent], secrets: &[Vec<u8>]) -> Result<()> {
-    let sent = wire
+fn deliveries(wire: &[Sent], tapped: &[Frame]) -> Result<usize> {
+    let controls = wire
         .iter()
+        .filter(|sent| sent.listeners.is_none())
         .map(|sent| sent.payload.as_slice())
         .collect::<BTreeSet<_>>();
-    let tapped = fixture.payloads();
-    ensure!(
-        !tapped.is_empty()
-            && tapped
-                .iter()
-                .all(|payload| sent.contains(payload.as_slice())),
-        "the hub or a relay handled a payload the rooms did not produce"
-    );
-    let mut frames = 0;
+    let mut frames = BTreeMap::new();
     for message in wire {
         if let Some(listeners) = message.listeners {
-            frames += 1;
             ensure!(
-                tapped
-                    .iter()
-                    .filter(|bytes| **bytes == message.payload)
-                    .count()
-                    == listeners + 1,
-                "incomplete or duplicate encrypted media at the hub"
+                frames
+                    .insert(message.payload.as_slice(), (message.from, listeners, false))
+                    .is_none(),
+                "a room repeated a sealed media frame"
             );
         }
     }
-    ensure!(frames > 0, "no media to check");
+    ensure!(!frames.is_empty(), "no media to check");
+    for frame in tapped {
+        match frame {
+            Frame::Send {
+                class: Class::Control,
+                payload,
+                ..
+            }
+            | Frame::Deliver {
+                class: Class::Control,
+                payload,
+                ..
+            } => {
+                ensure!(
+                    controls.contains(payload.as_slice()),
+                    "the hub handled an unknown control payload"
+                );
+            }
+            Frame::Send {
+                class: Class::Media,
+                to,
+                payload,
+            } => {
+                let (_, _, sent) = frames
+                    .get_mut(payload.as_slice())
+                    .ok_or_else(|| eyre!("unknown media at the hub"))?;
+                ensure!(to.is_none() && !*sent, "duplicate or unicast media");
+                *sent = true;
+            }
+            Frame::Deliver {
+                class: Class::Media,
+                from,
+                payload,
+            } => {
+                let (speaker, remaining, sent) = frames
+                    .get_mut(payload.as_slice())
+                    .ok_or_else(|| eyre!("unknown media from the hub"))?;
+                ensure!(
+                    *sent && *speaker == *from && *remaining > 0,
+                    "misrouted or duplicate media"
+                );
+                *remaining -= 1;
+            }
+            Frame::Dropped { .. } => bail!("the hub dropped encrypted media"),
+            _ => {}
+        }
+    }
+    ensure!(
+        frames
+            .values()
+            .all(|(_, remaining, sent)| *sent && *remaining == 0),
+        "incomplete encrypted media delivery at the hub"
+    );
+    Ok(frames.len())
+}
+
+pub(super) fn transport(fixture: &Fixture, wire: &[Sent], secrets: &[Vec<u8>]) -> Result<()> {
+    let frames = deliveries(wire, &fixture.frames())?;
     let forbidden = forms(MARKER)
         .into_iter()
         .chain(secrets.iter().flat_map(|secret| forms(secret)))
@@ -133,6 +203,10 @@ pub(crate) fn validators(network: &Network, height: u64) -> Result<()> {
         for number in 0..height {
             let mut index = [BlockIndex::default()];
             store.read_block_indices(number, &mut index)?;
+            ensure!(
+                index[0].length != 0,
+                "a missing canonical block cannot establish media confidentiality"
+            );
             check(
                 store.block_bytes(index[0].start, index[0].length)?,
                 &forbidden,
@@ -164,6 +238,35 @@ pub(crate) fn validators(network: &Network, height: u64) -> Result<()> {
         logs += count;
     }
     eprintln!("KAIGI_DISCLOSURE validators=4 blocks_per_validator={height} logs={logs} matches=0");
+    Ok(())
+}
+
+#[test]
+fn disclosure_requires_the_exact_media_path() -> Result<()> {
+    let wire = [Sent {
+        from: 9,
+        listeners: Some(2),
+        payload: vec![17],
+    }];
+    let send = Frame::Send {
+        to: None,
+        class: Class::Media,
+        payload: vec![17],
+    };
+    let deliver = |from| Frame::Deliver {
+        from,
+        class: Class::Media,
+        payload: vec![17],
+    };
+    let mut records = vec![send, deliver(9), deliver(9)];
+    ensure!(deliveries(&wire, &records)? == 1, "missing frame");
+    assert!(deliveries(&wire, &records[..2]).is_err());
+    assert!(deliveries(&wire, &records[1..]).is_err());
+    records.push(deliver(9));
+    assert!(deliveries(&wire, &records).is_err());
+    records.pop();
+    records[1] = deliver(10);
+    assert!(deliveries(&wire, &records).is_err());
     Ok(())
 }
 

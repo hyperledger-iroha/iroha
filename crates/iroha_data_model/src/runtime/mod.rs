@@ -47,6 +47,21 @@ pub const PARLIAMENT_ANONYMOUS_WIRE_IDS: [&str; 4] = [
     crate::governance::anonymous_ballot::RegisterParliamentCredentialV1::WIRE_ID,
 ];
 
+/// The four existing permission and role operations that move together when a root
+/// selects owner-delegated restricted data space reads.
+pub const RESTRICTED_READ_WIRE_IDS: [&str; 4] = [
+    crate::isi::GrantBox::WIRE_ID,
+    crate::isi::RevokeBox::WIRE_ID,
+    crate::isi::register::RegisterBox::WIRE_ID,
+    crate::isi::register::UnregisterBox::WIRE_ID,
+];
+
+/// Existing public ballot operations rebound together with citizen referendum creation.
+pub const CITIZEN_REFERENDUM_BALLOT_WIRE_IDS: [&str; 2] = [
+    "iroha.instruction.v1::governance::CastPlainBallot",
+    "iroha.instruction.v1::governance::UpdatePlainConviction",
+];
+
 /// The three added Spartan instructions. Activation also rebinds the existing wallet ledger.
 pub const KAGEMUSHA_SPARTAN_WIRE_IDS: [&str; 3] = [
     crate::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1::WIRE_ID,
@@ -87,6 +102,10 @@ pub struct LifecycleBindingOwners {
     pub parliament: Option<definition::DefinitionId>,
     /// Separate owner of account signing-key changes on the Parliament lifecycle profile.
     pub signing_key: Option<definition::DefinitionId>,
+    /// Separate owner of all four permission and role wires after read delegation.
+    pub restricted_read: Option<definition::DefinitionId>,
+    /// Separate owner of citizen referendum creation and both public ballot operations.
+    pub citizen_referenda: Option<definition::DefinitionId>,
     /// Owner of the three Spartan interfaces and rebound wallet ledger after enactment.
     pub spartan: Option<definition::DefinitionId>,
     /// Owner of both C10 registration interfaces.
@@ -110,6 +129,9 @@ pub fn lifecycle_binding_owners(
     let mut lifecycle = None;
     let mut ledger = None;
     let mut signing_key = None;
+    let mut permissions = [None; RESTRICTED_READ_WIRE_IDS.len()];
+    let mut ballots = [None; CITIZEN_REFERENDUM_BALLOT_WIRE_IDS.len()];
+    let mut citizen_referenda = None;
     let mut parliament = [None; PARLIAMENT_ANONYMOUS_WIRE_IDS.len()];
     let mut spartan = [None; KAGEMUSHA_SPARTAN_WIRE_IDS.len()];
     let mut c10 = [None; C10_WIRE_IDS.len()];
@@ -121,6 +143,20 @@ pub fn lifecycle_binding_owners(
             &mut ledger
         } else if binding.wire_id == SetAccountSigningKeyV1::WIRE_ID {
             &mut signing_key
+        } else if binding.wire_id
+            == crate::isi::citizen_referendum::CreateCitizenReferendumV1::WIRE_ID
+        {
+            &mut citizen_referenda
+        } else if let Some(i) = RESTRICTED_READ_WIRE_IDS
+            .iter()
+            .position(|wire| *wire == binding.wire_id)
+        {
+            &mut permissions[i]
+        } else if let Some(i) = CITIZEN_REFERENDUM_BALLOT_WIRE_IDS
+            .iter()
+            .position(|wire| *wire == binding.wire_id)
+        {
+            &mut ballots[i]
         } else if let Some(i) = PARLIAMENT_ANONYMOUS_WIRE_IDS
             .iter()
             .position(|wire| *wire == binding.wire_id)
@@ -163,10 +199,27 @@ pub fn lifecycle_binding_owners(
     }
     let lifecycle = lifecycle.or(ledger)?;
     // Each fixed group is entirely absent or entirely present under one owner.
-    for group in [&parliament[..], &spartan, &c10, &kernel, &contract, &stock] {
+    for group in [
+        &parliament[..],
+        &permissions,
+        &ballots,
+        &spartan,
+        &c10,
+        &kernel,
+        &contract,
+        &stock,
+    ] {
         if !group.iter().all(|id| *id == group[0]) {
             return None;
         }
+    }
+    // Before either rebind these are ordinary lifecycle wires. Only the
+    // Parliament signing-key profile has separately qualified compact witnesses.
+    let restricted_read = permissions[0].filter(|owner| *owner != lifecycle);
+    if ballots[0].filter(|owner| *owner != lifecycle) != citizen_referenda
+        || (restricted_read.is_some() || citizen_referenda.is_some()) && signing_key.is_none()
+    {
+        return None;
     }
     let parliament = parliament[0];
     let spartan = spartan[0];
@@ -185,6 +238,8 @@ pub fn lifecycle_binding_owners(
         Some(lifecycle),
         parliament,
         signing_key,
+        restricted_read,
+        citizen_referenda,
         spartan,
         c10,
         kernel,
@@ -202,6 +257,8 @@ pub fn lifecycle_binding_owners(
         lifecycle,
         parliament,
         signing_key,
+        restricted_read,
+        citizen_referenda,
         spartan,
         c10,
         kernel,
@@ -213,9 +270,9 @@ pub fn lifecycle_binding_owners(
 #[cfg(test)]
 mod lifecycle_owner_tests {
     use super::{
-        C10_WIRE_IDS, CONTRACT_LIFECYCLE_WIRE_IDS, KAGEMUSHA_SPARTAN_WIRE_IDS,
-        LifecycleBindingOwners, PARLIAMENT_ANONYMOUS_WIRE_IDS, RUNTIME_LIFECYCLE_WIRE_IDS,
-        STOCK_REPLAY_WIRE_IDS,
+        C10_WIRE_IDS, CITIZEN_REFERENDUM_BALLOT_WIRE_IDS, CONTRACT_LIFECYCLE_WIRE_IDS,
+        KAGEMUSHA_SPARTAN_WIRE_IDS, LifecycleBindingOwners, PARLIAMENT_ANONYMOUS_WIRE_IDS,
+        RESTRICTED_READ_WIRE_IDS, RUNTIME_LIFECYCLE_WIRE_IDS, STOCK_REPLAY_WIRE_IDS,
         definition::{BindingV1, DefinitionId, RootSelectionV1},
         lifecycle_binding_owners,
     };
@@ -255,6 +312,8 @@ mod lifecycle_owner_tests {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: None,
                 signing_key: None,
+                restricted_read: None,
+                citizen_referenda: None,
                 spartan: None,
                 c10: None,
                 kernel: None,
@@ -275,6 +334,8 @@ mod lifecycle_owner_tests {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: Some(DefinitionId([9; 32])),
                 signing_key: None,
+                restricted_read: None,
+                citizen_referenda: None,
                 spartan: None,
                 c10: None,
                 kernel: None,
@@ -346,6 +407,81 @@ mod lifecycle_owner_tests {
     }
 
     #[test]
+    fn signing_key_witness_classifies_only_complete_permission_and_referendum_rebinds() {
+        use crate::isi::{
+            account_signing_key::SetAccountSigningKeyV1,
+            citizen_referendum::CreateCitizenReferendumV1,
+        };
+        let keys = SetAccountSigningKeyV1::WIRE_ID;
+        let create = CreateCitizenReferendumV1::WIRE_ID;
+        for delegation in [false, true] {
+            for referenda in [false, true] {
+                let mut root = vec![binding("iroha.log", 7), binding(keys, 17)];
+                root.extend(PARLIAMENT_ANONYMOUS_WIRE_IDS.map(|wire| binding(wire, 9)));
+                root.extend(
+                    RESTRICTED_READ_WIRE_IDS
+                        .map(|wire| binding(wire, if delegation { 18 } else { 7 })),
+                );
+                root.extend(
+                    CITIZEN_REFERENDUM_BALLOT_WIRE_IDS
+                        .map(|wire| binding(wire, if referenda { 19 } else { 7 })),
+                );
+                if referenda {
+                    root.push(binding(create, 19));
+                }
+                let selected = selection(root.clone());
+                let encoded = norito::encode_canonical(&selected).unwrap();
+                let decoded = norito::decode_canonical::<RootSelectionV1>(&encoded).unwrap();
+                assert_eq!(selected, decoded);
+                let owners = lifecycle_binding_owners(&decoded).unwrap();
+                assert_eq!(
+                    owners.restricted_read,
+                    delegation.then_some(DefinitionId([18; 32]))
+                );
+                assert_eq!(
+                    owners.citizen_referenda,
+                    referenda.then_some(DefinitionId([19; 32]))
+                );
+                for wire in RESTRICTED_READ_WIRE_IDS
+                    .into_iter()
+                    .chain(CITIZEN_REFERENDUM_BALLOT_WIRE_IDS)
+                {
+                    let mut changed = root.clone();
+                    let index = changed.iter().position(|b| b.wire_id == wire).unwrap();
+                    let original = changed.remove(index);
+                    assert_eq!(lifecycle_binding_owners(&selection(changed.clone())), None);
+                    changed.push(binding(wire, 20));
+                    assert_eq!(lifecycle_binding_owners(&selection(changed.clone())), None);
+                    changed.push(original);
+                    assert_eq!(lifecycle_binding_owners(&selection(changed)), None);
+                }
+                if referenda {
+                    let mut partial = root.clone();
+                    partial.retain(|b| b.wire_id != create);
+                    assert_eq!(lifecycle_binding_owners(&selection(partial)), None);
+                }
+                if delegation || referenda {
+                    let mut missing = root.clone();
+                    missing.retain(|b| b.wire_id != keys);
+                    assert_eq!(lifecycle_binding_owners(&selection(missing)), None);
+                    let mut inactive = decoded;
+                    let id = owners.restricted_read.or(owners.citizen_referenda).unwrap();
+                    inactive.active.retain(|owner| *owner != id);
+                    assert_eq!(lifecycle_binding_owners(&inactive), None);
+                }
+                if delegation && referenda {
+                    for row in &mut root {
+                        if row.implementation == DefinitionId([19; 32]) {
+                            row.implementation = DefinitionId([18; 32]);
+                        }
+                    }
+                    assert_eq!(lifecycle_binding_owners(&selection(root)), None);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn spartan_requires_the_rebound_ledger_and_every_added_wire() {
         use crate::isi::kagemusha_wallet::KagemushaWalletLedgerV1;
         let ledger = KagemushaWalletLedgerV1::WIRE_ID;
@@ -367,6 +503,8 @@ mod lifecycle_owner_tests {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: Some(DefinitionId([9; 32])),
                 signing_key: None,
+                restricted_read: None,
+                citizen_referenda: None,
                 spartan: Some(DefinitionId([11; 32])),
                 c10: None,
                 kernel: None,
@@ -412,6 +550,8 @@ mod lifecycle_owner_tests {
                         lifecycle: DefinitionId([7; 32]),
                         parliament: None,
                         signing_key: None,
+                        restricted_read: None,
+                        citizen_referenda: None,
                         spartan: None,
                         c10: c10.then_some(DefinitionId([12; 32])),
                         kernel: kernel.then_some(DefinitionId([13; 32])),
@@ -466,6 +606,8 @@ mod lifecycle_owner_tests {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: Some(DefinitionId([9; 32])),
                 signing_key: None,
+                restricted_read: None,
+                citizen_referenda: None,
                 spartan: Some(DefinitionId([11; 32])),
                 c10: Some(DefinitionId([12; 32])),
                 kernel: Some(DefinitionId([13; 32])),

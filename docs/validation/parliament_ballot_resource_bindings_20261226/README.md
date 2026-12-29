@@ -28,9 +28,9 @@ original layer order. A nested slice decoder gets its own payload frame. Its gua
 restores the prior flags and payload on success, refusal and unwind.
 Exposing the field-length check for bounded rereads leaves its limit
 comparison unchanged. The reservation path still charges storage after
-that comparison. The ballot module also re-exports the historical Taira
-authorization and plan identifiers within the crate. They bind a specific
-bootstrap receipt and do not change a vote or registration frame.
+that comparison. Removing the crate-private re-export of the historical
+Taira authorization and plan identifiers leaves vote and registration
+frames unchanged.
 These paths add no heap owner. See the
 [slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
 
@@ -117,9 +117,9 @@ The separate context and diagnostic inventories include Norito's
 Prepaid validation still returns a fixed `InvalidValue` without calling
 that closure. The diagnostic allocation bounds are unchanged.
 
-The ballot module re-exports the authorization and plan identities for
-the Taira 2536 receipt committed at height 2,282. That decision requires
-the exact historical plan and signed transaction in its original block.
+The public bootstrap authorization constants still identify deployment
+decisions. Purpose recognition requires a known authorization and a
+nonzero plan.
 The compact envelope and signed registration fields are unchanged.
 The namespace change in the transaction tests affects fixture names only.
 Equal-scale quantities now

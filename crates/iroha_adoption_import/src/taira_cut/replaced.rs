@@ -7,7 +7,7 @@
 //!
 //! New choices may always name new transactions, also when a seat holds a block with an old one
 //! already. An old block that has a certificate is finished with its old transaction, because the
-//! four signed the earlier links too: see [`super::AllowedTransactions`].
+//! four signed the earlier links too: see [`crate::taira_cut::AllowedTransactions`].
 //!
 //! Every earlier link stays in the seat's private folder with its four signatures and with the
 //! two files that describe its programs. [`Earlier`] checks them all. It refuses a missing link,

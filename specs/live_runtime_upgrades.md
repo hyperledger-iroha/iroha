@@ -1417,13 +1417,18 @@ hash is insufficient evidence. Kagemusha's ledger envelope and the shared
 V2 output leaf, not a reconstructed V1 projection. Reader migrations use the
 common borrowed Network view only after preserving that commitment.
 
-`trigger_lifecycle_preflight PARAMETERS.json TRIGGERS.json CUTS ORDINARY_WRITES_PER_BLOCK [--rekey-to CANONICAL_ACCOUNT_ID]`
+`trigger_lifecycle_preflight PARAMETERS.json TRIGGERS.json CUTS ORDINARY_WRITES_PER_BLOCK [--chain-discriminant U16] [--rekey-to CANONICAL_ACCOUNT_ID]`
 is a read-only developer binary (build with `cargo build -p iroha_core --features dev-tools,json --bin trigger_lifecycle_preflight`) taking Torii-exported Parameters and a complete JSON array
 of canonical registered Trigger frames (base64 JSON strings) from one authenticated
 committed cut. It requires exact canonical Trigger frame identity through decoding; changed/refused exports
 are errors, not silently normalized sources. This cannot detect an upstream
 exporter that already changed or omitted an entry. The caller authenticates the
 source and completeness.
+
+For Taira pass `--chain-discriminant 369` from the authenticated network
+configuration. It scopes address decoding and report rendering to that invocation.
+Omitting the option keeps the default I105 network. The tool rejects a destination
+from a different network. Use compact canonical JSON for custom parameter payloads.
 
 The underlying `runtime::lifecycle_preflight::lifecycle_preflight` helper reports
 per-authority and global source inventories: trigger counts, distinct artifact

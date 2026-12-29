@@ -2085,7 +2085,7 @@ fn scoped_escrow_zero_requires_native_initialization_at_the_same_certified_world
 #[test]
 fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_exact() {
     use crate::runtime::catalog::additions::{
-        ACCOUNT_SIGNING_KEYS, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
+        ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
     };
     use iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1 as _;
     let catalog = crate::runtime::release_catalog().unwrap();
@@ -2110,11 +2110,22 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
             .into_iter()
             .map(str::to_owned)
             .chain(paths.map(|path| format!("{path}+R")))
-            .chain(["B+K", "B+K+A", "B+P", "B+P+K"].map(str::to_owned))
+            .chain(
+                [
+                    "B+K",
+                    "B+K+A",
+                    "B+P",
+                    "B+P+K",
+                    "B+P+K+R",
+                    "Ironwood+P+K",
+                    "Ironwood+P+K+R",
+                ]
+                .map(str::to_owned)
+            )
             .collect::<Vec<_>>()
     );
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 24);
+    assert_eq!(family.len(), 27);
     assert!(family.windows(2).all(|pair| pair[0] < pair[1]));
     for (_, selection) in &selections {
         selection.check_closure(&catalog.definitions).unwrap();
@@ -2172,6 +2183,47 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
         .unwrap();
     assert_eq!(keys.storage.len(), 2);
     let selection = |path: &str| &selections.iter().find(|(name, _)| name == path).unwrap().1;
+    // Each side of the cut accepts both complete referenda tables or neither.
+    // A missing signing-key table must also fail with both referendum tables present.
+    let referenda = catalog
+        .additions
+        .iter()
+        .find(|addition| addition.module == CITIZEN_REFERENDA.module)
+        .unwrap();
+    assert_eq!(referenda.storage.len(), 2);
+    for (before, after) in [("B+P+K", "B+P+K+R"), ("Ironwood+P+K", "Ironwood+P+K+R")] {
+        let ordinary = catalog
+            .activation(
+                CITIZEN_REFERENDA.module,
+                selection(before),
+                &catalog.definitions,
+                network,
+                2,
+                [0; 32],
+            )
+            .unwrap()
+            .apply(selection(before), &catalog.definitions)
+            .unwrap();
+        assert_ne!(
+            ordinary.selection.id().unwrap(),
+            selection(after).id().unwrap()
+        );
+        assert_eq!(
+            selection_schema(&ordinary.selection).unwrap(),
+            selection_schema(selection(after)).unwrap()
+        );
+        let mut expected = selection(before).installed_storage.clone();
+        expected.extend(referenda.storage.values().copied());
+        expected.sort_unstable();
+        assert_eq!(selection(after).installed_storage, expected);
+        for table in referenda.storage.values().chain(keys.storage.values()) {
+            let mut partial = selection(after).clone();
+            partial.installed_storage.retain(|id| id != table);
+            assert!(
+                State::select_native_world_schema_v1(selection_schema(&partial).unwrap()).is_err()
+            );
+        }
+    }
     for path in ["B", "B+P"] {
         for table in keys.storage.values() {
             let mut partial = selection(path).clone();
@@ -2271,7 +2323,7 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
 #[ignore = "native generator for portable schema literals"]
 fn print_qualified_native_world_schema_family_v1() {
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 24);
+    assert_eq!(family.len(), 27);
     println!("pub fn native_world_schema_family_v1() -> Vec<Hash> {{");
     println!("    vec![");
     for schema in family {
@@ -2285,8 +2337,8 @@ fn print_qualified_native_world_schema_family_v1() {
 #[test]
 fn native_schema_family_verifies_original_certified_cuts_for_each_supported_prefix() {
     use crate::runtime::catalog::additions::{
-        ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, ENDORSED_RUNTIME_UPGRADE_PROPOSAL,
-        GAME_PARTITIONS, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
+        ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, CITIZEN_REFERENDA_KEYLESS,
+        ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
     };
     use iroha_data_model::sumeragi_finality::{
         FinalityValidator, SumeragiFinalityVerifier, WorldStateSchemaPolicyV1 as _,
@@ -2348,6 +2400,13 @@ fn native_schema_family_verifies_original_certified_cuts_for_each_supported_pref
             ACCOUNT_SIGNING_KEYS.module,
             "B+P",
             "B+P+K",
+        ),
+        (
+            None,
+            vec![PARLIAMENT_ANONYMOUS.module, ACCOUNT_SIGNING_KEYS.module],
+            CITIZEN_REFERENDA_KEYLESS.module,
+            "B+P+K",
+            "B+P+K+R",
         ),
         (
             None,

@@ -244,7 +244,7 @@
     "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_record_with_contexts(": "f7f1dbb2450f041ed6a9de127a70e6ea484b02508973a2a6deea9320318ee9f5"
   },
   "Amx.Settlement": {
-    "crates/iroha_core/src/kura/checkpoint_prefix/recheck.rs::pub(crate) fn recheck(": "a625eb5f36962a8bed7ba102325567525d7801bb87337d156c86b559e34c650d",
+    "crates/iroha_core/src/kura/checkpoint_prefix/recheck.rs::pub(crate) fn recheck(": "2687ce3312b67d52d4c28ec9f518618713df10438ed22269b1be63326c8964f7",
     "crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(": "c5c7c352505ca0c0aa8bb384fcc3ab3f3928b01e65724c54201b2f114cc32d85",
     "crates/iroha_core/src/retail_fee/amx.rs::fn disjoint_from_private_sponsor_custody(": "0adb9c6ed7bf08dd00d72bb60573ed8d9bbe0db9e9be91e9e5a536e33bb44bf4",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn admit_native_amx_fee(": "34620f84427af04efcb653eff8272c2feecbfca5227a1f7e68f68664b82cd5da",

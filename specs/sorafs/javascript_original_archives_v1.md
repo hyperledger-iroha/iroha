@@ -82,8 +82,9 @@ The source owner must supply a complete authenticated candidate census: every
 lock, `scripts/build-dist.mjs` and the unpublished prepack dependency/runtime
 guard `scripts/check-node-engine.mjs` plus its pure `node-engine-contract.mjs`
 sibling. Exact package/build/engine recipe
-SHA-256 pins identify the reviewed selection. All 28 mandatory build outputs and
-six consumer entrypoints are required. Source paths follow the reviewed flat,
+SHA-256 pins identify the reviewed selection. The census must include all 29
+mandatory build outputs and 11 consumer modules. Both lists include `native.js`
+and `toriiClient.js`, making 38 distinct files. Source paths follow the reviewed flat,
 `public/`, `kotodamaCompiler/`, `petal/` or `query/` layout with ordinary ASCII module basenames,
 optional `.browser`, and `.js`/`.d.ts` suffixes. Selector files, unreviewed
 directories and names that npm would silently omit reject; this owner does not

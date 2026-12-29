@@ -73,7 +73,7 @@ use crate::{fee, selection, tip, wait_until};
 
 #[path = "kaigi/media.rs"]
 mod media;
-use media::{Media, Programs, Seat};
+use media::{Media, Profile, Programs, Seat};
 
 const SESSIONS: &str = "iroha.kaigi.sessions.v1";
 const CALLS: &str = "world.kaigi_calls";
@@ -1102,9 +1102,18 @@ fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId, programs: &Program
         1,
         KaigiAuthorizationStateV1::Leave(bob_joins.commitment.commitment),
     );
+    let joined_epoch = host.reader.call()?.epoch;
     gate.apply(&bob.client, vec![leaves.leave(call, &bob.account).into()])?;
     gate.refresh(&mut host)?;
     gate.refresh(&mut carol)?;
+    let left_epoch = host.reader.call()?.epoch;
+    ensure!(
+        left_epoch > joined_epoch
+            && carol.reader.call()?.epoch == left_epoch
+            && host.view()?.members().len() == 2
+            && carol.view()?.members().all(|member| member != &bob.account),
+        "a voluntary departure must advance the certified roster"
+    );
     gate.f.runtime.block_on(media.remove_guest())?;
     gate.refused(&mut bob)?;
     // A new invitation does not bring an old proof back.
@@ -1115,6 +1124,7 @@ fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId, programs: &Program
         refusal("Kaigi authorization digest differs from authenticated participant standing"),
     )?;
     let returns = prove(&bob.account, 2, KaigiAuthorizationStateV1::Join);
+    let old_key = bob.identity.media_key().clone();
     bob.identity = KaigiMediaIdentity::generate(bob.account.clone())?;
     gate.apply(&bob.client, bob.join_with(&returns))?;
     proven_everywhere(gate, &cast.host, call, 3)?;
@@ -1122,6 +1132,10 @@ fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId, programs: &Program
     for member in [&mut host, &mut bob, &mut carol] {
         gate.refresh(member)?;
     }
+    ensure!(
+        bob.reader.call()?.epoch > left_epoch && bob.identity.media_key() != &old_key,
+        "a returning guest must join a fresh epoch with a new media identity"
+    );
     gate.f.runtime.block_on(media.rejoin(Seat::from(&bob)))?;
 
     // A usage segment is proven once and in order. It moves no money.
@@ -1193,7 +1207,7 @@ fn signed_genesis_with_kaigi_keys_fits_the_input_limit() -> Result<()> {
 #[test]
 #[ignore = "requires the isolated Parliament campaign daemon pair, four peers and a real voting window"]
 fn four_validators_enact_typed_calls_and_certify_membership_media_and_payment() -> Result<()> {
-    let programs = Programs::resolve()?;
+    let programs = Programs::resolve(Profile::Stream)?;
     let cast = Cast::new();
     let f =
         super::campaign_with::<CITIZENS>(8, CampaignCut::CandidateKeyed, |builder, genesis| {

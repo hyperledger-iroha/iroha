@@ -2046,7 +2046,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/snapshot.rs",
-        uses: &[("MerkleTree", 7)],
+        uses: &[("MerkleTree", 8)],
         owner: UseOwner::Roots(&["state_snapshot_chunk_root"]),
     },
     ConstructionUse {
@@ -2227,6 +2227,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
+        ),
+    },
+    ConstructionUse {
+        path: "crates/iroha_data_model/src/block/prepared_signatures/immutable.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "The immutable prepared-signature decoder reads the execution output tree carried by the block result",
         ),
     },
     ConstructionUse {
