@@ -25,7 +25,11 @@ As described in `the API reference <../develop/api/commands.html#add-peer>`_ to 
 
 — a public key of the peer that you want to add to the network;
 
-— resolvable IP address of the peer
+— the peer's hostname or IP **and its internal peer port**, reachable from
+the other validators. For example, with ``example/config.docker``, advertise
+``peer1:10001`` on the container network, not ``peer1:50051``. Port 50051
+serves client (Torii) RPCs, not YAC votes or block loading. Neither ping nor
+a successful client query tests those peer services.
 
 Steps:
 
@@ -48,7 +52,7 @@ In this example we used `Root permission <../develop/api/permissions.html#root>`
 
     def add_peer():
         peer1 = primitive_pb2.Peer()
-        peer1.address = '192.168.1.1:50541'
+        peer1.address = 'peer1:10001'
         peer1.peer_key = '01d2be0d1a22e6c53e0b2e9932bbbcdb64ca3b8f077e3b6bef70e6fdc482807e'
         tx = iroha.transaction([
             iroha.command('AddPeer', peer=peer1)
